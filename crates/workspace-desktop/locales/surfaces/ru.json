@@ -111,6 +111,16 @@
     "general": {
       "saveFailed": "Не удалось сохранить настройки",
       "separateCallWindow": "Открывать звонки в отдельном окне",
+      "dictationMemorySaver": "Экономия памяти",
+      "dictationMemorySaverHint": "Если включено, модель речи выгружается через 5 минут без голосового ввода.",
+      "dictationMemoryExplanation": "Загруженная модель использует оперативную память. Выгрузка освободит её, но следующий запуск диктовки может занять больше времени.",
+      "dictationUnloadNow": "Выгрузить модель сейчас",
+      "dictationModelStatus": "Модель речи",
+      "dictationModelUnloaded": "Выгружена",
+      "dictationModelWarming": "Загружается в память…",
+      "dictationModelLoaded": "Загружена в память",
+      "dictationModelBusy": "Используется диктовкой",
+      "dictationModelUnloading": "Выгружается…",
       "workspaceDirect": "Подключаться к Workspace напрямую",
       "workspaceDirectHint": "Трафик Workspace пойдёт через Wi-Fi или Ethernet. Применяется после перезапуска приложения."
     },

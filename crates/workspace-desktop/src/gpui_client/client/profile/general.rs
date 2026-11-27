@@ -3,19 +3,26 @@
 
 use std::collections::HashMap;
 
+#[cfg(target_os = "macos")]
+use futures::StreamExt;
 use gpui::{
     AnyElement, Context, Div, FocusHandle, ScrollHandle, SharedString, Stateful, WeakEntity,
     Window, div, prelude::*, px,
 };
 
-#[cfg(target_os = "macos")]
-use crate::gpui_client::{notification_audio, preferences::{NotificationSound, workspace_direct}};
 use crate::gpui_client::{
     contracts::AccountSession,
     preferences::{ChatClick, IdleTimeout, Language, PreferenceValues, Preferences},
     right_panel::RightPanel,
     runtime::RuntimeClient,
-    ui::{Icon, Palette, activate, switch_indicator},
+    ui::{Icon, Palette, TextRole, activate, label, switch_indicator},
+};
+#[cfg(target_os = "macos")]
+use crate::gpui_client::{
+    dictation::{self, ModelCacheStatus},
+    notification_audio,
+    preferences::{NotificationSound, workspace_direct},
+    ui::{Button, ButtonAppearance},
 };
 
 #[path = "hotkeys.rs"]
@@ -27,7 +34,7 @@ pub(in crate::gpui_client::client) use hotkeys::Hotkeys;
 enum Section {
     ChatClick, // Маршрут строки канала.
     #[cfg(target_os = "macos")]
-    Sound,     // Звук уведомлений.
+    Sound, // Звук уведомлений.
     Language,  // Язык приложения.
     Timeout,   // Автоматический выход.
 }
@@ -68,8 +75,20 @@ impl General {
         host: WeakEntity<RightPanel>,
         session: AccountSession,
         _runtime: RuntimeClient,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            let mut cache_status_changes = dictation::subscribe_model_cache_status();
+            cx.spawn(async move |view, cx| {
+                while cache_status_changes.next().await.is_some() {
+                    if view.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
         Self {
             host,
             session,
@@ -347,6 +366,106 @@ impl General {
         )
     }
 
+    /// Рисует общий выбор экономии памяти и применяет его сразу после сохранения.
+    #[cfg(target_os = "macos")]
+    fn dictation_memory_saver_row(
+        &mut self,
+        lang: Language,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let enabled = Preferences::dictation_memory_saver(cx);
+        let owner = self.session.owner.clone();
+        self.row(
+            Row {
+                id: "profile-dictation-memory-saver",
+                label: lang.tr("desktop.general.dictationMemorySaver"),
+                subtitle: Some(lang.tr("desktop.general.dictationMemorySaverHint")),
+                icon: Icon::Microphone,
+                tail: switch_indicator(palette, enabled)
+                    .debug_selector(move || {
+                        if enabled {
+                            "profile-dictation-memory-saver-on".into()
+                        } else {
+                            "profile-dictation-memory-saver-off".into()
+                        }
+                    })
+                    .into_any_element(),
+            },
+            palette,
+            cx,
+            move |view, window, cx| {
+                if !Preferences::is_selected(cx, &owner) {
+                    return;
+                }
+                let next = !enabled;
+                view.storage_error = match Preferences::set_dictation_memory_saver(cx, next) {
+                    Ok(()) => {
+                        dictation::set_memory_saver(next);
+                        false
+                    }
+                    Err(_) => true,
+                };
+                cx.notify();
+                window.refresh();
+            },
+        )
+    }
+
+    /// Показывает состояние кэша модели и кнопку немедленной выгрузки.
+    #[cfg(target_os = "macos")]
+    fn dictation_cache_row(&self, lang: Language, palette: Palette) -> Stateful<Div> {
+        let status = dictation::model_cache_status();
+        let status_text = lang.tr(dictation_cache_status_key(status));
+        let disabled = matches!(
+            status,
+            ModelCacheStatus::Unloaded | ModelCacheStatus::Busy | ModelCacheStatus::Unloading
+        );
+        let mut unload = Button::new(
+            "profile-dictation-unload-model",
+            lang.tr("desktop.general.dictationUnloadNow"),
+        );
+        unload.appearance = ButtonAppearance::Neutral;
+        unload.disabled = disabled;
+        let button = unload
+            .render(palette, None, |window, _app| {
+                dictation::unload_model_now();
+                window.refresh();
+            })
+            .debug_selector(|| "profile-dictation-unload-model".into());
+        div()
+            .id("profile-dictation-cache")
+            .debug_selector(|| "profile-dictation-cache".into())
+            .mx(px(8.))
+            .my(px(4.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(label(
+                        palette,
+                        TextRole::Label,
+                        lang.tr("desktop.general.dictationModelStatus"),
+                    ))
+                    .child(
+                        label(palette, TextRole::Caption, status_text)
+                            .debug_selector(|| "profile-dictation-model-status".into()),
+                    )
+                    .child(label(
+                        palette,
+                        TextRole::Caption,
+                        lang.tr("desktop.general.dictationMemoryExplanation"),
+                    )),
+            )
+            .child(button)
+    }
+
     /// Открывает диалог над всем окном и возвращает фокус в эту строку при закрытии.
     fn open_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let opener = self.focus("profile-hotkeys", cx);
@@ -477,24 +596,23 @@ impl Render for General {
                 cx,
                 |value| value.dock_bounce = !value.dock_bounce,
             ));
-        let page = page
-            .child(
-                self.switch(
-                    (
-                        "profile-call-window",
-                        lang.tr("desktop.general.separateCallWindow"),
-                        Icon::Phone,
-                    ),
-                    separate_call_window,
-                    palette,
-                    cx,
-                    |value| value.separate_call_window = !value.separate_call_window,
-                )
-                .gap(px(4.)),
-            );
+        let page = page.child(
+            self.switch(
+                (
+                    "profile-call-window",
+                    lang.tr("desktop.general.separateCallWindow"),
+                    Icon::Phone,
+                ),
+                separate_call_window,
+                palette,
+                cx,
+                |value| value.separate_call_window = !value.separate_call_window,
+            )
+            .gap(px(4.)),
+        );
         #[cfg(target_os = "macos")]
         let page = page.child(self.workspace_direct_row(lang, palette, cx));
-        page
+        let page = page
             .child(self.section(
                 Section::Language,
                 "profile-language",
@@ -534,15 +652,19 @@ impl Render for General {
                 timeout_options(lang, idle_timeout),
                 palette,
                 cx,
-            ))
-            .when(self.storage_error, |body| {
-                body.child(
-                    div()
-                        .p(px(8.))
-                        .text_color(palette.danger)
-                        .child(lang.tr("desktop.general.saveFailed")),
-                )
-            })
+            ));
+        #[cfg(target_os = "macos")]
+        let page = page
+            .child(self.dictation_memory_saver_row(lang, palette, cx))
+            .child(self.dictation_cache_row(lang, palette));
+        page.when(self.storage_error, |body| {
+            body.child(
+                div()
+                    .p(px(8.))
+                    .text_color(palette.danger)
+                    .child(lang.tr("desktop.general.saveFailed")),
+            )
+        })
     }
 }
 
@@ -556,6 +678,18 @@ fn sound_name(lang: Language, sound: NotificationSound) -> &'static str {
         NotificationSound::Glass => lang.tr("settings.soundGlass"),
         NotificationSound::Pulse => lang.tr("settings.soundPulse"),
         NotificationSound::None => lang.tr("settings.soundNone"),
+    }
+}
+
+/// Возвращает ключ статуса локального кэша модели для подписи настроек.
+#[cfg(target_os = "macos")]
+fn dictation_cache_status_key(status: ModelCacheStatus) -> &'static str {
+    match status {
+        ModelCacheStatus::Unloaded => "desktop.general.dictationModelUnloaded",
+        ModelCacheStatus::Warming => "desktop.general.dictationModelWarming",
+        ModelCacheStatus::Loaded => "desktop.general.dictationModelLoaded",
+        ModelCacheStatus::Busy => "desktop.general.dictationModelBusy",
+        ModelCacheStatus::Unloading => "desktop.general.dictationModelUnloading",
     }
 }
 
@@ -639,4 +773,34 @@ fn timeout_options(lang: Language, active: IdleTimeout) -> impl Iterator<Item = 
             #[cfg(target_os = "macos")]
             preview: None,
         })
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::{ModelCacheStatus, dictation_cache_status_key};
+
+    /// Для каждого этапа прогрева или выгрузки выбирается отдельная подпись каталога.
+    #[test]
+    fn dictation_cache_statuses_have_distinct_localization_keys() {
+        assert_eq!(
+            dictation_cache_status_key(ModelCacheStatus::Unloaded),
+            "desktop.general.dictationModelUnloaded"
+        );
+        assert_eq!(
+            dictation_cache_status_key(ModelCacheStatus::Warming),
+            "desktop.general.dictationModelWarming"
+        );
+        assert_eq!(
+            dictation_cache_status_key(ModelCacheStatus::Loaded),
+            "desktop.general.dictationModelLoaded"
+        );
+        assert_eq!(
+            dictation_cache_status_key(ModelCacheStatus::Busy),
+            "desktop.general.dictationModelBusy"
+        );
+        assert_eq!(
+            dictation_cache_status_key(ModelCacheStatus::Unloading),
+            "desktop.general.dictationModelUnloading"
+        );
+    }
 }

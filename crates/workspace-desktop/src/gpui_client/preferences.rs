@@ -86,6 +86,7 @@ pub(super) struct PreferenceValues {
     pub(super) appearance: appearance::AppearancePreferences, // Тема и вид мессенджера.
     pub(super) manual_away: Option<bool>, // Последний явный выбор отсутствия. None — пользователь ещё не выбирал.
     pub(super) activity_expanded: bool,   // Показывать подписи вместо компактного ряда значков.
+    pub(super) dictation_memory_saver: bool, // Выгружать модель диктовки после пяти минут простоя.
     #[serde(skip_serializing_if = "Option::is_none")]
     animations_enabled: Option<bool>, // Читается из общей записи профиля. None — включено.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -107,6 +108,7 @@ impl Default for PreferenceValues {
             appearance: appearance::AppearancePreferences::default(),
             manual_away: None,
             activity_expanded: false,
+            dictation_memory_saver: false,
             animations_enabled: None,
             workspace_direct: None,
         }
@@ -153,6 +155,27 @@ impl Preferences {
             .and_then(|store| store.values.get(&None))
             .and_then(|values| values.animations_enabled)
             .unwrap_or(true)
+    }
+
+    /// Возвращает общий выбор экономии памяти для модели диктовки.
+    #[cfg(target_os = "macos")]
+    pub(super) fn dictation_memory_saver(app: &App) -> bool {
+        app.try_global::<Self>()
+            .and_then(|store| store.values.get(&None))
+            .is_some_and(|values| values.dictation_memory_saver)
+    }
+
+    /// Сохраняет выбор экономии памяти для всего профиля, независимо от выбранного аккаунта.
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_dictation_memory_saver(app: &mut App, enabled: bool) -> io::Result<()> {
+        let mut values = app
+            .try_global::<Self>()
+            .map(|store| store.values.clone())
+            .unwrap_or_default();
+        values.entry(None).or_default().dictation_memory_saver = enabled;
+        Self::save(app, values)?;
+        app.refresh_windows();
+        Ok(())
     }
 
     /// Сохраняет выбор для всех аккаунтов и после записи перерисовывает окна.
@@ -355,6 +378,57 @@ mod tests {
 
             assert!(Preferences::set_animations_enabled(app, true).is_err());
             assert!(!Preferences::animations_enabled(app));
+        });
+    }
+
+    /// Экономия памяти выключена по умолчанию и сохраняется для всего профиля.
+    #[cfg(target_os = "macos")]
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn dictation_memory_saver_is_profile_wide_and_persisted(cx: &mut gpui::TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let first = OwnerContext {
+            account_id: workspace_core::context::AccountId("first".into()),
+            server: "https://workspace.test".into(),
+            organization_id: "org".into(),
+            project_id: "project".into(),
+            user_id: "first".into(),
+        };
+        let second = OwnerContext {
+            account_id: workspace_core::context::AccountId("second".into()),
+            user_id: "second".into(),
+            ..first.clone()
+        };
+
+        cx.update(|app| {
+            assert!(!Preferences::dictation_memory_saver(app));
+            Preferences::install(profile.path(), app);
+            assert!(!Preferences::dictation_memory_saver(app));
+            Preferences::select(app, Some(&first));
+            Preferences::set_dictation_memory_saver(app, true).unwrap();
+            assert!(Preferences::dictation_memory_saver(app));
+            Preferences::select(app, Some(&second));
+            assert!(Preferences::dictation_memory_saver(app));
+            Preferences::install(profile.path(), app);
+            assert!(Preferences::dictation_memory_saver(app));
+        });
+    }
+
+    /// Ошибка записи не меняет активный выбор экономии памяти.
+    #[cfg(target_os = "macos")]
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn dictation_memory_saver_keeps_last_value_on_write_error(cx: &mut gpui::TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        let path = profile.path().join(FILE);
+        cx.update(|app| {
+            Preferences::install(profile.path(), app);
+            Preferences::set_dictation_memory_saver(app, true).unwrap();
+            fs::rename(&path, profile.path().join("backup.json")).unwrap();
+            fs::create_dir(&path).unwrap();
+
+            assert!(Preferences::set_dictation_memory_saver(app, false).is_err());
+            assert!(Preferences::dictation_memory_saver(app));
         });
     }
 }

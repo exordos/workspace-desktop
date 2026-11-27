@@ -19,6 +19,9 @@ use crate::gpui_client::{
     runtime::RuntimeClient,
 };
 
+#[cfg(target_os = "macos")]
+use crate::gpui_client::dictation;
+
 use super::*;
 
 /// Меняет внешний вид из рабочего окна и восстанавливает сохранённый результат.
@@ -51,6 +54,8 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
     cx.update(|app| {
         bind_keys(app);
         Preferences::install(directory.path(), app);
+        #[cfg(target_os = "macos")]
+        dictation::install(directory.path(), app);
     });
     let (runtime, _events) = RuntimeClient::start_in(directory.path().into()).unwrap();
     let (client, ui) =
@@ -93,6 +98,41 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
         ui.run_until_parked();
     };
     click(ui, "workspace-profile-trigger");
+    click(ui, "profile-settings");
+    let settings = ui.debug_bounds("profile-settings-page").unwrap();
+    ui.simulate_event(gpui::ScrollWheelEvent {
+        position: settings.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(1200.))),
+        ..Default::default()
+    });
+    ui.run_until_parked();
+    #[cfg(target_os = "macos")]
+    {
+        assert!(ui.debug_bounds("profile-dictation-cache").is_some());
+        assert!(ui.debug_bounds("profile-dictation-model-status").is_some());
+        assert!(ui.debug_bounds("profile-dictation-unload-model").is_some());
+        assert!(
+            ui.debug_bounds("profile-dictation-memory-saver-off")
+                .is_some()
+        );
+        assert!(
+            !ui.read(Preferences::dictation_memory_saver),
+            "экономия памяти выключена по умолчанию"
+        );
+        click(ui, "profile-dictation-memory-saver");
+        assert!(
+            ui.debug_bounds("profile-dictation-memory-saver-on")
+                .is_some()
+        );
+        assert!(ui.read(Preferences::dictation_memory_saver));
+        click(ui, "profile-dictation-memory-saver");
+        assert!(
+            ui.debug_bounds("profile-dictation-memory-saver-off")
+                .is_some()
+        );
+        assert!(!ui.read(Preferences::dictation_memory_saver));
+    }
+    click(ui, "profile-back");
     click(ui, "profile-appearance");
     let animations = "right-panel-appearance-animations";
     let animations_on = "right-panel-appearance-animations-on";
@@ -174,6 +214,8 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
         Preferences::install(directory.path(), app);
         Preferences::select(app, Some(&owner));
         assert!(!Preferences::animations_enabled(app));
+        #[cfg(target_os = "macos")]
+        assert!(!Preferences::dictation_memory_saver(app));
         let appearance = &Preferences::read(app).appearance;
         assert_eq!(appearance.theme, ThemeChoice::Dark);
         assert_eq!(appearance.palette, ThemePalette::EmeraldChat);

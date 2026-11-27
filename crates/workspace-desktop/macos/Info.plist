@@ -18,5 +18,7 @@
     <string>1</string>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Workspace Desktop uses the microphone to transcribe speech locally into message drafts.</string>
 </dict>
 </plist>

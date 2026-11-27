@@ -15,13 +15,19 @@ fn toolbar_formats_text_without_submitting_or_disturbing_ime(cx: &mut TestAppCon
     let compact_toggle = ui.debug_bounds("composer-toolbar-toggle").unwrap();
     let compact_editor = ui.debug_bounds("workspace-composer-editor").unwrap();
     assert_eq!(compact_field.size.height, px(40.));
-    assert_eq!(compact_send.size, size(px(40.), px(40.)));
-    assert_eq!(compact_send.left() - compact_field.right(), px(12.));
+    assert_eq!(compact_send.size, size(px(40.), px(36.)));
+    #[cfg(target_os = "macos")]
+    {
+        let compact_dictation = ui.debug_bounds("composer-dictation-toggle").unwrap();
+        assert!(compact_dictation.left() >= compact_editor.right());
+        assert_eq!(compact_dictation.left() - compact_field.right(), px(20.));
+    }
     assert_eq!(compact_editor.left() - compact_field.left(), px(48.));
     assert!(ui.debug_bounds("composer-toolbar").is_none());
 
     click(ui, "composer-toolbar-toggle");
     let composer = ui.debug_bounds("conversation-composer").unwrap();
+    let surface = ui.debug_bounds("composer-inner-field-surface").unwrap();
     let toolbar = ui.debug_bounds("composer-toolbar").unwrap();
     let field = ui.debug_bounds("conversation-composer-field").unwrap();
     let send = ui.debug_bounds("conversation-send").unwrap();
@@ -29,15 +35,27 @@ fn toolbar_formats_text_without_submitting_or_disturbing_ime(cx: &mut TestAppCon
     let editor_bounds = ui.debug_bounds("workspace-composer-editor").unwrap();
     assert_eq!(field.size.height, compact_field.size.height);
     assert_eq!(send.size, compact_send.size);
-    assert_eq!(field.top() - composer.top(), px(8.));
-    assert_eq!(field.left() - composer.left(), px(8.));
-    assert_eq!(composer.right() - send.right(), px(8.));
-    assert_eq!(composer.bottom() - toolbar.bottom(), px(8.));
-    assert_eq!(send.left() - field.right(), px(12.));
+    assert_eq!(field.top() - composer.top(), px(20.));
+    assert_eq!(field.left() - composer.left(), px(20.));
+    assert_eq!(surface.top() - composer.top(), px(12.));
+    assert_eq!(surface.left() - composer.left(), px(12.));
+    assert_eq!(surface.size.height, px(56.));
+    assert_eq!(field.top() - surface.top(), px(8.));
+    assert_eq!(field.left() - surface.left(), px(8.));
+    assert_eq!(composer.right() - send.right(), px(20.));
+    assert_eq!(composer.bottom() - toolbar.bottom(), px(12.));
+    assert_eq!(send.size, size(px(40.), px(36.)));
+    #[cfg(target_os = "macos")]
+    {
+        let dictation = ui.debug_bounds("composer-dictation-toggle").unwrap();
+        assert!(dictation.left() >= editor_bounds.right());
+        assert_eq!(dictation.left() - field.right(), px(20.));
+        assert_eq!(send.left() - dictation.right(), px(8.));
+    }
     assert_eq!(editor_bounds.left() - field.left(), px(20.));
     assert_eq!(toolbar.left(), field.left());
     assert_eq!(toolbar.right(), field.right());
-    assert_eq!(toolbar.top() - field.bottom(), px(4.));
+    assert_eq!(toolbar.top() - field.bottom(), px(12.));
     assert_eq!(toolbar.size.height, px(32.));
     assert_eq!(toggle.left() - toolbar.left(), px(8.));
     assert_eq!(toggle.left(), compact_toggle.left());
@@ -121,7 +139,7 @@ fn toolbar_formats_text_without_submitting_or_disturbing_ime(cx: &mut TestAppCon
     click(ui, "composer-toolbar-toggle");
     assert_eq!(
         ui.debug_bounds("conversation-send").unwrap().size,
-        size(px(40.), px(40.))
+        size(px(40.), px(36.))
     );
     assert_eq!(draft(&view, ui), "  3. Тест🙂\n確定");
     assert!(requests.save.try_recv().is_err());
@@ -187,8 +205,8 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     let send = ui.debug_bounds("conversation-send").unwrap();
     assert!(send.right() <= px(340.));
 
-    // После поля Tab проходит отправку, переключатель, время и десять команд.
-    for _ in 0..13 {
+    // После поля Tab проходит диктовку, отправку, переключатель, время и десять команд.
+    for _ in 0..14 {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
@@ -206,8 +224,8 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     assert!(requests.save.try_recv().is_err());
     assert_eq!(y(ui), initial_y);
 
-    // После команды фокус вернулся в поле, затем проходит отправку и переключатель.
-    for _ in 0..2 {
+    // После команды фокус вернулся в поле, затем проходит диктовку, отправку и переключатель.
+    for _ in 0..3 {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
@@ -218,7 +236,7 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     assert_eq!(field.bottom() - toggle.bottom(), px(4.));
     assert_eq!(
         ui.debug_bounds("conversation-send").unwrap().size,
-        size(px(40.), px(40.))
+        size(px(40.), px(36.))
     );
     assert_eq!(draft(&view, ui), "||один\nдва||");
     assert_eq!(y(ui), initial_y);
@@ -232,7 +250,7 @@ fn toolbar_keeps_focused_action_visible_after_resize(cx: &mut TestAppContext) {
     allow(&requests, Ok(TOPIC), ui);
     paste(ui, "Сообщение");
     click(ui, "composer-toolbar-toggle");
-    for _ in 0..13 {
+    for _ in 0..14 {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
