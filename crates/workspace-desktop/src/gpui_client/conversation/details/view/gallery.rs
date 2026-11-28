@@ -97,13 +97,13 @@ fn trigger(
         |count| language.plural(category_key(category), count),
     );
     let row = sidebar_item(
-        palette,
         icon.element(px(32.), palette.icon),
         label(palette, TextRole::Body, caption)
             .line_height(px(16.))
             .truncate(),
         px(12.),
     )
+    .hover(move |style| style.bg(palette.card_hover))
     .id(id)
     .debug_selector(move || id.into())
     .h(px(32.))

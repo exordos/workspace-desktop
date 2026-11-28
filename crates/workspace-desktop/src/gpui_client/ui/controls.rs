@@ -131,7 +131,6 @@ impl Button {
 
 /// Собирает базовую строку сайдбара с иконкой, текстом и местом для дополнения справа.
 pub(in crate::gpui_client) fn sidebar_item(
-    palette: Palette,
     icon: impl IntoElement,
     text: Div,
     icon_gap: gpui::Pixels,
@@ -144,14 +143,14 @@ pub(in crate::gpui_client) fn sidebar_item(
         .items_center()
         .justify_between()
         .gap_2()
-        .hover(move |style| style.bg(palette.card_hover))
         .child(
             div()
                 .min_w_0()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap(icon_gap)
-                .child(icon)
+                .child(div().flex_none().child(icon))
                 .child(text.min_w_0()),
         )
 }
