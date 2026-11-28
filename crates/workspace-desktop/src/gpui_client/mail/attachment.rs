@@ -1,0 +1,72 @@
+//! Общая карточка вложения: имя, состояние и действие принадлежат вызывающему экрану.
+
+use crate::gpui_client::ui::{Button, Icon, Palette, TextRole, label};
+use gpui::{App, Div, ElementId, FocusHandle, Stateful, Window, div, prelude::*, px};
+
+/// Показывает файл и одно доступное действие без собственного состояния.
+pub(in crate::gpui_client) fn attachment_card(
+    id: impl Into<ElementId>,
+    name: String,
+    detail: String,
+    action_label: &'static str,
+    disabled: bool,
+    palette: Palette,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    attachment_card_focused(
+        id,
+        name,
+        detail,
+        action_label,
+        (disabled, None),
+        palette,
+        on_activate,
+    )
+}
+
+/// Рисует карточку с постоянной точкой клавиатурного фокуса.
+pub(in crate::gpui_client) fn attachment_card_focused(
+    id: impl Into<ElementId>,
+    name: String,
+    detail: String,
+    action_label: &'static str,
+    availability: (bool, Option<&FocusHandle>),
+    palette: Palette,
+    on_activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let mut action = Button::new(id, "");
+    action.disabled = availability.0;
+    action
+        .render(palette, availability.1, on_activate)
+        .w(px(240.))
+        .h(px(56.))
+        .justify_start()
+        .gap(px(12.))
+        .px(px(8.))
+        .child(
+            div()
+                .size(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(palette.background)
+                .child(Icon::MailFile.element(px(18.), palette.icon)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .child(label(palette, TextRole::Label, name).overflow_hidden())
+                .child(label(palette, TextRole::Label, detail).text_color(palette.text_secondary)),
+        )
+        .child(div().flex_1())
+        .when(availability.1.is_none(), |card| {
+            card.child(Icon::Close.element(px(28.), palette.icon))
+        })
+        .tooltip(move |_, app| {
+            crate::gpui_client::ui::popup::tooltip(palette, action_label.into(), app)
+        })
+}

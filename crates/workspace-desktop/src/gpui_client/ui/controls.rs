@@ -54,11 +54,35 @@ impl Button {
         })
     }
 
+    /// Рисует кнопку с указанным размером иконки, сохраняя обычное поведение.
+    pub(in crate::gpui_client) fn render_with_icon_size(
+        self,
+        palette: Palette,
+        focus: Option<&FocusHandle>,
+        icon_size: Pixels,
+        on_activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        self.render_event_with_icon_size(palette, focus, icon_size, move |_, window, app| {
+            on_activate(window, app)
+        })
+    }
+
     /// Передаёт источнику клавиатурный или мышиный клик, если для фокуса они различаются.
     pub(in crate::gpui_client) fn render_event(
         self,
         palette: Palette,
         focus: Option<&FocusHandle>,
+        on_activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        self.render_event_with_icon_size(palette, focus, BUTTON_ICON_SIZE, on_activate)
+    }
+
+    /// Рисует кнопку с заданным размером иконки и передаёт исходное событие клика.
+    fn render_event_with_icon_size(
+        self,
+        palette: Palette,
+        focus: Option<&FocusHandle>,
+        icon_size: Pixels,
         on_activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
         let background = match self.appearance {
@@ -101,10 +125,7 @@ impl Button {
                     background
                 },
             )
-            .children(
-                self.icon
-                    .map(|icon| icon.element(BUTTON_ICON_SIZE, icon_color)),
-            )
+            .children(self.icon.map(|icon| icon.element(icon_size, icon_color)))
             .when(!self.label.is_empty(), |button| {
                 button.child(
                     label(palette, TextRole::Label, self.label)

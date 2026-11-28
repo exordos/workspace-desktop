@@ -14,7 +14,7 @@ mod formatting;
 mod references;
 mod text_menu;
 
-pub(super) use formatting::Format;
+pub(in crate::gpui_client) use formatting::Format;
 
 use references::{ReferenceSpan, References};
 use text_menu::TextMenu;
@@ -251,7 +251,7 @@ impl Editor {
     }
 
     /// Выполняет действие панели или сочетания клавиш тем же путём, что и обычный ввод.
-    pub(super) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
+    pub(in crate::gpui_client) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
         if !self.can_format() {
             return;
         }

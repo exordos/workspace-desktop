@@ -8,6 +8,7 @@ pub mod composer;
 pub mod contracts;
 pub mod conversation;
 mod i18n;
+pub mod mail;
 mod message_preview;
 #[cfg(target_os = "macos")]
 mod notification_audio;

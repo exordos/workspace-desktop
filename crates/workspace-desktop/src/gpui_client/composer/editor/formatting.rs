@@ -6,7 +6,7 @@ use crate::gpui_client::preferences::Language;
 
 /// Действие панели, которое меняет исходный текст сообщения.
 #[derive(Clone, Copy)]
-pub(in crate::gpui_client::composer) enum Format {
+pub(in crate::gpui_client) enum Format {
     Link,             // Вставляет ссылку и выделяет её адрес.
     Bold,             // Оборачивает текст парой двойных звёздочек.
     Italic,           // Оборачивает текст парой звёздочек.
