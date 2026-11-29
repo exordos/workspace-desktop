@@ -30,6 +30,7 @@
   "desktop.messenger.composer.dictationStartFailed": "Couldn't start voice dictation. Try again.",
   "desktop.messenger.composer.dictationModelSize": "Approximate download size:",
   "desktop.messenger.composer.dictationStart": "Start voice dictation",
+  "desktop.messenger.composer.dictationHoldToRecord": "Hold to dictate",
   "desktop.messenger.composer.dictationStarting": "Cancel voice dictation startup",
   "desktop.messenger.composer.dictationShowTranscript": "Show live transcript",
   "desktop.messenger.composer.dictationHideTranscript": "Hide live transcript",

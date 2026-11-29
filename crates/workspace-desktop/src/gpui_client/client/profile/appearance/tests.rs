@@ -131,6 +131,13 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
                 .is_some()
         );
         assert!(!ui.read(Preferences::dictation_memory_saver));
+
+        let hold = "profile-dictation-button-hold";
+        assert!(!ui.read(|app| Preferences::read(app).dictation_button_hold_to_record));
+        click(ui, hold);
+        assert!(ui.read(|app| Preferences::read(app).dictation_button_hold_to_record));
+        click(ui, hold);
+        assert!(!ui.read(|app| Preferences::read(app).dictation_button_hold_to_record));
     }
     click(ui, "profile-back");
     click(ui, "profile-appearance");

@@ -7,7 +7,6 @@ mod client;
 pub mod composer;
 pub mod contracts;
 pub mod conversation;
-#[cfg(target_os = "macos")]
 mod dictation;
 mod i18n;
 mod message_preview;
@@ -89,11 +88,9 @@ fn run_in(
     application.run(move |app| {
         bind_keys(app);
         preferences::Preferences::install(&profile, app);
+        dictation::install(&profile, app);
         #[cfg(target_os = "macos")]
-        {
-            dictation::install(&profile, app);
-            bind_native_theme(app);
-        }
+        bind_native_theme(app);
         composer::install_toolbar_preferences(&profile, app);
         let window_options = WindowPlatform::window_options(&profile, app);
         let window = app.open_window(window_options, |window, app| {

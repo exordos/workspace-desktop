@@ -11,16 +11,19 @@ use std::{
     time::{Duration, Instant},
 };
 
-use block2::RcBlock;
 use cpal::{
     Data, Device, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
-use objc2::runtime::Bool;
-use objc2::{class, msg_send};
-use objc2_foundation::NSString;
 use uuid::Uuid;
+#[cfg(target_os = "macos")]
+use {
+    block2::RcBlock,
+    objc2::{class, msg_send, runtime::Bool},
+    objc2_foundation::NSString,
+};
 
+#[cfg(target_os = "macos")]
 #[link(name = "AVFoundation", kind = "framework")]
 unsafe extern "C" {}
 
@@ -51,7 +54,7 @@ pub(crate) struct MicrophoneSession {
 }
 
 impl MicrophoneSession {
-    /// Запрашивает разрешение и запускает стандартный вход на рабочем потоке.
+    /// Запускает стандартный вход на рабочем потоке и при необходимости запрашивает доступ у macOS.
     pub(crate) fn start(
         session_id: Uuid,
         session_started: Instant,
@@ -60,27 +63,30 @@ impl MicrophoneSession {
         if !capture_enabled.load(Ordering::Acquire) {
             return Err(MicrophoneError::Cancelled);
         }
-        let permission_started = Instant::now();
-        log::info!(
-            "dictation session={session_id} state=permission_check_started elapsed_ms={}",
-            session_started.elapsed().as_millis()
-        );
-        let permission_result = ensure_microphone_permission(&capture_enabled);
-        log::info!(
-            "dictation session={session_id} state=permission_result result={permission_result:?} elapsed_ms={} permission_ms={}",
-            session_started.elapsed().as_millis(),
-            permission_started.elapsed().as_millis()
-        );
-        permission_result?;
-        if !capture_enabled.load(Ordering::Acquire) {
-            return Err(MicrophoneError::Cancelled);
+        #[cfg(target_os = "macos")]
+        {
+            let permission_started = Instant::now();
+            log::info!(
+                "dictation session={session_id} state=permission_check_started elapsed_ms={}",
+                session_started.elapsed().as_millis()
+            );
+            let permission_result = ensure_microphone_permission(&capture_enabled);
+            log::info!(
+                "dictation session={session_id} state=permission_result result={permission_result:?} elapsed_ms={} permission_ms={}",
+                session_started.elapsed().as_millis(),
+                permission_started.elapsed().as_millis()
+            );
+            permission_result?;
+            if !capture_enabled.load(Ordering::Acquire) {
+                return Err(MicrophoneError::Cancelled);
+            }
         }
         let device = cpal::default_host()
             .default_input_device()
             .ok_or(MicrophoneError::NoInputDevice)?;
         let supported = device
             .default_input_config()
-            .map_err(|_| MicrophoneError::ReadInputConfig)?;
+            .map_err(|error| capture_error(error, MicrophoneError::ReadInputConfig))?;
         let sample_format = supported.sample_format();
         let config = supported.config();
         let channels = usize::from(config.channels.max(1));
@@ -188,7 +194,7 @@ impl MicrophoneSession {
             ),
             _ => return Err(MicrophoneError::UnsupportedFormat),
         }
-        .map_err(|_| MicrophoneError::StreamFailed)?;
+        .map_err(|error| capture_error(error, MicrophoneError::StreamFailed))?;
         log::info!(
             "dictation session={session_id} state=cpal_stream_built elapsed_ms={} build_ms={}",
             session_started.elapsed().as_millis(),
@@ -198,7 +204,9 @@ impl MicrophoneSession {
             return Err(MicrophoneError::Cancelled);
         }
         let play_started = Instant::now();
-        stream.play().map_err(|_| MicrophoneError::StreamFailed)?;
+        stream
+            .play()
+            .map_err(|error| capture_error(error, MicrophoneError::StreamFailed))?;
         log::info!(
             "dictation session={session_id} state=cpal_stream_playing elapsed_ms={} play_ms={}",
             session_started.elapsed().as_millis(),
@@ -256,7 +264,17 @@ impl Drop for MicrophoneSession {
     }
 }
 
+/// Отделяет системный запрет записи от прочих ошибок устройства.
+fn capture_error(error: cpal::Error, fallback: MicrophoneError) -> MicrophoneError {
+    if error.kind() == cpal::ErrorKind::PermissionDenied {
+        MicrophoneError::PermissionDenied
+    } else {
+        fallback
+    }
+}
+
 /// Проверяет право на запись и при первом запуске запрашивает его у macOS.
+#[cfg(target_os = "macos")]
 fn ensure_microphone_permission(capture_enabled: &AtomicBool) -> Result<(), MicrophoneError> {
     let media_type = NSString::from_str("soun");
     // AVMediaTypeAudio в AVFoundation имеет строковое значение `soun`.
@@ -273,6 +291,7 @@ fn ensure_microphone_permission(capture_enabled: &AtomicBool) -> Result<(), Micr
 }
 
 /// Распознаёт опубликованный macOS код разрешения, не смешивая его с ошибкой устройства.
+#[cfg(target_os = "macos")]
 fn authorization_status(status: isize) -> Result<PermissionStatus, MicrophoneError> {
     match status {
         0 => Ok(PermissionStatus::NotDetermined),
@@ -283,6 +302,7 @@ fn authorization_status(status: isize) -> Result<PermissionStatus, MicrophoneErr
 }
 
 /// Ждёт ответ системного диалога только на рабочем потоке и с ограничением по времени.
+#[cfg(target_os = "macos")]
 fn request_microphone_permission(
     media_type: &NSString,
     capture_enabled: &AtomicBool,
@@ -314,6 +334,7 @@ fn request_microphone_permission(
 }
 
 /// Возможное состояние доступа к микрофону по ответу AVFoundation.
+#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PermissionStatus {
     NotDetermined, // Система ещё не спрашивала пользователя.
@@ -356,8 +377,8 @@ where
                 let _ = overflow_errors.try_send(MicrophoneError::StreamFailed);
             }
         },
-        move |_| {
-            let _ = errors.try_send(MicrophoneError::StreamFailed);
+        move |error| {
+            let _ = errors.try_send(capture_error(error, MicrophoneError::StreamFailed));
         },
         None,
     )
@@ -406,7 +427,25 @@ mod tests {
         assert_eq!(rms_level(&[2.]), 1.);
     }
 
+    /// Сохраняет отказ в доступе, когда его возвращает аудиодрайвер.
+    #[test]
+    fn capture_error_keeps_permission_denied() {
+        let fallback = MicrophoneError::StreamFailed;
+        assert_eq!(
+            capture_error(
+                cpal::Error::new(cpal::ErrorKind::PermissionDenied),
+                fallback
+            ),
+            MicrophoneError::PermissionDenied
+        );
+        assert_eq!(
+            capture_error(cpal::Error::new(cpal::ErrorKind::DeviceBusy), fallback),
+            fallback
+        );
+    }
+
     /// Явный отказ отделяется от неизвестного ответа системы и ошибки устройства.
+    #[cfg(target_os = "macos")]
     #[test]
     fn authorization_status_maps_denial_separately() {
         assert_eq!(authorization_status(0), Ok(PermissionStatus::NotDetermined));

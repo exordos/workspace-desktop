@@ -33,7 +33,7 @@ const PROGRESS_LOG_STEP: u64 = 10;
 /// Управляет одним файлом модели внутри каталога пользовательских данных.
 #[derive(Clone, Debug)]
 pub(in crate::gpui_client) struct LocalModelStore {
-    directory: PathBuf, // Закрытый каталог моделей рядом с данными профиля.
+    directory: PathBuf, // Закрытый каталог, в который загружается модель.
     verification_failed: Arc<AtomicBool>, // Общий флаг: контрольная сумма файла не совпала.
     verification_succeeded: Arc<AtomicBool>, // Контрольная сумма уже подтверждена в этом процессе.
 }
@@ -48,6 +48,10 @@ impl Global for ModelStoreGlobal {}
 /// Регистрирует хранилище модели и проверяет её наличие до появления окна.
 pub(super) fn install(profile_directory: &Path, app: &mut App) {
     let store = LocalModelStore::new(profile_directory);
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    let store = store.with_dev_directory(
+        std::env::var_os("WORKSPACE_DEV_DICTATION_MODELS_DIR").map(PathBuf::from),
+    );
     let _ = store.status();
     app.set_global(ModelStoreGlobal { store });
 }
@@ -83,6 +87,16 @@ impl LocalModelStore {
             verification_failed: Arc::new(AtomicBool::new(false)),
             verification_succeeded: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Использует абсолютный каталог cargo dev, если его передал скрипт запуска.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    fn with_dev_directory(mut self, directory: Option<PathBuf>) -> Self {
+        if let Some(directory) = directory.filter(|path| path.is_absolute()) {
+            // Разные ветки могут использовать разные версии модели с одним именем файла.
+            self.directory = directory.join(MODEL_SHA256);
+        }
+        self
     }
 
     /// Возвращает путь, который передаётся локальному распознавателю.
@@ -528,6 +542,35 @@ mod tests {
         thread,
         time::Instant,
     };
+
+    /// После удаления временного профиля новый запуск видит ту же модель cargo dev.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn dev_model_survives_test_profile_recreation() {
+        let dev_directory = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let store = LocalModelStore::new(profile.path())
+            .with_dev_directory(Some(dev_directory.path().to_owned()));
+        let path = dev_directory.path().join(MODEL_SHA256).join(MODEL_FILE);
+        let bytes = b"test model";
+        let size = bytes.len() as u64;
+        assert_eq!(store.model_path(), path);
+        ensure_private_directory(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        profile.close().unwrap();
+
+        let new_profile = tempfile::tempdir().unwrap();
+        let ordinary_store = LocalModelStore::new(new_profile.path()).with_dev_directory(None);
+        assert_eq!(
+            ordinary_store.model_path(),
+            new_profile.path().join("models/whisper").join(MODEL_FILE)
+        );
+        assert_eq!(ordinary_store.status_for_size(size), ModelStatus::Missing);
+
+        let dev_store = ordinary_store.with_dev_directory(Some(dev_directory.path().to_owned()));
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        assert_eq!(dev_store.verify_with(size, &digest), Ok(path));
+    }
 
     /// Возвращает сетевую ошибку, если сервер принимает запрос, но не отдаёт заголовки ответа.
     #[test]

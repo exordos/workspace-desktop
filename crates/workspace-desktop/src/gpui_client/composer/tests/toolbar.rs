@@ -23,6 +23,11 @@ fn toolbar_formats_text_without_submitting_or_disturbing_ime(cx: &mut TestAppCon
         assert_eq!(compact_dictation.left() - compact_field.right(), px(20.));
     }
     assert_eq!(compact_editor.left() - compact_field.left(), px(48.));
+    assert!(compact_toggle.left() < compact_editor.left());
+    assert!(
+        compact_field.right() - compact_editor.right() <= px(16.),
+        "поле должно занимать ширину до правого внутреннего отступа: {compact_field:?}, {compact_editor:?}"
+    );
     assert!(ui.debug_bounds("composer-toolbar").is_none());
 
     click(ui, "composer-toolbar-toggle");

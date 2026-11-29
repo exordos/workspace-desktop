@@ -34,6 +34,7 @@
   "desktop.messenger.composer.dictationStartFailed": "Не удалось запустить голосовой ввод. Попробуйте ещё раз.",
   "desktop.messenger.composer.dictationModelSize": "Примерный размер загрузки:",
   "desktop.messenger.composer.dictationStart": "Начать голосовой ввод",
+  "desktop.messenger.composer.dictationHoldToRecord": "Удерживайте, чтобы говорить",
   "desktop.messenger.composer.dictationStarting": "Отменить запуск голосового ввода",
   "desktop.messenger.composer.dictationShowTranscript": "Показать распознанный текст",
   "desktop.messenger.composer.dictationHideTranscript": "Свернуть распознанный текст",

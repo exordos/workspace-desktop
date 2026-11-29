@@ -87,6 +87,7 @@ pub(super) struct PreferenceValues {
     pub(super) manual_away: Option<bool>, // Последний явный выбор отсутствия. None — пользователь ещё не выбирал.
     pub(super) activity_expanded: bool,   // Показывать подписи вместо компактного ряда значков.
     pub(super) dictation_memory_saver: bool, // Выгружать модель диктовки после пяти минут простоя.
+    pub(super) dictation_button_hold_to_record: bool, // Записывать только пока кнопка микрофона нажата.
     #[serde(skip_serializing_if = "Option::is_none")]
     animations_enabled: Option<bool>, // Читается из общей записи профиля. None — включено.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +110,7 @@ impl Default for PreferenceValues {
             manual_away: None,
             activity_expanded: false,
             dictation_memory_saver: false,
+            dictation_button_hold_to_record: false,
             animations_enabled: None,
             workspace_direct: None,
         }
@@ -158,7 +160,6 @@ impl Preferences {
     }
 
     /// Возвращает общий выбор экономии памяти для модели диктовки.
-    #[cfg(target_os = "macos")]
     pub(super) fn dictation_memory_saver(app: &App) -> bool {
         app.try_global::<Self>()
             .and_then(|store| store.values.get(&None))
@@ -166,7 +167,6 @@ impl Preferences {
     }
 
     /// Сохраняет выбор экономии памяти для всего профиля, независимо от выбранного аккаунта.
-    #[cfg(target_os = "macos")]
     pub(super) fn set_dictation_memory_saver(app: &mut App, enabled: bool) -> io::Result<()> {
         let mut values = app
             .try_global::<Self>()

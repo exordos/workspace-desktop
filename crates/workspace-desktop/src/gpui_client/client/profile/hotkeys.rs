@@ -3,28 +3,39 @@
 use std::collections::HashMap;
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, Keystroke, ScrollHandle, Stateful, Subscription, WeakEntity,
-    Window, div, prelude::*, px, rgb,
+    Context, Div, Entity, FocusHandle, Keystroke, Modifiers, ModifiersChangedEvent, ScrollHandle,
+    Stateful, Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use workspace_core::context::OwnerContext;
 
+use crate::gpui_client::preferences::shortcuts::{DICTATION_HOLD_SHORTCUT, DICTATION_SHORTCUT};
 use crate::gpui_client::{
     preferences::{
         Language, Preferences,
         shortcuts::{
-            BindingError, CancelRecording, FIXED, SHORTCUT_GROUPS, Shortcut, binding_from_key,
-            format, validate,
+            BindingError, CancelRecording, FIXED, ModifierGesture, SHORTCUT_GROUPS, Shortcut,
+            binding_from_key, format_for, modifier_binding, validate,
         },
     },
     right_panel::RightPanel,
     ui::{Button, ButtonAppearance, Icon, Palette, TextInput, TextInputChanged, activate},
 };
+#[cfg(target_os = "macos")]
+use crate::{
+    gpui_client::platform_window::install_command_key_observer,
+    platform::command_keys::{CommandKeyObserver, CommandKeyState},
+};
 
 /// Ввод пользователя, пока открыт редактор одного сочетания.
 struct Recording {
-    shortcut: Shortcut,          // Команда, для которой меняют клавиши.
-    opener: FocusHandle,         // Строка, в которую возвращается фокус.
-    candidate: Option<String>,   // Новая клавиша; None, пока пользователь не нажал её.
+    shortcut: Shortcut,        // Команда, для которой меняют клавиши.
+    opener: FocusHandle,       // Строка, в которую возвращается фокус.
+    candidate: Option<String>, // Новая клавиша; None, пока пользователь не нажал её.
+    gesture: ModifierGesture,  // Сочетание чистых модификаторов до полного отпускания.
+    #[cfg(target_os = "macos")]
+    side_candidate: Option<crate::gpui_client::preferences::shortcuts::ModifierSide>, // Сторона Command до отпускания.
+    #[cfg(target_os = "macos")]
+    command_keys: CommandKeyState, // Предыдущее состояние обеих клавиш Command.
     error: Option<BindingError>, // Причина, по которой сочетание нельзя сохранить.
 }
 
@@ -36,9 +47,12 @@ pub(in crate::gpui_client::client) struct Hotkeys {
     scroll: ScrollHandle,         // Положение списка при редактировании.
     focus: HashMap<&'static str, FocusHandle>, // Фокус кнопок этого окна.
     record_focus: FocusHandle,    // Поле, которое перехватывает сочетание при записи.
+    _record_blur: Option<Subscription>, // Сбрасывает частичный жест при уходе из поля.
     record_region: FocusHandle,   // Область вложенного редактора для обхода клавишей Tab.
     record_end: FocusHandle,      // Точка после последней кнопки для обратного обхода.
     _record_keys: Subscription,   // Перехватывает клавишу раньше системных действий GPUI.
+    #[cfg(target_os = "macos")]
+    _command_observer: Option<CommandKeyObserver>, // Считывает физическую сторону Command при записи.
     recording: Option<Recording>, // Текущая форма или список без редактора.
     storage_error: bool,          // Последнее изменение не удалось сохранить.
 }
@@ -74,9 +88,12 @@ impl Hotkeys {
             scroll: ScrollHandle::new(),
             focus: HashMap::new(),
             record_focus: cx.focus_handle().tab_stop(true),
+            _record_blur: None,
             record_region: cx.focus_handle(),
             record_end: cx.focus_handle(),
             _record_keys: record_keys,
+            #[cfg(target_os = "macos")]
+            _command_observer: None,
             recording: None,
             storage_error: false,
         }
@@ -140,11 +157,36 @@ impl Hotkeys {
             shortcut,
             opener,
             candidate: None,
+            gesture: ModifierGesture::default(),
+            #[cfg(target_os = "macos")]
+            side_candidate: None,
+            #[cfg(target_os = "macos")]
+            command_keys: CommandKeyState::default(),
             error: None,
         });
         self.storage_error = false;
         self.search
             .update(cx, |view, cx| view.set_enabled(false, cx));
+        self._record_blur = Some(cx.on_blur(&self.record_focus, window, |view, _, cx| {
+            if let Some(recording) = view.recording.as_mut() {
+                recording.gesture.reset();
+                #[cfg(target_os = "macos")]
+                {
+                    recording.side_candidate = None;
+                }
+            }
+            cx.notify();
+        }));
+        #[cfg(target_os = "macos")]
+        if shortcut.id == DICTATION_HOLD_SHORTCUT.id {
+            let target = cx.weak_entity();
+            let mut async_window = window.to_async(cx);
+            self._command_observer = install_command_key_observer(window, move |state| {
+                let _ = async_window.update(|window, app| {
+                    let _ = target.update(app, |view, _| view.record_side(state, window));
+                });
+            });
+        }
         window.focus(&self.record_focus);
         cx.notify();
     }
@@ -152,6 +194,11 @@ impl Hotkeys {
     /// Отменяет запись и возвращает фокус в выделявшуюся строку.
     fn close_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(recording) = self.recording.take() {
+            self._record_blur = None;
+            #[cfg(target_os = "macos")]
+            {
+                self._command_observer = None;
+            }
             self.storage_error = false;
             self.search
                 .update(cx, |view, cx| view.set_enabled(true, cx));
@@ -180,7 +227,17 @@ impl Hotkeys {
 
     /// Запоминает клавишу и сразу показывает ошибку рядом с полем.
     fn record_key(&mut self, key: &Keystroke, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.record_focus.is_focused(window) || matches!(key.key.as_str(), "escape" | "tab") {
+        if !self.record_focus.is_focused(window) {
+            return;
+        }
+        if matches!(key.key.as_str(), "escape" | "tab") {
+            if let Some(recording) = self.recording.as_mut() {
+                recording.gesture.cancel();
+                #[cfg(target_os = "macos")]
+                {
+                    recording.side_candidate = None;
+                }
+            }
             return;
         }
         let Some(recording) = self.recording.as_mut() else {
@@ -188,6 +245,12 @@ impl Hotkeys {
         };
         window.prevent_default();
         cx.stop_propagation();
+        // Обычная клавиша отменяет чистый жест, чтобы Command+буква осталось сочетанием.
+        recording.gesture.cancel();
+        #[cfg(target_os = "macos")]
+        {
+            recording.side_candidate = None;
+        }
         let candidate = binding_from_key(key);
         if recording.candidate.as_deref() == Some(&candidate) {
             return;
@@ -196,6 +259,83 @@ impl Hotkeys {
         recording.candidate = Some(candidate);
         self.storage_error = false;
         cx.notify();
+    }
+
+    /// Запоминает чистый жест только после отпускания всех его клавиш.
+    fn record_modifiers(
+        &mut self,
+        modifiers: Modifiers,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.record_focus.is_focused(window) {
+            return;
+        }
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let captures_modifier_gesture = recording.shortcut.id == DICTATION_SHORTCUT.id
+            || recording.shortcut.id == DICTATION_HOLD_SHORTCUT.id;
+        if !captures_modifier_gesture {
+            return;
+        }
+        cx.stop_propagation();
+        let Some(gesture) = recording.gesture.update(modifiers) else {
+            #[cfg(target_os = "macos")]
+            if !recording.gesture.matches_active(modifiers) {
+                recording.side_candidate = None;
+            }
+            return;
+        };
+        let candidate = {
+            #[cfg(target_os = "macos")]
+            if recording.shortcut.id == DICTATION_HOLD_SHORTCUT.id
+                && gesture.platform
+                && !gesture.control
+                && !gesture.alt
+                && !gesture.shift
+                && !gesture.function
+                && let Some(side) = recording.side_candidate.take()
+            {
+                crate::gpui_client::preferences::shortcuts::side_binding(side).to_owned()
+            } else {
+                recording.side_candidate = None;
+                modifier_binding(gesture)
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                modifier_binding(gesture)
+            }
+        };
+        recording.error = validate(recording.shortcut, &candidate, Preferences::read(cx)).err();
+        recording.candidate = Some(candidate);
+        self.storage_error = false;
+        cx.notify();
+    }
+
+    /// Записывает сторону Command, которую пользователь нажал при настройке удержания.
+    #[cfg(target_os = "macos")]
+    fn record_side(&mut self, state: CommandKeyState, window: &mut Window) {
+        let Some(recording) = self.recording.as_mut() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut recording.command_keys, state);
+        if !self.record_focus.is_focused(window)
+            || recording.shortcut.id != DICTATION_HOLD_SHORTCUT.id
+        {
+            return;
+        }
+        use crate::gpui_client::preferences::shortcuts::ModifierSide;
+        match (state.left, state.right) {
+            (true, true) => recording.side_candidate = None,
+            (true, false) if previous == CommandKeyState::default() => {
+                recording.side_candidate = Some(ModifierSide::LeftCommand);
+            }
+            (false, true) if previous == CommandKeyState::default() => {
+                recording.side_candidate = Some(ModifierSide::RightCommand);
+            }
+            _ => {}
+        }
     }
 
     /// Меняет назначения и оставляет видимый текст ошибки при сбое записи.
@@ -268,7 +408,7 @@ impl Hotkeys {
             shortcut.binding(Preferences::read(cx))
         };
         let value = selection
-            .map(format)
+            .map(|binding| format_for(binding, language))
             .unwrap_or_else(|| language.tr("hotkeys.disabled").into());
         let id = shortcut.id;
         let row = div()
@@ -469,7 +609,7 @@ impl Hotkeys {
         let display = selected
             .candidate
             .as_deref()
-            .map(format)
+            .map(|binding| format_for(binding, language))
             .unwrap_or_else(|| language.tr("hotkeys.recordInput").into());
         let error = selected
             .error
@@ -574,6 +714,11 @@ impl Hotkeys {
                     .id("profile-hotkey-record")
                     .debug_selector(|| "profile-hotkey-record".into())
                     .track_focus(&self.record_focus)
+                    .on_modifiers_changed(cx.listener(
+                        |view, event: &ModifiersChangedEvent, window, cx| {
+                            view.record_modifiers(event.modifiers, window, cx)
+                        },
+                    ))
                     .w_full()
                     .rounded(px(8.))
                     .border_1()
@@ -756,3 +901,7 @@ impl Render for Hotkeys {
             .children(overlay)
     }
 }
+
+#[cfg(test)]
+#[path = "hotkeys_tests.rs"]
+mod tests;

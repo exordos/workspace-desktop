@@ -14,7 +14,7 @@ const HORIZONTAL_INSET: f32 = 8.;
 const QUIET_HEIGHT: f32 = 2.;
 const MAX_BAR_HEIGHT: f32 = 27.;
 const RMS_FLOOR: f32 = 0.008;
-const RMS_CEILING: f32 = 0.22;
+const RMS_CEILING: f32 = 0.08;
 const TRANSITION_MILLIS: u64 = 50;
 const TRANSITION_EPSILON: f32 = 0.1;
 
@@ -201,7 +201,7 @@ fn bar_heights(width: f32, levels: &[f32], animate: bool) -> Vec<f32> {
     heights
 }
 
-/// Преобразует нормированный RMS в высоту, усиливая тихие сигналы и ограничивая пики.
+/// Преобразует RMS в высоту: уровни 0.02–0.04 занимают заметную часть полосы, пики выше 0.08 насыщаются.
 fn bar_height(level: f32) -> f32 {
     let level = if level.is_finite() {
         level.clamp(0., 1.)
@@ -220,9 +220,27 @@ mod tests {
     #[test]
     fn rms_level_shapes_centered_bars() {
         assert_eq!(bar_height(0.), QUIET_HEIGHT);
-        assert!(bar_height(0.04) > QUIET_HEIGHT);
-        assert!(bar_height(0.04) < bar_height(0.16));
+        assert_eq!(bar_height(0.005), QUIET_HEIGHT);
+        assert!((12. ..15.).contains(&bar_height(0.02)));
+        assert!((17. ..20.).contains(&bar_height(0.04)));
+        assert!((23. ..26.).contains(&bar_height(0.07)));
+        assert!(bar_height(0.02) < bar_height(0.04));
+        assert!(bar_height(0.04) < bar_height(0.07));
+        assert_eq!(bar_height(0.09), MAX_BAR_HEIGHT);
         assert_eq!(bar_height(1.), MAX_BAR_HEIGHT);
+    }
+
+    /// Сглаживание не мешает обычным уровням занять заметную высоту после начала речи.
+    #[test]
+    fn sustained_speech_level_grows_past_the_quiet_dots() {
+        let mut waveform = Waveform::default();
+        for _ in 0..8 {
+            waveform.push(0.03);
+        }
+
+        let height = bar_height(waveform.last_level);
+        assert!(height > 15., "ожидалась заметная высота, получено {height}");
+        assert!(height < MAX_BAR_HEIGHT, "нужен запас до полной высоты");
     }
 
     /// Отключённая анимация даёт одинаковые точки при разной громкости и узкой ширине.

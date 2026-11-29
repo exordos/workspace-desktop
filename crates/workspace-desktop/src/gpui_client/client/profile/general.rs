@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 
-#[cfg(target_os = "macos")]
 use futures::StreamExt;
 use gpui::{
     AnyElement, Context, Div, FocusHandle, ScrollHandle, SharedString, Stateful, WeakEntity,
@@ -17,12 +16,14 @@ use crate::gpui_client::{
     runtime::RuntimeClient,
     ui::{Icon, Palette, TextRole, activate, label, switch_indicator},
 };
-#[cfg(target_os = "macos")]
 use crate::gpui_client::{
     dictation::{self, ModelCacheStatus},
+    ui::{Button, ButtonAppearance},
+};
+#[cfg(target_os = "macos")]
+use crate::gpui_client::{
     notification_audio,
     preferences::{NotificationSound, workspace_direct},
-    ui::{Button, ButtonAppearance},
 };
 
 #[path = "hotkeys.rs"]
@@ -77,7 +78,6 @@ impl General {
         _runtime: RuntimeClient,
         cx: &mut Context<Self>,
     ) -> Self {
-        #[cfg(target_os = "macos")]
         {
             let mut cache_status_changes = dictation::subscribe_model_cache_status();
             cx.spawn(async move |view, cx| {
@@ -366,8 +366,34 @@ impl General {
         )
     }
 
+    /// Переключает действие кнопки микрофона между нажатием и удержанием.
+    fn dictation_button_hold_row(
+        &mut self,
+        lang: Language,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let checked = Preferences::read(cx).dictation_button_hold_to_record;
+        self.row(
+            Row {
+                id: "profile-dictation-button-hold",
+                label: lang.tr("desktop.general.dictationButtonHold"),
+                subtitle: Some(lang.tr("desktop.general.dictationButtonHoldHint")),
+                icon: Icon::Microphone,
+                tail: switch_indicator(palette, checked).into_any_element(),
+            },
+            palette,
+            cx,
+            |view, window, cx| {
+                view.save(window, cx, |settings| {
+                    settings.dictation_button_hold_to_record =
+                        !settings.dictation_button_hold_to_record;
+                });
+            },
+        )
+    }
+
     /// Рисует общий выбор экономии памяти и применяет его сразу после сохранения.
-    #[cfg(target_os = "macos")]
     fn dictation_memory_saver_row(
         &mut self,
         lang: Language,
@@ -413,7 +439,6 @@ impl General {
     }
 
     /// Показывает состояние кэша модели и кнопку немедленной выгрузки.
-    #[cfg(target_os = "macos")]
     fn dictation_cache_row(&self, lang: Language, palette: Palette) -> Stateful<Div> {
         let status = dictation::model_cache_status();
         let status_text = lang.tr(dictation_cache_status_key(status));
@@ -653,8 +678,8 @@ impl Render for General {
                 palette,
                 cx,
             ));
-        #[cfg(target_os = "macos")]
         let page = page
+            .child(self.dictation_button_hold_row(lang, palette, cx))
             .child(self.dictation_memory_saver_row(lang, palette, cx))
             .child(self.dictation_cache_row(lang, palette));
         page.when(self.storage_error, |body| {
@@ -682,7 +707,6 @@ fn sound_name(lang: Language, sound: NotificationSound) -> &'static str {
 }
 
 /// Возвращает ключ статуса локального кэша модели для подписи настроек.
-#[cfg(target_os = "macos")]
 fn dictation_cache_status_key(status: ModelCacheStatus) -> &'static str {
     match status {
         ModelCacheStatus::Unloaded => "desktop.general.dictationModelUnloaded",

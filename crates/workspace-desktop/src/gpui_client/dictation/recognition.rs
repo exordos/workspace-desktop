@@ -52,7 +52,7 @@ pub enum RecognitionEvent {
 pub enum RecognitionError {
     ModelUnavailable,           // Модель отсутствует или не прошла проверку целостности.
     ModelLoad,                  // Whisper не смог открыть локальную модель.
-    MicrophonePermissionDenied, // macOS не разрешила приложению использовать микрофон.
+    MicrophonePermissionDenied, // Система не разрешила приложению использовать микрофон.
     MicrophoneUnavailable,      // В системе не найдено устройство или его настройки.
     MicrophoneFailed, // Системный аудиопоток завершился или вернул неподдерживаемый формат.
     Transcription,    // Локальная модель не смогла обработать аудио.

@@ -11,6 +11,9 @@ fi
 cargo build --target-dir "$target_dir" -p workspace-desktop --bin workspace-desktop
 binary="$target_dir/debug/workspace-desktop"
 
+# Оба режима cargo dev берут модель из одного каталога вне профиля и каталога сборки.
+dev_dictation_models="$HOME/Library/Application Support/Workspace Desktop Dev/models/whisper"
+
 if [ "${1-}" = --test-profile ]; then
     if [ -z "${WORKSPACE_TEST_URL-}${WORKSPACE_TEST_LOGIN_A-}${WORKSPACE_TEST_PASSWORD_A-}" ]; then
         # В отдельном worktree .env.test.local может быть только в основном checkout.
@@ -36,7 +39,8 @@ if [ "${1-}" = --test-profile ]; then
         if [ -n "$client" ]; then kill -TERM "$client" 2>/dev/null || true; wait "$client" || true; fi
         rm -rf -- "$run_dir"
     ' EXIT
-    TMPDIR="$run_dir" "$binary" --test-profile &
+    TMPDIR="$run_dir" WORKSPACE_DEV_DICTATION_MODELS_DIR="$dev_dictation_models" \
+        "$binary" --test-profile &
     client=$!
     wait "$client"
     client=
@@ -85,4 +89,4 @@ codesign --verify "$signed"
 mv -f "$signed" "$run_dir/workspace-desktop"
 rmdir "$staging"
 trap - EXIT INT TERM
-exec "$run_dir/workspace-desktop"
+WORKSPACE_DEV_DICTATION_MODELS_DIR="$dev_dictation_models" exec "$run_dir/workspace-desktop"

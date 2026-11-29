@@ -15,13 +15,11 @@ use crate::gpui_client::{
 #[cfg(target_os = "macos")]
 use crate::gpui_client::ui::animation::Motion;
 
-#[cfg(target_os = "macos")]
 mod dictation;
 mod formatting;
 mod references;
 mod text_menu;
 
-#[cfg(target_os = "macos")]
 pub(crate) use dictation::DictationEdited;
 pub(super) use formatting::Format;
 
@@ -34,9 +32,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Style, TextAlign, TextRun,
-    TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*,
-    px, relative, rgb, rgba, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Style, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 
 /// Действия клавиатуры внутри редактора. Печатные символы передаёт система ввода macOS.
@@ -108,10 +106,10 @@ pub struct Editor {
     focus: FocusHandle,                       // Связь состояния редактора с фокусом GPUI.
     layout: Option<TextLayout>,               // Последняя нарисованная геометрия для мыши и IME.
     layout_current: bool,                     // Геометрия относится к текущей версии текста.
+    follow_caret: bool,                       // Редактор сам удерживает курсор в видимой области.
     dragging: bool,                           // Зажата кнопка мыши при выделении текста.
     text_menu: TextMenu,                      // Доступность и фокус контекстных команд поля.
     references: References,                   // UUID выбранных ссылок и источники подсказок.
-    #[cfg(target_os = "macos")]
     dictation: Option<dictation::SessionState>, // Временный диапазон, который обновляет распознавание.
     composer_surface: bool, // Поле сообщения использует постоянные цвета тёмной поверхности.
 }
@@ -131,10 +129,10 @@ impl Editor {
             focus: cx.focus_handle().tab_stop(true),
             layout: None,
             layout_current: false,
+            follow_caret: true,
             dragging: false,
             text_menu: TextMenu::new(cx),
             references: References::default(),
-            #[cfg(target_os = "macos")]
             dictation: None,
             composer_surface: false,
         }
@@ -341,6 +339,7 @@ impl Editor {
     /// Устанавливает курсор и по необходимости сохраняет начало выделения.
     fn move_to(&mut self, index: usize, extend: bool, cx: &mut Context<Self>) {
         self.caret = index;
+        self.follow_caret = true;
         if !extend {
             self.anchor = index;
         }
@@ -406,12 +405,12 @@ impl Editor {
     ) -> Range<usize> {
         let changed = self.text[range.clone()] != *text;
         let replaces_text = changed || !spans.is_empty() || self.references.touches_span(&range);
-        #[cfg(target_os = "macos")]
         if replaces_text && self.dictation.take().is_some() {
             // Поздние распознанные снимки больше не должны заменять ручную правку.
             cx.emit(DictationEdited);
         }
         if replaces_text {
+            self.follow_caret = true;
             self.text.replace_range(range.clone(), text);
             self.references
                 .replaced(range.clone(), text.len(), &self.text, spans);
@@ -758,6 +757,7 @@ impl Render for Editor {
                     }))
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_scroll_wheel(cx.listener(Self::scroll_text))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -799,6 +799,49 @@ impl Render for Editor {
             .child(self.render_surface(cx))
             .children(self.render_reference_menu(window, cx))
             .children(self.render_text_menu(window, cx))
+    }
+}
+
+impl Editor {
+    /// Вставляет отложенный символ через ту же замену, что использует обычный ввод.
+    pub(super) fn insert_dictation_replay(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.composing() && !self.text_menu.is_open() {
+            self.replace(self.selection(), text, cx);
+        }
+    }
+
+    /// Прокручивает длинный черновик, оставляя отслеживание курсора после ручной правки.
+    fn scroll_text(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        let delta = event.delta.pixel_delta(layout.line_height).y;
+        if delta == px(0.) {
+            return;
+        }
+        let max_scroll = layout.max_scroll;
+        let next = (layout.scroll - delta).clamp(px(0.), max_scroll);
+        if next == layout.scroll {
+            return;
+        }
+        self.follow_caret = if next >= max_scroll {
+            layout
+                .position(self.caret)
+                .map(|position| position.y - layout.bounds.top() + layout.scroll)
+                .is_some_and(|y| {
+                    y >= next && y + layout.line_height <= next + layout.bounds.size.height
+                })
+        } else {
+            false
+        };
+        layout.scroll = next;
+        cx.notify();
+    }
+
+    /// Возвращает смещение прокрутки для точечной проверки поведения поля.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn scroll_offset_for_test(&self) -> Pixels {
+        self.layout.as_ref().map_or(px(0.), |layout| layout.scroll)
     }
 }
 
@@ -851,6 +894,7 @@ struct TextLayout {
     bounds: Bounds<Pixels>, // Видимая площадь редактора.
     lines: Vec<TextLine>,   // Строки с переносами и исходным смещением.
     scroll: Pixels,         // Вертикальная прокрутка текста до курсора.
+    max_scroll: Pixels,     // Нижняя граница прокрутки для измеренного текста.
     text_len: usize,        // Длина черновика в байтах без подсказки.
     line_height: Pixels,    // Высота визуальной строки для курсора, мыши и AppKit.
 }
@@ -1192,22 +1236,27 @@ impl Element for EditorSurface {
             bounds,
             lines,
             scroll: px(0.),
+            max_scroll: (height - bounds.size.height).max(px(0.)),
             text_len: editor.text.len(),
             line_height,
         };
-        let caret_y = layout
-            .position(editor.caret)
-            .map_or(px(0.), |position| position.y - bounds.top());
         let previous = editor
             .layout
             .as_ref()
             .map_or(px(0.), |layout| layout.scroll);
-        layout.scroll = previous
-            .clamp(
-                (caret_y + line_height - bounds.size.height).max(px(0.)),
-                caret_y.max(px(0.)),
-            )
-            .min((height - bounds.size.height).max(px(0.)));
+        layout.scroll = if editor.follow_caret {
+            let caret_y = layout
+                .position(editor.caret)
+                .map_or(px(0.), |position| position.y - bounds.top());
+            previous
+                .clamp(
+                    (caret_y + line_height - bounds.size.height).max(px(0.)),
+                    caret_y.max(px(0.)),
+                )
+                .min(layout.max_scroll)
+        } else {
+            previous.clamp(px(0.), layout.max_scroll)
+        };
         layout
     }
 
@@ -1295,6 +1344,7 @@ impl Element for EditorSurface {
                 bounds: layout.bounds,
                 lines: std::mem::take(&mut layout.lines),
                 scroll: layout.scroll,
+                max_scroll: layout.max_scroll,
                 text_len: layout.text_len,
                 line_height: layout.line_height,
             });

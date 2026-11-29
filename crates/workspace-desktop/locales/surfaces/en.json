@@ -112,6 +112,8 @@
       "saveFailed": "Could not save settings",
       "separateCallWindow": "Open calls in a separate window",
       "dictationMemorySaver": "Memory saver",
+      "dictationButtonHold": "Hold the microphone button to record",
+      "dictationButtonHoldHint": "Hold the microphone button in the composer while you speak. Keyboard shortcuts are configured separately.",
       "dictationMemorySaverHint": "When enabled, unload the speech model after 5 minutes without dictation.",
       "dictationMemoryExplanation": "Keeping the model loaded uses RAM. Unloading frees memory, but the next dictation may take longer to start.",
       "dictationUnloadNow": "Unload model now",
@@ -202,10 +204,18 @@
     }
   },
   "hotkeys": {
+    "leftCommand": "Left Command",
+    "rightCommand": "Right Command",
+    "leftWindows": "Left Windows key",
+    "rightWindows": "Right Windows key",
+    "leftSuper": "Left Super key",
+    "rightSuper": "Right Super key",
     "actions": {
       "composer": {
         "bold": "Bold",
         "code": "Code",
+        "dictationHold": "Hold to dictate",
+        "dictationToggle": "Toggle dictation",
         "editLastMessage": "Edit last message",
         "italic": "Italic",
         "strike": "Strikethrough"

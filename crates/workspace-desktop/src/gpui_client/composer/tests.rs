@@ -7,7 +7,8 @@ use std::{
 
 use gpui::{
     ClipboardItem, EntityInputHandler, Focusable, KeyDownEvent, KeyUpEvent, Keystroke, ListOffset,
-    Modifiers, MouseButton, TestAppContext, VisualTestContext, px, rgb, size,
+    Modifiers, MouseButton, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+    VisualTestContext, point, px, rgb, size,
 };
 use workspace_core::{
     context::{AccountId, OwnerContext, SessionGeneration},
@@ -35,7 +36,6 @@ mod toolbar;
 #[path = "tests/local_composer.rs"]
 mod local_composer;
 
-#[cfg(target_os = "macos")]
 #[path = "tests/dictation_ui.rs"]
 mod dictation_ui;
 
@@ -284,6 +284,78 @@ fn paste(ui: &mut VisualTestContext, text: &str) {
     ui.run_until_parked();
 }
 
+/// Прокручивает длинный перенесённый черновик и возвращает слежение за курсором при вводе.
+#[gpui::test]
+fn composer_editor_scrolls_long_text_and_reveals_caret_after_edit(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+
+    let long_text = "Длинный текст с переносом строки ".repeat(160);
+    paste(ui, &long_text);
+    let editor = ui.read(|app| view.read(app).tested_composer().unwrap().read(app).editor());
+    let initial = ui.read(|app| editor.read(app).scroll_offset_for_test());
+    assert!(
+        initial > px(0.),
+        "длинный текст должен довести курсор до низа"
+    );
+
+    let position = ui
+        .debug_bounds("workspace-composer-editor")
+        .unwrap()
+        .center();
+    ui.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(180.))),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    ui.run_until_parked();
+    let scrolled = ui.read(|app| editor.read(app).scroll_offset_for_test());
+    assert!(
+        scrolled < initial,
+        "колесо должно прокручивать к началу текста"
+    );
+    assert!(
+        scrolled > px(0.),
+        "прокрутка не должна перескочить к самому началу"
+    );
+
+    ui.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Lines(point(0., 1.)),
+        modifiers: Modifiers::none(),
+        touch_phase: TouchPhase::Moved,
+    });
+    ui.run_until_parked();
+    let line_scrolled = ui.read(|app| editor.read(app).scroll_offset_for_test());
+    assert!(
+        line_scrolled < scrolled,
+        "колёсная прокрутка по строкам должна работать"
+    );
+
+    ui.simulate_keystrokes("left");
+    ui.run_until_parked();
+    let after_navigation = ui.read(|app| editor.read(app).scroll_offset_for_test());
+    assert!(
+        after_navigation > line_scrolled,
+        "движение курсора должно снова показать его"
+    );
+
+    paste(ui, &long_text);
+    let after_edit = ui.read(|app| editor.read(app).scroll_offset_for_test());
+    assert!(
+        after_edit >= initial,
+        "ввод должен снова показать курсор у конца"
+    );
+    paste(ui, "Короткий текст");
+    assert_eq!(
+        ui.read(|app| editor.read(app).scroll_offset_for_test()),
+        px(0.),
+        "короткий черновик не должен сохранять прокрутку длинного текста"
+    );
+}
+
 /// Проверяет показанный ввод, который ещё принадлежит этому разговору.
 fn draft(view: &Entity<Conversation>, ui: &VisualTestContext) -> String {
     ui.read(|app| {
@@ -360,7 +432,7 @@ fn composer_renders_local_dictation_control(cx: &mut TestAppContext) {
     assert_eq!(dictation.size, size(px(40.), px(40.)));
     assert_eq!(dictation.left() - editor.right(), px(20.));
     assert_eq!(send.left() - dictation.right(), px(8.));
-    assert_eq!(send.size, size(px(40.), px(36.)));
+    assert_eq!(send.size, size(px(40.), px(40.)));
     assert_eq!(composer.right() - send.right(), px(20.));
 }
 
@@ -384,12 +456,37 @@ fn narrow_composer_keeps_dictation_next_to_send_without_covering_editor(cx: &mut
     assert!(text.right() <= editor.right(), "{text:?}, {editor:?}");
     assert_eq!(dictation.left() - editor.right(), px(20.));
     assert_eq!(send.left() - dictation.right(), px(8.));
-    assert_eq!(send.size, size(px(40.), px(36.)));
+    assert_eq!(send.size, size(px(40.), px(40.)));
     assert_eq!(
         composer.right() - send.right(),
         px(20.),
         "{composer:?}, {send:?}"
     );
+}
+
+/// Кнопки остаются у нижнего края поля при росте текста в обоих режимах панели.
+#[cfg(target_os = "macos")]
+#[gpui::test]
+fn composer_actions_stay_at_bottom_when_editor_grows(cx: &mut TestAppContext) {
+    let (_, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+
+    let initial = ui.debug_bounds("conversation-composer-field").unwrap();
+    paste(ui, &"Длинный текст для нескольких строк. ".repeat(30));
+    for expanded in [false, true] {
+        if expanded {
+            click(ui, "composer-toolbar-toggle");
+        }
+        let field = ui.debug_bounds("conversation-composer-field").unwrap();
+        let dictation = ui.debug_bounds("composer-dictation-toggle").unwrap();
+        let send = ui.debug_bounds("conversation-send").unwrap();
+        assert!(field.size.height > initial.size.height);
+        assert_eq!(dictation.size, size(px(40.), px(40.)));
+        assert_eq!(send.size, dictation.size);
+        assert_eq!(dictation.bottom(), field.bottom());
+        assert_eq!(send.bottom(), field.bottom());
+    }
 }
 
 /// Сохраняет цвет поля, текста и подсказки при любой теме рабочего окна.

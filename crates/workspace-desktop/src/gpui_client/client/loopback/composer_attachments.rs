@@ -146,6 +146,16 @@ fn composer_paste_unlink_and_send_use_workspace_file_api(cx: &mut TestAppContext
         "скрепка доступна в свёрнутом редакторе",
         |ui| ui.debug_bounds("composer-attach-file").is_some(),
     );
+    let toggle = ui.debug_bounds("composer-toolbar-toggle").unwrap();
+    let attach = ui.debug_bounds("composer-attach-file").unwrap();
+    let field = ui.debug_bounds("conversation-composer-field").unwrap();
+    let editor = ui.debug_bounds("workspace-composer-editor").unwrap();
+    assert_eq!(attach.left() - toggle.right(), px(8.));
+    assert_eq!(editor.left() - attach.right(), px(8.));
+    assert!(
+        field.right() - editor.right() <= px(16.),
+        "редактор должен занимать доступную ширину после скрепки: {field:?}, {editor:?}"
+    );
     click(ui, "workspace-composer-editor");
     ui.simulate_keystrokes("secondary-v");
     until(
