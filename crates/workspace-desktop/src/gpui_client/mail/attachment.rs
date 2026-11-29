@@ -1,7 +1,28 @@
 //! Общая карточка вложения: имя, состояние и действие принадлежат вызывающему экрану.
 
-use crate::gpui_client::ui::{Button, Icon, Palette, TextRole, label};
+use crate::gpui_client::{
+    Language,
+    ui::{Button, Icon, Palette, TextRole, label},
+};
 use gpui::{App, Div, ElementId, FocusHandle, Stateful, Window, div, prelude::*, px};
+
+/// Показывает точный размер в байтах или округлённый размер в более крупной единице.
+pub(super) fn attachment_size(bytes: u64, language: Language) -> String {
+    let (number, unit) = if bytes >= 1024 * 1024 {
+        (
+            format!("{:.1}", bytes as f64 / (1024.0 * 1024.0)),
+            "mail.attachments.mib",
+        )
+    } else if bytes >= 1024 {
+        (
+            format!("{:.1}", bytes as f64 / 1024.0),
+            "mail.attachments.kib",
+        )
+    } else {
+        (bytes.to_string(), "mail.attachments.bytes")
+    };
+    format!("{number} {}", language.tr(unit))
+}
 
 /// Показывает файл и одно доступное действие без собственного состояния.
 pub(in crate::gpui_client) fn attachment_card(

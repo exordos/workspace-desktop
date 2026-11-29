@@ -1,15 +1,18 @@
-//! Демонстрационный экран почты: связывает список, чтение и локальный редактор.
+//! Связывает почтовые компоненты с рабочей страницей и отдельной галереей.
 
 mod attachment;
 mod compose;
 mod inbox;
+mod live;
 mod reader;
+
+pub(super) use live::LiveMail;
 
 use std::borrow::Cow;
 
 use gpui::{
-    App, Context, Entity, FocusHandle, KeyBinding, Render, Subscription, Window, div, prelude::*,
-    px,
+    App, Context, Div, Entity, FocusHandle, KeyBinding, Render, Stateful, Subscription, Window,
+    div, prelude::*, px,
 };
 gpui::actions!(mail_preview, [NextControl, PreviousControl]);
 use crate::gpui_client::{
@@ -21,6 +24,47 @@ use compose::{ComposeDraft, ComposeEvent, ComposeMode, MailCompose};
 use inbox::{MailInbox, MailInboxEvent};
 use reader::{ComposeKind, MailReader, ReaderEvent, ReaderMessage};
 use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
+
+/// Подключает гарнитуру общей разметки почты.
+pub(super) fn register_fonts(app: &mut App) {
+    let fonts: Vec<Cow<'static, [u8]>> = vec![
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/mail/Inter-Regular.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/mail/Inter-Medium.ttf"
+        )),
+        Cow::Borrowed(include_bytes!(
+            "../../../assets/fonts/mail/Inter-SemiBold.ttf"
+        )),
+    ];
+    if let Err(error) = app.text_system().add_fonts(fonts) {
+        log::warn!("Не удалось загрузить шрифт почты: {error}");
+    }
+}
+
+/// Размещает области почты с теми же пропорциями в рабочем окне и галерее.
+fn mail_layout(sidebar: Div, main: Stateful<Div>) -> Div {
+    div()
+        .flex()
+        .flex_1()
+        .min_h_0()
+        .pt(px(4.))
+        .child(div().w(px(317.)).flex_none().h_full().child(sidebar))
+        .child(main)
+}
+
+/// Оставляет отступы списка и читателя и область для редактора галереи.
+fn mail_main(content: Div) -> Stateful<Div> {
+    div()
+        .id("mail-main")
+        .debug_selector(|| "mail-main".into())
+        .relative()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .child(div().size_full().pt(px(20.)).px(px(20.)).child(content))
+}
 
 /// Демо почты без сетевого аккаунта и серверных операций.
 pub struct MailPreview {
@@ -42,20 +86,7 @@ impl MailPreview {
             Preferences,
             appearance::{ThemeChoice, ThemePalette},
         };
-        let fonts: Vec<Cow<'static, [u8]>> = vec![
-            Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/mail/Inter-Regular.ttf"
-            )),
-            Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/mail/Inter-Medium.ttf"
-            )),
-            Cow::Borrowed(include_bytes!(
-                "../../../assets/fonts/mail/Inter-SemiBold.ttf"
-            )),
-        ];
-        if let Err(error) = app.text_system().add_fonts(fonts) {
-            log::warn!("Не удалось загрузить шрифт почты: {error}");
-        }
+        register_fonts(app);
         let _ = Preferences::update(app, |values| {
             values.language = language;
             values.appearance.palette = ThemePalette::OrangeWarm;
@@ -146,6 +177,11 @@ impl MailPreview {
         }));
         subscriptions.push(cx.subscribe(&reader, |this, _, event, cx| {
             match event {
+                ReaderEvent::Change(_)
+                | ReaderEvent::RetryChange
+                | ReaderEvent::PermanentDelete(_)
+                | ReaderEvent::DownloadAttachment(_)
+                | ReaderEvent::ResolveAttachment(_) => {}
                 ReaderEvent::Back => {
                     this.reading = false;
                     cx.notify();
@@ -173,6 +209,7 @@ impl MailPreview {
                         } else {
                             vec![]
                         },
+                        bcc: Vec::new(),
                         subject: format!(
                             "{}{}",
                             if forward { "Fwd: " } else { "Re: " },
@@ -240,46 +277,29 @@ impl Render for MailPreview {
             .on_action(|_: &NextControl, window, _| window.focus_next())
             .on_action(|_: &PreviousControl, window, _| window.focus_prev())
             .child(self.top.clone())
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(4.))
-                    .child(div().w(px(317.)).flex_none().h_full().child(sidebar))
-                    .child(
+            .child(mail_layout(
+                sidebar,
+                mail_main(main).when(self.compose.read(cx).is_visible(), |main| {
+                    main.child(
                         div()
-                            .id("mail-main")
-                            .debug_selector(|| "mail-main".into())
-                            .relative()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .child(div().size_full().pt(px(20.)).px(px(20.)).child(main))
-                            .when(self.compose.read(cx).is_visible(), |main| {
-                                main.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .when(modal, |layer| {
-                                            layer
-                                                .when(viewport_height >= px(825.), |layer| {
-                                                    layer.items_start().pt(overlay_top)
-                                                })
-                                                .bg(palette.background.opacity(0.5))
-                                                .occlude()
-                                        })
-                                        .when(!modal, |layer| {
-                                            layer.items_end().justify_end().p(px(12.))
-                                        })
-                                        .child(self.compose.clone()),
-                                )
-                            }),
-                    ),
-            )
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(modal, |layer| {
+                                layer
+                                    .when(viewport_height >= px(825.), |layer| {
+                                        layer.items_start().pt(overlay_top)
+                                    })
+                                    .bg(palette.background.opacity(0.5))
+                                    .occlude()
+                            })
+                            .when(!modal, |layer| layer.items_end().justify_end().p(px(12.)))
+                            .child(self.compose.clone()),
+                    )
+                }),
+            ))
     }
 }
 

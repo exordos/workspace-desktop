@@ -1,5 +1,11 @@
 //! Локальный экран чтения почты: навигация, действия, вложения и приглашение.
 
+mod attachments_live;
+mod write;
+
+pub(super) use attachments_live::ReaderAttachmentStatus;
+pub(super) use write::ReaderActions;
+
 use super::{attachment::attachment_card_focused, inbox::MailDestination};
 use crate::gpui_client::{
     preferences::Language,
@@ -43,7 +49,12 @@ pub(super) struct ComposeRequest {
 
 /// Навигация и изменение отметок для связывающего экрана.
 pub(super) enum ReaderEvent {
-    Back, // Вернуться к списку.
+    Back,                                        // Вернуться к списку.
+    Change(workspace_core::mail::MessageAction), // Установить флаг или переместить настоящее письмо.
+    RetryChange, // Повторить предыдущее намерение после проверки его результата.
+    PermanentDelete(uuid::Uuid), // Запросить подтверждение удаления показанного письма.
+    DownloadAttachment(String), // Выбрать путь и скачать файл по его ссылке.
+    ResolveAttachment(String), // Повторить чтение метаданных файла.
     Move {
         id: String,                   // Стабильный ID переносимого письма.
         destination: MailDestination, // Папка назначения.
@@ -85,11 +96,15 @@ enum InvitationState {
 
 /// Независимый экран письма, который не обращается к сети.
 pub(super) struct MailReader {
-    language: Language,             // Язык выбранного аккаунта.
+    language: Language,                                  // Язык выбранного аккаунта.
+    preview: bool,                  // Галерея показывает демонстрационные действия.
+    actions: ReaderActions,         // Серверные команды, доступные для рабочего письма.
+    move_open: bool,                // Раскрыт выбор папки для переноса.
     message: Option<ReaderMessage>, // Открытое письмо.
     load: ReaderLoad,               // Состояние демонстрационной загрузки.
     scroll: ScrollHandle,           // Положение длинного письма.
     file: FileState,                // Результат демонстрационного скачивания.
+    live_files: Vec<attachments_live::ReaderAttachment>, // Вложения открытого рабочего письма.
     invitation: InvitationState,    // Результат демонстрационного ответа.
     thread_open: bool,              // Раскрыто предыдущее письмо цепочки.
     focus: Vec<FocusHandle>,        // Постоянный фокус действий просмотра.
@@ -102,16 +117,58 @@ impl MailReader {
     pub(super) fn new(language: Language, cx: &mut Context<Self>) -> Self {
         Self {
             language,
+            preview: true,
+            actions: ReaderActions::default(),
+            move_open: false,
             message: None,
             load: ReaderLoad::Ready,
             scroll: ScrollHandle::new(),
             file: FileState::Ready,
+            live_files: Vec::new(),
             invitation: InvitationState::Pending,
             thread_open: false,
             revision: 0,
             focus: (0..22).map(|_| cx.focus_handle().tab_stop(true)).collect(),
         }
     }
+
+    /// Создаёт экран, который показывает письмо и передаёт команды рабочей странице.
+    pub(super) fn live(language: Language, back: FocusHandle, cx: &mut Context<Self>) -> Self {
+        let mut reader = Self::new(language, cx);
+        reader.preview = false;
+        reader.focus[0] = back;
+        reader
+    }
+
+    /// Показывает серверное письмо с его исходными отметками.
+    pub(super) fn show_loaded(&mut self, message: ReaderMessage, cx: &mut Context<Self>) {
+        self.message = Some(message);
+        self.move_open = false;
+        self.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    /// Сбрасывает письмо, когда пользователь возвращается к списку.
+    pub(super) fn clear(&mut self, cx: &mut Context<Self>) {
+        self.message = None;
+        self.move_open = false;
+        cx.notify();
+    }
+
+    /// Обновляет подписи чтения для того же письма.
+    pub(super) fn set_language(
+        &mut self,
+        language: Language,
+        time: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.language = language;
+        if let Some(message) = &mut self.message {
+            message.time = time;
+        }
+        cx.notify();
+    }
+
     /// Открывает переданное письмо и сбрасывает состояния предыдущего просмотра.
     pub(super) fn open(&mut self, message: ReaderMessage, cx: &mut Context<Self>) {
         self.revision = self.revision.wrapping_add(1);
@@ -181,8 +238,12 @@ impl MailReader {
 
     /// Показывает отправителя и время одинаково для каждого письма цепочки.
     fn author(&self, palette: Palette, message: &ReaderMessage) -> Div {
-        let mut avatar =
-            Avatar::from_initials(message.author.chars().next().unwrap_or('?').to_string());
+        let author = if message.author.is_empty() {
+            self.language.tr("mail.page.noSender")
+        } else {
+            &message.author
+        };
+        let mut avatar = Avatar::from_initials(author.chars().next().unwrap_or('?').to_string());
         avatar.size = AvatarSize::Small;
         div()
             .flex()
@@ -200,14 +261,19 @@ impl MailReader {
                             .flex_col()
                             .gap(px(4.))
                             .child(
-                                label(palette, TextRole::Label, message.author.clone())
+                                label(palette, TextRole::Label, author.to_owned())
                                     .line_height(px(17.))
                                     .font_weight(FontWeight::SEMIBOLD),
                             )
-                            .child(
-                                label(palette, TextRole::Body, message.address.clone())
-                                    .line_height(px(16.))
-                                    .text_color(palette.text_secondary),
+                            .when(
+                                !message.address.is_empty() && message.address != message.author,
+                                |column| {
+                                    column.child(
+                                        label(palette, TextRole::Body, message.address.clone())
+                                            .line_height(px(16.))
+                                            .text_color(palette.text_secondary),
+                                    )
+                                },
                             ),
                     ),
             )
@@ -223,6 +289,33 @@ impl MailReader {
             text.split("\n\n")
                 .map(|paragraph| label(palette, TextRole::Body, paragraph.to_owned())),
         )
+    }
+
+    /// Размещает тему и отправителя в прокручиваемом содержимом обоих режимов.
+    fn message_content(&self, palette: Palette, message: &ReaderMessage) -> gpui::Stateful<Div> {
+        let subject = if message.subject.is_empty() {
+            self.language.tr("mail.page.noSubject")
+        } else {
+            &message.subject
+        };
+        div()
+            .id("reader-scroll")
+            .debug_selector(|| "mail-reader-content".into())
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .flex()
+            .flex_col()
+            .gap(px(20.))
+            .child(
+                label(palette, TextRole::ProfileHeading, subject.to_owned())
+                    .text_size(px(22.))
+                    .line_height(px(33.))
+                    .font_weight(FontWeight::SEMIBOLD),
+            )
+            .child(self.author(palette, message))
     }
 
     /// Собирает действия ответа с отдельным фокусом для каждой записи.
@@ -324,6 +417,23 @@ impl Render for MailReader {
         let Some(message) = self.message.clone() else {
             return root;
         };
+        if !self.preview {
+            return root
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(back.debug_selector(|| "reader-back".into()))
+                        .child(self.live_toolbar(palette, &message, cx)),
+                )
+                .children(self.live_move_menu(palette, cx))
+                .children(self.live_status(palette, cx))
+                .child(
+                    self.message_content(palette, &message)
+                        .child(Self::body(palette, &message.body))
+                        .children(self.live_attachment_cards(palette, cx)),
+                );
+        }
         let mut left_toolbar = div().flex().gap(px(8.));
         let mut right_toolbar = div().flex().gap(px(8.));
         for (index, (id, key, action)) in [
@@ -468,23 +578,7 @@ impl Render for MailReader {
                 .child(left_toolbar)
                 .child(right_toolbar),
         );
-        let mut content = div()
-            .id("reader-scroll")
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .child(
-                label(palette, TextRole::ProfileHeading, message.subject.clone())
-                    .text_size(px(22.))
-                    .line_height(px(33.))
-                    .font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(self.author(palette, &message));
+        let mut content = self.message_content(palette, &message);
         let invitation_status = match self.invitation {
             InvitationState::Pending => "mail.reader.invitation",
             InvitationState::Sending => "mail.reader.sending",

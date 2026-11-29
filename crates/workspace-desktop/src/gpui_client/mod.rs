@@ -87,6 +87,7 @@ fn run_in(
     application.on_reopen(WindowPlatform::show_window);
     application.run(move |app| {
         bind_keys(app);
+        mail::register_fonts(app);
         preferences::Preferences::install(&profile, app);
         #[cfg(target_os = "macos")]
         bind_native_theme(app);

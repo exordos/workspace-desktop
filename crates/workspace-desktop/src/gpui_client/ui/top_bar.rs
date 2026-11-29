@@ -117,6 +117,7 @@ enum MenuRow {
 pub struct TopBar {
     section: TopBarSection,       // Выбранный раздел из состояния окна.
     mail_preview: bool,           // В галерее почты видны три раздела из макета.
+    mail_unread: Option<u64>,     // Подтверждённая сводка почты выбранного входа.
     accounts: Vec<TopBarAccount>, // Последний снимок из оболочки.
     quick_focus: Vec<(AccountSession, FocusHandle)>, // Фокус быстрых кнопок закреплён за входом.
     trigger_focus: FocusHandle,   // Сюда возвращается фокус после закрытия меню.
@@ -137,6 +138,7 @@ impl TopBar {
         Self {
             section: TopBarSection::default(),
             mail_preview: false,
+            mail_unread: None,
             accounts: Vec::new(),
             quick_focus: Vec::new(),
             trigger_focus: cx.focus_handle(),
@@ -182,6 +184,18 @@ impl TopBar {
     pub(crate) fn set_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
+    }
+
+    /// Обновляет счётчик кнопки «Почта» для выбранного входа.
+    pub(in crate::gpui_client) fn set_mail_unread(
+        &mut self,
+        unread: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mail_unread != unread {
+            self.mail_unread = unread;
+            cx.notify();
+        }
     }
 
     /// Ограничивает обработку клавиш открытым списком, не меняя обход остальных полей окна.
@@ -568,7 +582,25 @@ impl TopBar {
                 gpui::transparent_black()
             })
             .when(active, |button| button.bg(palette.card_selected))
-            .child(icon);
+            .relative()
+            .child(icon)
+            .when(
+                available && section == TopBarSection::Mail && !self.mail_preview,
+                |button| {
+                    button.children(
+                        self.mail_unread
+                            .and_then(|count| unread_badge(palette, count, BadgeTone::Accent))
+                            .map(|badge| {
+                                div()
+                                    .absolute()
+                                    .top(px(1.))
+                                    .right(px(1.))
+                                    .debug_selector(|| "workspace-mail-unread".into())
+                                    .child(badge)
+                            }),
+                    )
+                },
+            );
         if !available {
             return button;
         }

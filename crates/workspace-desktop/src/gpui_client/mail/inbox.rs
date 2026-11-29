@@ -3,9 +3,9 @@
 
 #[cfg(all(test, feature = "gpui-test"))]
 mod folder_tests;
-mod message_list;
-mod message_row;
-mod sidebar;
+pub(super) mod message_list;
+pub(super) mod message_row;
+pub(super) mod sidebar;
 #[cfg(all(test, feature = "gpui-test"))]
 mod tests;
 

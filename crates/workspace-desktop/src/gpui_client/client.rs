@@ -5,6 +5,7 @@ mod activity;
 mod encrypted_channel;
 mod history_positions;
 mod key_inbox;
+mod mail_background;
 mod message_navigation;
 mod new_chats;
 mod notification_banner;
@@ -13,8 +14,8 @@ mod preference_runtime;
 use std::collections::HashMap;
 
 use gpui::{
-    AnyView, Context, Entity, FocusHandle, StyleRefinement, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyView, Context, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use workspace_core::{
     auth::SessionStatus,
@@ -24,6 +25,7 @@ use workspace_core::{
 
 use activity::FavoritesLoad;
 use history_positions::HistoryPositions;
+use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
 use notification_banner::{NotificationBanner, NotificationBannerActions};
 
@@ -43,6 +45,7 @@ use super::{
         OpenConversationReference, OpenDetailsTopic, OpenMessageTarget, PreparedMessageHistory,
         ReadingAnchor,
     },
+    mail::LiveMail,
     next_control,
     platform_window::WindowPlatform,
     previous_control,
@@ -115,12 +118,14 @@ pub(super) struct Client {
     shell: Shell,           // Выбор, адрес разговора и фильтр событий по входам.
     runtime: RuntimeClient, // Очередь команд рабочего потока этого профиля.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
+    mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
+    mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
-    sidebar_visible: bool,  // Показывается ли каталог в рабочем разделе.
-    search_return: Option<FocusHandle>, // Куда вернуться после завершения поиска сочетанием.
+    sidebar_visible: bool,               // Показывается ли каталог в рабочем разделе.
+    search_return: Option<FocusHandle>,  // Куда вернуться после завершения поиска сочетанием.
     idle: Option<preference_runtime::IdleSession>, // Таймер автовыхода для выбранного входа.
-    places: preference_runtime::Places, // Маршруты навигации назад и вперёд выбранного входа.
+    places: preference_runtime::Places,  // Маршруты навигации назад и вперёд выбранного входа.
     conversation: Option<Entity<Conversation>>, // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
@@ -168,6 +173,7 @@ impl Client {
         let top_bar = cx.new(TopBar::new);
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
+            client.sync_mail(cx);
             client.sidebar.update(cx, |_, cx| cx.notify());
             cx.notify();
         })
@@ -263,11 +269,14 @@ impl Client {
             }
         });
 
+        let mail_background = MailBackground::new(&runtime, cx);
         Self {
             section: TopBarSection::default(),
             shell: Shell::new(options.active),
             runtime,
             sidebar,
+            mail: None,
+            mail_background,
             sidebar_visible: true,
             search_return: None,
             idle: None,
@@ -353,6 +362,7 @@ impl Client {
 
     /// Доставляет обновления аккаунтов и истории из подписки рабочего потока.
     pub(super) fn handle_runtime(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
+        self.sync_mail_background_event(&event, cx);
         self.sync_activity_event(&event, cx);
         let event = match event {
             RuntimeEvent::Folders(snapshots) => {
@@ -520,7 +530,10 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         let effect = self.reconcile_sign_in(cx).or(effect);
-        if let Some(activation) = self.runtime.select_encryption_session(self.shell.selected()) {
+        if let Some(activation) = self
+            .runtime
+            .select_encryption_session(self.shell.selected())
+        {
             self.reconcile_key_inbox(activation, cx);
         }
         self.sync_right_panel_context(cx);
@@ -592,6 +605,7 @@ impl Client {
             );
         });
         self.sync_activity(cx);
+        self.sync_mail(cx);
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
@@ -703,10 +717,13 @@ impl Client {
             },
         )
         .detach();
-        cx.subscribe(&conversation, |client, _, intent: &DetailsProfileIntent, cx| {
-            client.details_profile_requested = Some(intent.clone());
-            cx.notify();
-        })
+        cx.subscribe(
+            &conversation,
+            |client, _, intent: &DetailsProfileIntent, cx| {
+                client.details_profile_requested = Some(intent.clone());
+                cx.notify();
+            },
+        )
         .detach();
         self.conversation = Some(conversation);
     }
@@ -747,6 +764,7 @@ impl Client {
             select_on_success: true,
         });
         self.sign_in = Some(form);
+        self.sync_mail(cx);
         self.sync_conversation_avatar_visibility(cx);
         log::debug!("event=workspace_add_account_opened");
         cx.notify();
@@ -763,12 +781,49 @@ impl Client {
             self.sync_conversation_avatar_visibility(cx);
             self.sync_right_panel_context(cx);
             self.sync_activity(cx);
+            self.sync_mail(cx);
             self.top_bar
                 .update(cx, |bar, cx| bar.set_section(section, cx));
             log::debug!("event=workspace_section_opened section={}", section.id());
             self.record_place();
             cx.notify();
         }
+    }
+
+    /// Жизнь страницы ограничена видимым маршрутом и активным поколением входа.
+    fn sync_mail(&mut self, cx: &mut Context<Self>) {
+        let visible = self.section == TopBarSection::Mail
+            && self.sign_in.is_none()
+            && self.licenses.is_none()
+            && self.status().is_none()
+            && self.mail_session_status() == Some(SessionStatus::Active);
+        let Some(session) = self.shell.selected().filter(|_| visible) else {
+            self.mail = None;
+            return;
+        };
+        let language = super::preferences::Preferences::read(cx).language;
+        if let Some(mail) = self
+            .mail
+            .as_ref()
+            .filter(|mail| mail.read(cx).session() == session)
+        {
+            mail.update(cx, |page, cx| page.set_language(language, cx));
+            return;
+        }
+        let session = session.clone();
+        let runtime = self.runtime.clone();
+        // Новое представление имеет свои задачи и не принимает ответы прежнего входа.
+        self.mail = Some(cx.new(|cx| LiveMail::new(runtime, session, language, cx)));
+    }
+
+    /// Проверяет состояние выбранного входа по текущему, полному снимку оболочки.
+    fn mail_session_status(&self) -> Option<SessionStatus> {
+        let session = self.shell.selected()?;
+        self.shell
+            .accounts()
+            .iter()
+            .find(|account| &account.session == session)
+            .map(|account| account.status)
     }
 
     /// Открывает лицензионный реестр в рабочей области и закрывает сайдбар версии.
@@ -783,6 +838,7 @@ impl Client {
         self.sync_right_panel_context(cx);
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
+        self.sync_mail(cx);
         cx.notify();
     }
 
@@ -793,6 +849,7 @@ impl Client {
         self.sync_right_panel_context(cx);
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
+        self.sync_mail(cx);
         cx.notify();
         window.refresh();
     }
@@ -1153,6 +1210,7 @@ impl Client {
             .collect();
         self.top_bar
             .update(cx, |view, cx| view.set_accounts(accounts, cx));
+        self.render_mail_summary(cx);
     }
 
     /// Возвращает ключ подписи начального состояния или безопасной ошибки.
@@ -1249,8 +1307,30 @@ impl Render for Client {
                 .p_4()
                 .child(label(palette, TextRole::Label, locale.tr(status)))
                 .into_any_element()
+        } else if let Some(mail) = &self.mail {
+            div()
+                .relative()
+                .track_focus(&self.main_zone)
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(mail.clone())
+                .children(RightPanel::frame(&self.right_panel, palette, window, cx))
+                .into_any_element()
         } else if self.section != TopBarSection::Chats {
             let section = self.section;
+            let title = if section == TopBarSection::Mail {
+                locale.tr(match self.mail_session_status() {
+                    Some(SessionStatus::Restoring) => "mail.page.restoringSession",
+                    Some(SessionStatus::TemporarilyUnavailable) => "mail.page.temporarySession",
+                    Some(SessionStatus::SigningOut) => "mail.page.signingOut",
+                    _ => "mail.page.sessionUnavailable",
+                })
+            } else {
+                section.localized_title(cx)
+            };
             div()
                 .relative()
                 .track_focus(&self.main_zone)
@@ -1259,7 +1339,7 @@ impl Render for Client {
                 .min_h_0()
                 .min_w_0()
                 .child(
-                    label(palette, TextRole::Heading, section.localized_title(cx))
+                    label(palette, TextRole::Heading, title)
                         .id("workspace-section")
                         .debug_selector(move || format!("workspace-section-{}", section.id()))
                         .flex_1()

@@ -2,6 +2,61 @@
 
 use super::*;
 
+/// Рисует общий переключатель между всеми и непрочитанными письмами.
+pub(in crate::gpui_client::mail) fn render_filters(
+    palette: Palette,
+    language: Language,
+    unread_only: bool,
+    focus: &[FocusHandle],
+    select: impl Fn(bool, &mut App) + Clone + 'static,
+) -> Div {
+    let mut filters = div()
+        .debug_selector(|| "mail-filters-group".into())
+        .flex()
+        .w(px(364.))
+        .h(px(40.))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .py(px(1.))
+        .bg(palette.background)
+        .gap(px(1.));
+    for (index, key) in ["mail.inbox.all", "mail.inbox.unread"].iter().enumerate() {
+        let select = select.clone();
+        let mut button = Button::new(("mail-filter", index), "");
+        button.appearance = ButtonAppearance::Ghost;
+        filters = filters.child(
+            button
+                .render(palette, Some(&focus[index]), move |_, app| {
+                    select(index == 1, app)
+                })
+                .debug_selector(move || format!("mail-filter-{index}").into())
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded_none()
+                .when(index == 0, |button| button.rounded_l(px(8.)))
+                .when(index == 1, |button| button.rounded_r(px(8.)))
+                .bg(if unread_only == (index == 1) {
+                    palette.card_selected
+                } else {
+                    palette.card
+                })
+                .child(
+                    div()
+                        .text_size(px(14.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(if unread_only == (index == 1) {
+                            palette.text
+                        } else {
+                            palette.icon
+                        })
+                        .child(language.tr(key)),
+                ),
+        );
+    }
+    filters
+}
+
 impl MailInbox {
     /// Строит панель поиска, выбор и прокручиваемый список писем.
     pub(in crate::gpui_client::mail) fn render_list(
@@ -13,54 +68,20 @@ impl MailInbox {
         let state = entity.read(app);
         let language = state.language;
         let visible = state.visible(app);
-        let mut filters = div()
-            .debug_selector(|| "mail-filters-group".into())
-            .flex()
-            .w(px(364.))
-            .h(px(40.))
-            .rounded(px(8.))
-            .overflow_hidden()
-            .py(px(1.))
-            .bg(palette.background)
-            .gap(px(1.));
-        for (index, key) in ["mail.inbox.all", "mail.inbox.unread"].iter().enumerate() {
-            let view = entity.clone();
-            let mut button = Button::new(("mail-filter", index), "");
-            button.appearance = ButtonAppearance::Ghost;
-            filters = filters.child(
-                button
-                    .render(palette, Some(&state.filter_focus[index]), move |_, app| {
-                        view.update(app, |this, cx| {
-                            this.unread_only = index == 1;
-                            this.selected.clear();
-                            cx.notify();
-                        });
-                    })
-                    .debug_selector(move || format!("mail-filter-{index}").into())
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .rounded_none()
-                    .when(index == 0, |button| button.rounded_l(px(8.)))
-                    .when(index == 1, |button| button.rounded_r(px(8.)))
-                    .bg(if state.unread_only == (index == 1) {
-                        palette.card_selected
-                    } else {
-                        palette.card
-                    })
-                    .child(
-                        div()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(if state.unread_only == (index == 1) {
-                                palette.text
-                            } else {
-                                palette.icon
-                            })
-                            .child(language.tr(key)),
-                    ),
-            );
-        }
+        let view = entity.clone();
+        let filters = render_filters(
+            palette,
+            language,
+            state.unread_only,
+            &state.filter_focus,
+            move |unread, app| {
+                view.update(app, |this, cx| {
+                    this.unread_only = unread;
+                    this.selected.clear();
+                    cx.notify();
+                });
+            },
+        );
         let mut header = div()
             .flex()
             .items_center()

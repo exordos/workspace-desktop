@@ -9,7 +9,7 @@ fn folder_content(
     icon: Icon,
     icon_color: gpui::Hsla,
     title: gpui::SharedString,
-    count: usize,
+    count: u64,
 ) -> Div {
     sidebar_item(
         div()
@@ -40,6 +40,164 @@ fn folder_content(
     })
 }
 
+/// Данные одной строки папки, общие для галереи и рабочей почты.
+pub(in crate::gpui_client::mail) struct FolderView<'a> {
+    pub id: String,             // Стабильный ID строки и кнопки.
+    pub title: &'a str,         // Имя папки.
+    pub icon: Icon,             // Значок её назначения.
+    pub unread: u64,            // Счётчик непрочитанных писем в папке.
+    pub selected: bool,         // Список этой папки сейчас открыт.
+    pub trash: bool,            // Значок корзины получает предупреждающий цвет.
+    pub focus: &'a FocusHandle, // Фокус для активации с клавиатуры.
+}
+
+/// Рисует папку и передаёт её выбор владельцу экрана.
+pub(in crate::gpui_client::mail) fn render_folder(
+    palette: Palette,
+    folder: FolderView<'_>,
+    activate: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let mut button = Button::new(gpui::SharedString::from(folder.id.clone()), "");
+    button.appearance = ButtonAppearance::Ghost;
+    button
+        .render(palette, Some(folder.focus), activate)
+        .debug_selector(move || folder.id.clone().into())
+        .w_full()
+        .h(px(42.))
+        .justify_start()
+        .px(px(12.))
+        .child(folder_content(
+            palette,
+            folder.icon,
+            if folder.trash {
+                palette.unread
+            } else {
+                palette.icon
+            },
+            folder.title.to_owned().into(),
+            folder.unread,
+        ))
+        .when(folder.selected, |button| button.bg(palette.card_selected))
+        .relative()
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(1.))
+                .bg(gpui::white().opacity(0.1)),
+        )
+}
+
+/// Данные заголовка раскрываемой группы почтового ящика.
+pub(in crate::gpui_client::mail) struct MailboxView<'a> {
+    pub id: gpui::ElementId,    // Ключ раскрываемой группы в текущей панели.
+    pub title: &'a str,         // Адрес ящика или имя группы.
+    pub initial: String,        // Буква аватара ящика.
+    pub unread: u64,            // Сумма видимых счётчиков в группе.
+    pub expanded: bool,         // Показаны папки этого ящика.
+    pub focus: &'a FocusHandle, // Фокус заголовка для клавиатуры.
+    pub color_index: usize,     // Позиция для выбора цвета аватара.
+}
+
+/// Рисует общую строку раскрытия почтового ящика.
+pub(in crate::gpui_client::mail) fn render_mailbox(
+    palette: Palette,
+    mailbox: MailboxView<'_>,
+    toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui::Stateful<Div> {
+    let mut heading = Button::new(mailbox.id, "");
+    heading.appearance = ButtonAppearance::Ghost;
+    let mut avatar = Avatar::from_initials(mailbox.initial);
+    avatar.size = AvatarSize::Small;
+    heading
+        .render(palette, Some(mailbox.focus), toggle)
+        .debug_selector(|| "mail-mailbox-toggle".into())
+        .w_full()
+        .h(px(28.))
+        .px(px(12.))
+        .justify_start()
+        .gap(px(8.))
+        .child(
+            if mailbox.expanded {
+                Icon::ChevronDown
+            } else {
+                Icon::ChevronRight
+            }
+            .element(px(20.), palette.icon),
+        )
+        .child(div().flex_none().child(avatar.render_at(
+            palette,
+            px(28.),
+            gpui::rgb([0x8d6dff, 0xff8438, 0x23a6d5, 0x26c038][mailbox.color_index % 4]).into(),
+        )))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(14.))
+                .child(mailbox.title.to_owned()),
+        )
+        .when(mailbox.unread > 0, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .px(px(4.))
+                    .rounded_full()
+                    .bg(palette.unread)
+                    .text_color(gpui::white())
+                    .h(px(17.))
+                    .line_height(px(17.))
+                    .text_size(px(14.))
+                    .child(mailbox.unread.to_string()),
+            )
+        })
+}
+
+/// Собирает фон и вертикальный поток общей боковой панели почты.
+pub(in crate::gpui_client::mail) fn sidebar_panel(palette: Palette) -> gpui::Stateful<Div> {
+    div()
+        .id("mail-sidebar")
+        .debug_selector(|| "mail-sidebar".into())
+        .w_full()
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(20.))
+        .p(px(8.))
+        .pt(px(20.))
+        .rounded(px(9.))
+        .bg(palette.surface)
+}
+
+/// Создаёт прокручиваемую область групп почтовых ящиков.
+pub(in crate::gpui_client::mail) fn mailbox_groups() -> gpui::Stateful<Div> {
+    div()
+        .id("mail-folders-scroll")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap(px(16.))
+}
+
+/// Размещает имя папки и кнопку сохранения в одной строке.
+pub(in crate::gpui_client::mail) fn folder_form(
+    field: impl IntoElement,
+    save: impl IntoElement,
+) -> Div {
+    div()
+        .debug_selector(|| "mail-folder-create-form".into())
+        .flex()
+        .gap(px(4.))
+        .child(div().flex_1().min_w_0().child(field))
+        .child(save)
+}
+
 #[cfg(all(test, feature = "gpui-test"))]
 mod tests {
     use super::*;
@@ -48,8 +206,8 @@ mod tests {
 
     /// Показывает настоящую строку папки с заданным счётчиком и шириной.
     struct FolderRow {
-        count: usize, // Число непрочитанных писем.
-        width: f32,   // Ширина строки в пикселях.
+        count: u64, // Число непрочитанных писем.
+        width: f32, // Ширина строки в пикселях.
     }
 
     impl Render for FolderRow {
@@ -105,9 +263,7 @@ impl MailInbox {
         compose.icon = Some(Icon::Add);
         let view = entity.clone();
         let escape_view = entity.clone();
-        let mut panel = div()
-            .id("mail-sidebar")
-            .debug_selector(|| "mail-sidebar".into())
+        let mut panel = sidebar_panel(palette)
             .on_key_down(move |event: &gpui::KeyDownEvent, _, app| {
                 if event.keystroke.key == "escape" {
                     escape_view.update(app, |this, cx| {
@@ -117,16 +273,6 @@ impl MailInbox {
                     });
                 }
             })
-            .w_full()
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(20.))
-            .p(px(8.))
-            .pt(px(20.))
-            .rounded(px(9.))
-            .bg(palette.surface)
             .child(
                 compose
                     .render(palette, Some(&state.compose_focus), move |_, app| {
@@ -136,98 +282,42 @@ impl MailInbox {
                     .h(px(40.))
                     .w_full(),
             );
-        let mut groups = div()
-            .id("mail-folders-scroll")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(16.));
+        let mut groups = mailbox_groups();
         for mailbox in 0..4 {
             let view = entity.clone();
             let mut group = div().w_full().flex().flex_col().gap(px(8.));
-            let mut heading = Button::new(("mail-box", mailbox), "");
-            heading.appearance = ButtonAppearance::Ghost;
             let count = state
                 .samples
                 .iter()
                 .filter(|sample| sample.mailbox == mailbox && sample.unread)
                 .count();
-            let mut avatar = Avatar::from_initials(["E", "W", "P", "P"][mailbox]);
-            avatar.size = AvatarSize::Small;
-            group = group.child(
-                heading
-                    .render(
-                        palette,
-                        Some(&state.mailbox_focus[mailbox]),
-                        move |_, app| {
-                            view.update(app, |this, cx| {
-                                this.expanded[mailbox] = !this.expanded[mailbox];
-                                cx.notify();
-                            });
-                        },
-                    )
-                    .debug_selector(|| "mail-mailbox-toggle".into())
-                    .w_full()
-                    .h(px(28.))
-                    .px(px(12.))
-                    .justify_start()
-                    .gap(px(8.))
-                    .child(
-                        if state.expanded[mailbox] {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        }
-                        .element(px(20.), palette.icon),
-                    )
-                    .child(div().flex_none().child(avatar.render_at(
-                        palette,
-                        px(28.),
-                        gpui::rgb([0x8d6dff, 0xff8438, 0x23a6d5, 0x26c038][mailbox]).into(),
-                    )))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(px(14.))
-                            .child(
-                                [
-                                    "exordos.general@gmail.com",
-                                    "workspace@example.com",
-                                    "projects@example.com",
-                                    "personal@example.com",
-                                ][mailbox],
-                            ),
-                    )
-                    .when(count > 0, |row| {
-                        row.child(
-                            div()
-                                .flex_none()
-                                .px(px(4.))
-                                .rounded_full()
-                                .bg(palette.unread)
-                                .text_color(gpui::rgb(0xffffff))
-                                .h(px(17.))
-                                .line_height(px(17.))
-                                .text_size(px(14.))
-                                .child(count.to_string()),
-                        )
-                    }),
-            );
+            group = group.child(render_mailbox(
+                palette,
+                MailboxView {
+                    id: ("mail-box", mailbox).into(),
+                    title: [
+                        "exordos.general@gmail.com",
+                        "workspace@example.com",
+                        "projects@example.com",
+                        "personal@example.com",
+                    ][mailbox],
+                    initial: ["E", "W", "P", "P"][mailbox].into(),
+                    unread: count as u64,
+                    expanded: state.expanded[mailbox],
+                    focus: &state.mailbox_focus[mailbox],
+                    color_index: mailbox,
+                },
+                move |_, app| {
+                    view.update(app, |this, cx| {
+                        this.expanded[mailbox] = !this.expanded[mailbox];
+                        cx.notify();
+                    })
+                },
+            ));
             if state.expanded[mailbox] {
                 let mut folders = div().flex().flex_col().w_full();
                 for (folder, item) in state.folders[mailbox].iter().enumerate() {
                     let view = entity.clone();
-                    let mut button = Button::new(
-                        gpui::ElementId::Name(format!("mail-folder-{mailbox}-{folder}").into()),
-                        "",
-                    );
-                    button.appearance = ButtonAppearance::Ghost;
-
                     let selected = state.mailbox == mailbox && state.folder == folder;
                     let count = state
                         .samples
@@ -242,43 +332,23 @@ impl MailInbox {
                                 }
                         })
                         .count();
-                    folders = folders.child(
-                        button
-                            .render(palette, Some(&item.focus), move |_, app| {
-                                view.update(app, |this, cx| {
-                                    this.select_folder(mailbox, folder, cx)
-                                });
+                    folders = folders.child(render_folder(
+                        palette,
+                        FolderView {
+                            id: format!("mail-folder-{mailbox}-{folder}"),
+                            title: &item.title,
+                            icon: item.icon,
+                            unread: count as u64,
+                            selected,
+                            trash: folder == 6,
+                            focus: &item.focus,
+                        },
+                        move |_, app| {
+                            view.update(app, |this, cx| {
+                                this.select_folder(mailbox, folder, cx);
                             })
-                            .debug_selector(move || {
-                                format!("mail-folder-{mailbox}-{folder}").into()
-                            })
-                            .w_full()
-                            .h(px(42.))
-                            .justify_start()
-                            .px(px(12.))
-                            .child(folder_content(
-                                palette,
-                                item.icon,
-                                if folder == 6 {
-                                    palette.unread
-                                } else {
-                                    palette.icon
-                                },
-                                item.title.clone().into(),
-                                count,
-                            ))
-                            .when(selected, |b| b.bg(palette.card_selected))
-                            .relative()
-                            .child(
-                                div()
-                                    .absolute()
-                                    .bottom_0()
-                                    .left_0()
-                                    .right_0()
-                                    .h(px(1.))
-                                    .bg(gpui::white().opacity(0.1)),
-                            ),
-                    );
+                        },
+                    ));
                 }
                 group = group.child(folders);
                 let view = entity.clone();
@@ -293,18 +363,12 @@ impl MailInbox {
                     let mut save =
                         Button::new("mail-save-folder", language.tr("mail.inbox.create"));
                     save.appearance = ButtonAppearance::Primary;
-                    group = group.child(
-                        div()
-                            .debug_selector(|| "mail-folder-create-form".into())
-                            .flex()
-                            .gap(px(4.))
-                            .child(div().flex_1().min_w_0().child(state.folder_input.clone()))
-                            .child(
-                                save.render(palette, Some(&state.save_focus), move |_, app| {
-                                    view.update(app, |this, cx| this.create_folder(cx));
-                                }),
-                            ),
-                    );
+                    group = group.child(folder_form(
+                        state.folder_input.clone(),
+                        save.render(palette, Some(&state.save_focus), move |_, app| {
+                            view.update(app, |this, cx| this.create_folder(cx));
+                        }),
+                    ));
                 }
                 group = group.child(
                     add.render(

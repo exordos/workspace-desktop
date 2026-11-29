@@ -1,7 +1,11 @@
-//! Локальный редактор письма: адреса, текст, тестовые вложения и состояние диалога.
+//! Общий редактор письма. Рабочий режим передаёт команды почтовой странице, галерея хранит свои данные.
 
+pub(super) mod attachments_live;
+mod live;
 mod recipients;
 mod schedule;
+
+pub(super) use live::ComposeState;
 
 use gpui::{
     Context, Entity, EventEmitter, FocusHandle, IntoElement, Render, Window, div, prelude::*, px,
@@ -19,10 +23,11 @@ use crate::gpui_client::{
 /// Начальные данные ответа или пересылки, принадлежащие редактору.
 #[derive(Clone, Default)]
 pub(crate) struct ComposeDraft {
-    pub(crate) to: Vec<String>, // Адреса основных получателей.
-    pub(crate) cc: Vec<String>, // Адреса копии.
-    pub(crate) subject: String, // Тема письма.
-    pub(crate) body: String,    // Начальный текст ответа или пересылки.
+    pub(crate) to: Vec<String>,  // Адреса основных получателей.
+    pub(crate) cc: Vec<String>,  // Адреса копии.
+    pub(crate) bcc: Vec<String>, // Адреса скрытой копии.
+    pub(crate) subject: String,  // Тема письма.
+    pub(crate) body: String,     // Начальный текст ответа или пересылки.
 }
 
 /// Способ открытия локального черновика.
@@ -44,8 +49,17 @@ struct Attachment {
 
 /// Изменение видимости редактора, за которым следит экран почты.
 pub(crate) enum ComposeEvent {
-    Closed,    // Диалог закрыт и фокус можно вернуть вызвавшему элементу.
-    Minimized, // Свёрнутый вид изменился и родитель обновляет модальный слой.
+    Closed,                   // Диалог закрыт и фокус можно вернуть вызвавшему элементу.
+    Minimized,                // Свёрнутый вид изменился и родитель обновляет модальный слой.
+    Edited,                   // Изменились поля серверного черновика.
+    Save,                     // Запросить сохранение текущей версии.
+    Close,                    // Сохранить текущую версию и закрыть редактор после подтверждения.
+    Send,                     // Сохранить последнюю версию и поставить отправку в очередь.
+    Delete,                   // Удалить серверный черновик.
+    Delivery,                 // Сверить состояние отправки по прежнему UUID.
+    ReloadDraft,              // Прочитать текущую версию черновика после конфликта.
+    AttachFiles,              // Выбрать файлы для вложения.
+    RemoveAttachment(String), // URN, который нужно убрать из черновика.
 }
 
 /// Редактор принадлежит экрану почты и хранит изменения при сворачивании.
@@ -71,6 +85,9 @@ pub(crate) struct MailCompose {
     region: FocusHandle, // Граница обхода фокуса внутри диалога.
     close_focus: FocusHandle, // Запасная цель обратного обхода.
     first_frame: bool, // При открытии фокус переходит к первому получателю.
+    live: Option<live::Presentation>, // Подтверждённый отправитель и состояние серверного редактора.
+    attachment_urns: Vec<String>,     // Подтверждённые вложения рабочего черновика.
+    attachment_cards: attachments_live::ComposeAttachmentCards, // Метаданные и ход загрузки вложений.
 }
 
 impl EventEmitter<ComposeEvent> for MailCompose {}
@@ -88,7 +105,7 @@ impl MailCompose {
                 )
                 .unframed()
             });
-            cx.subscribe(&input, |_, _, _: &TextInputChanged, cx| cx.notify())
+            cx.subscribe(&input, |view, _, _: &TextInputChanged, cx| view.edited(cx))
                 .detach();
             input
         });
@@ -108,6 +125,11 @@ impl MailCompose {
             .unframed()
         });
         let body = cx.new(Editor::for_conversation);
+        cx.subscribe(&subject, |view, _, _: &TextInputChanged, cx| {
+            view.edited(cx)
+        })
+        .detach();
+        cx.observe(&body, |view, _, cx| view.edited(cx)).detach();
         let mut view = Self {
             language,
             mode: ComposeMode::New,
@@ -130,6 +152,9 @@ impl MailCompose {
             region: cx.focus_handle(),
             close_focus: cx.focus_handle(),
             first_frame: true,
+            live: None,
+            attachment_urns: Vec::new(),
+            attachment_cards: Default::default(),
         };
         view.open(mode, language, cx);
         view
@@ -155,12 +180,14 @@ impl MailCompose {
         self.sender_index = 0;
         self.minimized = false;
         self.maximized = false;
-        self.expanded = !draft.cc.is_empty();
+        self.expanded = !draft.cc.is_empty() || !draft.bcc.is_empty();
         self.options = false;
         self.invalid = false;
         self.sent = false;
-        self.recipients = [draft.to, draft.cc, Vec::new()];
+        self.recipients = [draft.to, draft.cc, draft.bcc];
         self.attachments.clear();
+        self.attachment_urns.clear();
+        self.attachment_cards = Default::default();
         self.next_attachment = 1;
         self.picker = None;
         self.scheduled = None;
@@ -208,6 +235,7 @@ impl MailCompose {
         if valid && !duplicate {
             self.recipients[index].push(address);
             self.inputs[index].update(cx, TextInput::clear);
+            self.edited(cx);
         }
         cx.notify();
     }
@@ -385,9 +413,7 @@ impl Render for MailCompose {
                         palette,
                         move |_, app| {
                             let _ = close.update(app, |view, cx| {
-                                view.visible = false;
-                                cx.emit(ComposeEvent::Closed);
-                                cx.notify();
+                                view.request_close(cx);
                             });
                         },
                     )
@@ -431,8 +457,7 @@ impl Render for MailCompose {
                     } else if view.options {
                         view.options = false;
                     } else {
-                        view.visible = false;
-                        cx.emit(ComposeEvent::Closed);
+                        view.request_close(cx);
                     }
                     cx.stop_propagation();
                     cx.notify();
@@ -464,6 +489,9 @@ impl Render for MailCompose {
             .child(header.h(px(28.)).flex_none().mb(px(8.)));
         if self.minimized {
             return div().child(frame.h_auto());
+        }
+        if self.live.is_some() {
+            return div().child(self.live_form(frame, palette, cx));
         }
         if self.picker.is_some() {
             return div().child(frame.child(self.render_schedule(palette, cx)));

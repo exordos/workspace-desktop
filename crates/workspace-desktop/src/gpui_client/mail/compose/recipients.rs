@@ -19,6 +19,8 @@ impl MailCompose {
         let mut chips = div().flex().flex_wrap().gap_2();
         for (position, address) in self.recipients[index].iter().enumerate() {
             let target = cx.entity().downgrade();
+            let mut chip = Button::new(("mail-compose-chip", index * 1000 + position), "");
+            chip.disabled = !self.fields_editable();
             let initial = address
                 .chars()
                 .next()
@@ -26,33 +28,30 @@ impl MailCompose {
                 .to_uppercase()
                 .to_string();
             chips = chips.child(
-                Button::new(("mail-compose-chip", index * 1000 + position), "")
-                    .render(palette, None, move |_, app| {
-                        let _ = target.update(app, |view, cx| {
-                            view.recipients[index].remove(position);
-                            cx.notify();
-                        });
-                    })
-                    .h(px(32.))
-                    .rounded_full()
-                    .pl(px(4.))
-                    .pr(px(8.))
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .size(px(24.))
-                            .rounded_full()
-                            .bg(palette.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(14.))
-                            .child(initial),
-                    )
-                    .child(
-                        label(palette, TextRole::Caption, address.clone()).text_color(palette.text),
-                    )
-                    .child(Icon::MailComposeClose.element(px(24.), palette.icon)),
+                chip.render(palette, None, move |_, app| {
+                    let _ = target.update(app, |view, cx| {
+                        view.recipients[index].remove(position);
+                        view.edited(cx);
+                    });
+                })
+                .h(px(32.))
+                .rounded_full()
+                .pl(px(4.))
+                .pr(px(8.))
+                .gap(px(8.))
+                .child(
+                    div()
+                        .size(px(24.))
+                        .rounded_full()
+                        .bg(palette.accent_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(14.))
+                        .child(initial),
+                )
+                .child(label(palette, TextRole::Caption, address.clone()).text_color(palette.text))
+                .child(Icon::MailComposeClose.element(px(24.), palette.icon)),
             );
         }
         row = row.child(
@@ -80,7 +79,7 @@ impl MailCompose {
             row = row.child(chips.mt(px(8.)));
         }
         let query = self.inputs[index].read(cx).text().trim().to_lowercase();
-        if !query.is_empty() {
+        if self.live.is_none() && !query.is_empty() {
             for (position, suggestion) in ["alex@example.com", "maria@example.com"]
                 .into_iter()
                 .enumerate()

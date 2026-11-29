@@ -7,12 +7,14 @@ mod key_exchange;
 pub(super) use key_exchange::{IncomingKey, key_exchange_is_permanent};
 mod local_drafts;
 mod login;
+mod mail;
 mod self_chat;
 mod new_chat_catalog;
 mod new_chat_creation;
 
 pub(super) use local_drafts::LocalDraftError;
 pub use login::{LoginAttempt, LoginError};
+pub(super) use mail::MailChange;
 pub(super) use self_chat::SelfChatRequestError;
 
 use std::{
@@ -40,6 +42,7 @@ use workspace_core::{
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::{AvatarState, AvatarStore},
     iam_http::WorkspaceIamHttp,
+    mail::MailClient,
     messenger::{
         MessengerSource,
         encryption::{EncryptionActivation, EncryptionSession, MessageEncryption},
@@ -124,7 +127,8 @@ pub struct RuntimeClient {
     pub(super) drafts: Arc<super::composer::DraftBuffer>, // Последний ввод тем, ожидающих диска.
     avatar_runtime_id: u64, // Отделяет изображения разных запусков рабочего профиля в одном App.
     commands: mpsc::Sender<Job>, // Ограниченная очередь запросов экрана.
-    wake: mpsc::Sender<()>, // Несколько сигналов пробуждения можно объединить.
+    mail_changes: broadcast::Sender<MailChange>, // Итог уже начатых команд, в том числе после закрытия страницы.
+    wake: mpsc::Sender<()>,                      // Несколько сигналов пробуждения можно объединить.
     stop: watch::Sender<bool>, // Истина запрещает новые запросы и будит цикл остановки.
     started: watch::Receiver<Option<Result<(), StartupError>>>, // Итог инициализации; None, пока она идёт.
     ended: watch::Receiver<Option<RuntimeExit>>, // Итог остановки; None, пока исполнитель работает.
@@ -213,6 +217,8 @@ impl RuntimeClient {
                 ProfileAccounts::open(&directory).map_err(|_| StartupError::Profile)?;
             accounts.save(&account).map_err(|_| StartupError::Profile)?;
             let auth = Auth::new(iam, Arc::new(accounts), secrets);
+            let mail =
+                MailClient::with_private_ca(auth.clone(), &ca).map_err(|_| StartupError::Worker)?;
             let storage = Storage::open(directory.join("messenger.sqlite3"))
                 .map_err(|_| StartupError::Database)?;
             let encryption = ProfileEncryption::in_memory();
@@ -227,10 +233,14 @@ impl RuntimeClient {
                 MediaCachePolicy::default(),
             )
             .map_err(|_| StartupError::Profile)?;
-            let mut parts =
-                WorkerParts::with_sync(auth, storage, Arc::new(messenger), sync, |services| {
-                    Runtime::new(services.sync.clone(), vec![services.messenger.clone()])
-                })?;
+            let mut parts = WorkerParts::with_sync(
+                auth,
+                storage,
+                Arc::new(messenger),
+                mail,
+                sync,
+                |services| Runtime::new(services.sync.clone(), vec![services.messenger.clone()]),
+            )?;
             parts.services.folder_preferences = Arc::new(FolderPreferenceStore::open(&directory));
             parts.encryption = Some(encryption);
             parts.cache_directory = Some(directory);
@@ -245,6 +255,7 @@ impl RuntimeClient {
         + 'static,
     ) -> io::Result<(Self, RuntimeEvents)> {
         let (commands, requests) = mpsc::channel(REQUEST_QUEUE);
+        let (mail_changes, _) = broadcast::channel(32);
         let (events, incoming) = mpsc::channel(EVENT_QUEUE);
         let (wake, wake_signals) = mpsc::channel(1);
         let (stop, stopping) = watch::channel(false);
@@ -311,6 +322,7 @@ impl RuntimeClient {
                 drafts,
                 avatar_runtime_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
                 commands,
+                mail_changes,
                 wake,
                 stop,
                 started,
@@ -587,6 +599,7 @@ pub struct WorkerServices {
     pub auth: Arc<Auth>, // Сессии и проверка поколения; окно держит только слабую ссылку для отмены входа.
     pub sync: Arc<Sync>, // История, счётчики, проверка целей и запись отправок.
     pub messenger: Arc<MessengerSource>, // Сетевые запросы к истории и разрешение адреса отправки.
+    pub(super) mail: MailClient, // Чтение почтовых ящиков, папок и писем под тем же Auth.
     pub catalog: Arc<ChatCatalog>, // Снимки и повторы загрузки каталога.
     folders: Folders,    // Снимок папок и серверные команды мессенджера.
     folder_preferences: Arc<FolderPreferenceStore>, // Локальные настройки вида по аккаунтам.
@@ -687,6 +700,8 @@ impl WorkerParts {
             Arc::new(accounts),
             secrets,
         );
+        let mail =
+            MailClient::with_route(auth.clone(), &route).map_err(|_| StartupError::Worker)?;
         let storage = Storage::open(directory.join("messenger.sqlite3"))
             .map_err(|_| StartupError::Database)?;
         let encryption = if isolated {
@@ -732,9 +747,10 @@ impl WorkerParts {
             log::warn!("Не удалось открыть кэш вложений: {error}");
             Sync::new(auth.clone(), storage.clone())
         });
-        let mut parts = Self::with_sync(auth, storage, Arc::new(messenger), sync, |services| {
-            Runtime::new(services.sync.clone(), vec![services.messenger.clone()])
-        })?;
+        let mut parts =
+            Self::with_sync(auth, storage, Arc::new(messenger), mail, sync, |services| {
+                Runtime::new(services.sync.clone(), vec![services.messenger.clone()])
+            })?;
         parts.services.folder_preferences = Arc::new(FolderPreferenceStore::open(&directory));
         parts.encryption = encryption;
         parts.cache_directory = Some(directory);
@@ -750,7 +766,8 @@ impl WorkerParts {
         runtime: impl FnOnce(&WorkerServices) -> Result<Runtime, RuntimeError>,
     ) -> Result<Self, StartupError> {
         let sync = Sync::new(auth.clone(), storage.clone());
-        Self::with_sync(auth, storage, messenger, sync, runtime)
+        let mail = MailClient::new(auth.clone()).map_err(|_| StartupError::Worker)?;
+        Self::with_sync(auth, storage, messenger, mail, sync, runtime)
     }
 
     /// Собирает сервисы вокруг того же профиля и выбранного источника событий.
@@ -758,6 +775,7 @@ impl WorkerParts {
         auth: Auth,
         storage: Arc<Storage>,
         messenger: Arc<MessengerSource>,
+        mail: MailClient,
         sync: Sync,
         runtime: impl FnOnce(&WorkerServices) -> Result<Runtime, RuntimeError>,
     ) -> Result<Self, StartupError> {
@@ -768,6 +786,7 @@ impl WorkerParts {
             sync: Arc::new(sync),
             auth: Arc::new(auth),
             messenger,
+            mail,
             catalog: Arc::new(catalog),
             folders,
             folder_preferences: Arc::default(),
