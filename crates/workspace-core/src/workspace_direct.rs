@@ -1,6 +1,8 @@
-//! Экспериментальный прямой маршрут к серверу Workspace на macOS.
-//! Настраивает HTTPS и открывает TCP для WSS через выбранный сетевой интерфейс.
+//! Настраивает HTTPS и WSS к серверу Workspace, включая прямой маршрут на macOS.
 
+use std::time::Duration;
+
+use reqwest::{Certificate, Client, ClientBuilder, Url, redirect::Policy};
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
@@ -34,11 +36,18 @@ impl WorkspaceRoute {
         Ok(Self::Direct(DirectInterface(interface.to_owned())))
     }
 
-    /// Привязывает HTTPS-клиент мессенджера к интерфейсу в прямом режиме.
-    pub(crate) fn messenger_https(
-        &self,
-        builder: reqwest::ClientBuilder,
-    ) -> reqwest::ClientBuilder {
+    /// Настраивает общие правила HTTPS для запросов к сервисам Workspace.
+    pub(crate) fn https(&self, certificate: Option<Certificate>) -> ClientBuilder {
+        let mut builder = Client::builder()
+            .https_only(true)
+            .redirect(Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20));
+        if let Some(certificate) = certificate {
+            builder = builder
+                .tls_built_in_root_certs(false)
+                .add_root_certificate(certificate);
+        }
         #[cfg(target_os = "macos")]
         if let Self::Direct(interface) = self {
             return builder.no_proxy().interface(&interface.0);
@@ -78,6 +87,19 @@ impl WorkspaceRoute {
         }
         connect_async_tls_with_config(request, Some(config), false, connector).await
     }
+}
+
+/// Проверяет, что адрес аккаунта задаёт корень HTTPS-сервера Workspace.
+pub(crate) fn https_origin(server: &str) -> Option<Url> {
+    let url = Url::parse(server).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none())
+    .then_some(url)
 }
 
 #[cfg(target_os = "macos")]
