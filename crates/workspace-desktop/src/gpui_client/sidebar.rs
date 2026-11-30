@@ -81,7 +81,7 @@ pub struct Sidebar {
     #[cfg(all(test, feature = "gpui-test"))]
     renders: usize, // Вызовы настоящего Render в проверках изоляции GPUI.
     new_chats: Entity<NewChats>, // Временный режим создания и архив той же панели.
-    folders: FolderPane,    // Подписки, панель и форма управления папками.
+    folders: FolderPane,     // Подписки, панель и форма управления папками.
     activity: Option<ActivityNavigation>, // Видимый маршрут и счётчики блока активности.
 }
 
@@ -95,10 +95,10 @@ struct Preferences {
 
 /// Каталог одного выбранного входа и состояние только его текущего показа.
 struct Active {
-    session: AccountSession,              // Владелец данных и поколение входа.
-    catalog: Option<ChatList>,            // Нет снимка до начала или завершения первого чтения.
+    session: AccountSession,   // Владелец данных и поколение входа.
+    catalog: Option<ChatList>, // Нет снимка до начала или завершения первого чтения.
     protected_previews: Option<ProtectedPreviews>, // Отдельные отзывные подписи текущего каталога.
-    selected: Option<HistoryScope>,       // Разговор, который сейчас открыт в окне.
+    selected: Option<HistoryScope>, // Разговор, который сейчас открыт в окне.
     reveal_route: Option<HistoryScope>, // Внешняя тема, которую нужно показать, когда она станет доступна.
     search_target: Option<HistoryScope>, // Маршрут, открытый из поиска с сохранением ручного раскрытия.
     search: Entity<TextInput>,           // Поле системного ввода, живущее до смены входа.
@@ -532,17 +532,33 @@ impl Sidebar {
                 .map(|address| address.route.scope);
             let same_snapshot = same_catalog(active.catalog.as_ref(), catalog);
             let route_changed = active.selected != selected;
-            let profile = self.runtime.as_ref().and_then(|runtime| runtime.message_encryption(&active.session));
+            let profile = self
+                .runtime
+                .as_ref()
+                .and_then(|runtime| runtime.message_encryption(&active.session));
             let replaced = match profile {
-                Some((engine, activation)) if active.protected_previews.as_ref().is_none_or(|previews| !previews.is_activation(&activation)) => {
-                    active.protected_previews = Some(ProtectedPreviews::new(engine, activation, cx));
+                Some((engine, activation))
+                    if active
+                        .protected_previews
+                        .as_ref()
+                        .is_none_or(|previews| !previews.is_activation(&activation)) =>
+                {
+                    active.protected_previews =
+                        Some(ProtectedPreviews::new(engine, activation, cx));
                     true
                 }
                 None => active.protected_previews.take().is_some(),
                 _ => false,
             };
-            if (replaced || !same_snapshot) && let Some(previews) = &mut active.protected_previews {
-                previews.update(catalog.and_then(|catalog| catalog.chats.as_deref()).unwrap_or_default(), cx);
+            if (replaced || !same_snapshot)
+                && let Some(previews) = &mut active.protected_previews
+            {
+                previews.update(
+                    catalog
+                        .and_then(|catalog| catalog.chats.as_deref())
+                        .unwrap_or_default(),
+                    cx,
+                );
             }
             if !route_changed && !switched && same_snapshot && !replaced {
                 return;
@@ -728,7 +744,8 @@ impl Sidebar {
                 };
                 view.open_row_menu(&keyboard_origin, menu, window, cx);
             }))
-            .on_key_down(cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+            .on_key_down(
+                cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
                     let event_key = &event.keystroke;
                     if event.is_held
                         || event_key.modifiers.modified()
@@ -752,7 +769,8 @@ impl Sidebar {
                         folders: false,
                     };
                     view.open_row_menu(&context_origin, menu, window, cx);
-                }))
+                }),
+            )
             .tooltip(move |_, app| tooltip(palette, title.clone(), app))
     }
 
@@ -947,58 +965,63 @@ impl Sidebar {
         let key = menu.key;
         let assignments = menu.folders;
         let selected = menu.selected.clone();
-        menu_surface("catalog-folder-submenu", palette, viewport, px(220.), px(320.))
-            .debug_selector(|| "catalog-folder-submenu".into())
-            .overflow_y_scroll()
-            .track_scroll(scroll)
-            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .children(actions.iter().enumerate().map(|(index, action)| {
-                let choice = action.action.clone();
-                let selected = selected.as_ref() == Some(&choice);
-                let source = origin.clone();
-                let target = target.clone();
-                let mut button = Button::new(
-                    ("catalog-folder-option", index),
-                    action.title.clone(),
-                );
-                button.appearance = ButtonAppearance::Ghost;
-                button.disabled = !action.enabled;
-                button.icon = Some(if matches!(
-                    &choice,
-                    RowAction::Command(FolderCommand::Remove { .. })
-                ) {
+        menu_surface(
+            "catalog-folder-submenu",
+            palette,
+            viewport,
+            px(220.),
+            px(320.),
+        )
+        .debug_selector(|| "catalog-folder-submenu".into())
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|_, _, _, cx| cx.stop_propagation()),
+        )
+        .children(actions.iter().enumerate().map(|(index, action)| {
+            let choice = action.action.clone();
+            let selected = selected.as_ref() == Some(&choice);
+            let source = origin.clone();
+            let target = target.clone();
+            let mut button = Button::new(("catalog-folder-option", index), action.title.clone());
+            button.appearance = ButtonAppearance::Ghost;
+            button.disabled = !action.enabled;
+            button.icon = Some(
+                if matches!(&choice, RowAction::Command(FolderCommand::Remove { .. })) {
                     Icon::Check
                 } else {
                     Icon::Folder
-                });
-                button
-                    .render(palette, None, move |window, app| {
-                        let _ = target.update(app, |view, cx| {
-                            let Some(active) = view
-                                .active
-                                .as_mut()
-                                .filter(|active| active.session == source)
-                            else {
-                                return;
-                            };
-                            let Some(menu) = active
-                                .menu
-                                .as_mut()
-                                .filter(|menu| menu.key == key && menu.folders == assignments)
-                            else {
-                                return;
-                            };
-                            menu.selected = Some(choice.clone());
-                            view.menu_input(MenuInput::Select, window, cx);
-                        });
-                    })
-                    .w_full()
-                    .justify_start()
-                    .when(action.enabled && selected, |row| {
-                        row.bg(palette.card_selected)
-                    })
-                    .debug_selector(move || format!("catalog-folder-option-{index}"))
-            }))
+                },
+            );
+            button
+                .render(palette, None, move |window, app| {
+                    let _ = target.update(app, |view, cx| {
+                        let Some(active) = view
+                            .active
+                            .as_mut()
+                            .filter(|active| active.session == source)
+                        else {
+                            return;
+                        };
+                        let Some(menu) = active
+                            .menu
+                            .as_mut()
+                            .filter(|menu| menu.key == key && menu.folders == assignments)
+                        else {
+                            return;
+                        };
+                        menu.selected = Some(choice.clone());
+                        view.menu_input(MenuInput::Select, window, cx);
+                    });
+                })
+                .w_full()
+                .justify_start()
+                .when(action.enabled && selected, |row| {
+                    row.bg(palette.card_selected)
+                })
+                .debug_selector(move || format!("catalog-folder-option-{index}"))
+        }))
     }
 
     /// Располага соседнее меню напротив пункта назначения с учётом краёв окна.
@@ -1032,7 +1055,7 @@ impl Sidebar {
         let main_height = (px(48.)
             + px(main_items.saturating_sub(notification_count) as f32 * 32.)
             + px(separators as f32 * 10.))
-            .min((viewport.height - px(8.)).max(px(0.)));
+        .min((viewport.height - px(8.)).max(px(0.)));
         let main_left = menu
             .anchor
             .x
@@ -1049,11 +1072,8 @@ impl Sidebar {
             (main_left - px(224.)).max(px(4.))
         };
         let row_index = folder_index.saturating_sub(notification_count);
-        let row_top = main_top
-            + px(8.)
-            + px(48.)
-            + px(row_index as f32 * 32.)
-            + px(separators as f32 * 10.);
+        let row_top =
+            main_top + px(8.) + px(48.) + px(row_index as f32 * 32.) + px(separators as f32 * 10.);
         let submenu_height = actions
             .iter()
             .filter(|entry| is_folder_assignment(&entry.action))

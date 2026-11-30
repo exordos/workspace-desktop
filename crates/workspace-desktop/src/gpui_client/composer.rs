@@ -2,6 +2,7 @@
 //! Экран разговора передаёт эти действия в рабочий поток; здесь остаются текст и его версия.
 
 mod attachment_upload;
+mod dictation;
 mod draft;
 mod editor;
 mod fragments;
@@ -14,7 +15,7 @@ mod toolbar_preferences;
 
 use gpui::{
     App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Pixels, Render,
-    SharedString, Subscription, Window, div, prelude::*, px,
+    SharedString, Subscription, Window, div, prelude::*, px, rgb,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -51,6 +52,8 @@ use super::{
     },
 };
 
+use self::editor::DictationEdited;
+use super::right_panel::RightPanel;
 use toolbar::{Toolbar, ToolbarExtras};
 use toolbar_preferences::ToolbarPreferences;
 
@@ -61,8 +64,24 @@ pub(super) fn install_toolbar_preferences(profile: &std::path::Path, app: &mut A
 
 const MAX_MESSAGE_CHARS: usize = 40_000;
 const SEND_SIZE: Pixels = px(40.);
-const FIELD_SEND_GAP: Pixels = px(12.);
+const FIELD_ACTION_GAP: Pixels = px(20.);
+const ACTION_GAP: Pixels = px(8.);
 const COMPOSER_INSET: Pixels = px(8.);
+const COMPOSER_FIELD_BACKGROUND: u32 = 0x1b1b1d;
+const COMPOSER_OUTER_INSET: Pixels = px(12.);
+
+/// Применяет постоянные цвета внутреннего поля, не меняя окружающую тему окна.
+pub(super) fn composer_field_palette(mut palette: Palette) -> Palette {
+    palette.field = rgb(COMPOSER_FIELD_BACKGROUND).into();
+    palette.text = rgb(0xffffff).into();
+    palette.text_muted = rgb(0x707070).into();
+    palette
+}
+
+/// Возвращает цвет рамки внутреннего поля, совпадающий с его поверхностью.
+pub(super) fn composer_field_border_color(_appearance: FieldAppearance) -> u32 {
+    COMPOSER_FIELD_BACKGROUND
+}
 
 /// Точная тема и режим, которые подтвердили перед добавлением сообщения в очередь.
 enum Destination {
@@ -169,18 +188,28 @@ impl EditAccess {
 pub(super) struct Composer {
     address: ConversationAddress, // Снимок адреса разговора на момент открытия.
     editor: Entity<Editor>,       // Многострочный ввод, выделение и версия текста.
-    replies: Replies,             // Отдельные ответы и цитаты текущего разговора.
+    right_panel: Option<Entity<RightPanel>>, // Общий хост диалога подтверждения загрузки модели.
+    dictation: dictation::DictationState, // Модель, запись и волновая дорожка композера.
+    dictation_disclosure_focus: FocusHandle, // Клавиатурный доступ к раскрытию и сворачиванию записи.
+    dictation_focus_scope: FocusHandle,      // Граница фокуса для горячих клавиш этого композера.
+    _dictation_keystrokes: Subscription, // Перехватывает назначенные горячие клавиши только в фокусе композера.
+    dictation_focus_out: Option<Subscription>, // Останавливает удержание при уходе фокуса из композера.
+    dictation_activation: Option<Subscription>, // Останавливает удержание при деактивации окна.
+    _dictation_modal: Option<Subscription>, // Отменяет удержание при открытии модального диалога.
+    #[cfg(target_os = "macos")]
+    _command_keys: Option<crate::platform::command_keys::CommandKeyObserver>, // Состояние сторон Command текущего окна.
+    replies: Replies, // Отдельные ответы и цитаты текущего разговора.
     draft_runtime: Option<RuntimeClient>, // Рабочая запись есть у редактора штатного окна.
     draft_session: Option<DraftSession>, // Точная локальная версия открытого поля.
     early_draft_id: Option<Uuid>, // Явный UUID раннего открытия, если он задан.
-    early_claim: Option<Uuid>,    // Владелец временного снимка этого маршрута.
+    early_claim: Option<Uuid>, // Владелец временного снимка этого маршрута.
     local_draft_id: Option<(Uuid, u64)>, // UUID и версия локально показанного черновика.
-    draft_topic: Option<Uuid>,    // Последняя точная тема, к которой относился показанный ввод.
+    draft_topic: Option<Uuid>, // Последняя точная тема, к которой относился показанный ввод.
     plain_target: Option<PlainSendTarget>, // Проверенный тип провайдера открытого Markdown.
-    destination: Destination,     // Состояние проверки возможности отправки.
-    edit: Option<ProtectedEdit>,  // Правка защищённого сообщения до сохранения или отзыва.
+    destination: Destination, // Состояние проверки возможности отправки.
+    edit: Option<ProtectedEdit>, // Правка защищённого сообщения до сохранения или отзыва.
     fragment_new_key: bool, // Нужен свежий локальный ключ только для следующей смешанной отправки.
-    toolbar: Toolbar,       // Кнопка раскрытия, команды и их клавиатурный фокус.
+    toolbar: Toolbar, // Кнопка раскрытия, команды и их клавиатурный фокус.
     reference_directory: ReferenceDirectory, // Состояние запроса справочника для @.
     time_insert: Option<TimeInsert>, // Открытая форма выбора местной даты и времени.
     attachment_upload: AttachmentState, // Карточки, передачи и права на очистку вложений.
@@ -191,6 +220,7 @@ pub(super) struct Composer {
     renders: usize, // Вызовы настоящего Render в проверках изоляции GPUI.
     _editor_submit: Subscription, // Связывает Enter с тем же действием, что и кнопку отправки.
     _editor_edit: Subscription, // Запрашивает правку со стрелки вверх в пустом редакторе.
+    _editor_dictation_edit: Subscription, // Останавливает запись при ручном изменении текста.
     _editor_paste_image: Subscription, // Передаёт картинку из буфера в обычный upload.
     _editor_paste_files: Subscription, // Передаёт файлы, скопированные в системный буфер.
 }
@@ -216,21 +246,48 @@ impl Composer {
 
     /// Возвращает цель редактора при обходе областей окна.
     pub(super) fn editor_focus(&self, app: &App) -> FocusHandle {
+        if self.dictation.is_compact() {
+            return self.dictation_disclosure_focus.clone();
+        }
         self.editor.read(app).focus_handle(app)
     }
 
-    /// Создаёт редактор привязанного к открытому разговору черновика.
-    pub fn new(address: ConversationAddress, cx: &mut Context<Self>) -> Self {
+    /// Создаёт редактор и передаёт общий хост для подтверждения локальной модели.
+    pub(super) fn new_with_panel(
+        address: ConversationAddress,
+        right_panel: Option<Entity<RightPanel>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::for_composer(cx);
             editor.set_reference_owner(address.route.owner.clone());
             editor
         });
+        let dictation_keystrokes = {
+            let target = cx.entity().downgrade();
+            cx.intercept_keystrokes(move |event, window, app| {
+                if target
+                    .update(app, |composer, cx| {
+                        composer.dictation_ordinary_key(&event.keystroke, window, cx)
+                    })
+                    .unwrap_or(false)
+                {
+                    app.stop_propagation();
+                }
+            })
+        };
         let observer = cx.observe(&editor, |composer, _, cx| {
             composer.persist_draft(cx);
             composer.load_mention_directory(cx);
             composer.validate_attachment_target(cx);
             cx.notify();
+        });
+        let dictation_modal = right_panel.as_ref().map(|panel| {
+            cx.observe(panel, |composer, panel, cx| {
+                if panel.read(cx).has_modal() {
+                    composer.cancel_held_dictation(cx);
+                }
+            })
         });
         let submit = cx.subscribe(&editor, |composer, _, _: &SubmitRequested, cx| {
             composer.submit(cx);
@@ -255,11 +312,24 @@ impl Composer {
                 }
             },
         );
+        let dictation_edit = cx.subscribe(&editor, |composer, _, _: &DictationEdited, _| {
+            composer.dictation.editor_changed();
+        });
         cx.on_release(|composer, app| composer.release_attachments(app))
             .detach();
         Self {
             address,
             editor,
+            right_panel,
+            dictation: dictation::DictationState::default(),
+            dictation_disclosure_focus: cx.focus_handle(),
+            dictation_focus_scope: cx.focus_handle(),
+            _dictation_keystrokes: dictation_keystrokes,
+            dictation_focus_out: None,
+            dictation_activation: None,
+            _dictation_modal: dictation_modal,
+            #[cfg(target_os = "macos")]
+            _command_keys: None,
             replies: Replies::default(),
             draft_runtime: None,
             draft_session: None,
@@ -280,6 +350,7 @@ impl Composer {
             _editor_observer: observer,
             _editor_submit: submit,
             _editor_edit: edit,
+            _editor_dictation_edit: dictation_edit,
             _editor_paste_image: paste,
             _editor_paste_files: paste_files,
             #[cfg(all(test, feature = "gpui-test"))]
@@ -585,6 +656,7 @@ impl Composer {
     /// Проверяет, доступно ли действие для показанного текста.
     fn can_send(&self, app: &App) -> bool {
         let editor = self.editor.read(app);
+        let dictation_live = self.dictation.blocks_submission();
         let markdown = self.replies.markdown(editor.text());
         let marked =
             workspace_core::messenger::encryption::fragments::has_protected_draft(&markdown);
@@ -599,6 +671,7 @@ impl Composer {
                             .is_none_or(|session| !session.protected))
             });
         matches!(self.destination, Destination::Ready { .. })
+            && !dictation_live
             && markers_supported
             && self.edit.as_ref().is_none_or(|edit| edit.access.current())
             && self.writing.is_none()
@@ -764,6 +837,42 @@ impl EventEmitter<ComposerEvent> for Composer {}
 impl Render for Composer {
     /// Показывает поле, доступность отправки и причину, если сохранить текст не получилось.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.dictation_focus_out.is_none() {
+            let scope = self.dictation_focus_scope.clone();
+            self.dictation_focus_out =
+                Some(cx.on_focus_out(&scope, window, |composer, _, _, cx| {
+                    composer.cancel_held_dictation(cx);
+                }));
+            self.dictation_activation = Some(cx.observe_window_activation(
+                window,
+                |composer, window, cx| {
+                    if !window.is_window_active() {
+                        #[cfg(target_os = "macos")]
+                        composer.dictation_command_keys_changed(
+                            crate::platform::command_keys::CommandKeyState::default(),
+                            window,
+                            cx,
+                        );
+                        composer.cancel_held_dictation(cx);
+                    }
+                },
+            ));
+            #[cfg(target_os = "macos")]
+            let mut async_window = window.to_async(cx);
+            #[cfg(target_os = "macos")]
+            let target = cx.entity().downgrade();
+            #[cfg(target_os = "macos")]
+            {
+                self._command_keys =
+                    super::platform_window::install_command_key_observer(window, move |state| {
+                        let _ = async_window.update(|window, app| {
+                            let _ = target.update(app, |composer, cx| {
+                                composer.dictation_command_keys_changed(state, window, cx);
+                            });
+                        });
+                    });
+            }
+        }
         #[cfg(all(test, feature = "gpui-test"))]
         {
             self.renders += 1;
@@ -772,7 +881,9 @@ impl Render for Composer {
         let palette = Palette::for_window(window, cx);
         let locale = self.language(cx);
         let editor = self.editor.read(cx);
-        let expanded = ToolbarPreferences::expanded(cx);
+        let compact_recording = self.dictation.is_compact();
+        let expanded = ToolbarPreferences::expanded(cx) && !compact_recording;
+        let transcript_expanded = self.dictation.transcript_expanded();
         let can_format = editor.can_format();
         if let Some(picker) = &self.time_insert
             && (!expanded
@@ -804,19 +915,32 @@ impl Render for Composer {
         let mut send = Button::new("conversation-send", "");
         send.appearance = ButtonAppearance::Primary;
         send.disabled = !self.can_send(cx);
+        let mut send_palette = palette;
+        send_palette.accent = rgb(0xff8438).into();
+        send_palette.on_accent = rgb(0x1b1b1d).into();
+        let send_disabled = send.disabled;
         let send_icon = if saving {
             Icon::Pending.element(px(20.), palette.text_secondary)
         } else {
-            let color = if send.disabled {
-                palette.disabled
-            } else {
-                palette.on_accent
-            };
-            Icon::Send.element(px(24.), color)
+            Icon::Send.element(
+                px(24.),
+                if send_disabled {
+                    palette.disabled
+                } else {
+                    rgb(0x1b1b1d).into()
+                },
+            )
         };
         let target = cx.entity().downgrade();
         let edit_target = target.clone();
-        let [file, time, fragment] = self.toolbar.extra_focus();
+        let [file, time, fragment, dictation_focus] = self.toolbar.extra_focus();
+        let dictation_button = Some(self.dictation.button(
+            self.right_panel.clone(),
+            palette,
+            locale,
+            Some(dictation_focus),
+            cx,
+        ));
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
                 file: self.attachment_button(palette, locale, &file, false, cx),
@@ -826,9 +950,32 @@ impl Render for Composer {
             self.toolbar
                 .row(palette, can_format, locale, extras, window, cx)
         });
-        let compact_attachment = (!expanded)
+        let compact_attachment = (!expanded && !compact_recording)
             .then(|| self.attachment_button(palette, locale, &file, true, cx))
             .flatten();
+        let waveform = self
+            .dictation
+            .waveform_element(Preferences::animations_enabled(cx));
+        let dictation_error = self.dictation.error(palette, locale);
+        let editor_surface = div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .children((!compact_recording).then(|| {
+                if transcript_expanded {
+                    div()
+                        .id("composer-dictation-transcript")
+                        .min_w_0()
+                        .child(self.editor.clone())
+                        .debug_selector(|| "composer-dictation-transcript".into())
+                        .into_any_element()
+                } else {
+                    self.editor.clone().into_any_element()
+                }
+            }))
+            .children(
+                waveform.map(|waveform| self.dictation_disclosure(palette, locale, waveform, cx)),
+            );
         let drop_zone = div()
             .id("composer-inline-attachment-drop-zone")
             .min_w_0()
@@ -839,41 +986,47 @@ impl Render for Composer {
                     composer.focus_editor(window, cx);
                 }
             }))
-            .child(self.editor.clone());
-        let input = div()
-            .flex()
-            .items_end()
-            .w_full()
-            .min_w_0()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .min_w_0()
-                    .flex_1()
-                    .gap(px(8.))
-                    // Переключатель слева, а Tab из истории сразу входит в поле.
-                    .flex_row_reverse()
-                    .child(drop_zone)
-                    .children((!expanded).then(|| {
-                        self.toolbar
-                            .toggle(false, palette, locale, cx)
-                            .mb(px(4.) - CONTROL_BORDER)
-                    })),
-            )
-            .children(compact_attachment.map(|button| button.mb(px(4.) - CONTROL_BORDER)));
+            .child(editor_surface);
+        let input = div().flex().items_end().w_full().min_w_0().child(
+            div()
+                .flex()
+                .items_end()
+                .min_w_0()
+                .flex_1()
+                .gap(px(8.))
+                // Переключатель и вложение слева; Tab из истории сразу входит в поле.
+                .flex_row_reverse()
+                .child(drop_zone)
+                .children(compact_attachment.map(|button| button.mb(px(4.) - CONTROL_BORDER)))
+                .children((!expanded && !compact_recording).then(|| {
+                    self.toolbar
+                        .toggle(false, palette, locale, cx)
+                        .mb(px(4.) - CONTROL_BORDER)
+                })),
+        );
         // Сетка сначала задаёт общую ширину поля и пояснения. От неё зависит высота переносов.
         // Явная ширина нужна и при отдельной раскладке композера из кэша GPUI.
-        div()
-            .id("conversation-composer-drop-zone")
+        let root = div()
+            .track_focus(&self.dictation_focus_scope)
+            .on_modifiers_changed(cx.listener(
+                |composer, event: &gpui::ModifiersChangedEvent, window, cx| {
+                    composer.dictation_modifiers_changed(event.modifiers, window, cx);
+                },
+            ))
+            .capture_key_up(
+                cx.listener(|composer, event: &gpui::KeyUpEvent, window, cx| {
+                    composer.dictation_key_released(&event.keystroke, window, cx);
+                }),
+            );
+        root.id("conversation-composer-drop-zone")
             .grid()
             .grid_cols(1)
+            .relative()
             .flex_none()
             .w_full()
             .min_w_0()
             .gap(px(4.))
-            .p(COMPOSER_INSET)
+            .p(COMPOSER_OUTER_INSET)
             .rounded(SURFACE_RADIUS)
             .bg(palette.surface)
             .debug_selector(|| "conversation-composer".into())
@@ -909,51 +1062,74 @@ impl Render for Composer {
             .children(self.fragment_key_option(palette, locale, cx))
             .children(self.attachments_panel(palette, locale, window, cx))
             .children(self.render_replies(palette, window, cx))
+            .children(dictation_error)
             .child(
                 div()
                     .flex()
+                    .w_full()
                     .min_w_0()
                     .items_end()
-                    .gap(FIELD_SEND_GAP)
+                    .gap(FIELD_ACTION_GAP)
+                    .p(COMPOSER_INSET)
+                    .rounded(SURFACE_RADIUS)
+                    .bg(rgb(COMPOSER_FIELD_BACKGROUND))
+                    .debug_selector(|| "composer-inner-field-surface".into())
                     .child(
-                        field(palette, appearance, input)
-                            // Рамка входит в отступ. Переключатель начинается на одной оси с панелью.
+                        field(composer_field_palette(palette), appearance, input)
+                            .bg(rgb(COMPOSER_FIELD_BACKGROUND))
+                            .text_color(rgb(0xffffff))
+                            .border_color(rgb(composer_field_border_color(appearance)))
                             .px(if expanded { px(20.) } else { COMPOSER_INSET } - CONTROL_BORDER)
                             .min_h(SEND_SIZE)
                             .flex_1()
+                            .min_w_0()
                             .debug_selector(|| "conversation-composer-field".into())
                             .rounded(SURFACE_RADIUS),
                     )
                     .child(
-                        send.render(palette, None, move |window, app| {
-                            let _ = target.update(app, |composer, cx| {
-                                window.focus(&composer.editor.focus_handle(cx));
-                                composer.submit(cx);
-                            });
-                        })
-                        .size(SEND_SIZE)
-                        .flex_none()
-                        .p(px(0.))
-                        .rounded(SURFACE_RADIUS)
-                        .when(saving, |button| button.bg(palette.accent_soft))
-                        .child(send_icon)
-                        .tooltip(move |_, app| {
-                            app.new(|_| SendTooltip {
-                                palette,
-                                text: if saving {
-                                    locale.tr("desktop.messenger.composer.savingMessage")
-                                } else {
-                                    locale.tr("desktop.messenger.composer.sendWithEnter")
-                                }
-                                .into(),
-                            })
-                            .into()
-                        })
-                        .debug_selector(|| "conversation-send".into()),
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(ACTION_GAP)
+                            .flex_none()
+                            .children(dictation_button)
+                            .child(
+                                send.render(send_palette, None, move |window, app| {
+                                    let _ = target.update(app, |composer, cx| {
+                                        window.focus(&composer.editor.focus_handle(cx));
+                                        composer.submit(cx);
+                                    });
+                                })
+                                .size(SEND_SIZE)
+                                .flex_none()
+                                .p(px(0.))
+                                .rounded(SURFACE_RADIUS)
+                                .when(saving, |button| button.bg(palette.accent_soft))
+                                .child(send_icon)
+                                .tooltip(move |_, app| {
+                                    app.new(|_| SendTooltip {
+                                        palette,
+                                        text: if saving {
+                                            locale.tr("desktop.messenger.composer.savingMessage")
+                                        } else {
+                                            locale.tr("desktop.messenger.composer.sendWithEnter")
+                                        }
+                                        .into(),
+                                    })
+                                    .into()
+                                })
+                                .debug_selector(|| "conversation-send".into()),
+                            ),
                     ),
             )
-            // Панель прокручивается в пределах поля, оставляя справа место под отправку.
-            .children(toolbar.map(|row| div().min_w_0().pr(SEND_SIZE + FIELD_SEND_GAP).child(row)))
+            .children(toolbar.map(|row| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pl(COMPOSER_INSET)
+                    .pr(COMPOSER_INSET + FIELD_ACTION_GAP + ACTION_GAP + SEND_SIZE + SEND_SIZE)
+                    .child(row)
+            }))
             .children(
                 self.render_time_picker(palette, locale, window, cx)
                     .into_iter()

@@ -33,12 +33,8 @@ impl Conversation {
             .bg(palette.surface);
         if self.favorites_presentation {
             return heading.min_h(px(52.)).child(
-                label(
-                    palette,
-                    TextRole::Heading,
-                    locale.tr("activity.favorites"),
-                )
-                .debug_selector(|| "conversation-title".into()),
+                label(palette, TextRole::Heading, locale.tr("activity.favorites"))
+                    .debug_selector(|| "conversation-title".into()),
             );
         }
 

@@ -542,6 +542,7 @@ impl Conversation {
         if !view.is_archived() {
             view.attach_composer(
                 SendSource::runtime(runtime.clone(), draft_id, activation),
+                Some(right_panel.clone()),
                 cx,
             );
             view.details = Some(Panel::new(
@@ -803,8 +804,13 @@ impl Conversation {
     }
 
     /// Подключает редактор после создания экрана, пока первое окно истории ещё загружается.
-    fn attach_composer(&mut self, source: SendSource, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| Composer::new(self.address.clone(), cx));
+    fn attach_composer(
+        &mut self,
+        source: SendSource,
+        right_panel: Option<Entity<RightPanel>>,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| Composer::new_with_panel(self.address.clone(), right_panel, cx));
         let intents =
             cx.subscribe(
                 &view,

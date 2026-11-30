@@ -204,7 +204,8 @@ impl DateTimePicker {
 
     /// Сохраняет открытый месяц между перерисовками панели просмотра.
     pub(crate) fn with_month_offset(self, offset: Rc<Cell<i32>>, cx: &mut Context<Self>) -> Self {
-        self.date.update(cx, |date, _| date.with_month_offset(offset));
+        self.date
+            .update(cx, |date, _| date.with_month_offset(offset));
         self
     }
 

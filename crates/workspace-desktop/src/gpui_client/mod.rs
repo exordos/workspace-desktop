@@ -7,6 +7,7 @@ mod client;
 pub mod composer;
 pub mod contracts;
 pub mod conversation;
+mod dictation;
 mod i18n;
 mod message_preview;
 #[cfg(target_os = "macos")]
@@ -87,6 +88,7 @@ fn run_in(
     application.run(move |app| {
         bind_keys(app);
         preferences::Preferences::install(&profile, app);
+        dictation::install(&profile, app);
         #[cfg(target_os = "macos")]
         bind_native_theme(app);
         composer::install_toolbar_preferences(&profile, app);

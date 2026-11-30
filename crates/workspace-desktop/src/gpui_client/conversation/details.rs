@@ -38,7 +38,9 @@ use crate::gpui_client::{
     runtime::RuntimeClient,
     ui::{Button, Icon, Palette, TextRole, activate, label},
 };
-pub(in crate::gpui_client) use contact::{ContactOrigin, ContactPanel, ContactRequest, ContactTarget};
+pub(in crate::gpui_client) use contact::{
+    ContactOrigin, ContactPanel, ContactRequest, ContactTarget,
+};
 use gallery::Gallery;
 use picker::{Picker, PickerDialog};
 use source::{Mutation, Problem};
@@ -94,27 +96,27 @@ pub(super) struct Panel {
     encrypted_settings_entry: FocusHandle,                  // Кнопка настроек в сведениях.
     encrypted_settings_keys: FocusHandle,                   // Переход к ключам из настроек.
     encrypted_settings_sharing: FocusHandle, // Переключатель выдачи ключей в настройках.
-    catalog: Option<Arc<[Chat]>>,    // Превью для порядка тем из каталога того же входа.
-    reopen_on_access: bool,          // Перенос открытой панели при переходе в другую тему канала.
-    topics_expanded: bool,           // Показ списка тем в текущей панели.
-    summary_expanded: Option<bool>,  // Выбор пользователя, пока открыт один контекст.
+    catalog: Option<Arc<[Chat]>>,            // Превью для порядка тем из каталога того же входа.
+    reopen_on_access: bool, // Перенос открытой панели при переходе в другую тему канала.
+    topics_expanded: bool,  // Показ списка тем в текущей панели.
+    summary_expanded: Option<bool>, // Выбор пользователя, пока открыт один контекст.
     summary_content: Option<Arc<[TopicSummaryBlock]>>, // Разобранный Markdown выбранной темы.
-    summary_settings: FocusHandle,   // Кнопка открытия настроек контекста темы.
-    topic_menu: TopicMenu,           // Контекстное меню и клавиатурный фокус строк.
+    summary_settings: FocusHandle, // Кнопка открытия настроек контекста темы.
+    topic_menu: TopicMenu,  // Контекстное меню и клавиатурный фокус строк.
     share_feedback: Option<Task<()>>, // Галочка после копирования ссылки.
     copy_feedback: HashMap<usize, Task<()>>, // Галочки скопированных строк до окончания таймера.
     mutation: Option<PendingMutation>, // Текущее изменение, пока ждём подтверждение сервера.
     mutation_error: Option<MutationKind>, // Последняя ошибка рядом с действием.
-    picker: Option<Picker>,          // Выбор участников внутри панели владельца.
-    add_members_focus: FocusHandle,  // Кнопка открытия окна выбора участников.
-    gallery: Option<Gallery>,                        // Выбранный раздел вложений и его страницы.
-    gallery_triggers: [FocusHandle; 4],              // Кнопки категорий для возврата после галереи.
-    gallery_counts: Option<GalleryCounts>,           // Числа известной истории.
+    picker: Option<Picker>, // Выбор участников внутри панели владельца.
+    add_members_focus: FocusHandle, // Кнопка открытия окна выбора участников.
+    gallery: Option<Gallery>, // Выбранный раздел вложений и его страницы.
+    gallery_triggers: [FocusHandle; 4], // Кнопки категорий для возврата после галереи.
+    gallery_counts: Option<GalleryCounts>, // Числа известной истории.
     gallery_counts_request: Option<(Uuid, Task<()>)>, // Текущий запрос чисел для этой панели.
     refocus_details: Option<FocusHandle>, // Кнопка, открывшая предыдущий вложенный экран.
-    title_trigger: FocusHandle,      // Заголовок может открыть ту же панель.
-    trigger: FocusHandle,            // Кнопка сведений в шапке разговора.
-    retry: FocusHandle,              // Кнопка повтора после временного сбоя.
+    title_trigger: FocusHandle, // Заголовок может открыть ту же панель.
+    trigger: FocusHandle,   // Кнопка сведений в шапке разговора.
+    retry: FocusHandle,     // Кнопка повтора после временного сбоя.
 }
 
 impl Panel {
@@ -293,7 +295,10 @@ impl Panel {
             return;
         };
         if self.summary_content.is_none()
-            || self.snapshot.as_deref().and_then(|current| selected_summary(current, topic_id))
+            || self
+                .snapshot
+                .as_deref()
+                .and_then(|current| selected_summary(current, topic_id))
                 != Some(summary)
         {
             self.summary_content = Some(parse_topic_summary(summary).into());
@@ -355,23 +360,19 @@ impl Panel {
         palette: Palette,
         cx: &Context<Conversation>,
     ) -> Div {
-        div()
-            .relative()
-            .min_w_0()
-            .child(title)
-            .child(activate(
-                div()
-                    .id("conversation-details-title")
-                    .debug_selector(|| "conversation-details-title".into())
-                    .absolute()
-                    .inset_0()
-                    .rounded(gpui::px(8.))
-                    .border_1()
-                    .border_color(gpui::transparent_black()),
-                Some(&self.title_trigger),
-                palette,
-                action(cx, Conversation::open_details_from_title),
-            ))
+        div().relative().min_w_0().child(title).child(activate(
+            div()
+                .id("conversation-details-title")
+                .debug_selector(|| "conversation-details-title".into())
+                .absolute()
+                .inset_0()
+                .rounded(gpui::px(8.))
+                .border_1()
+                .border_color(gpui::transparent_black()),
+            Some(&self.title_trigger),
+            palette,
+            action(cx, Conversation::open_details_from_title),
+        ))
     }
 
     /// Рисует содержимое внутри общей рамки стека.
@@ -587,7 +588,12 @@ fn selected_summary(snapshot: &SidebarDetails, topic_id: Option<Uuid>) -> Option
         return None;
     }
     let topic_id = topic_id?;
-    channel.topics.iter().find(|topic| topic.id == topic_id)?.summary.as_deref()
+    channel
+        .topics
+        .iter()
+        .find(|topic| topic.id == topic_id)?
+        .summary
+        .as_deref()
 }
 
 /// Содержимое общей рамки, связанное с живым разговором.
@@ -608,7 +614,8 @@ impl Render for DetailsBody {
                 if let Some(focus) = panel.refocus_details.take() {
                     window.focus(&focus);
                 }
-                let mut content = view.details
+                let mut content = view
+                    .details
                     .as_ref()
                     .map(|panel| panel.render_content(palette, view, cx))
                     .unwrap_or_else(div);
@@ -714,12 +721,7 @@ impl Conversation {
     }
 
     /// Добавляет содержимое в стек и начинает загрузку только для нового открытия.
-    fn load_details(
-        &mut self,
-        from_title: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn load_details(&mut self, from_title: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(panel) = &mut self.details else {
             return;
         };
@@ -730,7 +732,11 @@ impl Conversation {
             host.open(
                 panel.key.clone(),
                 panel.title(&self.address, cx),
-                if from_title { panel.title_trigger.clone() } else { panel.trigger.clone() },
+                if from_title {
+                    panel.title_trigger.clone()
+                } else {
+                    panel.trigger.clone()
+                },
                 |cx| {
                     let body = cx.new(|cx| DetailsBody {
                         conversation: conversation.downgrade(),
@@ -987,9 +993,10 @@ impl Conversation {
             (PanelAction::CallPeer, Some(SidebarDetails::Peer(peer))) if !peer.is_self => {
                 self.start_call(cx);
             }
-            (action @ (PanelAction::Favorites | PanelAction::EditPeer), Some(SidebarDetails::Peer(peer)))
-                if peer.is_self =>
-            {
+            (
+                action @ (PanelAction::Favorites | PanelAction::EditPeer),
+                Some(SidebarDetails::Peer(peer)),
+            ) if peer.is_self => {
                 cx.emit(DetailsProfileIntent {
                     address: self.address.clone(),
                     action: match action {

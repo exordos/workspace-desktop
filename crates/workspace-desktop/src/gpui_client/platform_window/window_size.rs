@@ -96,9 +96,7 @@ pub(super) fn record(
     _native: Option<&NativeWindow>,
     updates: &watch::Sender<SizeUpdate>,
 ) {
-    if !matches!(window.window_bounds(), WindowBounds::Windowed(_))
-        || window.is_maximized()
-    {
+    if !matches!(window.window_bounds(), WindowBounds::Windowed(_)) || window.is_maximized() {
         return;
     }
     #[cfg(target_os = "macos")]

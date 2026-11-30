@@ -126,6 +126,119 @@ fn buttons_accept_mouse_and_keyboard_only_when_enabled(cx: &mut TestAppContext) 
     });
 }
 
+/// Проверяет, что загрузка видна, повторное действие гасится, а отмена идёт отдельно.
+#[gpui::test]
+fn button_progress_blocks_repeat_and_routes_cancel(cx: &mut TestAppContext) {
+    let palette = Palette::for_mode(ThemeMode::Dark);
+    assert_eq!(
+        super::controls::progress_indicator_color(palette, ButtonAppearance::Neutral, true),
+        palette.accent,
+        "недоступность не должна приглушать кольцо загрузки"
+    );
+
+    struct LoadingActions {
+        starts: usize,  // Повторные клики не должны перезапускать действие.
+        cancels: usize, // Счётчик отдельного пути отмены.
+    }
+
+    impl Render for LoadingActions {
+        /// Показывает обычную загруженную кнопку и отдельную отменяемую.
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::for_mode(ThemeMode::Dark);
+            let target = cx.entity().downgrade();
+            let cancel_target = target.clone();
+            let action = Button::new("loading-action", "Загрузка")
+                .with_progress(
+                    ButtonProgress::Determinate {
+                        min: 0.0,
+                        max: 100.0,
+                        value: 100.0,
+                    },
+                    false,
+                )
+                .with_progress_selector("loading-action-ring")
+                .render(palette, None, move |_, app| {
+                    let _ = target.update(app, |view, _| view.starts += 1);
+                })
+                .debug_selector(|| "loading-action-button".into());
+            let cancel = Button::new("loading-cancel", "Отмена")
+                .with_progress(ButtonProgress::Indeterminate, false)
+                .with_progress_selector("loading-cancel-ring")
+                .render_cancellable(
+                    palette,
+                    None,
+                    |_, _| panic!("отмена не должна повторно запускать действие"),
+                    move |_, app| {
+                        let _ = cancel_target.update(app, |view, _| view.cancels += 1);
+                    },
+                )
+                .debug_selector(|| "loading-cancel-button".into());
+            let invalid = Button::new("invalid-progress", "Неверный диапазон")
+                .with_progress(
+                    ButtonProgress::Determinate {
+                        min: 100.0,
+                        max: 0.0,
+                        value: 50.0,
+                    },
+                    false,
+                )
+                .with_progress_selector("invalid-progress-ring")
+                .render(palette, None, |_, _| {});
+            div()
+                .flex()
+                .gap_2()
+                .child(action)
+                .child(cancel)
+                .child(invalid)
+        }
+    }
+
+    let (root, ui) = cx.add_window_view(|_, _| LoadingActions {
+        starts: 0,
+        cancels: 0,
+    });
+    ui.run_until_parked();
+    let action_ring = ui.debug_bounds("loading-action-ring").expect("кольцо хода");
+    let cancel_ring = ui
+        .debug_bounds("loading-cancel-ring")
+        .expect("кольцо отменяемой операции");
+    assert!(action_ring.size.width > px(0.));
+    assert_eq!(action_ring.size.width, px(26.));
+    assert!(cancel_ring.size.width > px(0.));
+    let percent = ui
+        .debug_bounds("loading-action-ring-percent")
+        .expect("процент находится в центре кольца");
+    assert!(percent.size.width > px(0.));
+    assert!(
+        percent.size.width <= action_ring.size.width - px(5.),
+        "100% должен помещаться во внутренний диаметр кольца"
+    );
+    assert!(ui.debug_bounds("loading-cancel-ring-percent").is_none());
+    assert!(ui.debug_bounds("invalid-progress-ring").is_some());
+    assert!(ui.debug_bounds("invalid-progress-ring-percent").is_none());
+    let action_button = ui
+        .debug_bounds("loading-action-button")
+        .expect("кнопка загрузки");
+    assert_eq!(action_button.size.height, px(32.));
+    assert!(action_ring.size.height <= action_button.size.height);
+    let cancel_button = ui
+        .debug_bounds("loading-cancel-button")
+        .expect("кнопка отмены");
+    ui.simulate_click(action_button.center(), Modifiers::none());
+    ui.simulate_click(cancel_button.center(), Modifiers::none());
+    ui.read(|app| {
+        let actions = root.read(app);
+        assert_eq!(
+            actions.starts, 0,
+            "загрузка должна блокировать повторное действие"
+        );
+        assert_eq!(
+            actions.cancels, 1,
+            "отдельный обработчик должен отменить загрузку"
+        );
+    });
+}
+
 /// Один и тот же длинный разговор в обеих темах.
 struct NarrowRow(ThemeMode); // Палитра тестового окна.
 

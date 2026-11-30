@@ -163,37 +163,13 @@ pub(super) fn peer_card(
                 profile.email.clone(),
             ),
             field(language.tr("info.phone"), Icon::Phone, None),
-            field(
-                language.tr("info.jobTitle"),
-                Icon::BusinessCenter,
-                None,
-            ),
-            field(
-                language.tr("info.manager"),
-                Icon::Handshake,
-                None,
-            ),
+            field(language.tr("info.jobTitle"), Icon::BusinessCenter, None),
+            field(language.tr("info.manager"), Icon::Handshake, None),
             field(language.tr("info.role"), Icon::Account, None),
-            field(
-                language.tr("info.accountType"),
-                Icon::Group,
-                None,
-            ),
-            field(
-                language.tr("info.accountStatus"),
-                Icon::Info,
-                None,
-            ),
-            field(
-                language.tr("info.timezone"),
-                Icon::GlobeLocation,
-                None,
-            ),
-            field(
-                language.tr("info.localTime"),
-                Icon::Pending,
-                None,
-            ),
+            field(language.tr("info.accountType"), Icon::Group, None),
+            field(language.tr("info.accountStatus"), Icon::Info, None),
+            field(language.tr("info.timezone"), Icon::GlobeLocation, None),
+            field(language.tr("info.localTime"), Icon::Pending, None),
             field(
                 language.tr("info.joined"),
                 Icon::Calendar,

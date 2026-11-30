@@ -1,5 +1,7 @@
 //! Многострочное текстовое поле GPUI. Сначала состояние и действия, затем связь с системным вводом и разметка.
 
+#[cfg(target_os = "macos")]
+use std::time::Duration;
 use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 
 use workspace_core::messenger::encryption::fragments::FragmentEdit;
@@ -10,12 +12,19 @@ use crate::gpui_client::{
     ui::Palette,
 };
 
+#[cfg(target_os = "macos")]
+use crate::gpui_client::ui::animation::Motion;
+
+mod dictation;
 mod formatting;
 mod references;
 mod text_menu;
 
+pub(crate) use dictation::DictationEdited;
 pub(super) use formatting::Format;
 
+#[cfg(target_os = "macos")]
+use gpui::Animation;
 use references::{ReferenceSpan, References};
 use text_menu::TextMenu;
 
@@ -23,9 +32,9 @@ use gpui::{
     App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
     Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, GlobalElementId, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, Style, TextAlign, TextRun,
-    TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point, prelude::*,
-    px, relative, rgb, rgba, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Style, TextAlign,
+    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size,
 };
 
 /// Действия клавиатуры внутри редактора. Печатные символы передаёт система ввода macOS.
@@ -97,9 +106,12 @@ pub struct Editor {
     focus: FocusHandle,                       // Связь состояния редактора с фокусом GPUI.
     layout: Option<TextLayout>,               // Последняя нарисованная геометрия для мыши и IME.
     layout_current: bool,                     // Геометрия относится к текущей версии текста.
+    follow_caret: bool,                       // Редактор сам удерживает курсор в видимой области.
     dragging: bool,                           // Зажата кнопка мыши при выделении текста.
     text_menu: TextMenu,                      // Доступность и фокус контекстных команд поля.
     references: References,                   // UUID выбранных ссылок и источники подсказок.
+    dictation: Option<dictation::SessionState>, // Временный диапазон, который обновляет распознавание.
+    composer_surface: bool, // Поле сообщения использует постоянные цвета тёмной поверхности.
 }
 
 impl Editor {
@@ -117,9 +129,12 @@ impl Editor {
             focus: cx.focus_handle().tab_stop(true),
             layout: None,
             layout_current: false,
+            follow_caret: true,
             dragging: false,
             text_menu: TextMenu::new(cx),
             references: References::default(),
+            dictation: None,
+            composer_surface: false,
         }
     }
 
@@ -135,6 +150,7 @@ impl Editor {
     pub(super) fn for_composer(cx: &mut Context<Self>) -> Self {
         Self {
             send_on_enter: true,
+            composer_surface: true,
             ..Self::for_conversation(cx)
         }
     }
@@ -225,7 +241,11 @@ impl Editor {
                 keys::SelectRight,
                 Some("WorkspaceComposerEditor"),
             ),
-            KeyBinding::new("secondary-a", keys::SelectAll, Some("WorkspaceComposerEditor")),
+            KeyBinding::new(
+                "secondary-a",
+                keys::SelectAll,
+                Some("WorkspaceComposerEditor"),
+            ),
             KeyBinding::new("secondary-c", keys::Copy, Some("WorkspaceComposerEditor")),
             KeyBinding::new("secondary-x", keys::Cut, Some("WorkspaceComposerEditor")),
             KeyBinding::new("secondary-v", keys::Paste, Some("WorkspaceComposerEditor")),
@@ -319,6 +339,7 @@ impl Editor {
     /// Устанавливает курсор и по необходимости сохраняет начало выделения.
     fn move_to(&mut self, index: usize, extend: bool, cx: &mut Context<Self>) {
         self.caret = index;
+        self.follow_caret = true;
         if !extend {
             self.anchor = index;
         }
@@ -383,7 +404,13 @@ impl Editor {
         cx: &mut Context<Self>,
     ) -> Range<usize> {
         let changed = self.text[range.clone()] != *text;
-        if changed || !spans.is_empty() || self.references.touches_span(&range) {
+        let replaces_text = changed || !spans.is_empty() || self.references.touches_span(&range);
+        if replaces_text && self.dictation.take().is_some() {
+            // Поздние распознанные снимки больше не должны заменять ручную правку.
+            cx.emit(DictationEdited);
+        }
+        if replaces_text {
+            self.follow_caret = true;
             self.text.replace_range(range.clone(), text);
             self.references
                 .replaced(range.clone(), text.len(), &self.text, spans);
@@ -730,6 +757,7 @@ impl Render for Editor {
                     }))
             })
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
+            .on_scroll_wheel(cx.listener(Self::scroll_text))
             .on_mouse_move(cx.listener(Self::mouse_move))
             .on_mouse_up(
                 MouseButton::Left,
@@ -768,9 +796,89 @@ impl Render for Editor {
             .on_action(cx.listener(|editor, _: &keys::Copy, _, cx| editor.copy(false, cx)))
             .on_action(cx.listener(|editor, _: &keys::Cut, _, cx| editor.copy(true, cx)))
             .on_action(cx.listener(|editor, _: &keys::Paste, _, cx| editor.paste(cx)))
-            .child(EditorSurface(cx.entity()))
+            .child(self.render_surface(cx))
             .children(self.render_reference_menu(window, cx))
             .children(self.render_text_menu(window, cx))
+    }
+}
+
+impl Editor {
+    /// Вставляет отложенный символ через ту же замену, что использует обычный ввод.
+    pub(super) fn insert_dictation_replay(&mut self, text: &str, cx: &mut Context<Self>) {
+        if !self.composing() && !self.text_menu.is_open() {
+            self.replace(self.selection(), text, cx);
+        }
+    }
+
+    /// Прокручивает длинный черновик, оставляя отслеживание курсора после ручной правки.
+    fn scroll_text(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(layout) = self.layout.as_mut() else {
+            return;
+        };
+        let delta = event.delta.pixel_delta(layout.line_height).y;
+        if delta == px(0.) {
+            return;
+        }
+        let max_scroll = layout.max_scroll;
+        let next = (layout.scroll - delta).clamp(px(0.), max_scroll);
+        if next == layout.scroll {
+            return;
+        }
+        self.follow_caret = if next >= max_scroll {
+            layout
+                .position(self.caret)
+                .map(|position| position.y - layout.bounds.top() + layout.scroll)
+                .is_some_and(|y| {
+                    y >= next && y + layout.line_height <= next + layout.bounds.size.height
+                })
+        } else {
+            false
+        };
+        layout.scroll = next;
+        cx.notify();
+    }
+
+    /// Возвращает смещение прокрутки для точечной проверки поведения поля.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn scroll_offset_for_test(&self) -> Pixels {
+        self.layout.as_ref().map_or(px(0.), |layout| layout.scroll)
+    }
+}
+
+impl Editor {
+    /// Рисует редактор и кратко подсвечивает только последнее изменение диктовки.
+    #[cfg(target_os = "macos")]
+    fn render_surface(&self, cx: &Context<Self>) -> impl IntoElement {
+        let surface = EditorSurface {
+            editor: cx.entity(),
+            effect: self.dictation_text_effect(),
+            progress: 0.,
+        };
+        let Some(effect) = surface.effect.as_ref() else {
+            return surface.into_any_element();
+        };
+        let id = ElementId::Name(
+            format!(
+                "composer-dictation-text-{}-{}",
+                effect.session_id, effect.revision
+            )
+            .into(),
+        );
+        Motion::from_preference(Preferences::animations_enabled(cx)).animate(
+            surface,
+            id,
+            1.,
+            || Animation::new(Duration::from_millis(220)),
+            EditorSurface::with_progress,
+        )
+    }
+
+    /// Рисует поверхность редактора.
+    #[cfg(not(target_os = "macos"))]
+    fn render_surface(&self, cx: &Context<Self>) -> impl IntoElement {
+        EditorSurface {
+            editor: cx.entity(),
+        }
     }
 }
 
@@ -786,6 +894,7 @@ struct TextLayout {
     bounds: Bounds<Pixels>, // Видимая площадь редактора.
     lines: Vec<TextLine>,   // Строки с переносами и исходным смещением.
     scroll: Pixels,         // Вертикальная прокрутка текста до курсора.
+    max_scroll: Pixels,     // Нижняя граница прокрутки для измеренного текста.
     text_len: usize,        // Длина черновика в байтах без подсказки.
     line_height: Pixels,    // Высота визуальной строки для курсора, мыши и AppKit.
 }
@@ -832,7 +941,22 @@ impl TextLayout {
 }
 
 /// Поверхность текста. В фазе отрисовки регистрирует системный обработчик.
-struct EditorSurface(Entity<Editor>); // Редактор, которому принадлежат текст и фокус.
+struct EditorSurface {
+    editor: Entity<Editor>, // Редактор, которому принадлежат текст и фокус.
+    #[cfg(target_os = "macos")]
+    effect: Option<dictation::TextEffect>, // Диапазон последнего изменившегося снимка.
+    #[cfg(target_os = "macos")]
+    progress: f32, // Ход затухания подсветки от 0 до 1.
+}
+
+#[cfg(target_os = "macos")]
+impl EditorSurface {
+    /// Передаёт кадру анимации текущий прогресс подсветки распознанного текста.
+    fn with_progress(mut self, progress: f32) -> Self {
+        self.progress = progress;
+        self
+    }
+}
 
 impl IntoElement for EditorSurface {
     type Element = Self;
@@ -853,23 +977,31 @@ struct SurfaceMeasurement {
 /// Сохраняет результат разметки для отрисовки на той же ширине.
 type LayoutMeasurement = Rc<RefCell<Option<SurfaceMeasurement>>>;
 
+/// Параметры оформления одного измерения строки редактора.
+#[derive(Clone, Copy)]
+struct TextMeasureOptions<'a> {
+    style: &'a TextStyle, // Шрифт и основной цвет текста.
+    palette: Palette,     // Цвета выделения, подсказки и состояния редактора.
+    locale: Language,     // Язык подсказки для пустого поля.
+    line_height: Pixels,  // Высота одной строки в точках GPUI.
+    #[cfg(target_os = "macos")]
+    effect: Option<&'a dictation::TextEffect>, // Изменившийся диапазон живого распознавания.
+    #[cfg(target_os = "macos")]
+    progress: f32, // Ход затухания подсветки от 0 до 1.
+}
+
 /// Накладывает оформление и разбивает текст по ширине видимой поверхности.
 fn measure_text(
     editor: &Editor,
-    style: &TextStyle,
-    palette: Palette,
-    locale: Language,
     width: Pixels,
-    line_height: Pixels,
     window: &Window,
+    options: TextMeasureOptions<'_>,
 ) -> SurfaceMeasurement {
     editor
-        .with_current_text(|| {
-            measure_current_text(editor, style, palette, locale, width, line_height, window)
-        })
+        .with_current_text(|| measure_current_text(editor, width, window, options))
         .unwrap_or_else(|| SurfaceMeasurement {
             width,
-            height: line_height,
+            height: options.line_height,
             lines: Vec::new(),
         })
 }
@@ -877,13 +1009,20 @@ fn measure_text(
 /// Вычисляет строки для уже допущенного текста редактора.
 fn measure_current_text(
     editor: &Editor,
-    style: &TextStyle,
-    palette: Palette,
-    locale: Language,
     width: Pixels,
-    line_height: Pixels,
     window: &Window,
+    options: TextMeasureOptions<'_>,
 ) -> SurfaceMeasurement {
+    let TextMeasureOptions {
+        style,
+        palette,
+        locale,
+        line_height,
+        #[cfg(target_os = "macos")]
+        effect,
+        #[cfg(target_os = "macos")]
+        progress,
+    } = options;
     let placeholder = editor.text.is_empty();
     let text = if !placeholder {
         editor.text()
@@ -896,6 +1035,10 @@ fn measure_current_text(
     let mut boundaries = vec![0, text.len(), selection.start, selection.end];
     if let Some(marked) = &editor.marked {
         boundaries.extend([marked.start, marked.end]);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(effect) = effect {
+        boundaries.extend([effect.range.start, effect.range.end]);
     }
     boundaries.sort_unstable();
     boundaries.dedup();
@@ -913,9 +1056,21 @@ fn measure_current_text(
             } else {
                 style.color
             },
-            background_color: selection
-                .contains(&pair[0])
-                .then(|| rgba(0x508eff70).into()),
+            background_color: if selection.contains(&pair[0]) {
+                Some(rgba(0x508eff70).into())
+            } else {
+                #[cfg(target_os = "macos")]
+                {
+                    effect
+                        .filter(|effect| effect.range.contains(&pair[0]))
+                        .and_then(|_| {
+                            let alpha = ((1. - progress.clamp(0., 1.)) * 88.0) as u32;
+                            (alpha > 0).then(|| rgba(0x508eff00 | alpha).into())
+                        })
+                }
+                #[cfg(not(target_os = "macos"))]
+                None
+            },
             underline: editor
                 .marked
                 .as_ref()
@@ -982,14 +1137,24 @@ impl Element for EditorSurface {
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         let measurement: LayoutMeasurement = Rc::default();
-        if self.0.read(cx).framed_probe {
+        if self.editor.read(cx).framed_probe {
             style.size.height = PROBE_HEIGHT.into();
             return (window.request_layout(style, [], cx), measurement);
         }
 
-        let editor = self.0.clone();
-        let text_style = window.text_style();
-        let palette = Palette::for_window(window, cx);
+        let editor = self.editor.clone();
+        #[cfg(target_os = "macos")]
+        let effect = self.effect.clone();
+        #[cfg(target_os = "macos")]
+        let progress = self.progress;
+        let composer_surface = self.editor.read(cx).composer_surface;
+        let mut text_style = window.text_style();
+        let mut palette = Palette::for_window(window, cx);
+        if composer_surface {
+            // Читаемый текст и подсказка сохраняют контраст на тёмной поверхности.
+            text_style.color = rgb(0xffffff).into();
+            palette.text_muted = rgb(0x707070).into();
+        }
         let cache = measurement.clone();
         let id = window.request_measured_layout(style, move |known, available, window, cx| {
             let width = match (known.width, available.width) {
@@ -1003,12 +1168,18 @@ impl Element for EditorSurface {
                 .unwrap_or_else(|| {
                     measure_text(
                         editor.read(cx),
-                        &text_style,
-                        palette,
-                        Preferences::read(cx).language,
                         width,
-                        LINE_HEIGHT,
                         window,
+                        TextMeasureOptions {
+                            style: &text_style,
+                            palette,
+                            locale: Preferences::read(cx).language,
+                            line_height: LINE_HEIGHT,
+                            #[cfg(target_os = "macos")]
+                            effect: effect.as_ref(),
+                            #[cfg(target_os = "macos")]
+                            progress,
+                        },
                     )
                 });
             let height = measured.height.clamp(LINE_HEIGHT, MAX_TEXT_HEIGHT);
@@ -1028,7 +1199,7 @@ impl Element for EditorSurface {
         window: &mut Window,
         cx: &mut App,
     ) -> TextLayout {
-        let editor = self.0.read(cx);
+        let editor = self.editor.read(cx);
         let line_height = if editor.framed_probe {
             PROBE_LINE_HEIGHT
         } else {
@@ -1039,36 +1210,53 @@ impl Element for EditorSurface {
             .take()
             .filter(|previous| previous.width == bounds.size.width)
             .unwrap_or_else(|| {
+                let mut text_style = window.text_style();
+                let mut palette = Palette::for_window(window, cx);
+                if editor.composer_surface {
+                    text_style.color = rgb(0xffffff).into();
+                    palette.text_muted = rgb(0x707070).into();
+                }
                 measure_text(
                     editor,
-                    &window.text_style(),
-                    Palette::for_window(window, cx),
-                    Preferences::read(cx).language,
                     bounds.size.width,
-                    line_height,
                     window,
+                    TextMeasureOptions {
+                        style: &text_style,
+                        palette,
+                        locale: Preferences::read(cx).language,
+                        line_height,
+                        #[cfg(target_os = "macos")]
+                        effect: self.effect.as_ref(),
+                        #[cfg(target_os = "macos")]
+                        progress: self.progress,
+                    },
                 )
             });
         let mut layout = TextLayout {
             bounds,
             lines,
             scroll: px(0.),
+            max_scroll: (height - bounds.size.height).max(px(0.)),
             text_len: editor.text.len(),
             line_height,
         };
-        let caret_y = layout
-            .position(editor.caret)
-            .map_or(px(0.), |position| position.y - bounds.top());
         let previous = editor
             .layout
             .as_ref()
             .map_or(px(0.), |layout| layout.scroll);
-        layout.scroll = previous
-            .clamp(
-                (caret_y + line_height - bounds.size.height).max(px(0.)),
-                caret_y.max(px(0.)),
-            )
-            .min((height - bounds.size.height).max(px(0.)));
+        layout.scroll = if editor.follow_caret {
+            let caret_y = layout
+                .position(editor.caret)
+                .map_or(px(0.), |position| position.y - bounds.top());
+            previous
+                .clamp(
+                    (caret_y + line_height - bounds.size.height).max(px(0.)),
+                    caret_y.max(px(0.)),
+                )
+                .min(layout.max_scroll)
+        } else {
+            previous.clamp(px(0.), layout.max_scroll)
+        };
         layout
     }
 
@@ -1083,7 +1271,7 @@ impl Element for EditorSurface {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let editor = self.0.read(cx);
+        let editor = self.editor.read(cx);
         let focus = editor.focus.clone();
         let caret = editor
             .selection()
@@ -1093,12 +1281,18 @@ impl Element for EditorSurface {
         let focused = focus.is_focused(window);
         let caret_color = if editor.framed_probe {
             rgb(0x94b3ff).into()
+        } else if editor.composer_surface {
+            rgb(0xff8438).into()
         } else {
             Palette::for_window(window, cx).accent
         };
         let permission = editor.fragment_edit.clone();
         let mut draw = || {
-            window.handle_input(&focus, ElementInputHandler::new(bounds, self.0.clone()), cx);
+            window.handle_input(
+                &focus,
+                ElementInputHandler::new(bounds, self.editor.clone()),
+                cx,
+            );
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 for line in &layout.lines {
                     let origin = layout.line_origin(line);
@@ -1144,12 +1338,13 @@ impl Element for EditorSurface {
         } else {
             draw();
         }
-        self.0.update(cx, |editor, _| {
+        self.editor.update(cx, |editor, _| {
             editor.layout_current = true;
             editor.layout = Some(TextLayout {
                 bounds: layout.bounds,
                 lines: std::mem::take(&mut layout.lines),
                 scroll: layout.scroll,
+                max_scroll: layout.max_scroll,
                 text_len: layout.text_len,
                 line_height: layout.line_height,
             });

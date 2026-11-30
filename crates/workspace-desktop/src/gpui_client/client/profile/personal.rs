@@ -129,8 +129,12 @@ impl Personal {
             let _ = page.update(cx, |page, cx| {
                 page.loading = false;
                 if let Ok((profile, identity)) = result {
-                    if let Ok(profile) = profile { page.profile = Some(profile); }
-                    if let Ok(identity) = identity { page.identity = Some(identity); }
+                    if let Ok(profile) = profile {
+                        page.profile = Some(profile);
+                    }
+                    if let Ok(identity) = identity {
+                        page.identity = Some(identity);
+                    }
                 }
                 if std::mem::take(&mut page.edit_requested) {
                     if page.identity.is_some() {

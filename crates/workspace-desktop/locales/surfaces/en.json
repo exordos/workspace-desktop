@@ -111,6 +111,18 @@
     "general": {
       "saveFailed": "Could not save settings",
       "separateCallWindow": "Open calls in a separate window",
+      "dictationMemorySaver": "Memory saver",
+      "dictationButtonHold": "Hold the microphone button to record",
+      "dictationButtonHoldHint": "Hold the microphone button in the composer while you speak. Keyboard shortcuts are configured separately.",
+      "dictationMemorySaverHint": "When enabled, unload the speech model after 5 minutes without dictation.",
+      "dictationMemoryExplanation": "Keeping the model loaded uses RAM. Unloading frees memory, but the next dictation may take longer to start.",
+      "dictationUnloadNow": "Unload model now",
+      "dictationModelStatus": "Speech model",
+      "dictationModelUnloaded": "Unloaded",
+      "dictationModelWarming": "Loading into memory…",
+      "dictationModelLoaded": "Loaded in memory",
+      "dictationModelBusy": "In use by voice dictation",
+      "dictationModelUnloading": "Unloading…",
       "workspaceDirect": "Connect directly to Workspace",
       "workspaceDirectHint": "Use Wi-Fi or Ethernet for Workspace traffic. Applies after restarting the app."
     },
@@ -192,10 +204,18 @@
     }
   },
   "hotkeys": {
+    "leftCommand": "Left Command",
+    "rightCommand": "Right Command",
+    "leftWindows": "Left Windows key",
+    "rightWindows": "Right Windows key",
+    "leftSuper": "Left Super key",
+    "rightSuper": "Right Super key",
     "actions": {
       "composer": {
         "bold": "Bold",
         "code": "Code",
+        "dictationHold": "Hold to dictate",
+        "dictationToggle": "Toggle dictation",
         "editLastMessage": "Edit last message",
         "italic": "Italic",
         "strike": "Strikethrough"

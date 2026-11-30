@@ -84,7 +84,8 @@ impl Tray {
             let [show, quit] = [
                 (show_label, sel!(workspaceShow:)),
                 (quit_label, sel!(workspaceQuit:)),
-            ].map(|(title, action)| {
+            ]
+            .map(|(title, action)| {
                 let menu_item: Allocated<NSObject> = msg_send_id![class!(NSMenuItem), alloc];
                 let menu_item: Retained<NSObject> = msg_send_id![menu_item,
                     initWithTitle: &*NSString::from_str(title),

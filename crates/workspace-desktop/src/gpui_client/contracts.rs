@@ -164,8 +164,8 @@ pub enum SidebarAction {
     },
     OpenCreatedTopic {
         session: AccountSession, // Вход, который получил подтверждение создания.
-        stream_id: Uuid,          // UUID разговора, из меню которого создали тему.
-        topic: Uuid,              // UUID новой темы, подтверждённый Core.
+        stream_id: Uuid,         // UUID разговора, из меню которого создали тему.
+        topic: Uuid,             // UUID новой темы, подтверждённый Core.
     },
     OpenActivity {
         page: ActivityPage,      // Раздел, выбранный в блоке «Моя активность».

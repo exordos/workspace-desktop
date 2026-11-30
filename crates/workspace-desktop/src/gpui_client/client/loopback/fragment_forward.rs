@@ -108,10 +108,14 @@ fn native_direct_composer_orders_attachments_time_and_spoilers(cx: &mut TestAppC
     click(ui, CHAT_ROW);
 
     // В подтверждённой нативной личке раскрытая панель показывает обе условные команды.
-    until(ui, "композер подтвердил цель отправки", |ui| {
-        ui.debug_bounds("composer-toolbar-toggle").is_some()
-            && ui.debug_bounds("composer-attach-file").is_some()
-    });
+    until(
+        ui,
+        "композер подтвердил цель отправки",
+        |ui| {
+            ui.debug_bounds("composer-toolbar-toggle").is_some()
+                && ui.debug_bounds("composer-attach-file").is_some()
+        },
+    );
     click(ui, "composer-toolbar-toggle");
     until(
         ui,
@@ -403,7 +407,9 @@ fn forward_dialog_posts_canonical_fragment_and_reveal_uses_origin_key(cx: &mut T
                     })
             });
             slots_collapsed_and_unreadable
-                && spoilers.iter().all(|selector| ui.debug_bounds(selector).is_some())
+                && spoilers
+                    .iter()
+                    .all(|selector| ui.debug_bounds(selector).is_some())
         },
     );
     assert_eq!(

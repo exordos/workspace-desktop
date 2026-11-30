@@ -610,10 +610,7 @@ fn queued_time_opens_the_shared_calendar(cx: &mut TestAppContext) {
     assert!(ui.debug_bounds("date-picker-day-2026-11-15").is_some());
     click(ui, "date-picker-previous");
     ui.run_until_parked();
-    assert!(
-        ui.debug_bounds(local_day)
-            .is_some()
-    );
+    assert!(ui.debug_bounds(local_day).is_some());
 }
 
 /// Прокручивает сам список, чтобы его рабочий обработчик мог запросить страницу.
@@ -768,27 +765,54 @@ fn visible_history_selects_only_incoming_group_avatars(cx: &mut TestAppContext) 
 fn long_group_avatar_follows_visible_bottom(cx: &mut TestAppContext) {
     let address = address(ChatEntry::Around(Uuid::from_u128(40)));
     let (view, ui, requests) = scenario(cx, &address);
-    let page = window(address.route.scope, 1..80, HistoryEdge::End, HistoryEdge::End);
-    answer(request(&requests, Load::Open(ChatEntry::Around(Uuid::from_u128(40)))), page, ui);
+    let page = window(
+        address.route.scope,
+        1..80,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    answer(
+        request(
+            &requests,
+            Load::Open(ChatEntry::Around(Uuid::from_u128(40))),
+        ),
+        page,
+        ui,
+    );
     ui.run_until_parked();
 
-    let avatars = (1..80).filter_map(|id| {
-        let selector = format!("history-avatar-{}", Uuid::from_u128(id));
-        ui.debug_bounds(Box::leak(selector.into_boxed_str())).map(|bounds| (id, bounds))
-    }).collect::<Vec<_>>();
+    let avatars = (1..80)
+        .filter_map(|id| {
+            let selector = format!("history-avatar-{}", Uuid::from_u128(id));
+            ui.debug_bounds(Box::leak(selector.into_boxed_str()))
+                .map(|bounds| (id, bounds))
+        })
+        .collect::<Vec<_>>();
     assert_eq!(avatars.len(), 1, "Видимая группа показывает один аватар");
     let viewport = ui.read(|app| view.read(app).viewport.list().viewport_bounds());
     assert_eq!(avatars[0].1.bottom(), viewport.bottom() - px(12.));
-    assert!(ui.read(|app| view.read(app).viewport.tested_visible_avatars()).contains(&Uuid::from_u128(910)));
+    assert!(
+        ui.read(|app| view.read(app).viewport.tested_visible_avatars())
+            .contains(&Uuid::from_u128(910))
+    );
 
-    ui.update(|_, cx| view.update(cx, |view, cx| {
-        view.viewport.list().scroll_to(gpui::ListOffset { item_ix: 78, offset_in_item: px(0.) });
-        cx.notify();
-    }));
+    ui.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.viewport.list().scroll_to(gpui::ListOffset {
+                item_ix: 78,
+                offset_in_item: px(0.),
+            });
+            cx.notify();
+        })
+    });
     ui.run_until_parked();
     let last = Uuid::from_u128(79);
-    let avatar = ui.debug_bounds("history-avatar-00000000-0000-0000-0000-00000000004f").expect("Аватар у конца группы");
-    let row = ui.read(|app| view.read(app).viewport.tested_bounds(last)).unwrap();
+    let avatar = ui
+        .debug_bounds("history-avatar-00000000-0000-0000-0000-00000000004f")
+        .expect("Аватар у конца группы");
+    let row = ui
+        .read(|app| view.read(app).viewport.tested_bounds(last))
+        .unwrap();
     assert_eq!(avatar.bottom(), row.bottom());
 }
 

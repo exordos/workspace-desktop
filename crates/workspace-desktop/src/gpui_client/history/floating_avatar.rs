@@ -2,8 +2,8 @@
 
 use gpui::{
     AnyElement, App, AvailableSpace, Bounds, Edges, Element, ElementId, GlobalElementId,
-    InspectorElementId, IntoElement, LayoutId, Pixels, Position, Style, Window, point,
-    prelude::*, px, size,
+    InspectorElementId, IntoElement, LayoutId, Pixels, Position, Style, Window, point, prelude::*,
+    px, size,
 };
 use uuid::Uuid;
 

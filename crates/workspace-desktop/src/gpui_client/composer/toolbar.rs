@@ -116,7 +116,7 @@ const COMMANDS: [Command; 10] = [
 const STYLE_GROUP_END: usize = 4;
 const DIVIDERS: [usize; 2] = [STYLE_GROUP_END, 6];
 const TOOLBAR_GAP: Pixels = px(8.);
-const EXTRA_COMMANDS: usize = 3;
+const EXTRA_COMMANDS: usize = 4;
 
 /// Команды панели, которые используют состояние композера.
 pub(super) struct ToolbarExtras {
@@ -129,7 +129,7 @@ pub(super) struct ToolbarExtras {
 pub(super) struct Toolbar {
     toggle: FocusHandle,         // Кнопка раскрытия переезжает из поля в ряд.
     commands: [FocusHandle; 10], // Кнопки сохраняют фокус при перерисовке.
-    extras: [FocusHandle; EXTRA_COMMANDS], // Фокус для файла, времени и защищённого фрагмента.
+    extras: [FocusHandle; EXTRA_COMMANDS], // Фокус для файла, времени, фрагмента и диктовки.
     scroll: ScrollHandle,        // Показывает команды за правой границей узкого окна.
     last_focused: Option<usize>, // Дочерний элемент, который уже показан прокруткой.
     last_width: Rc<Cell<Pixels>>, // Фактическая ширина ряда после расчёта размеров.
@@ -148,7 +148,7 @@ impl Toolbar {
         }
     }
 
-    /// Передаёт устойчивый фокус кнопкам, для которых доступность определяет редактор.
+    /// Передаёт устойчивый фокус кнопкам поля и команд форматирования.
     pub(super) fn extra_focus(&self) -> [FocusHandle; EXTRA_COMMANDS] {
         self.extras.clone()
     }
@@ -195,7 +195,7 @@ impl Toolbar {
         window: &Window,
         cx: &Context<Composer>,
     ) -> Stateful<Div> {
-        let [file_focus, time_focus, fragment_focus] = &self.extras;
+        let [file_focus, time_focus, fragment_focus, _] = &self.extras;
         let mut items: Vec<(AnyElement, Option<&FocusHandle>)> = vec![(
             self.toggle(true, palette, language, cx).into_any_element(),
             Some(&self.toggle),
@@ -247,7 +247,8 @@ impl Toolbar {
                 Some(fragment_focus),
             ));
         }
-
+        // Резервирует один hit area, чтобы последняя команда целиком входила в узкое окно.
+        items.push((div().w(px(40.)).flex_none().into_any_element(), None));
         // Индекс прокрутки включает разделители и зависит от того, какие кнопки видны.
         let focused = items
             .iter()
