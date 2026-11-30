@@ -902,6 +902,6 @@ impl Render for Hotkeys {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "gpui-test"))]
 #[path = "hotkeys_tests.rs"]
 mod tests;

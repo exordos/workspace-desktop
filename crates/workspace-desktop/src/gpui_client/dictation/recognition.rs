@@ -27,6 +27,7 @@ const FIRST_SNAPSHOT_MILLISECONDS: usize = 1_200;
 const STABLE_DELAY_SECONDS: usize = 2;
 const INFERENCE_INTERVAL: Duration = Duration::from_millis(900);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(80);
+const STOP_CAPTURE_GRACE: Duration = Duration::from_millis(300);
 
 /// Полная версия текста, которую можно безопасно применить целиком к черновику.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -60,8 +61,8 @@ pub enum RecognitionError {
 
 /// Команда рабочему потоку остановить запись или отменить её без финального распознавания.
 enum SessionCommand {
-    Stop,   // Сохранить последнюю версию и отправить финальный снимок.
-    Cancel, // Закрыть микрофон без последнего снимка.
+    Stop(Instant), // Сохранить последнюю версию и отсчитать grace от действия пользователя.
+    Cancel,        // Закрыть микрофон без последнего снимка.
 }
 
 /// Синхронизирует обработку аудиоблоков с точкой Stop/cancel.
@@ -844,8 +845,13 @@ impl RecognitionSession {
 
     /// Просит рабочий поток закрыть микрофон и выдать финальный снимок.
     pub fn stop(&self) {
-        self.close_capture();
-        let _ = self.commands.send(SessionCommand::Stop);
+        let requested_at = Instant::now();
+        let _ = self.commands.send(SessionCommand::Stop(requested_at));
+        // Таймер закрывает системный callback, даже если Whisper сейчас выполняет долгий decode.
+        let timer = schedule_capture_cutoff(self.capture_enabled.clone(), requested_at);
+        if timer.is_err() {
+            self.capture_enabled.store(false, Ordering::Release);
+        }
     }
 
     /// Прерывает запись без финального распознавания; текущий текст остаётся у композера.
@@ -859,6 +865,20 @@ impl RecognitionSession {
     fn close_capture(&self) {
         close_capture(&self.buffer, &self.capture_enabled);
     }
+}
+
+/// Останавливает новые системные блоки по таймеру, не ожидая распознавания.
+fn schedule_capture_cutoff(
+    capture_enabled: Arc<AtomicBool>,
+    requested_at: Instant,
+) -> std::io::Result<JoinHandle<()>> {
+    let cutoff = requested_at + STOP_CAPTURE_GRACE;
+    thread::Builder::new()
+        .name("workspace-dictation-stop-cutoff".to_owned())
+        .spawn(move || {
+            thread::sleep(cutoff.saturating_duration_since(Instant::now()));
+            capture_enabled.store(false, Ordering::Release);
+        })
 }
 
 /// Fake-захват для проверки кнопки диктовки в окне без доступа к системному микрофону.
@@ -1039,7 +1059,7 @@ fn startup_cancelled(commands: &Receiver<SessionCommand>, cancelled: &AtomicBool
         return true;
     }
     match commands.try_recv() {
-        Ok(SessionCommand::Cancel | SessionCommand::Stop)
+        Ok(SessionCommand::Cancel | SessionCommand::Stop(_))
         | Err(mpsc::TryRecvError::Disconnected) => true,
         Err(mpsc::TryRecvError::Empty) => false,
     }
@@ -1175,7 +1195,9 @@ fn run_capture_loop(
     let mut first_inference = true;
     let mut last_inference = Instant::now();
     let mut assembler = TranscriptAssembler::new(session_id);
+    let mut processed_until = 0_u64; // Последняя позиция аудио, переданная модели независимо от текста.
     let mut stop = false;
+    let mut stop_requested_at = None;
     let mut failed = false;
     let mut cancelled_session = false;
     while !stop && !failed && !cancelled_session && !cancelled.load(Ordering::Acquire) {
@@ -1185,9 +1207,14 @@ fn run_capture_loop(
             break;
         }
         match commands.recv_timeout(WORKER_POLL_INTERVAL) {
-            Ok(SessionCommand::Stop) | Err(RecvTimeoutError::Disconnected) => {
+            Ok(SessionCommand::Stop(requested_at)) => {
                 stop = true;
+                stop_requested_at = Some(requested_at);
                 log::debug!("dictation session={session_id} state=stop_requested");
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                stop = true;
+                stop_requested_at = Some(Instant::now());
             }
             Ok(SessionCommand::Cancel) => {
                 cancelled_session = true;
@@ -1222,6 +1249,19 @@ fn run_capture_loop(
         let Some(window) = window.filter(|window| window.samples.len() >= minimum_samples) else {
             continue;
         };
+        if window.start_sample > processed_until {
+            log::error!(
+                "dictation session={session_id} state=audio_buffer_overflow start_sample={} processed_until={}",
+                window.start_sample,
+                processed_until
+            );
+            send_event(
+                &events,
+                RecognitionEvent::Failed(RecognitionError::MicrophoneFailed),
+            );
+            failed = true;
+            break;
+        }
         first_inference = false;
         last_inference = Instant::now();
         let inference_started = Instant::now();
@@ -1244,6 +1284,9 @@ fn run_capture_loop(
                     segments.len()
                 );
                 let snapshot = assembler.update(&window, &segments, false);
+                processed_until = window
+                    .start_sample
+                    .saturating_add(window.samples.len() as u64);
                 let is_first_snapshot = snapshot.revision == 1;
                 if is_first_snapshot {
                     log::info!(
@@ -1265,9 +1308,20 @@ fn run_capture_loop(
         }
     }
 
-    capture_enabled.store(false, Ordering::Release);
-    capture.stop();
     if stop && !cancelled_session && !cancelled.load(Ordering::Acquire) && !failed {
+        if !wait_for_stop_grace(
+            &commands,
+            &cancelled,
+            stop_requested_at.unwrap_or_else(Instant::now),
+        ) {
+            cancelled_session = true;
+        }
+    }
+    if stop && !cancelled_session && !cancelled.load(Ordering::Acquire) && !failed {
+        // Закрываем источник и вычитываем очередь, пока callback ещё может записать её хвост.
+        capture_enabled.store(false, Ordering::Release);
+        capture.stop();
+        close_capture(&buffer, &capture_enabled);
         log::info!("dictation session={session_id} state=final_inference_started");
         let window = buffer
             .lock()
@@ -1279,28 +1333,49 @@ fn run_capture_loop(
                 start_sample: 0,
                 samples: Vec::new(),
             });
-        if !window.samples.is_empty() {
-            match transcriber.transcribe(&window.samples) {
-                Ok(segments) => {
-                    log::info!(
-                        "dictation session={session_id} state=final_inference_complete elapsed_ms={} audio_ms={} segments={}",
-                        session_started.elapsed().as_millis(),
-                        window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64,
-                        segments.len()
-                    );
-                    let snapshot = assembler.update(&window, &segments, true);
-                    send_event(&events, RecognitionEvent::Snapshot(snapshot));
-                }
-                Err(error) => {
-                    log::warn!("dictation session={session_id} state=final_inference_failed");
-                    send_event(&events, RecognitionEvent::Failed(error));
-                    failed = true;
+        if window.start_sample > processed_until {
+            log::error!(
+                "dictation session={session_id} state=audio_buffer_overflow_before_final_decode start_sample={} processed_until={}",
+                window.start_sample,
+                processed_until
+            );
+            send_event(
+                &events,
+                RecognitionEvent::Failed(RecognitionError::MicrophoneFailed),
+            );
+            failed = true;
+        }
+        if !failed && !window.samples.is_empty() {
+            let result = transcriber.transcribe(&window.samples);
+            if cancelled.load(Ordering::Acquire) {
+                cancelled_session = true;
+            } else {
+                match result {
+                    Ok(segments) => {
+                        log::info!(
+                            "dictation session={session_id} state=final_inference_complete elapsed_ms={} audio_ms={} segments={}",
+                            session_started.elapsed().as_millis(),
+                            window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64,
+                            segments.len()
+                        );
+                        let snapshot = assembler.update(&window, &segments, true);
+                        send_event(&events, RecognitionEvent::Snapshot(snapshot));
+                    }
+                    Err(error) => {
+                        log::warn!("dictation session={session_id} state=final_inference_failed");
+                        send_event(&events, RecognitionEvent::Failed(error));
+                        failed = true;
+                    }
                 }
             }
-        } else {
+        } else if !failed {
             let snapshot = assembler.update(&window, &[], true);
             send_event(&events, RecognitionEvent::Snapshot(snapshot));
         }
+    } else {
+        // Отмена и ошибки закрывают источник сразу, без финального распознавания.
+        close_capture(&buffer, &capture_enabled);
+        capture.stop();
     }
     let end_state = if failed {
         "failed"
@@ -1314,6 +1389,30 @@ fn run_capture_loop(
         session_started.elapsed().as_millis()
     );
     send_event(&events, RecognitionEvent::Stopped);
+}
+
+/// Оставляет микрофон открытым после Stop, позволяя завершиться хвосту callback.
+/// Возвращает false, если отмена пришла во время grace period.
+fn wait_for_stop_grace(
+    commands: &Receiver<SessionCommand>,
+    cancelled: &AtomicBool,
+    requested_at: Instant,
+) -> bool {
+    let deadline = requested_at + STOP_CAPTURE_GRACE;
+    while Instant::now() < deadline {
+        if cancelled.load(Ordering::Acquire) {
+            return false;
+        }
+        match commands.recv_timeout(
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(WORKER_POLL_INTERVAL),
+        ) {
+            Ok(SessionCommand::Cancel) | Err(RecvTimeoutError::Disconnected) => return false,
+            Ok(SessionCommand::Stop(_)) | Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    !cancelled.load(Ordering::Acquire)
 }
 
 /// Переводит низкоуровневую причину захвата в стабильную ошибку для композера.
@@ -1400,6 +1499,13 @@ trait CaptureHandle: Send {
     fn stop(&mut self);
 }
 
+/// Передаёт обработчику все блоки очереди до её закрытия, включая принятые перед cutoff.
+fn drain_audio_queue(audio: Receiver<AudioBlock>, sample_rate: u32, mut on_audio: AudioCallback) {
+    while let Ok(block) = audio.recv() {
+        on_audio(sample_rate, block);
+    }
+}
+
 /// Использует системный микрофон из адаптера платформы.
 struct SystemCaptureFactory;
 
@@ -1409,7 +1515,7 @@ impl CaptureFactory for SystemCaptureFactory {
         &self,
         session_id: Uuid,
         session_started: Instant,
-        mut on_audio: AudioCallback,
+        on_audio: AudioCallback,
         capture_enabled: Arc<AtomicBool>,
     ) -> Result<Box<dyn CaptureHandle>, MicrophoneError> {
         let mut microphone =
@@ -1419,14 +1525,7 @@ impl CaptureFactory for SystemCaptureFactory {
         let errors = microphone.take_errors();
         let collector = thread::Builder::new()
             .name("workspace-dictation-audio".to_owned())
-            .spawn(move || {
-                while let Ok(block) = audio.recv() {
-                    if !capture_enabled.load(Ordering::Acquire) {
-                        continue;
-                    }
-                    on_audio(sample_rate, block);
-                }
-            })
+            .spawn(move || drain_audio_queue(audio, sample_rate, on_audio))
             .map_err(|_| MicrophoneError::StreamFailed)?;
         Ok(Box::new(SystemCapture {
             microphone: Some(microphone),
@@ -1738,6 +1837,46 @@ mod tests {
         }
     }
 
+    /// Запоминает размер последнего аудио, чтобы проверить финальный cutoff.
+    struct CountingTranscriber(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Transcriber for CountingTranscriber {
+        /// Запоминает объём каждого прохода и возвращает короткий тестовый текст.
+        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
+            self.0.store(samples.len(), Ordering::Release);
+            Ok(vec![TimedSegment {
+                start: 0,
+                end: samples.len() as u64,
+                text: "Хвост сохранён".to_owned(),
+            }])
+        }
+    }
+
+    /// Блокирует финальный проход, чтобы отмену можно было послать точно во время decode.
+    struct BlockingFinalTranscriber {
+        final_entered: Sender<()>,
+        final_release: Receiver<()>,
+        calls: usize,
+    }
+
+    impl Transcriber for BlockingFinalTranscriber {
+        /// Задерживает второй проход и после него возвращает фиксированный сегмент.
+        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
+            self.calls += 1;
+            if self.calls == 2 {
+                let _ = self.final_entered.send(());
+                self.final_release
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("тест должен отпустить финальный decode");
+            }
+            Ok(vec![TimedSegment {
+                start: 0,
+                end: samples.len() as u64,
+                text: "Финальный текст".to_owned(),
+            }])
+        }
+    }
+
     /// Задерживает подготовку модели, пока тест проверяет, что микрофон уже пишет.
     struct DelayedModelLoader {
         entered: Sender<()>,   // Сообщает, что модельный прогрев начался.
@@ -1897,7 +2036,7 @@ mod tests {
     fn worker_loop_uses_injected_capture_and_transcriber() {
         let session_id = Uuid::new_v4();
         let (commands, command_rx) = mpsc::channel();
-        commands.send(SessionCommand::Stop).unwrap();
+        commands.send(SessionCommand::Stop(Instant::now())).unwrap();
         let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
         let cancelled = Arc::new(AtomicBool::new(false));
         let capture_enabled = Arc::new(AtomicBool::new(true));
@@ -1934,6 +2073,186 @@ mod tests {
         assert_eq!(snapshot.session_id, session_id);
         assert_eq!(snapshot.text, "Проверка работает");
         assert!(snapshot.is_final);
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Stopped)
+        ));
+    }
+
+    /// Collector вычитывает уже поставленные блоки после cutoff и до финального чтения буфера.
+    #[test]
+    fn queued_audio_is_drained_after_capture_cutoff() {
+        let buffer = Arc::new(Mutex::new(CaptureBuffer::new()));
+        let (audio_tx, audio_rx) = mpsc::channel();
+        for _ in 0..2 {
+            audio_tx
+                .send(AudioBlock {
+                    samples: vec![0.1; SAMPLE_RATE as usize],
+                    rms_level: 0.1,
+                })
+                .unwrap();
+        }
+        drop(audio_tx);
+        let capture_enabled = Arc::new(AtomicBool::new(false));
+        let callback_buffer = buffer.clone();
+        drain_audio_queue(
+            audio_rx,
+            SAMPLE_RATE,
+            Box::new(move |sample_rate, block| {
+                let mut buffer = callback_buffer
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if buffer.accepting {
+                    buffer
+                        .ring
+                        .get_or_insert_with(|| AudioRing::new(sample_rate))
+                        .push_mono(&block.samples);
+                }
+            }),
+        );
+
+        assert_eq!(
+            buffer
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .ring
+                .as_ref()
+                .map(AudioRing::len),
+            Some(SAMPLE_RATE as usize * 2)
+        );
+        assert!(!capture_enabled.load(Ordering::Acquire));
+    }
+
+    /// Stop ждёт хвост callback, включает его в итоговое аудио и завершает финальным снимком.
+    #[test]
+    fn stop_keeps_audio_arriving_during_grace_period() {
+        let session_id = Uuid::new_v4();
+        let (commands, command_rx) = mpsc::channel();
+        let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let capture_enabled = Arc::new(AtomicBool::new(true));
+        let buffer = Arc::new(Mutex::new(CaptureBuffer::new()));
+        let callback = Arc::new(Mutex::new(None));
+        let capture = HeldCallbackFactory {
+            callback: callback.clone(),
+        };
+        let final_samples = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_capture_enabled = capture_enabled.clone();
+        let worker = thread::spawn({
+            let final_samples = final_samples.clone();
+            move || {
+                let mut transcriber = CountingTranscriber(final_samples);
+                run_recognition_loop(
+                    session_id,
+                    command_rx,
+                    events_tx,
+                    cancelled,
+                    &capture,
+                    &mut transcriber,
+                    Instant::now(),
+                    worker_capture_enabled,
+                    buffer,
+                );
+            }
+        });
+
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Listening)
+        ));
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Snapshot(snapshot)) if !snapshot.is_final
+        ));
+        let stop_at = Instant::now();
+        commands.send(SessionCommand::Stop(stop_at)).unwrap();
+        thread::sleep(Duration::from_millis(80));
+        callback
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+            .expect("захват сохраняет callback")(
+            SAMPLE_RATE,
+            AudioBlock {
+                samples: vec![0.2; SAMPLE_RATE as usize],
+                rms_level: 0.2,
+            },
+        );
+        worker.join().expect("рабочий поток должен завершиться");
+
+        assert_eq!(
+            final_samples.load(Ordering::Acquire),
+            SAMPLE_RATE as usize * 4,
+            "финальное распознавание включает блок, пришедший в grace period"
+        );
+        loop {
+            match futures::executor::block_on(events_rx.next()) {
+                Some(RecognitionEvent::Snapshot(snapshot)) if snapshot.is_final => break,
+                Some(RecognitionEvent::Level(_)) => continue,
+                event => panic!("ожидался финальный снимок, получено {event:?}"),
+            }
+        }
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Stopped)
+        ));
+    }
+
+    /// Cancel во время финального decode подавляет снимок, даже если модель вернула текст.
+    #[test]
+    fn cancel_during_final_decode_suppresses_final_snapshot() {
+        let session_id = Uuid::new_v4();
+        let (commands, command_rx) = mpsc::channel();
+        let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let capture_enabled = Arc::new(AtomicBool::new(true));
+        let buffer = Arc::new(Mutex::new(CaptureBuffer::new()));
+        let capture = FakeCaptureFactory {
+            blocks: vec![AudioBlock {
+                samples: vec![0.1; SAMPLE_RATE as usize * 3],
+                rms_level: 0.1,
+            }],
+        };
+        let (final_entered, final_entered_rx) = mpsc::channel();
+        let (final_release, final_release_rx) = mpsc::channel();
+        let worker_cancelled = cancelled.clone();
+        let worker_capture_enabled = capture_enabled.clone();
+        let worker = thread::spawn(move || {
+            let mut transcriber = BlockingFinalTranscriber {
+                final_entered,
+                final_release: final_release_rx,
+                calls: 0,
+            };
+            run_recognition_loop(
+                session_id,
+                command_rx,
+                events_tx,
+                worker_cancelled,
+                &capture,
+                &mut transcriber,
+                Instant::now(),
+                worker_capture_enabled,
+                buffer,
+            );
+        });
+
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Listening)
+        ));
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Snapshot(snapshot)) if !snapshot.is_final
+        ));
+        commands.send(SessionCommand::Stop(Instant::now())).unwrap();
+        final_entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("должен начаться финальный decode");
+        cancelled.store(true, Ordering::Release);
+        commands.send(SessionCommand::Cancel).unwrap();
+        final_release.send(()).unwrap();
+        worker.join().expect("рабочий поток должен завершиться");
+
         assert!(matches!(
             futures::executor::block_on(events_rx.next()),
             Some(RecognitionEvent::Stopped)
@@ -1979,7 +2298,7 @@ mod tests {
             futures::executor::block_on(events_rx.next()),
             Some(RecognitionEvent::Snapshot(snapshot)) if !snapshot.is_final
         ));
-        commands.send(SessionCommand::Stop).unwrap();
+        commands.send(SessionCommand::Stop(Instant::now())).unwrap();
         worker.join().expect("рабочий поток должен завершиться");
     }
 
@@ -2041,7 +2360,7 @@ mod tests {
         );
 
         close_capture(&buffer, &capture_enabled);
-        commands.send(SessionCommand::Stop).unwrap();
+        commands.send(SessionCommand::Stop(Instant::now())).unwrap();
         if let Some(callback) = callback
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -2261,16 +2580,16 @@ mod tests {
             .recv_timeout(Duration::from_secs(3))
             .expect("должен начаться периодический decode");
         assert_eq!(received_samples, SAMPLE_RATE as usize * 3);
-        close_capture(&buffer, &capture_enabled);
-        let cutoff_samples = buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ring
-            .as_ref()
-            .unwrap()
-            .snapshot(usize::MAX)
-            .samples
-            .len();
+        assert!(matches!(
+            futures::executor::block_on(events_rx.next()),
+            Some(RecognitionEvent::Listening)
+        ));
+        let stop_requested_at = Instant::now();
+        commands
+            .send(SessionCommand::Stop(stop_requested_at))
+            .unwrap();
+        let cutoff = schedule_capture_cutoff(capture_enabled.clone(), stop_requested_at).unwrap();
+        thread::sleep(Duration::from_millis(80));
         let mut callback_guard = callback.lock().unwrap_or_else(|error| error.into_inner());
         callback_guard.as_mut().unwrap()(
             SAMPLE_RATE,
@@ -2280,6 +2599,10 @@ mod tests {
             },
         );
         drop(callback_guard);
+        cutoff
+            .join()
+            .expect("таймер должен ограничить захват во время decode");
+        assert!(!capture_enabled.load(Ordering::Acquire));
         assert_eq!(
             buffer
                 .lock()
@@ -2290,10 +2613,9 @@ mod tests {
                 .snapshot(usize::MAX)
                 .samples
                 .len(),
-            cutoff_samples,
-            "callback после cutoff не должен добавлять samples"
+            SAMPLE_RATE as usize * 4,
+            "хвост, попавший в очередь до cutoff, остаётся доступен для финализации"
         );
-        commands.send(SessionCommand::Stop).unwrap();
         release_tx.send(()).unwrap();
         worker.join().unwrap();
         *callback.lock().unwrap_or_else(|error| error.into_inner()) = None;

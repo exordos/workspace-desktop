@@ -135,8 +135,10 @@ impl Editor {
                 self.anchor = end;
                 self.caret = end;
             } else {
-                self.anchor = translate_cursor(self.anchor, &previous_range, replacement.len());
-                self.caret = translate_cursor(self.caret, &previous_range, replacement.len());
+                self.anchor =
+                    translate_cursor(self.anchor, &previous_range, &previous_text, &replacement);
+                self.caret =
+                    translate_cursor(self.caret, &previous_range, &previous_text, &replacement);
             }
             self.marked = None;
         }
@@ -224,14 +226,26 @@ fn needs_space_after(right: Option<char>) -> bool {
     right.is_some_and(|character| character.is_alphanumeric() || matches!(character, '@' | '#'))
 }
 
-/// Сохраняет положение курсора при замене текста перед ним.
-fn translate_cursor(cursor: usize, replaced: &Range<usize>, inserted_len: usize) -> usize {
+/// Переносит курсор после замены текста, сохраняя позицию по числу символов.
+fn translate_cursor(
+    cursor: usize,
+    replaced: &Range<usize>,
+    previous: &str,
+    inserted: &str,
+) -> usize {
     if cursor <= replaced.start {
         cursor
     } else if cursor >= replaced.end {
-        cursor - (replaced.end - replaced.start) + inserted_len
+        cursor - (replaced.end - replaced.start) + inserted.len()
     } else {
-        replaced.start + (cursor - replaced.start).min(inserted_len)
+        // Байтовые смещения старого и нового текста не совпадают, поэтому
+        // внутри заменённого участка переносим позицию по числу Unicode-символов.
+        let character_offset = previous[..cursor - replaced.start].chars().count();
+        replaced.start
+            + inserted
+                .char_indices()
+                .nth(character_offset)
+                .map_or(inserted.len(), |(byte_offset, _)| byte_offset)
     }
 }
 
@@ -270,9 +284,9 @@ mod tests {
     /// Сдвигает позиции курсора только при изменении участка перед ними.
     #[test]
     fn cursor_translation_preserves_positions_outside_replacement() {
-        assert_eq!(translate_cursor(2, &(4..7), 5), 2);
-        assert_eq!(translate_cursor(9, &(4..7), 5), 11);
-        assert_eq!(translate_cursor(5, &(4..7), 1), 5);
+        assert_eq!(translate_cursor(2, &(4..7), "abc", "12345"), 2);
+        assert_eq!(translate_cursor(9, &(4..7), "abc", "12345"), 11);
+        assert_eq!(translate_cursor(5, &(4..7), "abc", "1"), 5);
     }
 
     /// Обновляет только диапазон речи и сохраняет текст до и после него.
@@ -350,6 +364,31 @@ mod tests {
                 assert_eq!(editor.text(), "Речь!");
                 assert!(!editor.apply_dictation_snapshot(session, 2, "Речь менялась", cx));
                 assert_eq!(editor.text(), "Речь!");
+            });
+        });
+    }
+
+    /// Переносит курсор с не-ASCII смещения на границу и позволяет продолжить ввод.
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn revised_unicode_snapshot_keeps_manual_cursor_on_character_boundary(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (editor, _) = cx.add_window_view(|_, cx| Editor::for_composer(cx));
+        let session = Uuid::new_v4();
+        cx.update(|app| {
+            editor.update(app, |editor, cx| {
+                assert!(editor.begin_dictation(session, cx));
+                assert!(editor.apply_dictation_snapshot(session, 1, "abc", cx));
+                // Старый расчёт оставил бы курсор на байте 1 внутри первой буквы «я».
+                editor.anchor = 1;
+                editor.caret = 1;
+                assert!(editor.apply_dictation_snapshot(session, 2, "яя", cx));
+                assert_eq!(editor.text(), "яя");
+                assert_eq!(editor.caret, "я".len());
+                assert!(editor.text().is_char_boundary(editor.caret));
+                editor.replace(editor.caret..editor.caret, "!", cx);
+                assert_eq!(editor.text(), "я!я");
             });
         });
     }
