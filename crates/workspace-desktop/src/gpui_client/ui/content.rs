@@ -96,8 +96,8 @@ pub enum AvatarSize {
 pub enum AvatarPresence {
     #[default]
     Hidden, // Индикатор не нужен.
-    Online, // Пользователь в сети.
-    Away,   // Пользователь отошёл.
+    Online,  // Пользователь в сети.
+    Away,    // Пользователь отошёл.
     Offline, // Пользователь вне сети.
 }
 
@@ -367,7 +367,12 @@ impl ChatRow {
                     .items_start()
                     .child(self.avatar.render(palette)),
             )
-            .child(Self::text_with_caption(palette, self.title, self.preview, caption))
+            .child(Self::text_with_caption(
+                palette,
+                self.title,
+                self.preview,
+                caption,
+            ))
             .children(Self::metadata(
                 palette,
                 self.time,
@@ -395,7 +400,9 @@ impl ChatRow {
 
     /// Объединяет название с готовой подписью или стандартной строкой.
     fn text_with_caption(
-        palette: Palette, title: SharedString, preview: Option<ChatRowPreview>,
+        palette: Palette,
+        title: SharedString,
+        preview: Option<ChatRowPreview>,
         caption: Option<AnyElement>,
     ) -> Div {
         div()
@@ -408,15 +415,17 @@ impl ChatRow {
                 ellipsized_label(palette, TextRole::Label, one_line(&title))
                     .debug_selector(|| "chat-row-title".into()),
             )
-            .children(caption.or_else(|| preview.map(|preview| {
-                let text = match preview.sender {
-                    Some(sender) => format!("{sender}: {}", preview.text),
-                    None => preview.text.to_string(),
-                };
-                ellipsized_label(palette, TextRole::Caption, one_line(&text))
-                    .debug_selector(|| "chat-row-preview".into())
-                    .into_any_element()
-            })))
+            .children(caption.or_else(|| {
+                preview.map(|preview| {
+                    let text = match preview.sender {
+                        Some(sender) => format!("{sender}: {}", preview.text),
+                        None => preview.text.to_string(),
+                    };
+                    ellipsized_label(palette, TextRole::Caption, one_line(&text))
+                        .debug_selector(|| "chat-row-preview".into())
+                        .into_any_element()
+                })
+            }))
     }
 
     /// Размещает индикаторы над временем; ширина колонки защищена от длинных имён.

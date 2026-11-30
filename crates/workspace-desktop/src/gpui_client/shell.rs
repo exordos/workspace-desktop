@@ -118,9 +118,11 @@ impl Shell {
             ShellAction::Sidebar(SidebarAction::OpenChatDetails { route, generation }) => {
                 self.open_sidebar_route(route, generation)
             }
-            ShellAction::Sidebar(SidebarAction::OpenCreatedTopic { session, stream_id, topic }) => {
-                self.open_created_topic(&session, stream_id, topic)
-            }
+            ShellAction::Sidebar(SidebarAction::OpenCreatedTopic {
+                session,
+                stream_id,
+                topic,
+            }) => self.open_created_topic(&session, stream_id, topic),
             ShellAction::Sidebar(SidebarAction::OpenActivity { page, session }) => {
                 self.open_activity(page, session)
             }
@@ -537,7 +539,10 @@ impl Shell {
 
     /// Открывает точную тему, которую Core подтвердил при создании темы или канала.
     pub(super) fn open_created_topic(
-        &mut self, session: &AccountSession, stream_id: Uuid, topic_id: Uuid,
+        &mut self,
+        session: &AccountSession,
+        stream_id: Uuid,
+        topic_id: Uuid,
     ) -> Option<ShellEffect> {
         self.open_confirmed_chat(
             session,
@@ -628,7 +633,11 @@ impl Shell {
             return None;
         }
         self.open_sidebar_route(
-            ChatRoute { owner: source.route.owner.clone(), scope, entry: ChatEntry::Latest },
+            ChatRoute {
+                owner: source.route.owner.clone(),
+                scope,
+                entry: ChatEntry::Latest,
+            },
             source.generation,
         )
     }

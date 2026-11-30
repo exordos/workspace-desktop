@@ -30,8 +30,8 @@ use crate::gpui_client::{
 
 /// Переход к защищённой форме из диалога создания канала.
 pub(super) struct OpenEncryptedChannel {
-    pub session: AccountSession,       // Выбранный вход, которому принадлежит действие.
-    pub opener: FocusHandle,           // Кнопка в сайдбаре для возврата после закрытия.
+    pub session: AccountSession, // Выбранный вход, которому принадлежит действие.
+    pub opener: FocusHandle,     // Кнопка в сайдбаре для возврата после закрытия.
     pub fields: EncryptedChannelFields, // Введённые поля обычной формы.
 }
 
@@ -65,7 +65,13 @@ impl Client {
             panel.open_modal(&intent.session, intent.opener, window, cx, |_, cx| {
                 let view = cx.new(|cx| {
                     CreateEncryptedChannel::new(
-                        root, host, session, activation, runtime, intent.fields, cx,
+                        root,
+                        host,
+                        session,
+                        activation,
+                        runtime,
+                        intent.fields,
+                        cx,
                     )
                 });
                 active = Some(view.downgrade());
@@ -100,9 +106,9 @@ impl Client {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let effect =
-            self.shell
-                .open_created_topic(session, created.stream_id, created.topic_id);
+        let effect = self
+            .shell
+            .open_created_topic(session, created.stream_id, created.topic_id);
         let opened = effect.is_some();
         if opened {
             self.sidebar
@@ -117,7 +123,11 @@ impl Client {
             .detach();
             self.apply(effect, cx);
         }
-        if self.right_panel.read(cx).modal_is::<CreateEncryptedChannel>() {
+        if self
+            .right_panel
+            .read(cx)
+            .modal_is::<CreateEncryptedChannel>()
+        {
             self.right_panel
                 .update(cx, |panel, cx| panel.close_modal(window, cx));
         }
@@ -453,7 +463,8 @@ impl Render for CreateEncryptedChannel {
                     palette,
                     TextRole::Caption,
                     t("desktop.conversation.encryptedChannel.couldNotConfirmChannelCreation"),
-                ).debug_selector(|| "e2ee-channel-failure".into())
+                )
+                .debug_selector(|| "e2ee-channel-failure".into())
             }))
             .children((self.failed && !self.loaded).then(|| {
                 Button::new("e2ee-channel-reload", t("common.retry")).render(

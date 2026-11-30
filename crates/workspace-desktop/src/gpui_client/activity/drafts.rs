@@ -545,7 +545,10 @@ impl Render for ActivityDrafts {
                     .as_ref()
                     .is_none_or(|list| list.status == ChatListStatus::Loading);
             let (selector, message) = if waiting {
-                ("drafts-loading", language.tr("desktop.activity.drafts.loading"))
+                (
+                    "drafts-loading",
+                    language.tr("desktop.activity.drafts.loading"),
+                )
             } else {
                 ("drafts-empty", language.tr("activity.noDrafts"))
             };

@@ -92,14 +92,7 @@ impl Picker {
                 })
                 .collect::<Vec<_>>();
             if filtered.is_empty() {
-                list = list.child(
-                    label(
-                        palette,
-                        TextRole::Body,
-                        text("channel.noMembers"),
-                    )
-                    .py_2(),
-                );
+                list = list.child(label(palette, TextRole::Body, text("channel.noMembers")).py_2());
             }
             for (id, user) in filtered {
                 let chosen = self.selected.contains(id);
@@ -266,15 +259,12 @@ impl Picker {
                             .justify_end()
                             .gap_2()
                             .child(
-                                Button::new(
-                                    "details-member-picker-cancel",
-                                    text("common.cancel"),
-                                )
-                                .render(
-                                    palette,
-                                    None,
-                                    action(cx, Conversation::close_member_picker),
-                                ),
+                                Button::new("details-member-picker-cancel", text("common.cancel"))
+                                    .render(
+                                        palette,
+                                        None,
+                                        action(cx, Conversation::close_member_picker),
+                                    ),
                             )
                             .child(
                                 submit

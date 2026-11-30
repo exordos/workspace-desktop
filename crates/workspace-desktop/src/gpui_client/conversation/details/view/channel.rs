@@ -15,8 +15,8 @@ use super::{
 use crate::gpui_client::{
     preferences::Language,
     ui::{
-        BadgeTone, Icon, Palette, PersonRow, TextRole, activate, ellipsized_label, label, mention_badge,
-        popup::tooltip, text_role, unread_badge,
+        BadgeTone, Icon, Palette, PersonRow, TextRole, activate, ellipsized_label, label,
+        mention_badge, popup::tooltip, text_role, unread_badge,
     },
 };
 

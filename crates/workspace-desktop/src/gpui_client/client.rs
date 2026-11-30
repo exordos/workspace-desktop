@@ -13,8 +13,8 @@ mod preference_runtime;
 use std::collections::HashMap;
 
 use gpui::{
-    AnyView, Context, Entity, FocusHandle, StyleRefinement, Subscription, Task,
-    Window, div, prelude::*, px,
+    AnyView, Context, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
+    prelude::*, px,
 };
 use workspace_core::{
     auth::SessionStatus,
@@ -117,10 +117,10 @@ pub(super) struct Client {
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
-    sidebar_visible: bool,  // Показывается ли каталог в рабочем разделе.
-    search_return: Option<FocusHandle>, // Куда вернуться после завершения поиска сочетанием.
+    sidebar_visible: bool,               // Показывается ли каталог в рабочем разделе.
+    search_return: Option<FocusHandle>,  // Куда вернуться после завершения поиска сочетанием.
     idle: Option<preference_runtime::IdleSession>, // Таймер автовыхода для выбранного входа.
-    places: preference_runtime::Places, // Маршруты навигации назад и вперёд выбранного входа.
+    places: preference_runtime::Places,  // Маршруты навигации назад и вперёд выбранного входа.
     conversation: Option<Entity<Conversation>>, // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
@@ -520,7 +520,10 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         let effect = self.reconcile_sign_in(cx).or(effect);
-        if let Some(activation) = self.runtime.select_encryption_session(self.shell.selected()) {
+        if let Some(activation) = self
+            .runtime
+            .select_encryption_session(self.shell.selected())
+        {
             self.reconcile_key_inbox(activation, cx);
         }
         self.sync_right_panel_context(cx);
@@ -703,10 +706,13 @@ impl Client {
             },
         )
         .detach();
-        cx.subscribe(&conversation, |client, _, intent: &DetailsProfileIntent, cx| {
-            client.details_profile_requested = Some(intent.clone());
-            cx.notify();
-        })
+        cx.subscribe(
+            &conversation,
+            |client, _, intent: &DetailsProfileIntent, cx| {
+                client.details_profile_requested = Some(intent.clone());
+                cx.notify();
+            },
+        )
         .detach();
         self.conversation = Some(conversation);
     }

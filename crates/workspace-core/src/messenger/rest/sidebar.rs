@@ -43,9 +43,9 @@ struct UpdateNotifications {
 /// Подтверждение записи политики для конкретного стрима и пользователя.
 #[derive(Deserialize)]
 struct KeySharingResponse {
-    uuid: Uuid,                        // UUID изменённого стрима.
-    project_id: String,               // Проект текущего входа.
-    user_uuid: String,                // Пользователь текущего входа.
+    uuid: Uuid,                         // UUID изменённого стрима.
+    project_id: String,                 // Проект текущего входа.
+    user_uuid: String,                  // Пользователь текущего входа.
     allow_key_sharing_by_holders: bool, // Значение политики после записи.
 }
 
@@ -656,11 +656,21 @@ mod stream_tests {
         assert!(!settings.can_add_members);
 
         let owner_id = std::mem::replace(&mut owner.user_id, peer.to_string());
-        assert!(!stream.sidebar_metadata(&owner).unwrap().can_edit_key_sharing);
+        assert!(
+            !stream
+                .sidebar_metadata(&owner)
+                .unwrap()
+                .can_edit_key_sharing
+        );
         owner.user_id = owner_id;
 
         stream.allow_key_sharing_by_holders = None;
-        assert!(!stream.sidebar_metadata(&owner).unwrap().can_edit_key_sharing);
+        assert!(
+            !stream
+                .sidebar_metadata(&owner)
+                .unwrap()
+                .can_edit_key_sharing
+        );
 
         stream.allow_key_sharing_by_holders = Some(true);
         stream.encryption = Some(Value::Bool(false));
@@ -687,8 +697,24 @@ mod topic_tests {
         let stream_id = Uuid::new_v4();
         let topic_id = Uuid::new_v4();
         for (action, raw, active, passive, summary, enabled, new_messages) in [
-            ("updated", 4, 1, 3, Some("  Серверная сводка  "), Some(false), Some(true)),
-            ("read", 0, 0, 0, Some("  Серверная сводка  "), Some(true), Some(false)),
+            (
+                "updated",
+                4,
+                1,
+                3,
+                Some("  Серверная сводка  "),
+                Some(false),
+                Some(true),
+            ),
+            (
+                "read",
+                0,
+                0,
+                0,
+                Some("  Серверная сводка  "),
+                Some(true),
+                Some(false),
+            ),
             ("updated", 0, 0, 0, None, None, None),
         ] {
             let event = serde_json::json!({
@@ -744,7 +770,10 @@ mod topic_tests {
             assert_eq!(topic.passive_unread_count, passive);
             assert_eq!(topic.summary.as_deref(), summary.map(str::trim));
             assert_eq!(topic.summary_enabled, enabled.unwrap_or(true));
-            assert_eq!(topic.summary_has_new_messages, new_messages.unwrap_or_default());
+            assert_eq!(
+                topic.summary_has_new_messages,
+                new_messages.unwrap_or_default()
+            );
         }
     }
 }

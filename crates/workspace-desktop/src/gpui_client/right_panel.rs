@@ -234,7 +234,11 @@ impl RightPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !key.scope.matches(self.account.as_ref(), self.conversation.as_ref()) || self.is_active(&key) {
+        if !key
+            .scope
+            .matches(self.account.as_ref(), self.conversation.as_ref())
+            || self.is_active(&key)
+        {
             return;
         }
 
@@ -346,7 +350,13 @@ impl RightPanel {
         cx: &mut Context<Self>,
         build: impl FnOnce(FocusHandle, &mut Context<Self>) -> Entity<V>,
     ) -> bool {
-        self.open_scoped_modal(Scope::Conversation(address.clone()), opener, window, cx, build)
+        self.open_scoped_modal(
+            Scope::Conversation(address.clone()),
+            opener,
+            window,
+            cx,
+            build,
+        )
     }
 
     /// Проверяет владельца перед созданием содержимого и ставит фокус в диалог.
@@ -358,7 +368,8 @@ impl RightPanel {
         cx: &mut Context<Self>,
         build: impl FnOnce(FocusHandle, &mut Context<Self>) -> Entity<V>,
     ) -> bool {
-        if !scope.matches(self.account.as_ref(), self.conversation.as_ref()) || self.modal.is_some() {
+        if !scope.matches(self.account.as_ref(), self.conversation.as_ref()) || self.modal.is_some()
+        {
             return false;
         }
         let region = cx.focus_handle();

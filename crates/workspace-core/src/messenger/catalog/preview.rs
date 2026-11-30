@@ -434,6 +434,9 @@ mod tests {
         );
         engine.select_session(None);
         assert_eq!(summary.with_preview(Clone::clone), None);
-        assert!(matches!(preview.body(), SidebarPreviewBody::Encrypted { .. }));
+        assert!(matches!(
+            preview.body(),
+            SidebarPreviewBody::Encrypted { .. }
+        ));
     }
 }

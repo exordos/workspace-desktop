@@ -296,7 +296,9 @@ mod tests {
     #[test]
     fn short_preview_localizes_reference_parts_without_targets() {
         let id = uuid::Uuid::from_u128(1);
-        let body = format!("[Анна](urn:user:{id}) [Борис](urn:user:{id} \"silent\") <@{id}> urn:time:2026-10-13T10:02:00Z");
+        let body = format!(
+            "[Анна](urn:user:{id}) [Борис](urn:user:{id} \"silent\") <@{id}> urn:time:2026-10-13T10:02:00Z"
+        );
         assert_eq!(
             MessagePreview::short(&body, 240).parts(),
             &[
