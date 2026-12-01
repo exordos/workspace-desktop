@@ -1,8 +1,11 @@
 //! Показывает сведения о версии и ведёт на экран лицензий зависимостей клиента.
 
-use gpui::{App, Context, Div, Entity, WeakEntity, Window, div, prelude::*, px};
+use gpui::{App, Context, Div, Entity, FocusHandle, WeakEntity, Window, div, prelude::*, px};
 
-use super::super::Client;
+use super::super::{
+    Client,
+    updates::{Status, UpdateCheck, release_tag},
+};
 use crate::gpui_client::preferences::Preferences;
 use crate::gpui_client::ui::{
     Button, ButtonAppearance, Icon, Palette, TextInput, TextInputChanged, TextRole, activate,
@@ -13,16 +16,23 @@ const LICENSES: &str = include_str!("../../../../assets/open-source-licenses.tsv
 
 /// Боковая страница версии и действий, доступных для этой сборки.
 pub(super) struct About {
-    client: WeakEntity<Client>, // Окно для перехода к списку лицензий.
-    checked: bool,              // Пользователь запросил проверку без настроенного источника.
+    client: WeakEntity<Client>,   // Окно для перехода к списку лицензий.
+    updates: Entity<UpdateCheck>, // Состояние проверки, которое также показывает оболочка.
+    update_focus: FocusHandle,    // Клавиатурный фокус проверки и скачивания.
 }
 
 impl About {
     /// Создаёт новую страницу с актуальной версией приложения.
-    pub(super) fn new(client: WeakEntity<Client>) -> Self {
+    pub(super) fn new(
+        client: WeakEntity<Client>,
+        updates: Entity<UpdateCheck>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         Self {
             client,
-            checked: false,
+            updates,
+            update_focus: cx.focus_handle().tab_stop(true),
         }
     }
 }
@@ -33,24 +43,38 @@ impl Render for About {
         let palette = Palette::for_window(window, cx);
         let language = Preferences::read(cx).language;
         let client = self.client.clone();
+        let tag = release_tag();
         let version = format!(
             "{} {}",
             language.tr("desktop.about.currentVersion"),
-            env!("CARGO_PKG_VERSION")
+            tag.strip_prefix('v').unwrap_or(env!("CARGO_PKG_VERSION"))
         );
-        let mut check = Button::new("profile-update-check", language.tr("update.check"));
-        check.appearance = ButtonAppearance::Primary;
-        let about = cx.weak_entity();
-        let check = check
-            .render(palette, None, move |_, app| {
-                let _ = about.update(app, |view, cx| {
-                    view.checked = true;
-                    log::debug!("event=workspace_update_check result=unconfigured");
-                    cx.notify();
-                });
-            })
-            .w_full()
-            .debug_selector(|| "profile-update-check".into());
+        let status = &self.updates.read(cx).status;
+        let action = match status {
+            Status::Available(update) => {
+                let url = update.url.clone();
+                let mut download =
+                    Button::new("profile-update-download", language.tr("update.download"));
+                download.appearance = ButtonAppearance::Primary;
+                Some(
+                    download.render(palette, Some(&self.update_focus), move |_, app| {
+                        app.open_url(&url)
+                    }),
+                )
+            }
+            Status::Unsupported => None,
+            _ => {
+                let updates = self.updates.downgrade();
+                let mut check = Button::new("profile-update-check", language.tr("update.check"));
+                check.appearance = ButtonAppearance::Primary;
+                check.disabled = matches!(status, Status::Checking);
+                Some(
+                    check.render(palette, Some(&self.update_focus), move |_, app| {
+                        let _ = updates.update(app, |updates, cx| updates.check(cx));
+                    }),
+                )
+            }
+        };
         let licenses = card(palette)
             .id("profile-licenses")
             .debug_selector(|| "profile-licenses".into())
@@ -97,14 +121,10 @@ impl Render for About {
                                 palette,
                                 Icon::Download,
                                 language.tr("update.title"),
-                                if self.checked {
-                                    language.tr("desktop.about.updatesUnavailable")
-                                } else {
-                                    language.tr("update.idle")
-                                },
+                                &status.description(language),
                                 true,
                             ))
-                            .child(check),
+                            .children(action.map(|button| button.w_full())),
                     )
                     .child(activate(licenses, None, palette, move |window, app| {
                         let _ = client.update(app, |client, cx| client.open_licenses(window, cx));

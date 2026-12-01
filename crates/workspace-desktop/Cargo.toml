@@ -15,6 +15,7 @@ log = "0.4"
 markdown = "1.0.0"
 rpassword = "7"
 rust-i18n = { version = "4.2.4", optional = true }
+semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -60,7 +61,7 @@ whisper-rs = { version = "0.16.0", default-features = false, optional = true }
 [features]
 default = ["gpui"]
 macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:raw-window-handle"]
-gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:reqwest", "dep:rust-i18n", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:whisper-rs", "dep:windows-sys", "dep:zeroize", "macos-adapters"]
+gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:whisper-rs", "dep:windows-sys", "dep:zeroize", "macos-adapters"]
 gpui-test = ["gpui", "gpui/test-support"]
 
 [dev-dependencies]
