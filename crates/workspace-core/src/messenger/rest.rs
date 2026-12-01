@@ -26,6 +26,7 @@ mod upload;
 
 use std::collections::HashSet;
 
+use futures::StreamExt;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -61,12 +62,68 @@ const ALL_CHATS_PATH: &str =
     "/api/workspace/v1/messenger/folders/00000000-0000-0000-0000-000000000000";
 pub(super) const STREAMS_PATH: &str = "/api/workspace/v1/messenger/streams";
 pub(super) const TOPICS_PATH: &str = "/api/workspace/v1/messenger/stream_topics";
-const PAGE_LIMIT: usize = 100;
+pub(super) const PAGE_LIMIT: usize = 100;
+const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// HTTP-клиенты для чтения и однократной отправки сообщений.
 pub(super) struct RestClient {
     read: Client, // Клиент для чтения журнала и истории.
     send: Client, // Клиент отправки с полностью отключёнными повторами.
+}
+
+/// Содержимое одного ответа, прочитанное с ограничением памяти.
+pub(super) struct BoundedPageResponse {
+    pub(super) status: StatusCode,                // HTTP-статус ответа.
+    pub(super) pagination_marker: Option<String>, // Маркер следующей страницы, если сервер его прислал.
+    pub(super) body: Option<Vec<u8>>, // None означает не-200 ответ или превышение лимита.
+}
+
+/// Читает ответ запроса с ограничением размера, сохраняя статус и маркер страницы.
+async fn read_bounded_response(
+    request: RequestBuilder,
+    max_bytes: usize,
+) -> Result<BoundedPageResponse, SourceError> {
+    let response = request.send().await.map_err(request_error)?;
+    let status = response.status();
+    let pagination_marker = response
+        .headers()
+        .get("X-Pagination-Marker")
+        .map(|value| value.to_str().map(str::to_owned))
+        .transpose()
+        .map_err(|_| SourceError::InvalidResponse)?;
+    let body = if status == StatusCode::OK {
+        read_bounded_body(response, max_bytes).await?
+    } else {
+        None
+    };
+    Ok(BoundedPageResponse {
+        status,
+        pagination_marker,
+        body,
+    })
+}
+
+/// Читает тело потоком и прекращает чтение сразу после превышения лимита.
+async fn read_bounded_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, SourceError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Ok(None);
+    }
+    let mut body = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(request_error)?;
+        if chunk.len() > max_bytes.saturating_sub(body.len()) {
+            return Ok(None);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(Some(body))
 }
 
 impl RestClient {
@@ -868,31 +925,62 @@ impl RestClient {
         Ok(HistoryPage { messages, edge })
     }
 
-    /// Загружает и проверяет одну страницу событий строго после заданной позиции.
+    /// Загружает одну страницу; при превышении лимита тела уменьшает запрос без сдвига позиции.
     pub(super) async fn page(
         &self,
         owner: &OwnerContext,
         access_token: &str,
         after: &Cursor,
+        page_limit: &mut usize,
     ) -> Result<Vec<Event>, SourceError> {
-        let request = self.page_request(owner, access_token, after)?;
-        let wire: Vec<Value> = get_json(request).await?;
-        decode_page(wire, owner, after)
+        validate_cursor(after)?;
+        loop {
+            let request = self.page_request(owner, access_token, after, *page_limit)?;
+            let response = read_bounded_response(request, MAX_PAGE_BYTES).await?;
+            check_status(response.status)?;
+            let Some(body) = response.body else {
+                if *page_limit == 1 {
+                    return Err(SourceError::InvalidResponse);
+                }
+                *page_limit = (*page_limit / 2).max(1);
+                continue;
+            };
+            let wire: Vec<Value> =
+                serde_json::from_slice(&body).map_err(|_| SourceError::InvalidResponse)?;
+            if wire.len() > *page_limit {
+                return Err(SourceError::InvalidResponse);
+            }
+            return decode_page(wire, owner, after);
+        }
     }
 
-    /// Добавляет к запросу метку журнала, нижнюю границу позиции и размер страницы.
+    /// Добавляет к запросу позицию журнала и текущий предел размера страницы.
     fn page_request(
         &self,
         owner: &OwnerContext,
         access_token: &str,
         after: &Cursor,
+        page_limit: usize,
     ) -> Result<RequestBuilder, SourceError> {
         validate_cursor(after)?;
         Ok(self.request(owner, access_token, EVENTS_PATH)?.query(&[
             ("epoch_version>", after.epoch_version.to_string()),
             ("epoch_generation", after.epoch_generation.clone()),
-            ("page_limit", PAGE_LIMIT.to_string()),
+            ("page_limit", page_limit.to_string()),
         ]))
+    }
+
+    /// Получает ограниченный ответ REST для журналов и снимков аккаунтов.
+    pub(super) async fn bounded_page_response(
+        &self,
+        owner: &OwnerContext,
+        access_token: &str,
+        path: &str,
+        query: &[(&str, String)],
+        max_bytes: usize,
+    ) -> Result<BoundedPageResponse, SourceError> {
+        let request = self.request(owner, access_token, path)?.query(query);
+        read_bounded_response(request, max_bytes).await
     }
 
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.
@@ -1965,6 +2053,10 @@ fn nonempty(value: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "rest/page_limits.rs"]
+mod page_limits;
+
+#[cfg(test)]
 mod tests {
     use serde_json::json;
 
@@ -2181,7 +2273,7 @@ mod tests {
     fn pages_request_strict_cursor_and_bearer_token() {
         let client = RestClient::new(None).unwrap();
         let request = client
-            .page_request(&owner(), "test-token", &cursor(42))
+            .page_request(&owner(), "test-token", &cursor(42), PAGE_LIMIT)
             .unwrap()
             .build()
             .unwrap();

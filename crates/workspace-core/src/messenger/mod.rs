@@ -8,6 +8,7 @@ pub mod creation;
 pub mod details;
 pub mod encrypted_send;
 pub mod encryption;
+pub mod external_accounts;
 pub mod files;
 mod folder_sync;
 pub mod folders;
@@ -138,6 +139,7 @@ impl EventSource for MessengerSource {
                 live: false,
                 connector: self.connector.clone(),
                 route: self.route.clone(),
+                page_limit: rest::PAGE_LIMIT,
             };
             let events = stream::try_unfold(connection, |mut connection| async move {
                 Ok(connection.next().await?.map(|event| (event, connection)))
@@ -173,6 +175,7 @@ struct Connection {
     live: bool,                           // Сервер подтвердил завершение догрузки через WebSocket.
     connector: Option<Connector>, // Частный корневой сертификат либо обычное системное доверие.
     route: WorkspaceRoute,        // Интерфейс для нового соединения WSS.
+    page_limit: usize,            // Текущий предел строк после уменьшения по размеру ответа.
 }
 
 impl Connection {
@@ -192,7 +195,12 @@ impl Connection {
                 let cursor = self.session.cursor.as_ref().expect("baseline initialized");
                 let page = self
                     .rest
-                    .page(&self.session.context, &self.session.access_token, cursor)
+                    .page(
+                        &self.session.context,
+                        &self.session.access_token,
+                        cursor,
+                        &mut self.page_limit,
+                    )
                     .await?;
                 if !page.is_empty() {
                     log::info!(
