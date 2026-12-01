@@ -1,8 +1,8 @@
 //! Подключает палитры Workspace к режиму текущего окна и задаёт общие радиусы и роли текста.
 
 use gpui::{
-    App, Div, FontWeight, Hsla, Pixels, ShapedLine, SharedString, Window, WindowAppearance, canvas,
-    div, prelude::*, px, rgb,
+    App, Div, FontWeight, HighlightStyle, Hsla, Pixels, ShapedLine, SharedString, TextStyle,
+    Window, WindowAppearance, canvas, div, prelude::*, px, rgb,
 };
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -261,17 +261,42 @@ pub(in crate::gpui_client) fn ellipsized_label(
     role: TextRole,
     text: impl Into<SharedString>,
 ) -> Div {
-    let text = text.into();
-    let (size, height, weight, color) = role.style(palette);
-    div().w_full().h(height).overflow_hidden().child(
+    let (_, height, _, _) = role.style(palette);
+    ellipsized_text(text_role(palette, role), text, height, None, None)
+}
+
+/// Сокращает оформленную строку по её фактической ширине.
+/// Если передано окно, строка сама сообщает свою естественную ширину родителю.
+pub(in crate::gpui_client) fn ellipsized_text(
+    mut base: Div,
+    text: impl Into<SharedString>,
+    height: Pixels,
+    trailing: Option<(usize, HighlightStyle)>,
+    compact: Option<&Window>,
+) -> Div {
+    let mut text = text.into();
+    if text.contains(['\n', '\r']) {
+        text = text.replace(['\n', '\r'], " ").into();
+    }
+    let refinement = base.text_style().clone();
+    let shape = move |window: &Window, text: SharedString, prefix: usize| {
+        let mut style = window.text_style();
+        if let Some(refinement) = &refinement {
+            style.refine(refinement);
+        }
+        shape_styled_line(window, text, prefix, &style, trailing)
+    };
+    let base = if let Some(window) = compact {
+        let width = shape(window, text.clone(), text.len()).width.ceil();
+        base.w(width).min_w_0().max_w_full()
+    } else {
+        base.w_full()
+    };
+    base.h(height).overflow_hidden().child(
         canvas(
             move |bounds, window, _| {
-                let mut style = window.text_style();
-                style.font_weight = weight;
-                style.color = color;
-                fit_line(&text, bounds.size.width, |text| {
-                    let run = style.to_run(text.len());
-                    window.text_system().shape_line(text, size, &[run], None)
+                fit_line(&text, bounds.size.width, |text, prefix| {
+                    shape(window, text, prefix)
                 })
             },
             move |bounds, line, window, app| {
@@ -284,23 +309,46 @@ pub(in crate::gpui_client) fn ellipsized_label(
     )
 }
 
+/// Сохраняет начертание и цвет начала и окончания строки при каждом замере.
+fn shape_styled_line(
+    window: &Window,
+    text: SharedString,
+    prefix: usize,
+    style: &TextStyle,
+    trailing: Option<(usize, HighlightStyle)>,
+) -> ShapedLine {
+    let size = style.font_size.to_pixels(window.rem_size());
+    let len = text.len();
+    let text_system = window.text_system();
+    if let Some((start, highlight)) = trailing.filter(|(start, _)| *start < prefix) {
+        let last = style.clone().highlight(highlight).to_run(len - start);
+        if start == 0 {
+            text_system.shape_line(text, size, &[last], None)
+        } else {
+            text_system.shape_line(text, size, &[style.to_run(start), last], None)
+        }
+    } else {
+        text_system.shape_line(text, size, &[style.to_run(len)], None)
+    }
+}
+
 /// Оставляет целые графемы и добавляет многоточие, если полная строка не помещается.
 fn fit_line(
     text: &SharedString,
     width: Pixels,
-    shape: impl Fn(SharedString) -> ShapedLine,
+    shape: impl Fn(SharedString, usize) -> ShapedLine,
 ) -> Option<ShapedLine> {
     if text.is_empty() || width <= px(0.) {
         return None;
     }
-    let original = shape(text.clone());
+    let original = shape(text.clone(), text.len());
     if original.width <= width {
         return Some(original);
     }
 
     // Встроенное усечение GPUI 0.2.2 может передать Core Text разрезанную UTF-8
     // последовательность. Собираем каждую пробную строку из целых графем.
-    let mut best = shape("…".into());
+    let mut best = shape("…".into(), 0);
     if best.width > width {
         return None;
     }
@@ -312,7 +360,8 @@ fn fit_line(
     let (mut from, mut to) = (0, boundaries.len());
     while from < to {
         let middle = from + (to - from) / 2;
-        let suffix = shape(format!("{}…", &text[..boundaries[middle]]).into());
+        let end = boundaries[middle];
+        let suffix = shape(format!("{}…", &text[..end]).into(), end);
         if suffix.width <= width {
             best = suffix;
             from = middle + 1;
@@ -321,4 +370,82 @@ fn fit_line(
         }
     }
     Some(best)
+}
+
+#[cfg(all(test, feature = "gpui-test"))]
+mod tests {
+    use super::*;
+
+    /// Показывает оформленный заголовок темы и канала в ширине окна.
+    struct Heading;
+
+    impl gpui::Render for Heading {
+        /// Измеряет подпись после того, как GPUI разложил окно.
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            div().size_full().child(
+                ellipsized_text(div(), TITLE, px(20.), trailing(), None)
+                    .debug_selector(|| "styled-heading".into()),
+            )
+        }
+    }
+
+    const TOPIC: &str = "Тема e\u{301}👩‍💻";
+    const TITLE: &str = "Тема e\u{301}👩‍💻 · Канал проекта";
+
+    /// Задаёт отдельное начертание и цвет для канала после названия темы.
+    fn trailing() -> Option<(usize, HighlightStyle)> {
+        Some((
+            TOPIC.len(),
+            HighlightStyle {
+                color: Some(rgb(0x677583).into()),
+                font_weight: Some(FontWeight::NORMAL),
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// Проверяет полную строку, обрезку по графемам и исчезновение текста при нулевой ширине.
+    #[gpui::test]
+    fn styled_heading_keeps_whole_graphemes_at_final_width(cx: &mut gpui::TestAppContext) {
+        let (_, ui) = cx.add_window_view(|_, _| Heading);
+        let short = format!("{TOPIC}…");
+        let (wide, narrow) = ui.update(|window, _| {
+            let style = window.text_style();
+            (
+                shape_styled_line(window, TITLE.into(), TITLE.len(), &style, trailing()).width
+                    + px(2.),
+                shape_styled_line(
+                    window,
+                    short.clone().into(),
+                    TOPIC.len(),
+                    &style,
+                    trailing(),
+                )
+                .width
+                .ceil(),
+            )
+        });
+        let title: SharedString = TITLE.into();
+
+        for (width, expected) in [(wide, TITLE), (narrow, short.as_str()), (wide, TITLE)] {
+            ui.simulate_resize(gpui::size(width, px(120.)));
+            ui.run_until_parked();
+            let bounds = ui
+                .debug_bounds("styled-heading")
+                .expect("границы заголовка");
+            ui.update(|window, _| {
+                let style = window.text_style();
+                let shape =
+                    |text, prefix| shape_styled_line(window, text, prefix, &style, trailing());
+                let line = fit_line(&title, bounds.size.width, shape).expect("видимая строка");
+                assert_eq!(line.text.as_ref(), expected);
+                assert!(line.width <= bounds.size.width);
+                assert!(fit_line(&title, px(0.), shape).is_none());
+            });
+        }
+    }
 }

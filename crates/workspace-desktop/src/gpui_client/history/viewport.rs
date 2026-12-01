@@ -10,8 +10,8 @@ use std::{
 use gpui::{
     Animation, AnyElement, App, AvailableSpace, Bounds, Div, FontStyle, FontWeight, HighlightStyle,
     Hsla, ImageSource, IntoElement, ListAlignment, ListOffset, ListState, MouseButton, Pixels,
-    Point, RenderOnce, SharedString, Stateful, StyledText, TextLayout, WeakEntity, Window, canvas,
-    div, ease_in_out, list, point, prelude::*, px, relative, rgb, rgba, size,
+    Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas, div, ease_in_out, list,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -27,11 +27,13 @@ use workspace_core::{
 
 use super::{
     Conversation, ReadingAnchor,
-    attachments::{AttachmentKey, Cards, ProtectedAttachment},
+    attachments::{AttachmentKey, Cards, FILE_CARD_WIDTH, ProtectedAttachment},
     calls::join_card,
     encryption::{EncryptedPresentation, HistoryEncryption},
     fragments::{FragmentRuntime, FragmentViews},
-    inline_references::{InlineRender, InlineSelection, InlineText, MentionNames},
+    inline_references::{
+        InlineRender, InlineSelection, InlineText, MentionNames, measure_styled_text,
+    },
     key_exchange::{KeyAction, KeyActionState, KeyPermission},
     media_album::{self, Tile},
     message_menu::MenuHit,
@@ -58,7 +60,7 @@ pub(super) use paging::PageNeed;
 
 #[path = "text_anchor.rs"]
 mod text_anchor;
-use text_anchor::{LineTarget, ReadingLine};
+use text_anchor::{BubbleTextLayout, LineTarget, ReadingLine, measure_line};
 #[path = "protected_text.rs"]
 mod protected_text;
 pub(in crate::gpui_client) use protected_text::GuardedText;
@@ -279,7 +281,7 @@ pub(super) struct Viewport {
     selection: Rc<RefCell<Selection>>, // Выделенный фрагмент в виртуальном списке.
     list: ListState,    // Позиция и размеры строк в GPUI.
     painted: Rc<RefCell<HashMap<Uuid, Bounds<Pixels>>>>, // Фактические прямоугольники строк.
-    painted_text: Rc<RefCell<HashMap<Uuid, TextLayout>>>, // Разметка простого текста последнего кадра.
+    painted_text: Rc<RefCell<HashMap<Uuid, BubbleTextLayout>>>, // Разметка текста последнего кадра.
     painted_offset: Rc<Cell<Option<ListOffset>>>, // Смещение, для которого измерены прямоугольники.
     paint_revision: u64, // Номер набора измерений, даже когда список остался на том же смещении.
     unread_marker: Option<Uuid>, // UUID, полученный из подтверждённого окна истории.
@@ -290,7 +292,7 @@ pub(super) struct Viewport {
     reflow_anchor: Rc<Cell<Option<ReflowAnchor>>>, // Опора между сменами ширины без жеста.
     ordinary_views: Rc<RefCell<TextRows>>, // Представления обычных баблов рядом с E2EE.
     pub(super) fragment_views: FragmentViews, // Отдельные элементы спойлеров со своим состоянием.
-    time_zone: String,   // Пояс, в котором рассчитаны даты текущих строк.
+    time_zone: String,  // Пояс, в котором рассчитаны даты текущих строк.
     prepared_bodies: HashMap<Uuid, CachedBody>, // Подготовка последних снимков текущего разговора.
 }
 
@@ -980,22 +982,24 @@ impl Viewport {
                     let Some(row) = row else { return };
                     let resized = bounds.size.width != previous_width;
                     let edit = edit_anchor.filter(|edit| row.id == edit.id && same_offset(scroll, edit.scroll));
-                    let (op_id, target) = if let Some(edit) = &edit {
-                        (edit.op_id, edit.source.target(&row.body.text))
+                    let (op_id, retained_target, source) = if let Some(edit) = &edit {
+                        (edit.op_id, None, Some(&edit.source))
                     } else if resized && !following_tail && same_offset(scroll, previous_scroll) {
-                        let target = retained.map(|anchor| anchor.target)
-                            .or_else(|| reading?.target(&row.body.text));
-                        (Uuid::new_v4(), target)
+                        (Uuid::new_v4(), retained.map(|anchor| anchor.target), reading.as_ref())
                     } else {
                         return;
                     };
-                    let measured = target.and_then(|target| {
-                        let offset = target.measure(bounds.size.width, window, app, |window, app| {
+                    let measured = if retained_target.is_some() || source.is_some() {
+                        measure_line(bounds.size.width, window, app, |text| {
+                            // Пробелы и Markdown могут менять байты между исходным и видимым текстом.
+                            retained_target.or_else(|| source?.target(&text.body()))
+                        }, |window, app| {
                             let (message, text) = message(row, window, app);
                             (row_container(row, palette, locale).child(message), text)
-                        })?;
-                        Some((target, offset))
-                    });
+                        })
+                    } else {
+                        None
+                    };
                     let offset_in_item = match measured {
                         Some((target, offset)) => {
                             measured_line.set(Some((row.id, op_id, target)));
@@ -1061,7 +1065,7 @@ impl Viewport {
                     painted.borrow_mut().insert(id, bounds);
                     if let Some(layout) = text_layout.layout() {
                         if let Some((_, op_id, target)) = measured_line.get().filter(|(anchor, _, _)| *anchor == id)
-                            && let Some(point) = layout.position_for_index(target.byte)
+                            && let Some(point) = layout.layout.position_for_index(target.byte)
                         {
                             let y_after = point.y - list_state.viewport_bounds().top();
                             log::debug!("gpui_history op_id={op_id} event=text_anchor_measured anchor_uuid={id} y_before_px={} y_after_px={} delta_px={}",
@@ -1242,8 +1246,8 @@ impl Viewport {
 
     /// Даёт фактические переносы текста из кадра для проверки фрагмента внутри строки.
     #[cfg(all(test, feature = "gpui-test"))]
-    pub(super) fn tested_text_layout(&self, id: Uuid) -> Option<TextLayout> {
-        self.painted_text.borrow().get(&id).cloned()
+    pub(super) fn tested_text_layout(&self, id: Uuid) -> Option<gpui::TextLayout> {
+        Some(self.painted_text.borrow().get(&id)?.layout.clone())
     }
 
     /// Возвращает опору чтения после показанного кадра для проверки вставки.
@@ -1267,13 +1271,13 @@ impl Viewport {
 
 /// Разметка обычного текста приходит из нового прохода либо из переиспользованного вида.
 enum RenderedText {
-    Fresh(Option<TextLayout>), // Простая строка без кеша или только что измеренная сложная строка.
-    Cached(Rc<RefCell<Option<TextLayout>>>), // Разметка постоянного GPUI-вида.
+    Fresh(Option<BubbleTextLayout>), // Простая строка без кеша или только что измеренная сложная строка.
+    Cached(Rc<RefCell<Option<BubbleTextLayout>>>), // Разметка постоянного GPUI-вида.
 }
 
 impl RenderedText {
     /// Берёт фактическую геометрию, когда GPUI уже выполнил подготовку кадра.
-    fn layout(self) -> Option<TextLayout> {
+    fn layout(self) -> Option<BubbleTextLayout> {
         match self {
             Self::Fresh(layout) => layout,
             Self::Cached(layout) => layout.borrow().clone(),
@@ -1438,7 +1442,7 @@ fn message_row(
     controls: &HistoryControls,
     _photo: Option<ImageSource>,
     mut extras: RowBodyExtras<'_>,
-) -> (Div, Option<TextLayout>) {
+) -> (Div, Option<BubbleTextLayout>) {
     let author = peer.map_or_else(
         || controls.locale.tr("desktop.messenger.participant").into(),
         |peer| peer.name.clone(),
@@ -1678,48 +1682,42 @@ fn message_row(
                     .flatten();
                 if let Some(inline) = &span.inline {
                     inline
-                        .render(InlineRender {
-                            id: SharedString::from(format!(
-                                "history-inline-{id}-{}",
-                                span.range.start
-                            ))
-                            .into(),
-                            row: id,
-                            palette: bubble_palette,
-                            language: controls.locale,
-                            conversation: controls.conversation.as_ref(),
-                            names: &controls.mention_names,
-                            tail_suffix,
-                            markdown: Some((
-                                &row.body.caption.as_ref().unwrap().markdown,
-                                span.range.clone(),
-                            )),
-                            selection: Some(InlineSelection {
-                                controls: reply,
-                                body: &row.body.text,
-                                offset: span.range.start,
-                                allowed_range: None,
-                            }),
-                        })
+                        .render(
+                            InlineRender {
+                                id: SharedString::from(format!(
+                                    "history-inline-{id}-{}",
+                                    span.range.start
+                                ))
+                                .into(),
+                                row: id,
+                                palette: bubble_palette,
+                                language: controls.locale,
+                                conversation: controls.conversation.as_ref(),
+                                names: &controls.mention_names,
+                                tail_suffix,
+                                markdown: Some((
+                                    &row.body.caption.as_ref().unwrap().markdown,
+                                    span.range.clone(),
+                                )),
+                                selection: Some(InlineSelection {
+                                    controls: reply,
+                                    body: &row.body.text,
+                                    offset: span.range.start,
+                                    allowed_range: None,
+                                }),
+                            },
+                            window,
+                        )
                         .0
                 } else {
-                    match tail_suffix.as_deref() {
-                        Some(suffix) => reply.selectable_span_with_tail(
-                            id,
-                            &row.body.text,
-                            span.range.clone(),
-                            span.text.clone(),
-                            suffix,
-                            bubble_palette,
-                        ),
-                        None => reply.selectable_span(
-                            id,
-                            &row.body.text,
-                            span.range.clone(),
-                            span.text.clone(),
-                            bubble_palette,
-                        ),
-                    }
+                    reply.selectable_span(
+                        id,
+                        &row.body.text,
+                        span.range.clone(),
+                        span.text.clone(),
+                        tail_suffix.as_ref().map(AsRef::as_ref),
+                        (bubble_palette, window),
+                    )
                 }
             }))
         } else {
@@ -1738,16 +1736,12 @@ fn message_row(
             has_inline_tail = caption_tail_suffix.is_some() && !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
-                    if caption_tail_suffix.is_some() {
-                        tail_text_content(
-                            bubble_palette,
-                            &prepared.text,
-                            caption_tail_suffix.unwrap(),
-                        )
-                    } else {
-                        label(bubble_palette, TextRole::Body, prepared.text.clone())
-                            .into_any_element()
-                    }
+                    caption_text_content(
+                        bubble_palette,
+                        &prepared.text,
+                        caption_tail_suffix.map(|suffix| suffix.as_ref()),
+                        window,
+                    )
                 })
             });
             caption.children(content)
@@ -1787,22 +1781,25 @@ fn message_row(
                 .then(|| tail_suffix.clone())
                 .flatten();
             has_inline_tail = tail_suffix.is_some();
-            let (body, layout) = text.render(InlineRender {
-                id: SharedString::from(format!("history-inline-{id}-0")).into(),
-                row: id,
-                palette: bubble_palette,
-                language: controls.locale,
-                conversation: controls.conversation.as_ref(),
-                names: &controls.mention_names,
-                tail_suffix,
-                markdown: Some((&row.body.markdown, range.clone())),
-                selection: reply.map(|controls| InlineSelection {
-                    controls,
-                    body: &row.body.text,
-                    offset: 0,
-                    allowed_range: None,
-                }),
-            });
+            let (body, layout) = text.render(
+                InlineRender {
+                    id: SharedString::from(format!("history-inline-{id}-0")).into(),
+                    row: id,
+                    palette: bubble_palette,
+                    language: controls.locale,
+                    conversation: controls.conversation.as_ref(),
+                    names: &controls.mention_names,
+                    tail_suffix,
+                    markdown: Some((&row.body.markdown, range.clone())),
+                    selection: reply.map(|controls| InlineSelection {
+                        controls,
+                        body: &row.body.text,
+                        offset: 0,
+                        allowed_range: None,
+                    }),
+                },
+                window,
+            );
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else if row.body.plain() && !row.body.text.trim().is_empty() {
@@ -1811,22 +1808,25 @@ fn message_row(
                 .flatten();
             has_inline_tail = reserve.is_some();
             let inline = InlineText::markdown(row.body.text.clone());
-            let (body, layout) = inline.render(InlineRender {
-                id: SharedString::from(format!("history-inline-{id}-0")).into(),
-                row: id,
-                palette: bubble_palette,
-                language: controls.locale,
-                conversation: controls.conversation.as_ref(),
-                names: &controls.mention_names,
-                selection: reply.map(|controls| InlineSelection {
-                    controls,
-                    body: &row.body.text,
-                    offset: 0,
-                    allowed_range: None,
-                }),
-                tail_suffix: reserve.map(|_| tail_suffix.clone()).flatten(),
-                markdown: Some((&row.body.markdown, 0..row.body.text.len())),
-            });
+            let (body, layout) = inline.render(
+                InlineRender {
+                    id: SharedString::from(format!("history-inline-{id}-0")).into(),
+                    row: id,
+                    palette: bubble_palette,
+                    language: controls.locale,
+                    conversation: controls.conversation.as_ref(),
+                    names: &controls.mention_names,
+                    selection: reply.map(|controls| InlineSelection {
+                        controls,
+                        body: &row.body.text,
+                        offset: 0,
+                        allowed_range: None,
+                    }),
+                    tail_suffix: reserve.map(|_| tail_suffix.clone()).flatten(),
+                    markdown: Some((&row.body.markdown, 0..row.body.text.len())),
+                },
+                window,
+            );
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else {
@@ -1976,47 +1976,61 @@ fn message_row(
     } else if let Some(cards) = extras.media.filter(|_| !media.is_empty()) {
         let corners =
             bubble.media_corners(row.ends_group, content.is_some() || accessory.is_some());
-        let album = media_album::render(&media, corners, single_image, |position, tile| {
-            let app = extras
-                .app
-                .as_deref_mut()
-                .expect("контекст карточек истории");
-            if let Some((text, layout)) = protected_album {
-                let (file, kind) = layout
-                    .album_file(position)
-                    .expect("позиция плитки взята из альбома");
-                let key = AttachmentKey {
-                    message: id,
-                    file,
-                    position,
-                };
-                cards.render_protected(
-                    ProtectedAttachment::direct(key, text.clone()),
-                    kind,
-                    Some(tile),
-                    bubble_palette,
-                    controls.locale,
-                    app,
-                )
+        let (album, photo_width) =
+            media_album::render(&media, corners, single_image, |position, tile| {
+                let app = extras
+                    .app
+                    .as_deref_mut()
+                    .expect("контекст карточек истории");
+                if let Some((text, layout)) = protected_album {
+                    let (file, kind) = layout
+                        .album_file(position)
+                        .expect("позиция плитки взята из альбома");
+                    let key = AttachmentKey {
+                        message: id,
+                        file,
+                        position,
+                    };
+                    cards.render_protected(
+                        ProtectedAttachment::direct(key, text.clone()),
+                        kind,
+                        Some(tile),
+                        bubble_palette,
+                        controls.locale,
+                        app,
+                    )
+                } else {
+                    attachment_card(
+                        cards,
+                        controls,
+                        id,
+                        position,
+                        &row.media[position],
+                        Some(tile),
+                        bubble_palette,
+                        app,
+                    )
+                }
+            });
+        let preferred_width = photo_width.map(|width| {
+            let has_file_footer = match protected_album {
+                Some((_, layout)) => layout.has_file_footer(),
+                None => row
+                    .media
+                    .iter()
+                    .any(|reference| !cards.shows_inline(reference)),
+            };
+            if has_file_footer {
+                width.max(FILE_CARD_WIDTH + MessageBubble::MEDIA_CAPTION_PADDING_X * 2.)
             } else {
-                attachment_card(
-                    cards,
-                    controls,
-                    id,
-                    position,
-                    &row.media[position],
-                    Some(tile),
-                    bubble_palette,
-                    app,
-                )
+                width
             }
-        })
-        .debug_selector(move || format!("history-media-album-{id}"));
+        });
         bubble.render_with_media(
             bubble_palette,
-            album,
+            album.debug_selector(move || format!("history-media-album-{id}")),
             content,
-            single_image,
+            preferred_width,
             row.ends_group,
             accessory,
             overlay,
@@ -2071,6 +2085,15 @@ fn message_row(
                 })
                 .child(bubble),
         );
+    let text_layout = text_layout.map(|layout| BubbleTextLayout {
+        layout,
+        tail_bytes: tail_suffix
+            .as_ref()
+            .filter(|_| has_inline_tail)
+            .map_or(0, |suffix| {
+                crate::gpui_client::ui::BUBBLE_TAIL_BREAK.len() + suffix.len()
+            }),
+    });
     (message, text_layout)
 }
 
@@ -2562,20 +2585,20 @@ impl<'a> FragmentContent<'a> {
         }
     }
 
-    /// Выдаёт текстовым элементам разные ключи внутри одного сообщения.
+    /// Выдаёт ключ интерактивному тексту, который встраивается между карточками.
     fn inline(
         &mut self,
         row: Uuid,
         text: &InlineText,
-        range: std::ops::Range<usize>,
-        markdown: &MarkdownDocument,
+        markdown: (&MarkdownDocument, std::ops::Range<usize>),
         palette: Palette,
+        window: &Window,
         tail_suffix: Option<SharedString>,
         selection: Option<InlineSelection<'_>>,
     ) -> AnyElement {
         let id = SharedString::from(format!("history-inline-{row}-{}", self.inline_index));
         self.inline_index += 1;
-        text.render(InlineRender {
+        let input = InlineRender {
             id: id.into(),
             row,
             palette,
@@ -2584,10 +2607,9 @@ impl<'a> FragmentContent<'a> {
             names: self.mention_names,
             selection,
             tail_suffix,
-            markdown: Some((markdown, range)),
-        })
-        .0
-        .into_any_element()
+            markdown: Some(markdown),
+        };
+        text.render(input, window).0.into_any_element()
     }
 
     /// Показывает один спойлер, скрывая адрес даже в истории без исполнительного процесса.
@@ -2616,28 +2638,38 @@ impl<'a> FragmentContent<'a> {
     }
 }
 
-/// Добавляет скрытый резерв времени к терминальному обычному текстовому блоку.
-fn tail_text_content(palette: Palette, text: &str, suffix: &str) -> AnyElement {
-    let mut visible = String::with_capacity(
-        text.len() + suffix.len() + crate::gpui_client::ui::BUBBLE_TAIL_BREAK.len(),
-    );
-    visible.push_str(text);
-    visible.push_str(crate::gpui_client::ui::BUBBLE_TAIL_BREAK);
-    let tail_start = visible.len();
-    visible.push_str(suffix);
-    let visible: SharedString = visible.into();
-    let styled = StyledText::new(visible.clone()).with_highlights([(
-        tail_start..visible.len(),
-        HighlightStyle {
-            color: Some(palette.text.opacity(0.)),
-            ..Default::default()
-        },
-    )]);
-    text_role(palette, TextRole::Body)
+/// Измеряет простую подпись и при необходимости оставляет место для времени в конце.
+fn caption_text_content(
+    palette: Palette,
+    text: &SharedString,
+    suffix: Option<&str>,
+    window: &Window,
+) -> AnyElement {
+    let (visible, highlight) = if let Some(suffix) = suffix {
+        let mut visible = text.to_string();
+        visible.push_str(crate::gpui_client::ui::BUBBLE_TAIL_BREAK);
+        let tail_start = visible.len();
+        visible.push_str(suffix);
+        let highlight = (
+            tail_start..visible.len(),
+            HighlightStyle {
+                color: Some(palette.text.opacity(0.)),
+                ..Default::default()
+            },
+        );
+        (visible.into(), Some(highlight))
+    } else {
+        (text.clone(), None)
+    };
+    let mut body = text_role(palette, TextRole::Body);
+    let (styled, width) = measure_styled_text(visible, highlight, &mut body, window);
+    body.w(width)
         .min_w_0()
         .max_w_full()
         .child(styled)
-        .debug_selector(|| "message-terminal-tail-text".into())
+        .when(suffix.is_some(), |body| {
+            body.debug_selector(|| "message-terminal-tail-text".into())
+        })
         .into_any_element()
 }
 
@@ -2703,23 +2735,20 @@ fn quote_content(
             ),
             BodyPart::Inline { text, range } => {
                 let selection = flow.inline_selection(range.clone());
-                flow.text(fragments.inline(
+                flow.parts.push(fragments.inline(
                     id,
                     text,
-                    range.clone(),
-                    markdown,
+                    (markdown, range.clone()),
                     palette,
+                    window,
                     is_terminal.then(|| tail_suffix.clone()).flatten(),
                     selection,
                 ));
             }
             BodyPart::Preview(preview) => flow.text(
-                label(
-                    palette,
-                    TextRole::Body,
-                    fragments.locale.preview_text(preview),
-                )
-                .min_w_0(),
+                text_role(palette, TextRole::Body),
+                fragments.locale.preview_text(preview).into(),
+                window,
             ),
             BodyPart::Fragment {
                 slot,
@@ -2896,22 +2925,19 @@ fn forward_card(
                 window,
                 None,
             ),
-            BodyPart::Inline { text, range } => flow.text(fragments.inline(
+            BodyPart::Inline { text, range } => flow.parts.push(fragments.inline(
                 id,
                 text,
-                range.clone(),
-                &reference.markdown,
+                (&reference.markdown, range.clone()),
                 palette,
+                window,
                 None,
                 None,
             )),
             BodyPart::Preview(preview) => flow.text(
-                label(
-                    palette,
-                    TextRole::Body,
-                    fragments.locale.preview_text(preview),
-                )
-                .min_w_0(),
+                text_role(palette, TextRole::Body),
+                fragments.locale.preview_text(preview).into(),
+                window,
             ),
             BodyPart::Fragment {
                 slot,
@@ -2922,9 +2948,11 @@ fn forward_card(
                 format!("history-forward-fragment-flow-{id}-{slot}").into(),
                 markdown_fragment_style(&reference.markdown, range.clone()),
             ),
-            BodyPart::Quote { author, .. } => {
-                flow.text(label(palette, TextRole::Caption, author.clone()).min_w_0());
-            }
+            BodyPart::Quote { author, .. } => flow.text(
+                text_role(palette, TextRole::Caption),
+                author.clone(),
+                window,
+            ),
             BodyPart::Forward { reference, .. } => {
                 body = flow.append_to(body).child(forward_card(
                     id,
@@ -3137,11 +3165,22 @@ impl FragmentFlow {
         })
     }
 
-    /// Добавляет текстовое содержимое в порядке исходного сообщения.
-    fn text(&mut self, text: impl IntoElement) {
-        let text = text.into_any_element();
+    /// Измеряет обычную подпись пересылки до того, как flex-строка решит, поместится ли она.
+    fn text(&mut self, mut body: Div, text: SharedString, window: &Window) {
+        let index = self.next_run;
+        self.next_run += 1;
+        let selector = format!("history-flow-text-{}-{index}", self.debug_scope);
+        let (styled, width) = measure_styled_text(text, [], &mut body, window);
+        let text = body
+            .w(width)
+            .min_w_0()
+            .max_w_full()
+            .flex_shrink_0()
+            .child(styled)
+            .debug_selector(move || selector.clone())
+            .into_any_element();
         self.parts.push(if self.split_text {
-            // У интерактивного текста нет intrinsic width; строка задаёт ему ширину бабла.
+            // Служебная подпись остаётся отдельной строкой рядом со спойлерами.
             div().w_full().flex_none().child(text).into_any_element()
         } else {
             text
@@ -3279,7 +3318,7 @@ impl FragmentFlow {
         selector: SharedString,
         style: FragmentMarkdownStyle,
     ) {
-        let mut wrapper = div().flex_shrink_0().child(fragment);
+        let mut wrapper = div().flex_shrink_0().max_w_full().child(fragment);
         if style.bold {
             wrapper = wrapper.font_weight(FontWeight::BOLD);
         }
@@ -3375,16 +3414,14 @@ fn render_markdown_text(
             },
         ));
     }
-    let styled = StyledText::new(visible.clone());
-    let styled = if highlights.is_empty() {
-        styled
-    } else {
-        styled.with_highlights(highlights)
-    };
+    let mut body = text_role(palette, TextRole::Body);
+    if run.code {
+        body = body.font_family("monospace");
+    }
+    let (styled, width) =
+        measure_styled_text(visible.clone().into(), highlights, &mut body, window);
     let layout = styled.layout().clone();
-    let measured: SharedString = visible.clone().into();
-    let width = crate::gpui_client::ui::label_width(palette, TextRole::Body, &measured, window);
-    let mut element = text_role(palette, TextRole::Body)
+    let mut element = body
         .w(width)
         .min_w_0()
         .flex_shrink_0()
@@ -3437,9 +3474,6 @@ fn render_markdown_text(
                     drag.extend_selection_in(row, drag_allowed.clone(), index, window);
                 }
             });
-    }
-    if run.code {
-        element = element.font_family("monospace");
     }
     element.into_any_element()
 }

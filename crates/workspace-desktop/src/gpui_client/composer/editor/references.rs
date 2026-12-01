@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    Context, Corner, Deferred, ElementId, Pixels, Point, Stateful, Window, anchored, deferred, div,
+    Context, Corner, Div, ElementId, Pixels, Point, Stateful, Window, anchored, deferred, div,
     point, prelude::*, px,
 };
 use uuid::Uuid;
@@ -839,15 +839,10 @@ impl Editor {
     }
 
     /// Рисует подсказки над полем и оставляет каретку в тексте между открытиями.
-    pub(super) fn render_reference_menu(
-        &self,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Option<Deferred> {
+    pub(super) fn render_reference_menu(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
         if !self.focus.is_focused(window) {
             return None;
         }
-        let anchor = self.layout.as_ref()?.bounds;
         let suggestions = self.reference_suggestions();
         if suggestions.is_empty() {
             return None;
@@ -920,15 +915,18 @@ impl Editor {
                     ),
             );
         }
+        // Нулевая рамка ставит опору в начало поля в текущем кадре, когда его ширина и высота уже известны.
         Some(
-            deferred(
-                anchored()
-                    .anchor(Corner::BottomLeft)
-                    .position(point(anchor.left(), anchor.top() - px(8.)))
-                    .snap_to_window_with_margin(px(4.))
-                    .child(surface),
-            )
-            .with_priority(2),
+            div().absolute().top_0().left_0().size(px(0.)).child(
+                deferred(
+                    anchored()
+                        .anchor(Corner::BottomLeft)
+                        .offset(point(px(0.), -px(8.)))
+                        .snap_to_window_with_margin(px(4.))
+                        .child(surface),
+                )
+                .with_priority(2),
+            ),
         )
     }
 }
@@ -1055,6 +1053,112 @@ mod tests {
                 format!("[Лена](urn:user:{person}) [Лена](urn:user:{person} \"silent\") ")
             );
         });
+    }
+
+    /// Привязывает подсказки людей и чатов к верхнему краю поля уже в первом новом кадре.
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn composer_reference_menu_follows_the_current_editor_bounds(cx: &mut gpui::TestAppContext) {
+        use gpui::{App, Bounds, Entity, Focusable, Render, VisualTestContext, size};
+        use workspace_core::context::AccountId;
+
+        /// Оставляет редактор внизу, как в разговоре с открытой историей.
+        struct Host {
+            input: Entity<Editor>, // Рабочее поле над нижним краем окна.
+        }
+
+        impl Render for Host {
+            /// Даёт редактору менять высоту вверх при переносе строк.
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .justify_end()
+                    .p_4()
+                    .child(self.input.clone())
+            }
+        }
+
+        let input = cx.update(|app: &mut App| {
+            app.new(|cx| {
+                let mut editor = Editor::for_composer(cx);
+                editor.set_reference_owner(OwnerContext {
+                    account_id: AccountId("reference-bounds".into()),
+                    server: "https://workspace.test".into(),
+                    organization_id: "test-org".into(),
+                    project_id: "test-project".into(),
+                    user_id: Uuid::from_u128(3).to_string(),
+                });
+                editor.set_reference_suggestions(true, cx);
+                editor.set_reference_people(
+                    vec![(
+                        Uuid::from_u128(42),
+                        UserProfile {
+                            display_name: "Лена".into(),
+                            email: None,
+                            presence: None,
+                            status_text: None,
+                            status_emoji: None,
+                            avatar: None,
+                            created_at: None,
+                        },
+                    )],
+                    Some(HashSet::new()),
+                    cx,
+                );
+                editor.set_reference_chats(
+                    Some(Arc::new([Chat {
+                        id: Uuid::from_u128(51),
+                        name: "Канал".into(),
+                        direct: false,
+                        topics: Vec::new(),
+                        metadata: Default::default(),
+                    }])),
+                    cx,
+                );
+                editor
+            })
+        });
+        let (_, ui) = cx.add_window_view(|_, _| Host {
+            input: input.clone(),
+        });
+        let paint = |ui: &mut VisualTestContext, replacement: Option<&str>| {
+            ui.update(|window, app| {
+                if let Some(text) = replacement {
+                    input.update(app, |editor, cx| {
+                        editor.replace(0..editor.text.len(), text, cx)
+                    });
+                }
+                window.refresh();
+                window.draw(app).clear();
+                input.read(app).layout.as_ref().unwrap().bounds
+            })
+        };
+        let check_anchor = |ui: &mut VisualTestContext, field: Bounds<Pixels>, query: &str| {
+            let menu = ui.debug_bounds("composer-reference-suggestions").unwrap();
+            assert!(
+                (menu.bottom() + px(8.) - field.top()).abs() <= px(1.),
+                "{query}: меню {menu:?}, поле {field:?}"
+            );
+        };
+        ui.update(|window, app| input.read(app).focus_handle(app).focus(window));
+
+        for query in ["@Ле", "#Ка"] {
+            ui.simulate_resize(size(px(650.), px(530.)));
+            let short = paint(ui, Some(query));
+            check_anchor(ui, short, query);
+
+            let text = format!("{}\n{query}", "Новая строка редактора ".repeat(2));
+            let wide = paint(ui, Some(&text));
+            assert!(wide.top() < short.top(), "{query}: поле выросло вверх");
+            check_anchor(ui, wide, query);
+
+            ui.simulate_resize(size(px(330.), px(530.)));
+            let narrow = paint(ui, None);
+            assert!(narrow.top() < wide.top(), "{query}: текст перенёсся");
+            check_anchor(ui, narrow, query);
+        }
     }
 
     /// Восстанавливает подпись вложения и сохраняет каноническую ссылку для черновика.

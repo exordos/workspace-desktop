@@ -796,8 +796,12 @@ impl Render for Editor {
             .on_action(cx.listener(|editor, _: &keys::Copy, _, cx| editor.copy(false, cx)))
             .on_action(cx.listener(|editor, _: &keys::Cut, _, cx| editor.copy(true, cx)))
             .on_action(cx.listener(|editor, _: &keys::Paste, _, cx| editor.paste(cx)))
-            .child(self.render_surface(cx))
-            .children(self.render_reference_menu(window, cx))
+            .child(
+                div()
+                    .relative()
+                    .child(self.render_surface(cx))
+                    .children(self.render_reference_menu(window, cx)),
+            )
             .children(self.render_text_menu(window, cx))
     }
 }

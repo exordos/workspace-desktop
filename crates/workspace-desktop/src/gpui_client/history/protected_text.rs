@@ -612,7 +612,7 @@ mod tests {
         }
     }
 
-    /// Оставляет метаданные у последней защищённой строки, измеренной под тем же ключом.
+    /// Переносит защищённый текст при сужении и возвращает прежний размер при расширении.
     #[gpui::test]
     fn protected_text_tail_keeps_metadata_at_the_body_edge(cx: &mut TestAppContext) {
         let engine = Arc::new(MessageEncryption::new(Arc::new(
@@ -650,17 +650,27 @@ mod tests {
         );
         assert!(holder.with_body(|text| text.len() > 40).unwrap());
         let (_, ui) = cx.add_window_view(|_, _| ProtectedTailView { holder });
-        ui.simulate_resize(size(px(250.), px(640.)));
-        ui.run_until_parked();
-        let body = ui.debug_bounds("message-body").unwrap();
-        let protected = ui.debug_bounds("protected-tail-body").unwrap();
-        let meta = ui.debug_bounds("message-meta").unwrap();
+        let mut measure = |width| {
+            ui.simulate_resize(size(px(width), px(640.)));
+            ui.run_until_parked();
+            let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
+            let body = ui.debug_bounds("message-body").unwrap();
+            let protected = ui.debug_bounds("protected-tail-body").unwrap();
+            let meta = ui.debug_bounds("message-meta").unwrap();
+            assert!(bubble.size.width <= px(width * 0.88) + px(1.), "{bubble:?}");
+            assert_eq!(meta.bottom(), body.bottom());
+            assert_eq!(meta.right(), body.right());
+            protected.size
+        };
+        // У синтетического сообщения две исходные строки по 20 px.
+        let wide = measure(660.);
+        assert_eq!(wide.height, px(40.), "{wide:?}");
+        let narrow = measure(250.);
         assert!(
-            protected.size.height >= px(30.),
-            "текст должен перенестись: {protected:?}"
+            narrow.height > wide.height && narrow.width < wide.width,
+            "при сужении текст занимает больше строк: {wide:?}, {narrow:?}"
         );
-        assert_eq!(meta.bottom(), body.bottom());
-        assert_eq!(meta.right(), body.right());
+        assert_eq!(measure(660.), wide);
     }
 
     /// Измеряет элемент после того, как рабочий ключ уже успели удалить.
