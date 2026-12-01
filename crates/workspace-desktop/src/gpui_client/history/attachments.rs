@@ -37,6 +37,8 @@ mod clipboard;
 mod inline;
 #[path = "attachments/protected.rs"]
 mod protected;
+#[path = "attachments/stickers.rs"]
+mod stickers;
 #[path = "attachments/video.rs"]
 mod video;
 use crate::gpui_client::{
@@ -163,6 +165,7 @@ pub(super) struct Attachments {
     inline_thumbs: inline::Thumbnails, // Кадры обычных фото и видео в виртуальном списке.
     video: video::Playback,          // Подготовка и нативное окно текущего видео.
     protected_thumbs: ProtectedThumbnails, // Кадры и запросы только для отрисованных защищённых ссылок.
+    sticker_thumbs: stickers::Thumbnails,  // Авторизованные превью видимых стикеров.
     gallery_preview: Option<(AttachmentKey, Arc<RenderImage>)>, // Превью только что открытой плитки.
     focus: Rc<RefCell<HashMap<CardAddress, FocusHandle>>>, // Устойчивый фокус исходных и цитируемых карточек.
     restore: Option<PhotoReturn>,                          // Возврат после снятия оверлея.
@@ -183,6 +186,7 @@ impl Attachments {
             inline_thumbs: inline::Thumbnails::default(),
             video: video::Playback::default(),
             protected_thumbs: ProtectedThumbnails::default(),
+            sticker_thumbs: stickers::Thumbnails::default(),
             gallery_preview: None,
             focus: Rc::default(),
             restore: None,
@@ -202,6 +206,11 @@ impl Attachments {
     /// Проверяет, перехватил ли просмотр клавиатуру разговора.
     pub(super) fn is_open(&self) -> bool {
         self.viewer.is_some()
+    }
+
+    /// Удаляет прежнее превью после подтверждённого удаления карточки каталога.
+    pub(super) fn invalidate_sticker(&self, id: Uuid, cx: &mut Context<Conversation>) {
+        self.sticker_thumbs.invalidate(id, cx);
     }
 
     /// Готовит возможности и превью для виртуальных строк списка.
@@ -235,6 +244,12 @@ impl Attachments {
                     activation: activation.clone(),
                     address: address.clone(),
                 }),
+            sticker_thumbs: self.sticker_thumbs.clone(),
+            sticker_load: self.runtime.as_ref().map(|runtime| stickers::Load {
+                runtime: runtime.clone(),
+                address: address.clone(),
+                target: cx.entity().downgrade(),
+            }),
             focus: self.focus.clone(),
         }
     }
@@ -519,10 +534,49 @@ pub(super) struct Cards {
     video_state: Option<(CardAddress, video::CardState)>, // Подсказка у нажатого видео.
     protected_thumbs: ProtectedThumbnails, // Независимое представление защищённой миниатюры.
     protected_load: Option<PreviewLoad>, // Адрес загрузки и ключ только для открытой истории.
+    sticker_thumbs: stickers::Thumbnails, // Кадры стикеров этого разговора.
+    sticker_load: Option<stickers::Load>, // Адрес и вход для авторизованной загрузки стикера.
     focus: Rc<RefCell<HashMap<CardAddress, FocusHandle>>>, // Фокус переживает перерисовку строки.
 }
 
 impl Cards {
+    /// Показывает стикер с авторизованным запросом только при доступной истории.
+    pub(super) fn render_sticker(
+        &self,
+        id: Uuid,
+        row: Uuid,
+        protected: Option<Arc<workspace_core::messenger::encryption::ProtectedMessage>>,
+        language: Language,
+        palette: Palette,
+        app: &mut App,
+    ) -> AnyElement {
+        if let Some(load) = self.sticker_load.clone() {
+            return self.sticker_thumbs.render(
+                id,
+                protected.map(|access| (row, access)),
+                language,
+                load,
+                palette,
+                app,
+            );
+        }
+        div()
+            .id(gpui::ElementId::Uuid(id))
+            .debug_selector(move || format!("history-sticker-unavailable-{id}"))
+            .size(px(160.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(12.))
+            .bg(palette.card)
+            .child(label(
+                palette,
+                TextRole::Caption,
+                language.tr("desktop.messenger.stickers.unavailable"),
+            ))
+            .into_any_element()
+    }
+
     /// Проверяет, что ссылка может стать кадром в пузыре.
     pub(super) fn shows_inline(&self, reference: &MediaReference) -> bool {
         self.inline_load.is_some() && matches!(reference.kind, MediaKind::Image | MediaKind::Video)

@@ -26,6 +26,8 @@ mod rest;
 pub mod send;
 pub mod sidebar_actions;
 mod socket;
+pub mod sticker_reference;
+pub mod stickers;
 pub mod summary_settings;
 
 use std::{sync::Arc, time::Duration, vec::IntoIter};
@@ -67,6 +69,11 @@ impl MessengerSource {
     /// Подключает каталог чатов к тому же HTTPS-клиенту, что и поток событий.
     pub fn catalog(&self, storage: Arc<crate::storage::Storage>) -> catalog::Catalog {
         catalog::Catalog::new(self.rest.clone(), storage, self.catalog_refresh.clone())
+    }
+
+    /// Даёт доступ к каталогу стикеров через общий авторизованный клиент Messenger.
+    pub fn stickers(&self) -> stickers::Stickers {
+        stickers::Stickers::new(self.rest.clone())
     }
 
     /// Даёт доступ к снимкам и командам папок через общий клиент Messenger.

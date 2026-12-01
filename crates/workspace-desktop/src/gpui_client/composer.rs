@@ -9,6 +9,7 @@ mod fragments;
 mod reference_source;
 mod replies;
 mod source;
+mod sticker_picker;
 mod time_insert;
 mod toolbar;
 mod toolbar_preferences;
@@ -24,6 +25,7 @@ use workspace_core::{
         history::MediaAccess,
         quote::{Source as QuoteSource, SourceCheckError},
         send::PlainSendTarget,
+        sticker_reference::contains_sticker_image,
     },
     storage::HistoryMessage,
 };
@@ -41,6 +43,7 @@ use self::{
     editor::{EditPreviousRequested, PasteFilesRequested, PasteImageRequested, SubmitRequested},
     reference_source::ReferenceDirectory,
     replies::Replies,
+    sticker_picker::StickerPopup,
     time_insert::TimeInsert,
 };
 use super::{
@@ -103,6 +106,7 @@ pub(super) struct Attempt {
     version: u64,            // Версия текста, которую пользователь отправил.
     replies_version: u64,    // Версия выбранных цитат в снимке.
     destination_check: Uuid, // Подтверждение цели, с которым начата отправка.
+    preserve_draft: bool,    // Отдельное сообщение со стикером оставляет черновик как есть.
 }
 
 /// Снимок одного намерения отправить текст.
@@ -124,6 +128,7 @@ pub(super) struct Submission {
 /// Намерение, которое редактор передаёт экрану разговора.
 pub(super) enum ComposerEvent {
     Send(Box<Submission>), // Просьба сохранить подготовленный текст в очереди.
+    StickerDeleted(Uuid),  // Каталог подтвердил удаление стикера из открытого разговора.
     DestinationChanged,    // Экрану нужно обновить нижнюю область и действия ответа.
     DraftRestored,         // Истории нужно заполнить доступные предпросмотры восстановленных цитат.
     EditPrevious,          // Пустой защищённый редактор просит точную версию последнего сообщения.
@@ -219,6 +224,8 @@ pub(super) struct Composer {
     toolbar: Toolbar, // Кнопка раскрытия, команды и их клавиатурный фокус.
     reference_directory: ReferenceDirectory, // Состояние запроса справочника для @.
     time_insert: Option<TimeInsert>, // Открытая форма выбора местной даты и времени.
+    sticker_popup: Option<StickerPopup>, // Открытый каталог стикеров и фокус его кнопки.
+    sticker_focus: FocusHandle, // Постоянный фокус кнопки каталога.
     attachment_upload: AttachmentState, // Карточки, передачи и права на очистку вложений.
     writing: Option<Attempt>, // Текущая запись; None позволяет начать следующую.
     write_failure: Option<(u64, u64, WriteFailure)>, // Версии ввода и вкладок при отказе записи.
@@ -351,6 +358,8 @@ impl Composer {
             toolbar: Toolbar::new(cx),
             reference_directory: ReferenceDirectory::default(),
             time_insert: None,
+            sticker_popup: None,
+            sticker_focus: cx.focus_handle(),
             attachment_upload: AttachmentState::default(),
             writing: None,
             write_failure: None,
@@ -576,6 +585,7 @@ impl Composer {
         self.editor
             .update(cx, |editor, cx| editor.set_reference_suggestions(false, cx));
         self.time_insert = None;
+        self.sticker_popup = None;
         cx.emit(ComposerEvent::DestinationChanged);
         cx.notify();
     }
@@ -708,6 +718,7 @@ impl Composer {
             && self.writing.is_none()
             && !self.attachment_upload.pending()
             && !editor.composing()
+            && !contains_sticker_image(editor.text())
             && (self.replies.has_answer(editor.text()) || self.has_ready_attachments())
             && !over_limit(&self.attachment_markdown(&markdown))
     }
@@ -731,6 +742,7 @@ impl Composer {
             version: editor.version(),
             replies_version: self.replies.revision,
             destination_check: check_id,
+            preserve_draft: false,
         };
         let draft = if encrypted || self.edit.is_some() {
             None
@@ -759,17 +771,27 @@ impl Composer {
             quote_sources: self.replies.sources(),
             protected_sources: self.replies.protected_sources(),
         };
+        self.start_submission(submission, cx);
+    }
+
+    /// Запускает запись очереди и удерживает вложения только для отправки черновика.
+    fn start_submission(&mut self, submission: Submission, cx: &mut Context<Self>) {
+        let attempt = submission.attempt;
         self.writing = Some(attempt);
-        self.begin_attachment_submission(attempt.op_id, cx);
+        if !attempt.preserve_draft {
+            self.begin_attachment_submission(attempt.op_id, cx);
+        }
         self.editor
             .update(cx, |editor, cx| editor.set_text_menu_busy(true, cx));
         self.write_failure = None;
         log::debug!(
-            "gpui_send op_id={} event=submit stream_id={} topic_id={topic} generation={} revision={}",
+            "gpui_send op_id={} event=submit stream_id={} topic_id={} generation={} revision={} preserve_draft={}",
             attempt.op_id,
             self.address.route.scope.stream_id,
+            submission.topic,
             self.address.generation.0,
             self.address.revision.0,
+            attempt.preserve_draft,
         );
         cx.emit(ComposerEvent::Send(Box::new(submission)));
         cx.notify();
@@ -799,15 +821,18 @@ impl Composer {
             && self.replies.revision == attempt.replies_version
             && !editor.composing();
         let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
-        self.finish_attachment_submission(
-            attempt.op_id,
-            saved || matches!(outcome, QueueWriteOutcome::Edited),
-            matches!(
-                outcome,
-                QueueWriteOutcome::EditFailed { uncertain: true } | QueueWriteOutcome::StaleEdit
-            ),
-            cx,
-        );
+        if !attempt.preserve_draft {
+            self.finish_attachment_submission(
+                attempt.op_id,
+                saved || matches!(outcome, QueueWriteOutcome::Edited),
+                matches!(
+                    outcome,
+                    QueueWriteOutcome::EditFailed { uncertain: true }
+                        | QueueWriteOutcome::StaleEdit
+                ),
+                cx,
+            );
+        }
         match outcome {
             QueueWriteOutcome::Edited => self.cancel_protected_edit(None, cx),
             QueueWriteOutcome::StaleEdit => self.cancel_protected_edit(None, cx),
@@ -815,15 +840,15 @@ impl Composer {
                 self.write_failure =
                     Some((attempt.version, attempt.replies_version, WriteFailure::Edit));
             }
-            QueueWriteOutcome::Saved(_) if same_version => {
+            QueueWriteOutcome::Saved(_) if same_version && !attempt.preserve_draft => {
                 self.fragment_new_key = false;
                 self.replies.clear();
                 self.editor.update(cx, Editor::clear);
             }
-            QueueWriteOutcome::WriteFailed if same_version => {
+            QueueWriteOutcome::WriteFailed if same_version || attempt.preserve_draft => {
                 self.write_failure = Some((
-                    attempt.version,
-                    attempt.replies_version,
+                    self.editor.read(cx).version(),
+                    self.replies.revision,
                     WriteFailure::Queue,
                 ));
             }
@@ -850,7 +875,7 @@ impl Composer {
         log::debug!(
             "gpui_send op_id={} event=draft_finished saved={saved} cleared={}",
             attempt.op_id,
-            saved && same_version,
+            saved && same_version && !attempt.preserve_draft,
         );
         cx.notify();
     }
@@ -929,13 +954,16 @@ impl Render for Composer {
             }
         }
         let too_long = over_limit(&self.attachment_markdown(&self.replies.markdown(editor.text())));
+        let embedded_sticker = contains_sticker_image(editor.text());
         let write_failure = self.current_write_failure(cx);
         let explanation = if too_long {
             Some(locale.tr("composer.messageTooLong"))
+        } else if embedded_sticker {
+            Some(locale.tr("desktop.messenger.composer.sendStickerSeparately"))
         } else {
             write_failure.map(|failure| failure.text(locale))
         };
-        let appearance = if too_long || write_failure.is_some() {
+        let appearance = if too_long || embedded_sticker || write_failure.is_some() {
             FieldAppearance::Invalid
         } else if self.editor.focus_handle(cx).is_focused(window) {
             FieldAppearance::Focused
@@ -972,6 +1000,8 @@ impl Render for Composer {
             Some(dictation_focus),
             cx,
         ));
+        let sticker_button = (!compact_recording && self.draft_runtime.is_some())
+            .then(|| self.sticker_button(palette, locale, cx));
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
                 file: self.attachment_button(palette, locale, &file, false, cx),
@@ -1123,6 +1153,7 @@ impl Render for Composer {
                             .items_end()
                             .gap(ACTION_GAP)
                             .flex_none()
+                            .children(sticker_button)
                             .children(dictation_button)
                             .child(
                                 send.render(send_palette, None, move |window, app| {
@@ -1163,6 +1194,11 @@ impl Render for Composer {
             }))
             .children(
                 self.render_time_picker(palette, locale, window, cx)
+                    .into_iter()
+                    .flatten(),
+            )
+            .children(
+                self.render_sticker_picker(palette, window, cx)
                     .into_iter()
                     .flatten(),
             )

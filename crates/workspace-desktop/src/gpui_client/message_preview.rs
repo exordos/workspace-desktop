@@ -53,6 +53,9 @@ fn render_preview<'a>(
             PreviewPart::Link => result.push_str(label("desktop.preview.link")),
             PreviewPart::ProtectedFragment => result.push_str(label("e2ee.secretFragment")),
             PreviewPart::Forwarded => result.push_str(label("message.forwarded")),
+            PreviewPart::Sticker => {
+                result.push_str(label("desktop.messenger.stickers.messagePreview"))
+            }
             PreviewPart::UnknownMention => {
                 result.push('@');
                 result.push_str(label("message.unknownMention"));

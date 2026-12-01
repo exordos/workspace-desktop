@@ -257,7 +257,9 @@ impl SendSource {
                                     );
                                 }
                                 Err(DirectSendError::Source(SourceError::Temporary))
-                                    if address.route.scope.topic_id.is_none() && submission.quote_sources.is_empty() =>
+                                    if address.route.scope.topic_id.is_none()
+                                        && submission.quote_sources.is_empty()
+                                        && !submission.attempt.preserve_draft =>
                                 {
                                     // Личка сохраняет подтверждённую ранее тему. Перед первым POST
                                     // очередь снова проверит её доступность и разрешение на обычный текст.
@@ -270,6 +272,11 @@ impl SendSource {
                                     return QueueWriteOutcome::DestinationUnavailable(error.into());
                                 }
                             };
+                            if submission.attempt.preserve_draft
+                                && plain_target.as_ref().is_some_and(PlainSendTarget::literal_markers_allowed)
+                            {
+                                return QueueWriteOutcome::WriteFailed;
+                            }
                             if let Err(error) = services.messenger.verify_reply_sources(
                                 &services.sync,
                                 &address.route.owner,

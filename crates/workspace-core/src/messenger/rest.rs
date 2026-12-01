@@ -21,6 +21,7 @@ mod read_boundary;
 mod self_chat;
 pub(super) mod sidebar;
 mod sidebar_actions;
+pub(super) mod stickers;
 mod summary_settings;
 mod upload;
 

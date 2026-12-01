@@ -13,6 +13,7 @@ use workspace_core::messenger::{
     forward::{ForwardReference, ForwardSource, ForwardSpan, MAX_FORWARD_DEPTH, forward_spans},
     quote::{self, Block},
     references::{MediaReference, WorkspaceReferenceTarget},
+    sticker_reference::standalone_sticker_id,
 };
 use zeroize::Zeroizing;
 
@@ -1016,6 +1017,11 @@ impl Body {
 
     /// Показывает превью источника, подставляя подпись на языке открытого окна.
     pub(super) fn excerpt(&self, language: Language) -> SharedString {
+        if standalone_sticker_id(&self.text).is_some() {
+            return language
+                .tr("desktop.messenger.stickers.messagePreview")
+                .into();
+        }
         for part in &self.parts {
             match part {
                 BodyPart::Text { text: line, .. } if !line.trim().is_empty() => break,

@@ -19,6 +19,7 @@ use workspace_core::{
         calls::JitsiSettings,
         encryption::ProtectedMessage,
         references::{MediaReference, WorkspaceReferenceTarget, media_references},
+        sticker_reference::standalone_sticker_id,
     },
     storage::{
         DeliveryStatus, HistoryWindow, KeyResponseTarget, KeyServicePayload, MessageBody,
@@ -1939,6 +1940,19 @@ fn message_row(
                 controls,
             ))
         }
+    } else if let Some(sticker_id) = standalone_sticker_id(&row.body.text) {
+        let content = match (extras.media, extras.app.as_deref_mut()) {
+            (Some(cards), Some(app)) => {
+                cards.render_sticker(sticker_id, id, None, controls.locale, bubble_palette, app)
+            }
+            _ => label(
+                bubble_palette,
+                TextRole::Caption,
+                controls.locale.tr("desktop.messenger.stickers.unavailable"),
+            )
+            .into_any_element(),
+        };
+        Some(content)
     } else if let Some(cards) = extras.media.filter(|_| !row.media.is_empty()) {
         let caption = div().flex().flex_col().min_w_0().max_w_full().gap_1();
         let prepared = row
