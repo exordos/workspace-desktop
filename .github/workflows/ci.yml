@@ -133,7 +133,8 @@ jobs:
           }
           ./scripts/bundle-workspace-desktop-windows.ps1 `
             -Executable 'target/x86_64-pc-windows-msvc/release/workspace-desktop.exe' `
-            -Installer 'workspace-desktop-windows-x64.msi' -Version $version
+            -Installer 'workspace-desktop-windows-x64.msi' -Version $version `
+            -Prerelease:($env:WORKSPACE_DESKTOP_RELEASE_TAG -like '*-*')
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           path: workspace-desktop-windows-x64.msi

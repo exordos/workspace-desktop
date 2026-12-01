@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$Executable,
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$Version,
+    [switch]$Prerelease,
     [string]$WixBin = (Join-Path $env:WIX 'bin')
 )
 
@@ -15,7 +16,9 @@ $scratch = New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $in
 
 try {
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
-    & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" -out $object $manifest
+    $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
+    & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
+        "-dPrerelease=$releaseChannel" -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
