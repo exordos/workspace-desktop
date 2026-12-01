@@ -15,6 +15,12 @@ from gcl_iam import algorithms
 from identities import CLIENT, DIRECTORY, PROJECT, USERS
 
 AUDIENCE = "workspace-stand"
+MAIL_ACCOUNT_PERMISSIONS = [
+    "workspace.external_account.read",
+    "workspace.external_account.create",
+    "workspace.external_account.update",
+    "workspace.external_account.delete",
+]
 ISSUER = "urn:workspace-desktop:stand"
 PRIVATE_KEY = Path("/keys/jwt.key").read_text()
 PUBLIC_KEY = algorithms.generate_rsa_public_key_pem(PRIVATE_KEY)
@@ -86,7 +92,9 @@ class Handler(BaseHTTPRequestHandler):
                 "user_info": USERS_BY_ID[claims["sub"]],
                 "project_id": claims["project_id"],
                 "organization_id": PROJECT["organization"],
-                "permissions": ["workspace.*.*"],
+                "permissions": ["workspace.*.*"] + (
+                    MAIL_ACCOUNT_PERMISSIONS if claims["project_id"] == PROJECT["uuid"] else []
+                ),
                 "otp_verified": False,
             })
         elif path == "/api/core/v1/iam/projects":

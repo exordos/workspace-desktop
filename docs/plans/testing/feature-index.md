@@ -392,16 +392,16 @@
 
 | Функция | Связанные кейсы |
 | --- | --- |
-| [MAIL-001](../features/sections/mail.md#mail-001) — Открыть раздел | Кейсы не связаны |
+| [MAIL-001](../features/sections/mail.md#mail-001) — Открыть раздел | [MAIL-AT-01](mail.md#mail-at-01-вход-в-почту-и-состояния-ящиков) |
 | [MAIL-002](../features/sections/mail.md#mail-002) — Показать внешний почтовый интерфейс | Кейсы не связаны |
 | [MAIL-003](../features/sections/mail.md#mail-003) — Показать демо при пустой настройке | Кейсы не связаны |
-| [MAIL-004](../features/sections/mail.md#mail-004) — Войти в почтовый сервис | Кейсы не связаны |
-| [MAIL-005](../features/sections/mail.md#mail-005) — Папки, список и чтение писем | Кейсы не связаны |
-| [MAIL-006](../features/sections/mail.md#mail-006) — Написать и отправить письмо | Кейсы не связаны |
-| [MAIL-007](../features/sections/mail.md#mail-007) — Вложения | Кейсы не связаны |
-| [MAIL-008](../features/sections/mail.md#mail-008) — Поиск и действия с письмами | Кейсы не связаны |
-| [MAIL-009](../features/sections/mail.md#mail-009) — Фоновое обновление | Кейсы не связаны |
-| [MAIL-010](../features/sections/mail.md#mail-010) — Счётчик и уведомления | Кейсы не связаны |
+| [MAIL-004](../features/sections/mail.md#mail-004) — Войти в почтовый сервис | [MAIL-AT-01 и 04](mail.md#ящики-список-и-чтение) |
+| [MAIL-005](../features/sections/mail.md#mail-005) — Папки, список и чтение писем | [MAIL-AT-02–04](mail.md#mail-at-02-папка-фильтр-и-страницы) · [MAIL-AT-05–07](mail.md#отметки-папки-и-массовые-действия) |
+| [MAIL-006](../features/sections/mail.md#mail-006) — Написать и отправить письмо | [MAIL-AT-12–16](mail.md#черновики-отправка-и-получение) |
+| [MAIL-007](../features/sections/mail.md#mail-007) — Вложения | [MAIL-AT-17–18](mail.md#вложения) |
+| [MAIL-008](../features/sections/mail.md#mail-008) — Поиск и действия с письмами | [MAIL-AT-02](mail.md#mail-at-02-папка-фильтр-и-страницы) · [MAIL-AT-05–11](mail.md#отметки-папки-и-массовые-действия) |
+| [MAIL-009](../features/sections/mail.md#mail-009) — Фоновое обновление | [MAIL-AT-19–20](mail.md#обновления-и-сводка) |
+| [MAIL-010](../features/sections/mail.md#mail-010) — Счётчик и уведомления | [MAIL-AT-19–20](mail.md#обновления-и-сводка) |
 
 ### Сервисы и лицензии
 

@@ -21,7 +21,7 @@ mod references;
 mod text_menu;
 
 pub(crate) use dictation::DictationEdited;
-pub(super) use formatting::Format;
+pub(in crate::gpui_client) use formatting::Format;
 
 #[cfg(target_os = "macos")]
 use gpui::Animation;
@@ -98,6 +98,7 @@ pub struct Editor {
     version: u64,        // Меняется при каждом изменении текста, даже если его восстановили.
     framed_probe: bool,  // Демонстрационные окна сохраняют нейтральную рамку прототипа.
     send_on_enter: bool, // В рабочем поле Enter передаёт намерение отправки.
+    plain_placeholder: Option<&'static str>, // Подсказка поля, которое вставляет обычный текст.
     text: String,        // Текст с системными переводами строк, приведёнными к LF.
     fragment_edit: Option<Arc<FragmentEdit>>, // Разрешение на показ и экспорт текста смешанной правки.
     anchor: usize,                            // Неподвижный конец выделения.
@@ -121,6 +122,7 @@ impl Editor {
             version: 0,
             framed_probe: true,
             send_on_enter: false,
+            plain_placeholder: None,
             text: String::new(),
             fragment_edit: None,
             anchor: 0,
@@ -143,6 +145,29 @@ impl Editor {
         Self {
             framed_probe: false,
             ..Self::new(cx)
+        }
+    }
+
+    /// Создаёт многострочное поле с обычным текстом и подсказкой вызывающего экрана.
+    pub(in crate::gpui_client) fn for_plain_text(
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            plain_placeholder: Some(placeholder),
+            ..Self::for_conversation(cx)
+        }
+    }
+
+    /// Меняет подсказку при смене языка, сохраняя текст и выделение.
+    pub(in crate::gpui_client) fn set_plain_text_placeholder(
+        &mut self,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plain_placeholder != Some(placeholder) {
+            self.plain_placeholder = Some(placeholder);
+            cx.notify();
         }
     }
 
@@ -173,6 +198,11 @@ impl Editor {
     /// Показывает снимок выбранной вкладки ответа.
     pub(in crate::gpui_client) fn show_reply(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace_markup(0..self.text.len(), text, cx);
+    }
+
+    /// Загружает обычный текст черновика без преобразования ссылок мессенджера.
+    pub(in crate::gpui_client) fn show_plain_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(0..self.text.len(), text, cx);
     }
 
     /// Показывает открытые фрагменты под разрешением всех исходных ключей.
@@ -271,7 +301,7 @@ impl Editor {
     }
 
     /// Выполняет действие панели или сочетания клавиш тем же путём, что и обычный ввод.
-    pub(super) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
+    pub(in crate::gpui_client) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
         if !self.can_format() {
             return;
         }
@@ -484,9 +514,14 @@ impl Editor {
         }
     }
 
-    /// Вставляет текстовую часть буфера штатной заменой ссылок и переводов строк.
+    /// Вставляет текст буфера. Распознаёт ссылки Workspace только в режиме разметки.
     pub(super) fn paste_clipboard_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.paste_markup(&normalize_lines(text), cx);
+        let text = normalize_lines(text);
+        if self.plain_placeholder.is_some() {
+            self.replace(self.input_range(None), &text, cx);
+        } else {
+            self.paste_markup(&text, cx);
+        }
     }
 
     /// Ставится в позицию клика и начинает выделение перетаскиванием.
@@ -1026,6 +1061,8 @@ fn measure_current_text(
     let placeholder = editor.text.is_empty();
     let text = if !placeholder {
         editor.text()
+    } else if let Some(text) = editor.plain_placeholder {
+        text
     } else if editor.framed_probe {
         locale.tr("desktop.messenger.composer.compactPlaceholder")
     } else {

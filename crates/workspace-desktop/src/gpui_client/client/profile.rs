@@ -479,7 +479,8 @@ impl Profile {
                 )
             });
         activate(
-            sidebar_item(palette, icon_slot(row.icon, icon_color), text, px(8.))
+            sidebar_item(icon_slot(row.icon, icon_color), text, px(8.))
+                .hover(move |style| style.bg(palette.card_hover))
                 .id(row.id)
                 .debug_selector(move || row.id.into())
                 .px_4()

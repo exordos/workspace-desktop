@@ -9,6 +9,7 @@ pub mod contracts;
 pub mod conversation;
 mod dictation;
 mod i18n;
+pub mod mail;
 mod message_preview;
 #[cfg(target_os = "macos")]
 mod notification_audio;
@@ -87,6 +88,7 @@ fn run_in(
     application.on_reopen(WindowPlatform::show_window);
     application.run(move |app| {
         bind_keys(app);
+        mail::register_fonts(app);
         preferences::Preferences::install(&profile, app);
         dictation::install(&profile, app);
         #[cfg(target_os = "macos")]

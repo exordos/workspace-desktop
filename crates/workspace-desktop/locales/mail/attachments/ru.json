@@ -1,0 +1,18 @@
+{
+  "mail.attachments.choose": "Выбрать файлы для вложения",
+  "mail.attachments.unnamed": "Вложение",
+  "mail.attachments.checking": "Загрузка сведений о вложении…",
+  "mail.attachments.unavailable": "Вложение недоступно",
+  "mail.attachments.uploading": "Добавление вложений…",
+  "mail.attachments.picker_error": "Не удалось открыть выбор файла",
+  "mail.attachments.read_error": "Не удалось прочитать файл",
+  "mail.attachments.upload_too_large": "Выберите файл не больше 49 МиБ",
+  "mail.attachments.download_too_large": "В приложении можно сохранить файл до 50 МиБ",
+  "mail.attachments.upload_error": "Не удалось загрузить файл",
+  "mail.attachments.upload_unknown": "Сервер не подтвердил загрузку. Файл не приложен",
+  "mail.attachments.saved": "Файл сохранён",
+  "mail.attachments.occupied": "Имя занято. Выберите другое имя",
+  "mail.attachments.bytes": "Б",
+  "mail.attachments.kib": "КиБ",
+  "mail.attachments.mib": "МиБ"
+}

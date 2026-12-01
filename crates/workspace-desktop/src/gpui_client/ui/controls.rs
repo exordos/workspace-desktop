@@ -240,6 +240,23 @@ impl Button {
         })
     }
 
+    /// Рисует кнопку с указанным размером иконки, сохраняя обычное поведение.
+    pub(in crate::gpui_client) fn render_with_icon_size(
+        self,
+        palette: Palette,
+        focus: Option<&FocusHandle>,
+        icon_size: Pixels,
+        on_activate: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Stateful<Div> {
+        self.render_event_with_cancel(
+            palette,
+            focus,
+            icon_size,
+            move |_, window, app| on_activate(window, app),
+            None,
+        )
+    }
+
     /// Передаёт источнику клавиатурный или мышиный клик, если для фокуса они различаются.
     pub(in crate::gpui_client) fn render_event(
         self,
@@ -247,7 +264,7 @@ impl Button {
         focus: Option<&FocusHandle>,
         on_activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
     ) -> Stateful<Div> {
-        self.render_event_with_cancel(palette, focus, on_activate, None)
+        self.render_event_with_cancel(palette, focus, BUTTON_ICON_SIZE, on_activate, None)
     }
 
     /// При активной операции вызывает отмену вместо повторного запуска.
@@ -261,16 +278,18 @@ impl Button {
         self.render_event_with_cancel(
             palette,
             focus,
+            BUTTON_ICON_SIZE,
             move |_, window, app| on_activate(window, app),
             Some(Box::new(move |_, window, app| on_cancel(window, app))),
         )
     }
 
-    /// Собирает кнопку с маршрутом активации и необязательной отмены текущей загрузки.
+    /// Рисует кнопку нужного размера и передаёт клик в активацию или отмену загрузки.
     fn render_event_with_cancel(
         mut self,
         palette: Palette,
         focus: Option<&FocusHandle>,
+        icon_size: Pixels,
         on_activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
         on_cancel: Option<Box<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>>,
     ) -> Stateful<Div> {
@@ -296,7 +315,7 @@ impl Button {
                 (palette.card_hover, palette.card_hover.opacity(0.78))
             }
         };
-        let icon_size = self.custom_icon_size;
+        let progress_size = self.custom_icon_size;
         let progress_animations_enabled = self.progress_animations_enabled;
         let progress_animation_id = ElementId::from((self.id.clone(), "progress"));
         let indicator = self.progress.map(|progress| {
@@ -316,7 +335,7 @@ impl Button {
             let ring = match progress {
                 ButtonProgress::Determinate { min, max, value } => {
                     let fraction = progress_fraction(min, max, value);
-                    let ring_size = icon_size.max(px(26.));
+                    let ring_size = progress_size.max(px(26.));
                     div()
                         .relative()
                         .size(ring_size)
@@ -355,20 +374,20 @@ impl Button {
                 ButtonProgress::Indeterminate => {
                     let selector = selector.clone();
                     Motion::from_preference(progress_animations_enabled).animate(
-                        div().size(icon_size),
+                        div().size(progress_size),
                         progress_animation_id,
                         0.,
                         || Animation::new(Duration::from_millis(900)).repeat(),
                         move |_, progress| {
                             let selector = selector.clone();
                             div()
-                                .size(icon_size)
+                                .size(progress_size)
                                 .flex()
                                 .items_center()
                                 .justify_center()
                                 .child(download_progress_ring_at(
                                     None,
-                                    icon_size,
+                                    progress_size,
                                     progress_color,
                                     palette.border,
                                     std::f32::consts::TAU * progress,
@@ -401,10 +420,9 @@ impl Button {
             )
             .when_some(indicator, |button, indicator| button.child(indicator))
             .when(self.progress.is_none(), |button| {
-                button.children(self.custom_icon.take()).children(
-                    self.icon
-                        .map(|icon| icon.element(BUTTON_ICON_SIZE, icon_color)),
-                )
+                button
+                    .children(self.custom_icon.take())
+                    .children(self.icon.map(|icon| icon.element(icon_size, icon_color)))
             })
             .when(!self.label.is_empty(), |button| {
                 button.child(
@@ -523,7 +541,6 @@ mod progress_tests {
 
 /// Собирает базовую строку сайдбара с иконкой, текстом и местом для дополнения справа.
 pub(in crate::gpui_client) fn sidebar_item(
-    palette: Palette,
     icon: impl IntoElement,
     text: Div,
     icon_gap: gpui::Pixels,
@@ -536,14 +553,14 @@ pub(in crate::gpui_client) fn sidebar_item(
         .items_center()
         .justify_between()
         .gap_2()
-        .hover(move |style| style.bg(palette.card_hover))
         .child(
             div()
                 .min_w_0()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap(icon_gap)
-                .child(icon)
+                .child(div().flex_none().child(icon))
                 .child(text.min_w_0()),
         )
 }

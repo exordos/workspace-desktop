@@ -1,0 +1,16 @@
+{
+  "mail.reader.reactions": "Reactions are not available yet",
+  "mail.reader.chain_first": "Hi Daria,\n\nI have prepared the materials for discussion. Please take a look before the meeting.\n\nThank you!",
+  "mail.reader.chain_second": "Hello!\n\nThank you for the materials. We will collect our questions and discuss them at the meeting.\n\nSee you there!",
+  "mail.reader.show_thread": "Show previous message", "mail.reader.hide_thread": "Hide previous message", "mail.reader.previous_message": "Earlier in the conversation: prepare for the meeting.",
+  "mail.reader.back": "Back", "mail.reader.reply": "Reply", "mail.reader.reply_all": "Reply all", "mail.reader.forward": "Forward",
+  "mail.reader.star": "Star", "mail.reader.unstar": "Remove star", "mail.reader.read": "Mark as read", "mail.reader.unread": "Mark as unread",
+  "mail.reader.archive": "Archive", "mail.reader.spam": "Spam", "mail.reader.delete": "Delete", "mail.reader.done": "Action completed",
+  "mail.reader.loading": "Loading message…", "mail.reader.unavailable": "Message unavailable", "mail.reader.retry": "Retry",
+  "mail.reader.downloading": "Downloading file…",
+  "mail.reader.download": "Download", "mail.reader.download_error": "Could not download file", "mail.reader.downloaded": "File ready",
+  "mail.reader.invitation_title": "Workspace design review",
+  "mail.reader.invitation_body": "Hi Daria,\n\nI have prepared the agenda for the design review. We will look at the latest changes and discuss the next steps.\n\nSee you there!",
+  "mail.reader.invitation_details": "Tuesday, October 13 · 11:00–12:30\nOrion meeting room\nOpen in calendar ↗",
+  "mail.reader.invitation": "Meeting invitation", "mail.reader.accept": "Accept", "mail.reader.decline": "Decline", "mail.reader.accepted": "Invitation accepted", "mail.reader.declined": "Invitation declined", "mail.reader.sending": "Sending response…", "mail.reader.invite_error": "Could not send response"
+}

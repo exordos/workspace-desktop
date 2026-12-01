@@ -142,6 +142,7 @@ pub struct LoginAttempt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Service {
     Messenger, // Мессенджер Workspace.
+    Mail,      // Почта Workspace.
 }
 
 /// Состояния, через которые проходит сессия аккаунта.

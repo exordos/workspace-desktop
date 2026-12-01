@@ -30,6 +30,7 @@ use workspace_core::{
 
 pub(super) use self::draft::DraftBuffer;
 pub use self::editor::Editor;
+pub(in crate::gpui_client) use self::editor::Format;
 pub(super) use self::replies::{ReplyAction, ReplyQuote, ReplyText, short_reply_text};
 pub(super) use self::source::{
     DestinationError, QueueWriteOutcome, ResolvedDestination, SendSource,
