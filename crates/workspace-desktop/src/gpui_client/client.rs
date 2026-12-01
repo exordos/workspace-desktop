@@ -9,6 +9,7 @@ mod message_navigation;
 mod new_chats;
 mod notification_banner;
 mod preference_runtime;
+mod updates;
 
 use std::collections::HashMap;
 
@@ -141,6 +142,7 @@ pub(super) struct Client {
     labels: HashMap<AccountId, String>,       // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
     notification_banner: Entity<NotificationBanner>, // Планка разрешения поверх рабочей области.
+    updates: Entity<updates::UpdateCheck>, // Проверка версии общая для всех аккаунтов окна.
     _top_bar_subscriptions: [Subscription; 2], // Выбор аккаунта и открытие экранов из шапки.
     initial_focus: FocusHandle, // Корневая точка обхода до выбора первого элемента.
     top_zone: FocusHandle,   // Общий фокус шапки для обхода клавишей F6.
@@ -166,6 +168,8 @@ impl Client {
         })
         .detach();
         let top_bar = cx.new(TopBar::new);
+        let updates = cx.new(updates::UpdateCheck::new);
+        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
             client.sidebar.update(cx, |_, cx| cx.notify());
@@ -294,6 +298,7 @@ impl Client {
             labels: options.labels,
             top_bar,
             notification_banner,
+            updates,
             _top_bar_subscriptions: [selection, top_bar_action],
             initial_focus,
             top_zone: cx.focus_handle(),
@@ -1236,7 +1241,14 @@ impl Render for Client {
                     .update(cx, |panel, cx| panel.close_all(window, cx));
             }));
         if let Some(sign_in) = &self.sign_in {
-            return root.child(div().flex().flex_1().min_h_0().child(sign_in.clone()));
+            return root
+                .children(updates::UpdateCheck::notice(
+                    &self.updates,
+                    palette,
+                    locale,
+                    cx,
+                ))
+                .child(div().flex().flex_1().min_h_0().child(sign_in.clone()));
         }
 
         if let Some(licenses) = &self.licenses {
@@ -1362,6 +1374,12 @@ impl Render for Client {
                 .track_focus(&self.top_zone)
                 .child(self.top_bar.clone()),
         )
+        .children(updates::UpdateCheck::notice(
+            &self.updates,
+            palette,
+            locale,
+            cx,
+        ))
         .children(route_error.map(|error| {
             let key = match error {
                 NotificationRouteError::InactiveSession => "desktop.notifications.inactiveAccount",

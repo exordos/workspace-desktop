@@ -374,8 +374,14 @@
     "themeSystem": "System"
   },
   "update": {
+    "available": "Workspace Desktop %{version} is available",
     "check": "Check for updates",
+    "checking": "Checking for updates…",
+    "current": "You're up to date",
+    "download": "Download",
+    "failed": "Couldn't check for updates. Try again.",
     "idle": "Check whether a new version is available",
+    "later": "Later",
     "title": "Application update"
   }
 }

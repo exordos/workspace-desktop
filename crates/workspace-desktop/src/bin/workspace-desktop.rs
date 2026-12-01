@@ -1,5 +1,11 @@
 //! Разбирает параметры аккаунтов и запускает штатный клиент Workspace Desktop на GPUI.
 
+// На Windows выпуск открывает сразу окно приложения, а dev-сборка пишет журналы в консоль.
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 /// Запускает окно с выбранными аккаунтом и подписями или возвращает понятную ошибку.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn main() -> std::process::ExitCode {

@@ -8111,6 +8111,7 @@ dependencies = [
  "rust-i18n",
  "rustls",
  "security-framework",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

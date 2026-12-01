@@ -332,14 +332,19 @@ impl Profile {
                     window,
                     cx,
                 ),
-                Action::About => host.open(
-                    key,
-                    title,
-                    opener,
-                    |cx| cx.new(|_| About::new(client)),
-                    window,
-                    cx,
-                ),
+                Action::About => {
+                    if let Some(window_client) = client.upgrade() {
+                        let updates = window_client.read(cx).updates.clone();
+                        host.open(
+                            key,
+                            title,
+                            opener,
+                            |cx| cx.new(|cx| About::new(client, updates, cx)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 Action::Status => {
                     let mut dialog = None;
                     host.open_modal(&session.clone(), focus, window, cx, |_, cx| {
