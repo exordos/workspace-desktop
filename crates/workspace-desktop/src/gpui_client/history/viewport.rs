@@ -8,9 +8,9 @@ use std::{
 };
 
 use gpui::{
-    Animation, AnyElement, App, AvailableSpace, Bounds, Div, FontStyle, FontWeight, HighlightStyle,
-    Hsla, ImageSource, IntoElement, ListAlignment, ListOffset, ListState, MouseButton, Pixels,
-    Point, RenderOnce, SharedString, Stateful, StyledText, TextLayout, WeakEntity, Window, canvas,
+    Animation, AnyElement, App, AvailableSpace, Bounds, Div, FocusHandle, FontStyle, FontWeight,
+    HighlightStyle, Hsla, ImageSource, IntoElement, ListAlignment, ListOffset, ListState,
+    MouseButton, Pixels, Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas,
     div, ease_in_out, list, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use uuid::Uuid;
@@ -21,23 +21,29 @@ use workspace_core::{
         references::{MediaReference, WorkspaceReferenceTarget, media_references},
     },
     storage::{
-        DeliveryStatus, HistoryWindow, KeyServicePayload, MessageBody, OutboxEntry, SendBlock,
+        DeliveryStatus, HistoryWindow, KeyResponseTarget, KeyServicePayload, MessageBody,
+        OutboxEntry, SendBlock,
     },
 };
 
 use super::{
     Conversation, ReadingAnchor,
-    attachments::{AttachmentKey, Cards, ProtectedAttachment},
+    attachments::{AttachmentKey, Cards, FILE_CARD_WIDTH, ProtectedAttachment},
     calls::join_card,
     encryption::{EncryptedPresentation, HistoryEncryption},
     fragments::{FragmentRuntime, FragmentViews},
-    inline_references::{InlineRender, InlineSelection, InlineText, MentionNames},
+    inline_references::{
+        InlineRender, InlineSelection, InlineText, MentionNames, measure_styled_text,
+    },
     key_exchange::{KeyAction, KeyActionState, KeyPermission},
     media_album::{self, Tile},
     message_menu::MenuHit,
     protected_body::{ProtectedLayout, ProtectedReferenceControls},
     protected_quotes::{QuotePresentation, QuoteSlot, render_quote},
-    quick_actions::{QuickActions, QuickCommand, QuickReactions, reaction_chips},
+    quick_actions::{
+        HistoryPerson, QuickActions, QuickCommand, QuickReactions, ReactionAvatars,
+        reaction_avatars, reaction_chips, reaction_participants,
+    },
     reactions::ReactionControls,
     reply::{ReplyControls, Selection, byte_at, history_quote},
 };
@@ -58,11 +64,13 @@ pub(super) use paging::PageNeed;
 
 #[path = "text_anchor.rs"]
 mod text_anchor;
-use text_anchor::{LineTarget, ReadingLine};
+use text_anchor::{BubbleTextLayout, LineTarget, ReadingLine, measure_line};
 #[path = "protected_text.rs"]
 mod protected_text;
 pub(in crate::gpui_client) use protected_text::GuardedText;
 pub(super) use protected_text::ProtectedText;
+#[path = "service_rows.rs"]
+mod service_rows;
 #[path = "text_rows.rs"]
 mod text_rows;
 use text_rows::{BubbleInput, TextRows};
@@ -73,8 +81,8 @@ use crate::gpui_client::{
     ui::{
         Avatar, BubbleContent, Button, DeliveryMark, Icon, MessageBubble, MessageMetadataSize,
         Palette, QuoteSurface, TextRole, activate, activate_click, animation::Motion,
-        click_is_stationary, ellipsized_label, label, label_width, quote_frame_with_header,
-        text_role,
+        click_is_stationary, ellipsized_label, label, label_width, popup::tooltip,
+        quote_frame_with_header, text_role,
     },
 };
 
@@ -83,6 +91,8 @@ use crate::platform::message_time::{CalendarDate, LocalTime};
 const DATE_SPACE: Pixels = px(32.);
 const BOTTOM_PADDING: Pixels = px(12.);
 const UNREAD_SPACE: Pixels = px(24.);
+const LOCKED_MESSAGE_HEIGHT: Pixels = px(36.);
+const LOCKED_MESSAGE_WIDTH: Pixels = px(480.);
 
 /// Строка, которую можно рисовать после переноса снимка на поток UI.
 #[derive(Clone, Eq, PartialEq)]
@@ -127,35 +137,18 @@ impl RowTime {
 #[derive(Clone, Eq, PartialEq)]
 enum KeyServiceRow {
     Request {
+        key: Uuid,      // Точное поколение, к которому относится ответ.
         device: String, // Публичный UUID устройства получателя.
         name: String,   // Имя устройства из запроса.
+        answered: bool, // В текущей истории виден адресованный этому запросу ответ.
     },
-    Grant,     // Опубликована выдача ключа.
-    Reject,    // Опубликован отказ.
-    Announced, // Опубликована смена ключа.
+    Grant(KeyResponseTarget),  // Адрес размещённой выдачи без шифротекста.
+    Reject(KeyResponseTarget), // Адрес подтверждённого отказа.
+    Announced,                 // Опубликована смена ключа.
 }
 
 /// Готовые подписи входящего аватара и автора для всех баблов окна.
-#[derive(Clone, Eq, PartialEq)]
-struct PeerLabel {
-    name: SharedString,     // Имя собеседника из текущего каталога.
-    initials: SharedString, // Тот же запасной аватар для всех его строк.
-}
-
-impl From<String> for PeerLabel {
-    /// Подготавливает подписи один раз до обхода списка.
-    fn from(name: String) -> Self {
-        let initials = name
-            .chars()
-            .next()
-            .map(|initial| initial.to_uppercase().collect::<String>())
-            .unwrap_or_default();
-        Self {
-            name: name.into(),
-            initials: initials.into(),
-        }
-    }
-}
+type PeerLabel = HistoryPerson;
 
 /// Действия строки, связанные с текущим экраном и выбранным языком.
 #[derive(Default)]
@@ -166,10 +159,12 @@ pub(super) struct HistoryControls {
     pub quick_reply: bool,            // Готовый обычный редактор позволяет показать быструю кнопку.
     pub quick_hidden: bool,           // Активное контекстное меню закрывает быстрые действия.
     pub reactions: Option<ReactionControls>, // Состояние реакций в текущем разговоре.
+    pub people: Rc<HashMap<Uuid, HistoryPerson>>, // Публичные имена видимых участников.
     pub conversation: Option<WeakEntity<Conversation>>, // Повтор расшифровки в открытом экране.
     pub edit_protected: bool,         // Штатный редактор подтвердил защищённую запись в этой теме.
     pub key_device: Option<String>,   // Устройство активного обмена ключами.
     pub key_actions: HashMap<Uuid, KeyActionState>, // Ход действий по публичному UUID.
+    pub retrying_encrypted: HashSet<Uuid>, // Строки, которые сейчас повторно расшифровываются.
     pub key_permissions: HashMap<Uuid, KeyPermission>, // Права точных запросов после проверки Core.
     pub protected: HashMap<Uuid, Arc<ProtectedLayout>>, // Безопасная структура конкретных раскрытых баблов.
     pub quotes: HashMap<QuoteSlot, QuotePresentation>, // Отдельный доступ к разрешённым оригиналам.
@@ -197,10 +192,14 @@ impl Row {
             }
     }
 
-    /// Сравнивает авторство, тему и день двух соседних сообщений.
+    /// Группирует соседние служебные события по теме, обычные сообщения ещё и по автору.
     fn joins(&self, other: &Self) -> bool {
-        self.author.is_some()
-            && self.author == other.author
+        let same_kind = match (&self.service, &other.service) {
+            (Some(_), Some(_)) => true,
+            (None, None) => self.author.is_some() && self.author == other.author,
+            _ => false,
+        };
+        same_kind
             && self.topic == other.topic
             && self.date == other.date
             && self.confirmed() == other.confirmed()
@@ -208,7 +207,46 @@ impl Row {
 
     /// Возвращает автора входящей строки для загрузки фото видимой группы.
     fn avatar_author(&self) -> Option<Uuid> {
-        self.author.filter(|id| !self.own && !id.is_nil())
+        self.author
+            .filter(|id| self.service.is_none() && !self.own && !id.is_nil())
+    }
+
+    /// Использует подпись лички или подтверждённое имя автора групповой строки.
+    fn author_profile<'a>(
+        &self,
+        peer: Option<&'a PeerLabel>,
+        controls: &'a HistoryControls,
+    ) -> Option<&'a HistoryPerson> {
+        peer.or_else(|| controls.people.get(&self.avatar_author()?))
+    }
+
+    /// Отдаёт реакции только для подтверждённого и доступного сообщения.
+    fn reactions<'a>(&self, controls: &'a HistoryControls) -> Option<&'a ReactionControls> {
+        controls
+            .reactions
+            .as_ref()
+            .filter(|_| self.reactions_readable())
+    }
+
+    /// Проверяет допуск заново, пока кадр или подписка ещё используют эту строку.
+    fn reactions_readable(&self) -> bool {
+        let readable = match &self.encrypted {
+            None => true,
+            Some(EncryptedPresentation::Ready(text)) => text.with_current(|| ()).is_some(),
+            Some(EncryptedPresentation::Locked | EncryptedPresentation::Failed) => false,
+        };
+        self.confirmed() && self.service.is_none() && readable
+    }
+
+    /// Отбирает из кэша разговора только изображения, нужные кнопкам этой строки.
+    fn reaction_avatars(
+        &self,
+        controls: &HistoryControls,
+        images: &HashMap<Uuid, ImageSource>,
+    ) -> ReactionAvatars {
+        self.reactions(controls)
+            .map(|reactions| reaction_avatars(reactions.groups(self.id), images, &controls.people))
+            .unwrap_or_default()
     }
 }
 
@@ -280,7 +318,7 @@ pub(super) struct Viewport {
     selection: Rc<RefCell<Selection>>, // Выделенный фрагмент в виртуальном списке.
     list: ListState,    // Позиция и размеры строк в GPUI.
     painted: Rc<RefCell<HashMap<Uuid, Bounds<Pixels>>>>, // Фактические прямоугольники строк.
-    painted_text: Rc<RefCell<HashMap<Uuid, TextLayout>>>, // Разметка простого текста последнего кадра.
+    painted_text: Rc<RefCell<HashMap<Uuid, BubbleTextLayout>>>, // Разметка текста последнего кадра.
     painted_offset: Rc<Cell<Option<ListOffset>>>, // Смещение, для которого измерены прямоугольники.
     paint_revision: u64, // Номер набора измерений, даже когда список остался на том же смещении.
     unread_marker: Option<Uuid>, // UUID, полученный из подтверждённого окна истории.
@@ -290,8 +328,10 @@ pub(super) struct Viewport {
     edit_anchor: Option<EditAnchor>, // Поправка внутри текста опоры для следующего кадра.
     reflow_anchor: Rc<Cell<Option<ReflowAnchor>>>, // Опора между сменами ширины без жеста.
     ordinary_views: Rc<RefCell<TextRows>>, // Представления обычных баблов рядом с E2EE.
+    service_groups: service_rows::Groups, // Раскрытие служебных строк по текущему снимку.
+    service_focus: Rc<RefCell<HashMap<Uuid, FocusHandle>>>, // Фокус кнопок и строк группы.
     pub(super) fragment_views: FragmentViews, // Отдельные элементы спойлеров со своим состоянием.
-    time_zone: String,   // Пояс, в котором рассчитаны даты текущих строк.
+    time_zone: String,  // Пояс, в котором рассчитаны даты текущих строк.
     prepared_bodies: HashMap<Uuid, CachedBody>, // Подготовка последних снимков текущего разговора.
 }
 
@@ -314,6 +354,8 @@ impl Viewport {
             edit_anchor: None,
             reflow_anchor: Rc::default(),
             ordinary_views: Rc::default(),
+            service_groups: service_rows::Groups::default(),
+            service_focus: Rc::default(),
             fragment_views: FragmentViews::default(),
             time_zone: String::new(),
             prepared_bodies: HashMap::new(),
@@ -368,6 +410,7 @@ impl Viewport {
 
     /// Ставит отметку и передаёт центрирование в ближайший проход разметки.
     pub(super) fn center_message(&mut self, id: Uuid, op_id: Uuid) {
+        self.change_service_group(id, true, true);
         self.clear_scroll_corrections();
         let target = MessageCenter { id, op_id };
         self.marked_message = Some(target);
@@ -391,6 +434,7 @@ impl Viewport {
         match position {
             Some(anchor) => {
                 if let Some(&item_ix) = self.index.get(&anchor.id) {
+                    let item_ix = self.service_groups.visible_index(item_ix);
                     self.list.scroll_to(ListOffset {
                         item_ix,
                         offset_in_item: self.rows[item_ix].inset() - anchor.y,
@@ -425,7 +469,10 @@ impl Viewport {
             || self.paint_matches(logical)
                 && self
                     .rows
-                    .last()
+                    .iter()
+                    .enumerate()
+                    .rfind(|(index, _)| !self.service_groups.hidden(*index))
+                    .map(|(_, row)| row)
                     .and_then(|row| self.painted.borrow().get(&row.id).copied())
                     .is_some_and(|last| {
                         last.bottom() <= self.list.viewport_bounds().bottom() + px(2.)
@@ -436,6 +483,7 @@ impl Viewport {
     pub(super) fn clear(&mut self) {
         self.reset_for_reopen();
         self.prepared_bodies.clear();
+        self.service_groups = service_rows::Groups::default();
     }
 
     /// Сбрасывает позицию перед загрузкой того же разговора, оставляя сверяемый по телу кеш.
@@ -451,6 +499,8 @@ impl Viewport {
         self.clear_message_mark();
         self.ordinary_views.borrow_mut().retain(|_| false);
         self.fragment_views.retain(|_, _, _| false);
+        self.service_groups.reset_layout();
+        self.service_focus.borrow_mut().clear();
     }
 
     /// Сверяет последний отрисованный кадр с текущим смещением списка.
@@ -465,11 +515,9 @@ impl Viewport {
         let viewport = self.list.viewport_bounds();
         let logical = self.list.logical_scroll_top();
         let painted = self.painted.borrow();
-        if let Some(row) = self
-            .rows
-            .get(logical.item_ix)
-            .filter(|row| index.contains_key(&row.id))
-        {
+        if let Some(row) = self.rows.get(logical.item_ix).filter(|row| {
+            index.contains_key(&row.id) && !self.service_groups.hidden(logical.item_ix)
+        }) {
             // Жест уже мог сдвинуть логическое смещение между двумя кадрами.
             let y = self
                 .paint_matches(logical)
@@ -524,11 +572,17 @@ impl Viewport {
             &local,
         );
         if let Some(marker) = self.unread_marker
-            && let Some(row) = rows
+            && let Some(mut item_ix) = rows
                 .iter_mut()
-                .find(|row| row.id == marker && row.confirmed())
+                .position(|row| row.id == marker && row.confirmed())
         {
-            row.unread_marker = true;
+            // Служебный разделитель должен оставаться доступен в свёрнутой группе.
+            if rows[item_ix].service.is_some() {
+                while item_ix > 0 && !rows[item_ix].starts_group {
+                    item_ix -= 1;
+                }
+            }
+            rows[item_ix].unread_marker = true;
         }
         let previous_count = self.rows.len();
         let index: HashMap<_, _> = rows
@@ -536,6 +590,16 @@ impl Viewport {
             .enumerate()
             .map(|(i, row)| (row.id, i))
             .collect();
+        let ordinary_position = matches!(position, Position::Reading | Position::Tail);
+        let previous_tail = ordinary_position
+            .then(|| self.rows.iter().rev().find(|row| row.confirmed()))
+            .flatten()
+            .and_then(|row| index.get(&row.id).copied());
+        let target = match position {
+            Position::Around(id) => Some(id),
+            Position::Unread(_) | Position::Restore(_) | Position::Tail | Position::Reading => None,
+        };
+        let service_before = self.service_groups.layout.clone();
         self.fragment_views.retain(|id, position, reference| {
             index.get(&id).is_some_and(|&next| {
                 self.index
@@ -567,6 +631,20 @@ impl Viewport {
         } else {
             None
         };
+        let confirmed_tail = history.newer == workspace_core::storage::HistoryEdge::End
+            && !history.needs_refresh
+            && ordinary_position
+            && self.message_center.get().is_none();
+        self.service_groups.rebuild(
+            &rows,
+            (&self.rows, &self.index),
+            previous_tail,
+            target,
+            confirmed_tail,
+        );
+        self.service_focus
+            .borrow_mut()
+            .retain(|id, _| index.contains_key(id));
         self.edit_anchor = None;
         let prefix = self
             .rows
@@ -587,6 +665,19 @@ impl Viewport {
             );
             self.rows = Rc::new(rows);
         }
+        for group in self.service_groups.layout.iter() {
+            let id = self.rows[group.range.start].id;
+            if self
+                .index
+                .get(&id)
+                .and_then(|&old| service_rows::group_at(&service_before, old))
+                .is_some_and(|old| {
+                    old.range.len() != group.range.len() || old.expanded() != group.expanded()
+                })
+            {
+                self.list.splice(group.range.clone(), group.range.len());
+            }
+        }
         self.selection.borrow_mut().retain_current(|id| {
             let row = self.rows.get(*index.get(&id)?)?;
             (row.confirmed()
@@ -596,6 +687,11 @@ impl Viewport {
             .then_some(row.body.text.as_ref())
         });
         self.index = Rc::new(index);
+        let anchor = anchor.map(|mut anchor| {
+            let item_ix = self.service_groups.visible_index(self.index[&anchor.id]);
+            anchor.id = self.rows[item_ix].id;
+            anchor
+        });
         if self
             .marked_message
             .is_some_and(|mark| !self.contains_confirmed(mark.id))
@@ -630,6 +726,7 @@ impl Viewport {
             }
             Position::Unread(id) => {
                 if let Some(&item_ix) = self.index.get(&id) {
+                    let item_ix = self.service_groups.visible_index(item_ix);
                     self.list.scroll_to(ListOffset {
                         item_ix,
                         offset_in_item: px(0.),
@@ -653,6 +750,42 @@ impl Viewport {
                 }
             }
         }
+    }
+
+    /// Раскрывает или сворачивает существующую группу, удерживая текущую строку или хвост.
+    fn change_service_group(&mut self, id: Uuid, open: bool, manual: bool) -> bool {
+        let Some(&item_ix) = self.index.get(&id) else {
+            return false;
+        };
+        let tail = self.at_tail();
+        let offset = self.list.logical_scroll_top();
+        let anchor = (!tail).then(|| self.saved_anchor()).flatten();
+        let Some(range) = self.service_groups.set(&self.rows, item_ix, open, manual) else {
+            return false;
+        };
+        let start = range.start;
+        self.list.splice(range.clone(), range.len());
+        let next_offset = if tail {
+            ListOffset {
+                item_ix: self.rows.len(),
+                offset_in_item: px(0.),
+            }
+        } else if let Some(anchor) = anchor {
+            let item_ix = self.index[&anchor.id];
+            let item_ix = if self.service_groups.hidden(item_ix) {
+                start
+            } else {
+                item_ix
+            };
+            ListOffset {
+                item_ix,
+                offset_in_item: self.rows[item_ix].inset() - anchor.y,
+            }
+        } else {
+            offset
+        };
+        self.list.scroll_to(next_offset);
+        true
     }
 
     /// Меняет только представления указанных UUID и сохраняет читаемую строку или хвост списка.
@@ -797,6 +930,14 @@ impl Viewport {
 
     /// Проверяет, осталась ли строка видимой после закрытия защищённого просмотра.
     pub(super) fn has_visible_message(&self, id: Uuid) -> bool {
+        if self
+            .index
+            .get(&id)
+            .and_then(|&index| service_rows::group_at(&self.service_groups.layout, index))
+            .is_some_and(|group| !group.expanded())
+        {
+            return false;
+        }
         self.painted
             .borrow()
             .get(&id)
@@ -807,6 +948,12 @@ impl Viewport {
     pub(super) fn invalidate_row_height(&self, id: Uuid) {
         if let Some(&index) = self.index.get(&id) {
             let position = self.list.logical_scroll_top();
+            if let Some(group) = service_rows::group_at(&self.service_groups.layout, index)
+                && group.range.start != index
+            {
+                let start = group.range.start;
+                self.list.splice(start..start + 1, 1);
+            }
             self.list.splice(index..index + 1, 1);
             self.list.scroll_to(position);
         }
@@ -903,15 +1050,36 @@ impl Viewport {
         let controls = Rc::new(controls);
         let peer = peer.map(PeerLabel::from);
         let images = Rc::new(images);
+        let service_groups = self.service_groups.layout.clone();
+        let service_focus = self.service_focus.clone();
         let current_width = Rc::new(Cell::new(previous_width));
         let message = {
             let peer = peer.clone();
             let controls = controls.clone();
             let images = images.clone();
             let fragments = self.fragment_views.clone();
+            let service_groups = service_groups.clone();
             Rc::new(move |row: &Row, window: &mut Window, app: &mut App| {
+                let group = row_index
+                    .get(&row.id)
+                    .and_then(|&index| service_rows::group_at(&service_groups, index));
+                let summary = group
+                    .filter(|group| rows[group.range.start].id == row.id)
+                    .map(|group| {
+                        service_rows::summary(
+                            row.id,
+                            group,
+                            &rows[group.range.clone()],
+                            palette,
+                            &controls,
+                        )
+                    });
+                if group.is_some_and(|group| !group.expanded()) {
+                    return (div().w_full().py_1().children(summary), None);
+                }
                 let photo = row.avatar_author().and_then(|id| images.get(&id).cloned());
-                message_row(
+                let reaction_avatars = row.reaction_avatars(&controls, &images);
+                let (body, layout) = message_row(
                     row,
                     palette,
                     window,
@@ -923,8 +1091,23 @@ impl Viewport {
                         media: cards.as_ref(),
                         accessory: accessory(row.id),
                         fragments: Some(&fragments),
+                        reaction_avatars: &reaction_avatars,
                         app: Some(app),
                     },
+                );
+                let Some(summary) = summary else {
+                    return (body, layout);
+                };
+                (
+                    div()
+                        .w_full()
+                        .py_1()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(summary)
+                        .child(body),
+                    None,
                 )
             })
         };
@@ -933,6 +1116,7 @@ impl Viewport {
             let list = list_state.clone();
             let rows = self.rows.clone();
             let index = self.index.clone();
+            let service_groups = service_groups.clone();
             let message = message.clone();
             let measured_line = measured_line.clone();
             let current_width = current_width.clone();
@@ -949,6 +1133,11 @@ impl Viewport {
                             AvailableSpace::MinContent,
                         );
                         let offset = centered_offset(&rows, target, bounds.size.height, |index| {
+                            if service_rows::group_at(&service_groups, index)
+                                .is_some_and(|group| !group.expanded() && group.range.start != index)
+                            {
+                                return px(0.);
+                            }
                             let row = &rows[index];
                             let (element, _) = message(row, window, app);
                             row_container(row, palette, locale)
@@ -981,22 +1170,24 @@ impl Viewport {
                     let Some(row) = row else { return };
                     let resized = bounds.size.width != previous_width;
                     let edit = edit_anchor.filter(|edit| row.id == edit.id && same_offset(scroll, edit.scroll));
-                    let (op_id, target) = if let Some(edit) = &edit {
-                        (edit.op_id, edit.source.target(&row.body.text))
+                    let (op_id, retained_target, source) = if let Some(edit) = &edit {
+                        (edit.op_id, None, Some(&edit.source))
                     } else if resized && !following_tail && same_offset(scroll, previous_scroll) {
-                        let target = retained.map(|anchor| anchor.target)
-                            .or_else(|| reading?.target(&row.body.text));
-                        (Uuid::new_v4(), target)
+                        (Uuid::new_v4(), retained.map(|anchor| anchor.target), reading.as_ref())
                     } else {
                         return;
                     };
-                    let measured = target.and_then(|target| {
-                        let offset = target.measure(bounds.size.width, window, app, |window, app| {
+                    let measured = if retained_target.is_some() || source.is_some() {
+                        measure_line(bounds.size.width, window, app, |text| {
+                            // Пробелы и Markdown могут менять байты между исходным и видимым текстом.
+                            retained_target.or_else(|| source?.target(&text.body()))
+                        }, |window, app| {
                             let (message, text) = message(row, window, app);
                             (row_container(row, palette, locale).child(message), text)
-                        })?;
-                        Some((target, offset))
-                    });
+                        })
+                    } else {
+                        None
+                    };
                     let offset_in_item = match measured {
                         Some((target, offset)) => {
                             measured_line.set(Some((row.id, op_id, target)));
@@ -1024,25 +1215,38 @@ impl Viewport {
             .absolute()
             .inset_0()
         };
+        let auto_collapse = self.track_service_collapse(controls.clone());
         let rows = self.rows.clone();
         let items = list(self.list.clone(), move |index, window, app| {
             let row = &rows[index];
             let id = row.id;
+            let group = service_rows::group_at(&service_groups, index);
+            if group.is_some_and(|group| !group.expanded() && group.range.start != index) {
+                // UUID остаётся индексируемым. Свёрнутое тело и его кнопки совсем не монтируются.
+                return div().h(px(0.)).into_any_element();
+            }
+            let focus = group.map(|_| {
+                service_focus.borrow_mut().entry(id).or_insert_with(|| app.focus_handle()).clone()
+            });
             let painted = painted.clone();
             let painted_text = painted_text.clone();
             let painted_offset = painted_offset.clone();
             let measurement = measurement.clone();
             let measured_line = measured_line.clone();
             let list_state = list_state.clone();
-            let floating_avatar = (!row.own && call_invitation(row, &controls).is_none()).then(|| {
-                let mut avatar = Avatar::from_initials(peer.as_ref().map(|peer| peer.initials.clone()).unwrap_or_default());
+            let floating_avatar = (!row.own && row.service.is_none() && call_invitation(row, &controls).is_none()).then(|| {
+                let mut avatar = Avatar::from_initials(
+                    row.author_profile(peer.as_ref(), &controls).map(|person| person.initials.clone()).unwrap_or_default(),
+                );
                 avatar.image = row.avatar_author().and_then(|id| images.get(&id).cloned());
                 FloatingAvatar { id, avatar, palette, ends_group: row.ends_group }
             });
             let (message, text_layout) = if memoize && row.plain_text {
                 let photo = row.avatar_author().and_then(|id| images.get(&id).cloned());
                 let bubble = ordinary_views.borrow_mut().bubble(BubbleInput {
-                    row, palette, peer: peer.as_ref(), photo, controls: controls.clone(), width: current_width.clone(),
+                    row, palette, peer: peer.as_ref(), photo,
+                    reaction_avatars: row.reaction_avatars(&controls, &images),
+                    controls: controls.clone(), width: current_width.clone(),
                 }, app);
                 (bubble.element, RenderedText::Cached(bubble.layout))
             } else {
@@ -1050,6 +1254,7 @@ impl Viewport {
                 (message.into_any_element(), RenderedText::Fresh(layout))
             };
             row_container(row, palette, locale)
+                .when_some(focus, |row, focus| row.track_focus(&focus))
                 .children(floating_avatar)
                 .child(div().relative().w_full().when(marked_message == Some(id), |row| {
                     row.rounded_md()
@@ -1062,7 +1267,7 @@ impl Viewport {
                     painted.borrow_mut().insert(id, bounds);
                     if let Some(layout) = text_layout.layout() {
                         if let Some((_, op_id, target)) = measured_line.get().filter(|(anchor, _, _)| *anchor == id)
-                            && let Some(point) = layout.position_for_index(target.byte)
+                            && let Some(point) = layout.layout.position_for_index(target.byte)
                         {
                             let y_after = point.y - list_state.viewport_bounds().top();
                             log::debug!("gpui_history op_id={op_id} event=text_anchor_measured anchor_uuid={id} y_before_px={} y_after_px={} delta_px={}",
@@ -1093,6 +1298,90 @@ impl Viewport {
             .w_full()
             .child(correction)
             .child(items)
+            .children(auto_collapse)
+    }
+
+    /// После кадра сворачивает нейтральные автоматические группы целиком выше окна.
+    fn track_service_collapse(&self, controls: Rc<HistoryControls>) -> Option<impl IntoElement> {
+        if !self.service_groups.confirmed_tail() {
+            return None;
+        }
+        let target = controls.conversation.clone()?;
+        let last_message = self
+            .rows
+            .iter()
+            .rposition(|row| row.confirmed() && row.service.is_none())?;
+        let candidates: Vec<_> = self
+            .service_groups
+            .layout
+            .iter()
+            .filter(|group| group.automatic() && group.range.end <= last_message)
+            .filter(|group| {
+                service_rows::status(&self.rows[group.range.clone()], &controls).is_none()
+            })
+            .map(|group| group.range.clone())
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let rows = self.rows.clone();
+        let layout = self.service_groups.layout.clone();
+        let list = self.list.clone();
+        let index = self.index.clone();
+        let painted = self.painted.clone();
+        let focus = self.service_focus.clone();
+        Some(
+            canvas(
+                |_, _, _| (),
+                move |_, (), window, app| {
+                    let viewport = list.viewport_bounds();
+                    let first = painted
+                        .borrow()
+                        .iter()
+                        .filter(|(_, bounds)| bounds.intersects(&viewport))
+                        .filter_map(|(id, _)| index.get(id).copied())
+                        .min();
+                    let Some(first) = first else {
+                        return;
+                    };
+                    let hidden: Vec<_> = candidates
+                        .iter()
+                        .filter(|range| range.end <= first)
+                        .filter(|range| {
+                            rows[range.start..range.end].iter().all(|row| {
+                                !focus
+                                    .borrow()
+                                    .get(&row.id)
+                                    .is_some_and(|handle| handle.contains_focused(window, app))
+                            })
+                        })
+                        .map(|range| rows[range.start].id)
+                        .collect();
+                    if hidden.is_empty() {
+                        return;
+                    }
+                    let (layout, rows, target) = (layout.clone(), rows.clone(), target.clone());
+                    app.defer(move |app| {
+                        let _ = target.update(app, |view, cx| {
+                            if !Rc::ptr_eq(&view.viewport.rows, &rows)
+                                || !Rc::ptr_eq(&view.viewport.service_groups.layout, &layout)
+                            {
+                                return;
+                            }
+                            let mut changed = false;
+                            for id in hidden {
+                                changed |= view.viewport.change_service_group(id, false, false);
+                            }
+                            if changed {
+                                cx.notify();
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .inset_0(),
+        )
     }
 
     /// После отрисовки истории передаёт только видимые подтверждённые строки текущего кадра.
@@ -1105,6 +1394,7 @@ impl Viewport {
         let index = self.index.clone();
         let painted = self.painted.clone();
         let list = self.list.clone();
+        let service_groups = self.service_groups.layout.clone();
         canvas(
             |_, _, _| (),
             move |_, (), window, app| {
@@ -1118,9 +1408,17 @@ impl Viewport {
                     .iter()
                     .filter_map(|(id, bounds)| {
                         let &index = index.get(id)?;
-                        (bounds.intersects(&viewport) && rows[index].confirmed())
-                            .then_some((index, *id))
+                        if !bounds.intersects(&viewport) || !rows[index].confirmed() {
+                            return None;
+                        }
+                        Some(
+                            service_rows::group_at(&service_groups, index)
+                                .filter(|group| !group.expanded())
+                                .map_or(index..index + 1, |group| group.range.clone()),
+                        )
                     })
+                    .flatten()
+                    .map(|index| (index, rows[index].id))
                     .collect::<Vec<_>>();
                 if visible.is_empty() {
                     return;
@@ -1133,6 +1431,10 @@ impl Viewport {
                             let _ = conversation.update(app, |view, cx| {
                                 if view.viewport.paint_revision == revision
                                     && Rc::ptr_eq(&view.viewport.rows, &rows)
+                                    && Rc::ptr_eq(
+                                        &view.viewport.service_groups.layout,
+                                        &service_groups,
+                                    )
                                     && view.viewport.paint_matches(offset)
                                     && same_offset(view.viewport.list.logical_scroll_top(), offset)
                                     && view.viewport.list.viewport_bounds() == viewport
@@ -1188,6 +1490,7 @@ impl Viewport {
         &self,
         conversation: WeakEntity<Conversation>,
         previous: &[Uuid],
+        reactions: Option<ReactionControls>,
     ) -> impl IntoElement {
         let rows = self.rows.clone();
         let index = self.index.clone();
@@ -1202,6 +1505,7 @@ impl Viewport {
                     &index,
                     &painted.borrow(),
                     list_state.viewport_bounds(),
+                    reactions.as_ref(),
                 );
                 if users == previous {
                     return;
@@ -1243,8 +1547,8 @@ impl Viewport {
 
     /// Даёт фактические переносы текста из кадра для проверки фрагмента внутри строки.
     #[cfg(all(test, feature = "gpui-test"))]
-    pub(super) fn tested_text_layout(&self, id: Uuid) -> Option<TextLayout> {
-        self.painted_text.borrow().get(&id).cloned()
+    pub(super) fn tested_text_layout(&self, id: Uuid) -> Option<gpui::TextLayout> {
+        Some(self.painted_text.borrow().get(&id)?.layout.clone())
     }
 
     /// Возвращает опору чтения после показанного кадра для проверки вставки.
@@ -1262,19 +1566,20 @@ impl Viewport {
             &self.index,
             &self.painted.borrow(),
             self.list.viewport_bounds(),
+            None,
         )
     }
 }
 
 /// Разметка обычного текста приходит из нового прохода либо из переиспользованного вида.
 enum RenderedText {
-    Fresh(Option<TextLayout>), // Простая строка без кеша или только что измеренная сложная строка.
-    Cached(Rc<RefCell<Option<TextLayout>>>), // Разметка постоянного GPUI-вида.
+    Fresh(Option<BubbleTextLayout>), // Простая строка без кеша или только что измеренная сложная строка.
+    Cached(Rc<RefCell<Option<BubbleTextLayout>>>), // Разметка постоянного GPUI-вида.
 }
 
 impl RenderedText {
     /// Берёт фактическую геометрию, когда GPUI уже выполнил подготовку кадра.
-    fn layout(self) -> Option<TextLayout> {
+    fn layout(self) -> Option<BubbleTextLayout> {
         match self {
             Self::Fresh(layout) => layout,
             Self::Cached(layout) => layout.borrow().clone(),
@@ -1305,25 +1610,30 @@ fn centered_offset(
     }
 }
 
-/// Отбирает авторов по реально нарисованным строкам, исключая запас списка за границами окна.
+/// Отбирает людей по действительно видимым строкам, исключая запас за границами окна.
 fn visible_avatar_users(
     rows: &[Row],
     index: &HashMap<Uuid, usize>,
     painted: &HashMap<Uuid, Bounds<Pixels>>,
     viewport: Bounds<Pixels>,
+    reactions: Option<&ReactionControls>,
 ) -> Vec<Uuid> {
     if viewport.size.height <= px(0.) || viewport.size.width <= px(0.) {
         return Vec::new();
     }
-    let mut users: Vec<_> = painted
-        .iter()
-        .filter_map(|(id, bounds)| {
-            if !bounds.intersects(&viewport) {
-                return None;
-            }
-            rows.get(*index.get(id)?)?.avatar_author()
-        })
-        .collect();
+    let mut users = Vec::new();
+    for (id, bounds) in painted {
+        if !bounds.intersects(&viewport) {
+            continue;
+        }
+        let Some(row) = index.get(id).and_then(|&index| rows.get(index)) else {
+            continue;
+        };
+        users.extend(row.avatar_author());
+        if let Some(reactions) = reactions.filter(|_| row.reactions_readable()) {
+            users.extend(reaction_participants(reactions.groups(*id)));
+        }
+    }
     users.sort_unstable();
     users.dedup();
     users
@@ -1423,9 +1733,10 @@ fn date_separator(palette: Palette, date: CalendarDate, id: Uuid, locale: Langua
 
 /// Передаёт дополнительные элементы содержимого при отрисовке одного бабла.
 struct RowBodyExtras<'a> {
-    media: Option<&'a Cards>,             // Карточки вложений рабочего чата.
+    media: Option<&'a Cards>,              // Карточки вложений рабочего чата.
     accessory: Option<AnyElement>, // Управляемый блок, который появляется внутри бабла на стенде.
     fragments: Option<&'a FragmentViews>, // Кэш спойлеров этого списка.
+    reaction_avatars: &'a ReactionAvatars, // Готовые изображения для групп этой строки.
     app: Option<&'a mut App>,      // Контекст для создания элементов видимой строки.
 }
 
@@ -1439,12 +1750,23 @@ fn message_row(
     controls: &HistoryControls,
     _photo: Option<ImageSource>,
     mut extras: RowBodyExtras<'_>,
-) -> (Div, Option<TextLayout>) {
-    let author = peer.map_or_else(
+) -> (Div, Option<BubbleTextLayout>) {
+    let id = row.id;
+    if let Some(service) = &row.service {
+        return (
+            div()
+                .w_full()
+                .child(key_service_row(
+                    row, service, palette, peer, history, controls,
+                ))
+                .debug_selector(move || format!("history-message-{id}")),
+            None,
+        );
+    }
+    let author = row.author_profile(peer, controls).map_or_else(
         || controls.locale.tr("desktop.messenger.participant").into(),
         |peer| peer.name.clone(),
     );
-    let id = row.id;
     // Время и пояснения должны читаться и на более тёмной подложке исходящего.
     let bubble_palette = if row.own {
         Palette {
@@ -1458,25 +1780,27 @@ fn message_row(
             ..palette
         }
     };
-    let bubble = MessageBubble {
+    let mut bubble = MessageBubble {
         author: (!row.own && row.starts_group).then_some(author),
         body: row.body.text.clone(),
         time: row.time.caption(controls.locale),
         own: row.own,
         delivery: row.delivery,
     };
-    let readable_for_reactions = match row.encrypted.as_ref() {
-        None => true,
-        Some(EncryptedPresentation::Ready(text)) => text.with_current(|| ()).is_some(),
-        Some(EncryptedPresentation::Locked | EncryptedPresentation::Failed) => false,
-    };
-    let confirmed_message = row.confirmed() && row.service.is_none();
-    let reactions = controls
-        .reactions
+    let external_author = row
+        .encrypted
         .as_ref()
-        .filter(|_| confirmed_message && readable_for_reactions);
+        .and_then(|_| bubble.take_author_header(bubble_palette));
+    let confirmed_message = row.confirmed();
+    let reactions = row.reactions(controls);
     let chips = reactions.map_or_else(Vec::new, |reactions| {
-        reaction_chips(id, reactions, palette, controls.locale)
+        reaction_chips(
+            id,
+            reactions,
+            extras.reaction_avatars,
+            palette,
+            controls.locale,
+        )
     });
     let has_reaction_chips = !chips.is_empty();
     let metadata = (!has_reaction_chips)
@@ -1484,10 +1808,22 @@ fn message_row(
         .flatten();
     let call_link = call_invitation(row, controls);
     let is_call_bubble = call_link.is_some();
-    let confirmed = controls
-        .reply
-        .as_ref()
-        .filter(|_| row.confirmed() && row.service.is_none());
+    let protected_call = match &row.encrypted {
+        Some(EncryptedPresentation::Ready(access))
+            if access.with_body(|markdown| {
+                controls
+                    .jitsi
+                    .as_deref()
+                    .and_then(|settings| settings.recognize_invitation(markdown))
+                    .or_else(|| JitsiSettings::recognize_public_invitation(markdown))
+                    .is_some()
+            }) == Some(true) =>
+        {
+            Some(access)
+        }
+        _ => None,
+    };
+    let confirmed = controls.reply.as_ref().filter(|_| confirmed_message);
     let reply = confirmed.filter(|_| row.encrypted.is_none() && !row.body.text.trim().is_empty());
     let protected_album = match &row.encrypted {
         Some(EncryptedPresentation::Ready(text))
@@ -1529,8 +1865,9 @@ fn message_row(
     let (rows, index) = history;
     let mut text_layout = None;
     let mut has_inline_tail = false;
-    let mut readable = false;
-    let content = if call_link.is_some() {
+    let mut readable = protected_call.is_some();
+    let mut compact_placeholder = false;
+    let content = if is_call_bubble || protected_call.is_some() {
         None
     } else if let Some(state) = &row.encrypted {
         let text = match state {
@@ -1586,54 +1923,15 @@ fn message_row(
                         .max_w_full()
                         .child(protected)
                 };
-                let call = text
-                    .with_body(|markdown| {
-                        controls
-                            .jitsi
-                            .as_deref()
-                            .and_then(|settings| settings.recognize_invitation(markdown))
-                            .or_else(|| JitsiSettings::recognize_public_invitation(markdown))
-                            .map(|link| call_room_name(link.as_str(), controls.locale))
-                    })
-                    .flatten();
-                if let Some(room) = call {
-                    let join = join_card(
-                        id,
-                        text,
-                        controls.jitsi.as_deref(),
-                        controls.conversation.as_ref(),
-                        bubble_palette,
-                        controls.locale,
-                        row.confirmed(),
-                    );
-                    let card = call_card(
-                        bubble_palette,
-                        row.own,
-                        controls.locale.tr("call.messageTitle").into(),
-                        room,
-                        controls.jitsi_location.clone(),
-                        row.time.caption(controls.locale),
-                        row.delivery,
-                        join,
-                    );
-                    Some(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(card)
-                            .into_any_element(),
-                    )
-                } else {
-                    has_inline_tail = protected_tail.is_some();
-                    has_body.then(|| body.into_any_element())
-                }
+                has_inline_tail = protected_tail.is_some();
+                has_body.then(|| body.into_any_element())
             }
             _ => None,
         };
         if readable {
             text
         } else {
+            compact_placeholder = true;
             Some(encrypted_placeholder(
                 id,
                 matches!(state, EncryptedPresentation::Failed),
@@ -1641,8 +1939,6 @@ fn message_row(
                 controls,
             ))
         }
-    } else if let Some(service) = &row.service {
-        Some(key_service_body(id, service, bubble_palette, controls))
     } else if let Some(cards) = extras.media.filter(|_| !row.media.is_empty()) {
         let caption = div().flex().flex_col().min_w_0().max_w_full().gap_1();
         let prepared = row
@@ -1672,29 +1968,32 @@ fn message_row(
                     .flatten();
                 if let Some(inline) = &span.inline {
                     inline
-                        .render(InlineRender {
-                            id: SharedString::from(format!(
-                                "history-inline-{id}-{}",
-                                span.range.start
-                            ))
-                            .into(),
-                            row: id,
-                            palette: bubble_palette,
-                            language: controls.locale,
-                            conversation: controls.conversation.as_ref(),
-                            names: &controls.mention_names,
-                            metadata,
-                            markdown: Some((
-                                &row.body.caption.as_ref().unwrap().markdown,
-                                span.range.clone(),
-                            )),
-                            selection: Some(InlineSelection {
-                                controls: reply,
-                                body: &row.body.text,
-                                offset: span.range.start,
-                                allowed_range: None,
-                            }),
-                        })
+                        .render(
+                            InlineRender {
+                                id: SharedString::from(format!(
+                                    "history-inline-{id}-{}",
+                                    span.range.start
+                                ))
+                                .into(),
+                                row: id,
+                                palette: bubble_palette,
+                                language: controls.locale,
+                                conversation: controls.conversation.as_ref(),
+                                names: &controls.mention_names,
+                                metadata,
+                                markdown: Some((
+                                    &row.body.caption.as_ref().unwrap().markdown,
+                                    span.range.clone(),
+                                )),
+                                selection: Some(InlineSelection {
+                                    controls: reply,
+                                    body: &row.body.text,
+                                    offset: span.range.start,
+                                    allowed_range: None,
+                                }),
+                            },
+                            window,
+                        )
                         .0
                 } else {
                     reply.selectable_span(
@@ -1703,7 +2002,7 @@ fn message_row(
                         span.range.clone(),
                         span.text.clone(),
                         metadata,
-                        bubble_palette,
+                        (bubble_palette, window),
                     )
                 }
             }))
@@ -1723,12 +2022,7 @@ fn message_row(
             has_inline_tail = caption_metadata.is_some() && !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
-                    if let Some(metadata) = caption_metadata {
-                        tail_text_content(bubble_palette, &prepared.text, metadata)
-                    } else {
-                        label(bubble_palette, TextRole::Body, prepared.text.clone())
-                            .into_any_element()
-                    }
+                    caption_text_content(bubble_palette, &prepared.text, caption_metadata, window)
                 })
             });
             caption.children(content)
@@ -1759,43 +2053,49 @@ fn message_row(
     } else {
         if let [BodyPart::Inline { text, range }] = row.body.parts.as_slice() {
             has_inline_tail = metadata.is_some();
-            let (body, layout) = text.render(InlineRender {
-                id: SharedString::from(format!("history-inline-{id}-0")).into(),
-                row: id,
-                palette: bubble_palette,
-                language: controls.locale,
-                conversation: controls.conversation.as_ref(),
-                names: &controls.mention_names,
-                metadata,
-                markdown: Some((&row.body.markdown, range.clone())),
-                selection: reply.map(|controls| InlineSelection {
-                    controls,
-                    body: &row.body.text,
-                    offset: 0,
-                    allowed_range: None,
-                }),
-            });
+            let (body, layout) = text.render(
+                InlineRender {
+                    id: SharedString::from(format!("history-inline-{id}-0")).into(),
+                    row: id,
+                    palette: bubble_palette,
+                    language: controls.locale,
+                    conversation: controls.conversation.as_ref(),
+                    names: &controls.mention_names,
+                    metadata,
+                    markdown: Some((&row.body.markdown, range.clone())),
+                    selection: reply.map(|controls| InlineSelection {
+                        controls,
+                        body: &row.body.text,
+                        offset: 0,
+                        allowed_range: None,
+                    }),
+                },
+                window,
+            );
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else if row.body.plain() && !row.body.text.trim().is_empty() {
             has_inline_tail = metadata.is_some();
             let inline = InlineText::markdown(row.body.text.clone());
-            let (body, layout) = inline.render(InlineRender {
-                id: SharedString::from(format!("history-inline-{id}-0")).into(),
-                row: id,
-                palette: bubble_palette,
-                language: controls.locale,
-                conversation: controls.conversation.as_ref(),
-                names: &controls.mention_names,
-                selection: reply.map(|controls| InlineSelection {
-                    controls,
-                    body: &row.body.text,
-                    offset: 0,
-                    allowed_range: None,
-                }),
-                metadata,
-                markdown: Some((&row.body.markdown, 0..row.body.text.len())),
-            });
+            let (body, layout) = inline.render(
+                InlineRender {
+                    id: SharedString::from(format!("history-inline-{id}-0")).into(),
+                    row: id,
+                    palette: bubble_palette,
+                    language: controls.locale,
+                    conversation: controls.conversation.as_ref(),
+                    names: &controls.mention_names,
+                    selection: reply.map(|controls| InlineSelection {
+                        controls,
+                        body: &row.body.text,
+                        offset: 0,
+                        allowed_range: None,
+                    }),
+                    metadata,
+                    markdown: Some((&row.body.markdown, 0..row.body.text.len())),
+                },
+                window,
+            );
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else {
@@ -1878,7 +2178,9 @@ fn message_row(
         };
         (
             content.map(|content| {
-                if inline_tail {
+                if compact_placeholder {
+                    BubbleContent::Inline(content)
+                } else if inline_tail {
                     BubbleContent::InlineTail(content)
                 } else {
                     BubbleContent::Blocks {
@@ -1920,7 +2222,32 @@ fn message_row(
             })
             .into_any_element()
     });
-    let mut bubble = if let Some(url) = call_link {
+    let mut bubble = if let Some(access) = protected_call {
+        let join = join_card(
+            id,
+            access,
+            controls.jitsi.as_deref(),
+            controls.conversation.as_ref(),
+            bubble_palette,
+            controls.locale,
+            row.confirmed(),
+        );
+        let room = GuardedText::call_room(access.clone(), controls.jitsi.clone(), controls.locale);
+        let card = call_card(
+            bubble_palette,
+            &bubble,
+            controls.locale.tr("call.messageTitle").into(),
+            |palette| {
+                text_role(palette, TextRole::Label)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .child(room)
+            },
+            controls.jitsi_location.clone(),
+            join,
+        );
+        align_call_bubble(row.own, frame_call_card(card, accessory, overlay))
+    } else if let Some(url) = call_link {
         let room = call_room_name(&url, controls.locale);
         let expected_body = row.body.text.clone();
         call_bubble(
@@ -1941,47 +2268,61 @@ fn message_row(
     } else if let Some(cards) = extras.media.filter(|_| !media.is_empty()) {
         let corners =
             bubble.media_corners(row.ends_group, content.is_some() || accessory.is_some());
-        let album = media_album::render(&media, corners, single_image, |position, tile| {
-            let app = extras
-                .app
-                .as_deref_mut()
-                .expect("контекст карточек истории");
-            if let Some((text, layout)) = protected_album {
-                let (file, kind) = layout
-                    .album_file(position)
-                    .expect("позиция плитки взята из альбома");
-                let key = AttachmentKey {
-                    message: id,
-                    file,
-                    position,
-                };
-                cards.render_protected(
-                    ProtectedAttachment::direct(key, text.clone()),
-                    kind,
-                    Some(tile),
-                    bubble_palette,
-                    controls.locale,
-                    app,
-                )
+        let (album, photo_width) =
+            media_album::render(&media, corners, single_image, |position, tile| {
+                let app = extras
+                    .app
+                    .as_deref_mut()
+                    .expect("контекст карточек истории");
+                if let Some((text, layout)) = protected_album {
+                    let (file, kind) = layout
+                        .album_file(position)
+                        .expect("позиция плитки взята из альбома");
+                    let key = AttachmentKey {
+                        message: id,
+                        file,
+                        position,
+                    };
+                    cards.render_protected(
+                        ProtectedAttachment::direct(key, text.clone()),
+                        kind,
+                        Some(tile),
+                        bubble_palette,
+                        controls.locale,
+                        app,
+                    )
+                } else {
+                    attachment_card(
+                        cards,
+                        controls,
+                        id,
+                        position,
+                        &row.media[position],
+                        Some(tile),
+                        bubble_palette,
+                        app,
+                    )
+                }
+            });
+        let preferred_width = photo_width.map(|width| {
+            let has_file_footer = match protected_album {
+                Some((_, layout)) => layout.has_file_footer(),
+                None => row
+                    .media
+                    .iter()
+                    .any(|reference| !cards.shows_inline(reference)),
+            };
+            if has_file_footer {
+                width.max(FILE_CARD_WIDTH + MessageBubble::MEDIA_CAPTION_PADDING_X * 2.)
             } else {
-                attachment_card(
-                    cards,
-                    controls,
-                    id,
-                    position,
-                    &row.media[position],
-                    Some(tile),
-                    bubble_palette,
-                    app,
-                )
+                width
             }
-        })
-        .debug_selector(move || format!("history-media-album-{id}"));
+        });
         bubble.render_with_media(
             bubble_palette,
-            album,
+            album.debug_selector(move || format!("history-media-album-{id}")),
             content,
-            single_image,
+            preferred_width,
             row.ends_group,
             accessory,
             overlay,
@@ -1995,7 +2336,12 @@ fn message_row(
             overlay,
             parts
                 .iter()
-                .any(|part| matches!(part, BodyPart::Quote { .. })),
+                .any(|part| matches!(part, BodyPart::Quote { .. }))
+                || (readable
+                    && controls
+                        .protected
+                        .get(&id)
+                        .is_some_and(|layout| layout.quotes().next().is_some())),
         )
     }
     .debug_selector(move || format!("history-message-{id}"));
@@ -2034,8 +2380,12 @@ fn message_row(
                         slot.pr(px(20.))
                     }
                 })
+                .when_some(external_author, |slot, author| {
+                    slot.flex().flex_col().gap_1().child(author)
+                })
                 .child(bubble),
         );
+    let text_layout = text_layout.map(|layout| BubbleTextLayout { layout });
     (message, text_layout)
 }
 
@@ -2055,17 +2405,21 @@ fn call_bubble(
     accessory: Option<AnyElement>,
     overlay: Option<AnyElement>,
 ) -> Div {
-    let card = call_card(palette, own, title, room, location, time, delivery, None);
-    let card = div()
-        .relative()
-        .w(px(353.))
-        .max_w(relative(0.88))
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .child(card)
-        .children(accessory)
-        .children(overlay);
+    let card = call_card(
+        palette,
+        &MessageBubble {
+            author: None,
+            body: SharedString::default(),
+            time,
+            own,
+            delivery,
+        },
+        title,
+        |palette| ellipsized_label(palette, TextRole::Label, room),
+        location,
+        None,
+    );
+    let card = frame_call_card(card, accessory, overlay);
     let card = if confirmed {
         let mouse_target = conversation.clone();
         let mouse_body = expected_body.clone();
@@ -2082,6 +2436,25 @@ fn call_bubble(
     } else {
         card.id((gpui::ElementId::Uuid(id), "jitsi-call-card"))
     };
+    align_call_bubble(own, card)
+}
+
+/// Ограничивает ширину общей карточки звонка и закрепляет над ней быстрые действия.
+fn frame_call_card(card: Div, accessory: Option<AnyElement>, overlay: Option<AnyElement>) -> Div {
+    div()
+        .relative()
+        .w(px(353.))
+        .max_w(relative(0.88))
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .child(card)
+        .children(accessory)
+        .children(overlay)
+}
+
+/// Выравнивает карточку звонка так же, как остальные входящие и исходящие сообщения.
+fn align_call_bubble(own: bool, card: impl IntoElement) -> Div {
     div()
         .w_full()
         .min_w_0()
@@ -2093,12 +2466,10 @@ fn call_bubble(
 /// Рисует общую лицевую часть карточки звонка и при необходимости действие входа.
 fn call_card(
     palette: Palette,
-    own: bool,
+    bubble: &MessageBubble,
     title: SharedString,
-    room: String,
+    room: impl FnOnce(Palette) -> Div,
     location: Option<String>,
-    time: Option<SharedString>,
-    delivery: Option<DeliveryMark>,
     join: Option<AnyElement>,
 ) -> Div {
     let card_palette = Palette {
@@ -2110,14 +2481,7 @@ fn call_card(
         danger: rgba(0xffffff80).into(),
         ..palette
     };
-    let metadata = MessageBubble {
-        author: None,
-        body: SharedString::default(),
-        time,
-        own,
-        delivery,
-    }
-    .metadata(card_palette, false);
+    let metadata = bubble.metadata(card_palette, false);
     let first_line = div()
         .flex()
         .min_w_0()
@@ -2128,11 +2492,7 @@ fn call_card(
                 .text_color(palette.presence_online)
                 .flex_none(),
         )
-        .child(
-            ellipsized_label(card_palette, TextRole::Label, room)
-                .min_w_0()
-                .flex_shrink(),
-        );
+        .child(room(card_palette).min_w_0().flex_shrink());
     let location = location
         .filter(|name| !name.trim().is_empty())
         .map(|location| {
@@ -2174,8 +2534,8 @@ fn call_card(
         .min_w_0()
         .p(px(12.))
         .rounded(px(8.))
-        .rounded_bl(if own { px(8.) } else { px(0.) })
-        .rounded_br(if own { px(0.) } else { px(8.) })
+        .rounded_bl(if bubble.own { px(8.) } else { px(0.) })
+        .rounded_br(if bubble.own { px(0.) } else { px(8.) })
         .bg(rgb(0x1c2b20))
         .child(first_line)
         .children(location)
@@ -2327,46 +2687,79 @@ fn encrypted_placeholder(
     controls: &HistoryControls,
 ) -> AnyElement {
     let locale = controls.locale;
-    let (icon, caption, retry) = if failed {
-        (
-            Icon::Error,
-            locale.tr("e2ee.messageDecryptError"),
-            controls.conversation.clone(),
-        )
+    let placeholder = if failed {
+        let retry = controls.conversation.clone().map(|conversation| {
+            let busy = controls.retrying_encrypted.contains(&id);
+            encrypted_inline_action(
+                (gpui::ElementId::from(id), "retry-encrypted"),
+                locale.tr(if busy { "e2ee.loading" } else { "e2ee.retry" }),
+                busy,
+                palette,
+                move |_, cx| {
+                    cx.stop_propagation();
+                    let _ = conversation.update(cx, |view, cx| view.retry_encrypted(id, cx));
+                },
+            )
+            .debug_selector(move || format!("retry-encrypted-{id}"))
+        });
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_x(px(8.))
+            .gap_y(px(4.))
+            .min_w_0()
+            .min_h(LOCKED_MESSAGE_HEIGHT)
+            .child(Icon::Error.element(px(16.), palette.text_secondary))
+            .child(
+                label(
+                    palette,
+                    TextRole::Body,
+                    locale.tr("e2ee.messageDecryptError"),
+                )
+                .text_color(palette.text_secondary),
+            )
+            .children(retry)
+            .debug_selector(move || format!("history-encrypted-error-line-{id}"))
+            .into_any_element()
     } else {
-        (
-            Icon::Info,
-            locale.tr("desktop.messenger.history.encryptedMessage"),
-            None,
-        )
+        let bar = |width| {
+            div()
+                .w(relative(width))
+                .h(px(8.))
+                .rounded_full()
+                .bg(palette.text_muted.opacity(0.35))
+        };
+        let title = locale.tr("desktop.messenger.history.encryptedMessage");
+        div()
+            .id((gpui::ElementId::from(id), "encrypted-placeholder"))
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_2()
+            .w(LOCKED_MESSAGE_WIDTH)
+            .min_w_0()
+            .max_w_full()
+            .h(LOCKED_MESSAGE_HEIGHT)
+            .child(bar(0.92))
+            .child(bar(0.65))
+            .tooltip(move |_, cx| tooltip(palette, title.into(), cx))
+            .debug_selector(move || format!("history-encrypted-skeleton-{id}"))
+            .into_any_element()
     };
     div()
         .flex()
         .flex_col()
         .gap_1()
+        .min_w_0()
+        .max_w_full()
         .debug_selector(move || {
             format!(
                 "history-encrypted-{id}-{}",
                 if failed { "failed" } else { "locked" }
             )
         })
-        .child(
-            div()
-                .flex()
-                .items_start()
-                .gap_1()
-                .child(icon.element(px(16.), palette.text_secondary))
-                .child(label(palette, TextRole::Body, caption)),
-        )
-        .children(retry.map(|conversation| {
-            Button::new(
-                (gpui::ElementId::from(id), "retry-encrypted"),
-                locale.tr("e2ee.retry"),
-            )
-            .render(palette, None, move |_, cx| {
-                let _ = conversation.update(cx, |view, cx| view.retry_encrypted(id, cx));
-            })
-        }))
+        .child(placeholder)
         .children(
             key_action_explanation(controls.key_actions.get(&id), locale)
                 .map(|text| label(palette, TextRole::Caption, text)),
@@ -2374,19 +2767,62 @@ fn encrypted_placeholder(
         .into_any_element()
 }
 
-/// Показывает действие и результат на той строке, где пользователь его начал.
-fn key_action_row(
+/// Показывает короткое действие внутри строки и оставляет поддержку Enter и пробела.
+fn encrypted_inline_action(
+    id: impl Into<gpui::ElementId>,
+    caption: &'static str,
+    disabled: bool,
+    palette: Palette,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let color = if disabled {
+        palette.text_muted
+    } else {
+        palette.text
+    };
+    let action = div()
+        .id(id)
+        .rounded(px(3.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .child(
+            label(palette, TextRole::Body, caption)
+                .underline()
+                .text_color(color),
+        );
+    if disabled {
+        // Тот же ID удерживает уже полученный фокус, а новое нажатие не запускает действие.
+        action
+            .map(|element| element.focusable())
+            .tab_stop(false)
+            .when(palette.keyboard_focus_visible(), |element| {
+                element.focus(|style| style.border_color(palette.focus))
+            })
+    } else {
+        activate(
+            action.hover(|style| style.bg(palette.card_hover)),
+            None,
+            palette,
+            run,
+        )
+    }
+}
+
+/// Создаёт ссылки для разрешённых действий без отдельного ряда или изменения их фокуса.
+fn key_action_links(
     id: Uuid,
     actions: &[(KeyAction, &'static str)],
     palette: Palette,
     controls: &HistoryControls,
-) -> Div {
-    let locale = controls.locale;
-    let status = controls.key_actions.get(&id);
-    let terminal = pending_key(status);
-    let mut row = div().flex().flex_wrap().gap_1();
-    if let Some(conversation) = &controls.conversation {
-        for (action, caption) in actions.iter().copied() {
+) -> Vec<Stateful<Div>> {
+    let Some(conversation) = &controls.conversation else {
+        return Vec::new();
+    };
+    let terminal = pending_key(controls.key_actions.get(&id));
+    actions
+        .iter()
+        .copied()
+        .map(|(action, caption)| {
             let target = conversation.clone();
             let name = match action {
                 KeyAction::Request => "request-protected-key",
@@ -2394,20 +2830,18 @@ fn key_action_row(
                 KeyAction::Grant => "grant-protected-key",
                 KeyAction::Reject => "reject-protected-key",
             };
-            let mut button = Button::new((gpui::ElementId::from(id), name), caption);
-            button.disabled = terminal;
-            row = row.child(
-                button
-                    .render(palette, None, move |_, cx| {
-                        let _ = target.update(cx, |view, cx| view.key_action(id, action, cx));
-                    })
-                    .debug_selector(move || format!("{name}-{id}")),
-            );
-        }
-    }
-    row.children(
-        key_action_explanation(status, locale).map(|text| label(palette, TextRole::Caption, text)),
-    )
+            encrypted_inline_action(
+                (gpui::ElementId::from(id), name),
+                caption,
+                terminal,
+                palette,
+                move |_, cx| {
+                    let _ = target.update(cx, |view, cx| view.key_action(id, action, cx));
+                },
+            )
+            .debug_selector(move || format!("{name}-{id}"))
+        })
+        .collect()
 }
 
 /// Блокирует новый запрос до окончания уже начатой операции.
@@ -2447,46 +2881,187 @@ fn key_action_explanation(
     }
 }
 
-/// Подписывает служебную историю и предлагает ответ только на открытые запросы другого устройства.
-fn key_service_body(
-    id: Uuid,
+/// Подписывает автора доступным именем, а при его отсутствии сокращает известный UUID.
+fn service_user_name(
+    row: &Row,
+    peer: Option<&PeerLabel>,
+    controls: &HistoryControls,
+) -> SharedString {
+    let Some(author) = row.author.filter(|author| !author.is_nil()) else {
+        return controls.locale.tr("desktop.messenger.participant").into();
+    };
+    controls
+        .people
+        .get(&author)
+        .or(peer.filter(|_| !row.own))
+        .filter(|person| !person.name.trim().is_empty())
+        .map_or_else(
+            || format!("#{}", &author.to_string()[..8]).into(),
+            |person| person.name.clone(),
+        )
+}
+
+/// Называет устройство, только если в текущей теме есть точно связанный подтверждённый запрос.
+fn service_response_caption(
+    row: &Row,
+    target: &KeyResponseTarget,
+    granted: bool,
+    peer: Option<&PeerLabel>,
+    history: (&[Row], &HashMap<Uuid, usize>),
+    controls: &HistoryControls,
+) -> String {
+    let locale = controls.locale;
+    let author = service_user_name(row, peer, controls);
+    if let Some(request) = history
+        .1
+        .get(&target.request_message_uuid)
+        .and_then(|&index| history.0.get(index))
+        .filter(|request| request.confirmed() && request.topic == row.topic)
+        && let Some(KeyServiceRow::Request {
+            key, device, name, ..
+        }) = &request.service
+        && *key == target.key_uuid
+        && device == &target.recipient_device_id
+        && request.author.is_some_and(|author| !author.is_nil())
+    {
+        let recipient = service_user_name(request, peer, controls);
+        let device = service_device_name(name, locale);
+        let key = match (granted, row.own, request.own) {
+            (true, true, true) => "e2ee.serviceGrantSelfDevice",
+            (true, true, false) => "e2ee.serviceGrantOwnToDevice",
+            (true, false, true) => "e2ee.serviceGrantToOwnDevice",
+            (true, false, false) => "e2ee.serviceGrantToDevice",
+            (false, true, true) => "e2ee.serviceRejectSelfDevice",
+            (false, true, false) => "e2ee.serviceRejectOwnToDevice",
+            (false, false, true) => "e2ee.serviceRejectToOwnDevice",
+            (false, false, false) => "e2ee.serviceRejectToDevice",
+        };
+        return locale.tr_with(
+            key,
+            &[
+                ("name", author.as_str()),
+                ("recipient", recipient.as_str()),
+                ("device", device),
+            ],
+        );
+    }
+
+    let key = if granted {
+        "e2ee.serviceGrant"
+    } else {
+        "e2ee.serviceRejected"
+    };
+    let caption = locale.tr_with(key, &[("name", author.as_str())]);
+    format!(
+        "{caption} {}",
+        locale.tr("e2ee.serviceRecipientUnavailable")
+    )
+}
+
+/// Использует публичное имя устройства из запроса, убирая пустые края.
+fn service_device_name(name: &str, locale: Language) -> &str {
+    let name = name.trim();
+    if name.is_empty() {
+        locale.tr("e2ee.serviceUnknownDevice")
+    } else {
+        name
+    }
+}
+
+/// Выводит имя, фразу и ссылки в общем потоке без аватара и времени сообщения.
+fn key_service_row(
+    row: &Row,
     service: &KeyServiceRow,
     palette: Palette,
+    peer: Option<&PeerLabel>,
+    history: (&[Row], &HashMap<Uuid, usize>),
     controls: &HistoryControls,
-) -> AnyElement {
+) -> Div {
+    let id = row.id;
     let locale = controls.locale;
-    let caption = match service {
-        KeyServiceRow::Request { .. } => locale.tr("e2ee.keyRequestTitle"),
-        KeyServiceRow::Grant => locale.tr("e2ee.serviceRequestGranted"),
-        KeyServiceRow::Reject => locale.tr("e2ee.keyRejectTitle"),
-        KeyServiceRow::Announced => locale.tr("desktop.messenger.history.chatKeyUpdated"),
+    let mut actor = None;
+    let mut actions = Vec::new();
+    let mut explanation = None;
+    let (caption, icon) = match service {
+        KeyServiceRow::Request { device, name, .. } => {
+            let key = if row.own {
+                "e2ee.serviceRequestOwnDevice"
+            } else {
+                actor = Some(service_user_name(row, peer, controls));
+                "e2ee.serviceRequestDevice"
+            };
+            if controls
+                .key_device
+                .as_ref()
+                .is_some_and(|local| local != device)
+                && let Some(permission) = controls.key_permissions.get(&id)
+            {
+                if permission.grant {
+                    actions.push((KeyAction::Grant, locale.tr("e2ee.serviceTransferKey")));
+                }
+                if permission.reject {
+                    actions.push((KeyAction::Reject, locale.tr("e2ee.rejectAccess")));
+                }
+            }
+            explanation = key_action_explanation(controls.key_actions.get(&id), locale);
+            (
+                locale.tr_with(key, &[("device", service_device_name(name, locale))]),
+                None,
+            )
+        }
+        KeyServiceRow::Grant(target) => (
+            service_response_caption(row, target, true, peer, history, controls),
+            Some(Icon::Check),
+        ),
+        KeyServiceRow::Reject(target) => (
+            service_response_caption(row, target, false, peer, history, controls),
+            Some(Icon::Close),
+        ),
+        KeyServiceRow::Announced => (
+            locale.tr("e2ee.serviceAnnounced").to_owned(),
+            Some(Icon::Warning),
+        ),
     };
-    let mut body = div()
+    div()
+        .w_full()
         .flex()
         .flex_col()
+        .items_center()
+        .text_center()
         .gap_1()
+        .py_1()
         .min_w_0()
-        .child(label(palette, TextRole::Body, caption))
-        .debug_selector(move || format!("history-key-service-{id}"));
-    if let KeyServiceRow::Request { device, name } = service {
-        body = body.child(label(palette, TextRole::Caption, name.clone()));
-        if controls
-            .key_device
-            .as_ref()
-            .is_some_and(|local| local != device)
-            && let Some(permission) = controls.key_permissions.get(&id)
-        {
-            let mut actions = Vec::new();
-            if permission.grant {
-                actions.push((KeyAction::Grant, locale.tr("e2ee.serviceTransferKey")));
-            }
-            if permission.reject {
-                actions.push((KeyAction::Reject, locale.tr("e2ee.rejectAccess")));
-            }
-            body = body.child(key_action_row(id, &actions, palette, controls));
-        }
-    }
-    body.into_any_element()
+        .child(
+            div()
+                .flex()
+                .when(matches!(service, KeyServiceRow::Request { .. }), |line| {
+                    line.flex_wrap()
+                })
+                .max_w_full()
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .children(icon.map(|icon| {
+                    let size = if icon == Icon::Warning {
+                        px(24.)
+                    } else {
+                        px(16.)
+                    };
+                    div()
+                        .flex_shrink_0()
+                        .child(icon.element(size, palette.accent))
+                }))
+                .children(actor.map(|name| label(palette, TextRole::Body, name).max_w_full()))
+                .child(
+                    label(palette, TextRole::Body, caption)
+                        .min_w_0()
+                        .max_w_full()
+                        .text_color(palette.accent),
+                )
+                .children(key_action_links(id, &actions, palette, controls)),
+        )
+        .children(explanation.map(|text| label(palette, TextRole::Caption, text)))
+        .debug_selector(move || format!("history-key-service-{id}"))
 }
 
 /// Выбирает подписанного автора, не выдавая имя собеседника за участника канала.
@@ -2527,20 +3102,20 @@ impl<'a> FragmentContent<'a> {
         }
     }
 
-    /// Выдаёт текстовым элементам разные ключи внутри одного сообщения.
+    /// Выдаёт ключ интерактивному тексту, который встраивается между карточками.
     fn inline(
         &mut self,
         row: Uuid,
         text: &InlineText,
-        range: std::ops::Range<usize>,
-        markdown: &MarkdownDocument,
+        markdown: (&MarkdownDocument, std::ops::Range<usize>),
         palette: Palette,
+        window: &Window,
         metadata: Option<MessageMetadataSize>,
         selection: Option<InlineSelection<'_>>,
     ) -> AnyElement {
         let id = SharedString::from(format!("history-inline-{row}-{}", self.inline_index));
         self.inline_index += 1;
-        text.render(InlineRender {
+        let input = InlineRender {
             id: id.into(),
             row,
             palette,
@@ -2549,10 +3124,9 @@ impl<'a> FragmentContent<'a> {
             names: self.mention_names,
             selection,
             metadata,
-            markdown: Some((markdown, range)),
-        })
-        .0
-        .into_any_element()
+            markdown: Some(markdown),
+        };
+        text.render(input, window).0.into_any_element()
     }
 
     /// Показывает один спойлер, скрывая адрес даже в истории без исполнительного процесса.
@@ -2581,17 +3155,27 @@ impl<'a> FragmentContent<'a> {
     }
 }
 
-/// Рисует завершающую подпись с местом под время и статус.
-fn tail_text_content(
+/// Измеряет простую подпись и оставляет место для метаданных у последней строки.
+fn caption_text_content(
     palette: Palette,
     text: &SharedString,
-    metadata: MessageMetadataSize,
+    metadata: Option<MessageMetadataSize>,
+    window: &Window,
 ) -> AnyElement {
-    text_role(palette, TextRole::Body)
+    let mut body = text_role(palette, TextRole::Body);
+    let (styled, width) = measure_styled_text(text.clone(), [], &mut body, window, metadata);
+    let styled = if let Some(metadata) = metadata {
+        metadata.wrap(styled, text.clone(), Vec::new())
+    } else {
+        styled.into_any_element()
+    };
+    body.w(width)
         .min_w_0()
         .max_w_full()
-        .child(metadata.wrap(StyledText::new(text.clone()), text.clone(), Vec::new()))
-        .debug_selector(|| "message-terminal-tail-text".into())
+        .child(styled)
+        .when(metadata.is_some(), |body| {
+            body.debug_selector(|| "message-terminal-tail-text".into())
+        })
         .into_any_element()
 }
 
@@ -2657,23 +3241,20 @@ fn quote_content(
             ),
             BodyPart::Inline { text, range } => {
                 let selection = flow.inline_selection(range.clone());
-                flow.text(fragments.inline(
+                flow.parts.push(fragments.inline(
                     id,
                     text,
-                    range.clone(),
-                    markdown,
+                    (markdown, range.clone()),
                     palette,
+                    window,
                     is_terminal.then_some(metadata).flatten(),
                     selection,
                 ));
             }
             BodyPart::Preview(preview) => flow.text(
-                label(
-                    palette,
-                    TextRole::Body,
-                    fragments.locale.preview_text(preview),
-                )
-                .min_w_0(),
+                text_role(palette, TextRole::Body),
+                fragments.locale.preview_text(preview).into(),
+                window,
             ),
             BodyPart::Fragment {
                 slot,
@@ -2850,22 +3431,19 @@ fn forward_card(
                 window,
                 None,
             ),
-            BodyPart::Inline { text, range } => flow.text(fragments.inline(
+            BodyPart::Inline { text, range } => flow.parts.push(fragments.inline(
                 id,
                 text,
-                range.clone(),
-                &reference.markdown,
+                (&reference.markdown, range.clone()),
                 palette,
+                window,
                 None,
                 None,
             )),
             BodyPart::Preview(preview) => flow.text(
-                label(
-                    palette,
-                    TextRole::Body,
-                    fragments.locale.preview_text(preview),
-                )
-                .min_w_0(),
+                text_role(palette, TextRole::Body),
+                fragments.locale.preview_text(preview).into(),
+                window,
             ),
             BodyPart::Fragment {
                 slot,
@@ -2876,9 +3454,11 @@ fn forward_card(
                 format!("history-forward-fragment-flow-{id}-{slot}").into(),
                 markdown_fragment_style(&reference.markdown, range.clone()),
             ),
-            BodyPart::Quote { author, .. } => {
-                flow.text(label(palette, TextRole::Caption, author.clone()).min_w_0());
-            }
+            BodyPart::Quote { author, .. } => flow.text(
+                text_role(palette, TextRole::Caption),
+                author.clone(),
+                window,
+            ),
             BodyPart::Forward { reference, .. } => {
                 body = flow.append_to(body).child(forward_card(
                     id,
@@ -3091,11 +3671,22 @@ impl FragmentFlow {
         })
     }
 
-    /// Добавляет текстовое содержимое в порядке исходного сообщения.
-    fn text(&mut self, text: impl IntoElement) {
-        let text = text.into_any_element();
+    /// Измеряет обычную подпись пересылки до того, как flex-строка решит, поместится ли она.
+    fn text(&mut self, mut body: Div, text: SharedString, window: &Window) {
+        let index = self.next_run;
+        self.next_run += 1;
+        let selector = format!("history-flow-text-{}-{index}", self.debug_scope);
+        let (styled, width) = measure_styled_text(text, [], &mut body, window, None);
+        let text = body
+            .w(width)
+            .min_w_0()
+            .max_w_full()
+            .flex_shrink_0()
+            .child(styled)
+            .debug_selector(move || selector.clone())
+            .into_any_element();
         self.parts.push(if self.split_text {
-            // У интерактивного текста нет intrinsic width; строка задаёт ему ширину бабла.
+            // Служебная подпись остаётся отдельной строкой рядом со спойлерами.
             div().w_full().flex_none().child(text).into_any_element()
         } else {
             text
@@ -3233,7 +3824,7 @@ impl FragmentFlow {
         selector: SharedString,
         style: FragmentMarkdownStyle,
     ) {
-        let mut wrapper = div().flex_shrink_0().child(fragment);
+        let mut wrapper = div().flex_shrink_0().max_w_full().child(fragment);
         if style.bold {
             wrapper = wrapper.font_weight(FontWeight::BOLD);
         }
@@ -3318,10 +3909,19 @@ fn render_markdown_text(
     } else {
         Vec::new()
     };
-    let styled = StyledText::new(visible.clone()).with_highlights(highlights.iter().cloned());
+    let mut body = text_role(palette, TextRole::Body);
+    if run.code {
+        body = body.font_family("monospace");
+    }
+    let (styled, width) = measure_styled_text(
+        visible.clone(),
+        highlights.iter().cloned(),
+        &mut body,
+        window,
+        None,
+    );
     let layout = styled.layout().clone();
-    let width = label_width(palette, TextRole::Body, &visible, window);
-    let mut element = text_role(palette, TextRole::Body)
+    let mut element = body
         .when_else(
             metadata.is_some(),
             |element| {
@@ -3385,9 +3985,6 @@ fn render_markdown_text(
                     drag.extend_selection_in(row, drag_allowed.clone(), index, window);
                 }
             });
-    }
-    if run.code {
-        element = element.font_family("monospace");
     }
     element.into_any_element()
 }
@@ -3461,15 +4058,18 @@ fn build_rows(
             let service = match &message.body {
                 MessageBody::KeyService { payload, .. } => Some(match payload {
                     KeyServicePayload::Request {
+                        key_uuid,
                         device_id,
                         device_name,
                         ..
                     } => KeyServiceRow::Request {
+                        key: *key_uuid,
                         device: device_id.clone(),
                         name: device_name.clone(),
+                        answered: false,
                     },
-                    KeyServicePayload::Grant { .. } => KeyServiceRow::Grant,
-                    KeyServicePayload::Reject(_) => KeyServiceRow::Reject,
+                    KeyServicePayload::Grant { target, .. } => KeyServiceRow::Grant(target.clone()),
+                    KeyServicePayload::Reject(target) => KeyServiceRow::Reject(target.clone()),
                     KeyServicePayload::Announced { .. } => KeyServiceRow::Announced,
                 }),
                 _ => None,
@@ -3560,6 +4160,7 @@ fn build_rows(
                 }),
         );
     }
+    service_rows::reconcile_answers(&mut rows);
     for ix in 0..rows.len() {
         let previous = ix.checked_sub(1).and_then(|previous| rows.get(previous));
         let current = &rows[ix];

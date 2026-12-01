@@ -6,6 +6,7 @@ use super::*;
 
 const FILE: Uuid = Uuid::from_u128(90);
 const CARD: &str = "history-attachment-00000000-0000-0000-0000-000000000048-0";
+const DOCUMENT_CARD: &str = "history-attachment-00000000-0000-0000-0000-000000000048-1";
 const ROW: &str = "history-message-00000000-0000-0000-0000-000000000048";
 const CAPTION: &str = "history-reply-body-00000000-0000-0000-0000-000000000048";
 const VIDEO: &[u8] = include_bytes!("../../../../../../tests/fixtures/media/synthetic-video.mov");
@@ -18,6 +19,7 @@ pub(super) struct Fixture {
     gallery: bool,                    // Включает референсы обеих тем канала и четыре типа записей.
     video: bool,                      // Подменяет снимок коротким синтетическим роликом.
     album: bool,                      // Добавляет четыре кадра с портретом первым.
+    document: bool,                   // Добавляет отдельный документ после фото.
     image_width: u32,                 // Ширина фото в метаданных ссылки.
     image_height: u32,                // Высота фото в метаданных ссылки.
 }
@@ -32,6 +34,7 @@ impl Fixture {
             gallery: false,
             video: false,
             album: false,
+            document: false,
             image_width: 600,
             image_height: 1200,
         }
@@ -111,10 +114,17 @@ impl Fixture {
         } else if self.video {
             link(600, 300)
         } else {
-            format!(
+            let mut message = format!(
                 "Подпись к медиа\n\n{}",
                 link(self.image_width, self.image_height)
-            )
+            );
+            if self.document {
+                let id = Uuid::from_u128(91);
+                message.push_str(&format!(
+                    "\n\n[project-plan.pdf](urn:file:{id}?name=project-plan.pdf&content_type=application/pdf&size=100)"
+                ));
+            }
+            message
         }
     }
 }
@@ -337,6 +347,56 @@ fn extreme_photo_ratio_uses_bounded_frame(cx: &mut TestAppContext) {
     assert!(narrow.size.width <= px(680.));
     assert!(narrow.size.height >= px(96.));
     assert!(narrow.size.height <= px(430.));
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Оставляет портрету собственную ширину, а карточке документа даёт место для имени.
+#[gpui::test]
+fn portrait_photo_and_document_keep_their_own_widths(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        media: Some(Fixture {
+            document: true,
+            image_width: 250,
+            image_height: 1000,
+            ..Fixture::new()
+        }),
+        ..Received::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1440.), px(900.)));
+    until(
+        ui,
+        "доступен чат с портретом и документом",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "портрет и отдельный документ появились в ленте",
+        |ui| {
+            ui.debug_bounds("history-attachment-preview").is_some()
+                && ui.debug_bounds(DOCUMENT_CARD).is_some()
+        },
+    );
+
+    let photo = ui.debug_bounds(CARD).unwrap();
+    let document = ui.debug_bounds(DOCUMENT_CARD).unwrap();
+    let bubble = ui.debug_bounds("history-media-bubble").unwrap();
+    assert!((photo.size.width - px(107.5)).abs() <= px(1.), "{photo:?}");
+    assert_eq!(document.size.width, px(242.));
+    assert!(photo.bottom() <= document.top());
+    assert!(document.left() >= bubble.left() && document.right() <= bubble.right());
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

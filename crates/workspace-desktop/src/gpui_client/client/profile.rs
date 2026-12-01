@@ -13,7 +13,7 @@ use crate::gpui_client::{
     right_panel::{PanelKey, RightPanel, Scope},
     runtime::RuntimeClient,
     sidebar::Sidebar,
-    ui::{Icon, Palette, TextRole, activate, label, sidebar_item},
+    ui::{Icon, Palette, TextRole, activate, ellipsized_label, label, sidebar_item},
 };
 
 use super::Client;
@@ -479,7 +479,8 @@ impl Profile {
                 )
             });
         activate(
-            sidebar_item(palette, icon_slot(row.icon, icon_color), text, px(8.))
+            sidebar_item(icon_slot(row.icon, icon_color), text, px(8.))
+                .hover(move |style| style.bg(palette.card_hover))
                 .id(row.id)
                 .debug_selector(move || row.id.into())
                 .px_4()
@@ -514,6 +515,10 @@ impl Profile {
     /// Показывает адрес организации и подпись входа в одной строке меню.
     fn server(&self, palette: Palette, language: Language) -> Div {
         let server = self.server_host().to_owned();
+        let muted = Palette {
+            text: palette.text_muted,
+            ..palette
+        };
         div()
             .flex()
             .flex_none()
@@ -525,22 +530,18 @@ impl Profile {
             .child(
                 div()
                     .min_w_0()
+                    .flex_1()
                     .child(label(
                         palette,
                         TextRole::Label,
                         language.tr("auth.currentServer"),
                     ))
-                    .child(
-                        label(palette, TextRole::Body, server)
-                            .mt(px(2.))
-                            .text_color(palette.text_muted)
-                            .truncate(),
-                    )
-                    .child(
-                        label(palette, TextRole::Body, self.account_label.clone())
-                            .text_color(palette.text_muted)
-                            .truncate(),
-                    ),
+                    .child(ellipsized_label(muted, TextRole::Body, server).mt(px(2.)))
+                    .child(ellipsized_label(
+                        muted,
+                        TextRole::Body,
+                        self.account_label.clone(),
+                    )),
             )
     }
 

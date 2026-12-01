@@ -180,6 +180,19 @@ impl ProtectedLayout {
         })
     }
 
+    /// Проверяет, нужен ли документам и аудио отдельный размер под фото.
+    pub(super) fn has_file_footer(&self) -> bool {
+        self.0.iter().any(|part| {
+            matches!(
+                part,
+                Part::File {
+                    kind: MediaKind::File | MediaKind::Audio,
+                    ..
+                }
+            )
+        })
+    }
+
     /// Проверяет, что последний блок заканчивается обычным выбираемым текстом.
     pub(super) fn has_terminal_text(&self) -> bool {
         match self.0.last() {
@@ -205,7 +218,10 @@ impl ProtectedLayout {
     ) -> Div {
         let mut media = media;
         let markdown = self.1.clone();
-        let mut content = div().flex().flex_col().min_w_0().max_w_full().gap_1();
+        // Блочная раскладка сначала узнаёт естественную ширину текста.
+        // У flex-колонки пробный замер мог пройти с нулевой шириной.
+        let mut content = div().min_w_0().max_w_full();
+        let mut has_previous = false;
         let mut quote_position = 0;
         for (position, part) in self.0.iter().enumerate() {
             let is_terminal = position + 1 == self.0.len();
@@ -270,7 +286,12 @@ impl ProtectedLayout {
                         .into_any_element()
                 }
             };
-            content = content.child(item);
+            content = if has_previous {
+                content.child(div().mt_1().child(item))
+            } else {
+                content.child(item)
+            };
+            has_previous = true;
         }
         content
     }

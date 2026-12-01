@@ -1,8 +1,11 @@
 //! Рисует общую рамку цитаты для истории и короткий предпросмотр для композера.
 
-use gpui::{Div, SharedString, div, prelude::*, px};
+use gpui::{Div, FontWeight, SharedString, div, prelude::*, px};
 
-use super::{Palette, TextRole, ellipsized_label, label, theme::CONTROL_RADIUS};
+use super::{
+    Palette, TextRole, ellipsized_label, label,
+    theme::{CONTROL_RADIUS, PANEL_RADIUS},
+};
 
 /// Выбирает фон рамки там, где экран показывает цитату.
 #[derive(Clone, Copy)]
@@ -19,19 +22,33 @@ pub fn quote_frame(
     heading: impl Into<SharedString>,
     body: impl IntoElement,
 ) -> Div {
+    let heading = quote_frame_heading(palette, surface, heading);
+    quote_frame_with_header(palette, surface, heading, body)
+}
+
+/// Рисует одну строку автора цитаты в истории или над полем ввода.
+pub(in crate::gpui_client) fn quote_frame_heading(
+    palette: Palette,
+    surface: QuoteSurface,
+    heading: impl Into<SharedString>,
+) -> Div {
     let heading = heading.into().replace(['\r', '\n'], " ");
-    // Берём контрастный оттенок Blue Mist, чтобы подпись читалась на всех трёх подложках.
+    // Контрастный оттенок сохраняет читаемость на разных подложках.
     let title_palette = Palette {
         text: palette.focus,
         ..palette
     };
-    quote_frame_with_header(
-        palette,
-        surface,
-        ellipsized_label(title_palette, TextRole::Label, heading)
-            .debug_selector(|| "quote-frame-heading".into()),
-        body,
-    )
+    let title = match surface {
+        QuoteSurface::Composer => ellipsized_label(title_palette, TextRole::Label, heading),
+        QuoteSurface::Message | QuoteSurface::TintedMessage => {
+            label(title_palette, TextRole::Caption, heading)
+                .text_color(title_palette.text)
+                .font_weight(FontWeight::MEDIUM)
+                .line_height(px(16.))
+                .truncate()
+        }
+    };
+    title.debug_selector(|| "quote-frame-heading".into())
 }
 
 /// Оформляет рамку для цитаты с готовой строкой заголовка.
@@ -41,19 +58,20 @@ pub(in crate::gpui_client) fn quote_frame_with_header(
     heading: impl IntoElement,
     body: impl IntoElement,
 ) -> Div {
-    let fill = match surface {
-        QuoteSurface::Message => palette.field,
-        QuoteSurface::TintedMessage => palette.accent_soft,
-        QuoteSurface::Composer => palette.surface,
+    let (fill, radius, vertical_padding, gap) = match surface {
+        QuoteSurface::Message => (palette.field, PANEL_RADIUS, px(6.), px(2.)),
+        QuoteSurface::TintedMessage => (palette.accent_soft, PANEL_RADIUS, px(6.), px(2.)),
+        QuoteSurface::Composer => (palette.surface, CONTROL_RADIUS, px(8.), px(4.)),
     };
     div()
         .flex()
         .flex_col()
         .min_w_0()
         .max_w_full()
-        .gap(px(4.))
-        .p(px(8.))
-        .rounded(CONTROL_RADIUS)
+        .gap(gap)
+        .px(px(8.))
+        .py(vertical_padding)
+        .rounded(radius)
         .border_l_2()
         .border_color(palette.accent)
         .bg(fill)

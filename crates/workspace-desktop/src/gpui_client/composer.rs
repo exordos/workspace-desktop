@@ -30,6 +30,7 @@ use workspace_core::{
 
 pub(super) use self::draft::DraftBuffer;
 pub use self::editor::Editor;
+pub(in crate::gpui_client) use self::editor::Format;
 pub(super) use self::replies::{ReplyAction, ReplyQuote, ReplyText, short_reply_text};
 pub(super) use self::source::{
     DestinationError, QueueWriteOutcome, ResolvedDestination, SendSource,
@@ -161,18 +162,24 @@ struct ProtectedEdit {
 }
 
 /// Разрешение исходного сообщения, которое проверяется до продолжения правки.
+#[derive(Clone)]
 enum EditAccess {
     Whole(std::sync::Arc<ProtectedMessage>), // Точный ключ целиком зашифрованного тела.
     Fragments(std::sync::Arc<FragmentEdit>), // Все ключи исходных фрагментов.
 }
 
 impl EditAccess {
+    /// Выполняет короткое действие под разрешением исходной правки.
+    fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        match self {
+            Self::Whole(access) => access.with_current(action),
+            Self::Fragments(edit) => edit.with_markdown(|_| action()),
+        }
+    }
+
     /// Проверяет права на дальнейшую работу с открытой строкой.
     fn current(&self) -> bool {
-        match self {
-            Self::Whole(access) => access.with_body(|_| ()).is_some(),
-            Self::Fragments(edit) => edit.with_markdown(|_| ()).is_some(),
-        }
+        self.with_current(|| ()).is_some()
     }
 
     /// Возвращает разрешение для соответствующей ветки рабочего запроса.
@@ -474,14 +481,15 @@ impl Composer {
         let draft = zeroize::Zeroizing::new(self.editor.read(cx).text().to_owned());
         self.edit = Some(ProtectedEdit {
             expected,
-            access: EditAccess::Whole(access),
+            access: EditAccess::Whole(access.clone()),
             draft,
             draft_replies: None,
             _watch: None,
         });
         let text = zeroize::Zeroizing::new(self.open_attachment_edit(&text, cx));
-        self.editor
-            .update(cx, |editor, cx| editor.show_reply(&text, cx));
+        self.editor.update(cx, |editor, cx| {
+            editor.show_protected_edit(&text, EditAccess::Whole(access), cx);
+        });
         if let Some(access) = media_access {
             self.load_attachment_edit_previews(access, cx);
         }
@@ -501,7 +509,7 @@ impl Composer {
                 self.replies = replies;
             }
             self.editor.update(cx, |editor, cx| {
-                editor.finish_fragment_edit();
+                editor.finish_protected_edit(cx);
                 editor.show_reply(&edit.draft, cx);
             });
             self.write_failure = None;
@@ -509,39 +517,62 @@ impl Composer {
         }
     }
 
-    /// Перепроверяет только редактор защищённого режима после смены локального ключа.
+    /// Закрывает отозванную правку и обновляет незавершённую проверку защищённой цели.
     pub(super) fn refresh_encrypted_destination(
         &mut self,
         source: &SendSource,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| !edit.access.current())
+        {
+            self.cancel_protected_edit(None, cx);
+        }
         if matches!(
             self.destination,
+            Destination::Checking(_) | Destination::Unavailable(DestinationError::KeyUnavailable)
+        ) {
+            self.destination = Destination::Unchecked;
+            self.check_destination(source, cx);
+        }
+    }
+
+    /// Возвращает подтверждение цели, пока она использует защищённую отправку.
+    pub(super) fn encrypted_destination_check(&self) -> Option<Uuid> {
+        match self.destination {
             Destination::Ready {
                 encrypted: true,
+                check_id,
                 ..
-            } | Destination::Checking(_)
-                | Destination::Unavailable(DestinationError::KeyUnavailable)
-        ) {
-            if self
-                .edit
-                .as_ref()
-                .is_some_and(|edit| !edit.access.current())
-            {
-                self.cancel_protected_edit(None, cx);
-            }
-            self.invalidate_destination(cx);
-            self.check_destination(source, cx);
+            } => Some(check_id),
+            _ => None,
+        }
+    }
+
+    /// Закрывает прежнюю цель после подтверждённой потери всех локальных ключей.
+    pub(super) fn lose_encrypted_destination(&mut self, check_id: Uuid, cx: &mut Context<Self>) {
+        if self.encrypted_destination_check() == Some(check_id) {
+            self.reset_destination(
+                Destination::Unavailable(DestinationError::KeyUnavailable),
+                cx,
+            );
         }
     }
 
     /// Убирает разрешение на отправку, пока история проходит повторную проверку.
     pub fn invalidate_destination(&mut self, cx: &mut Context<Self>) {
+        self.reset_destination(Destination::Unchecked, cx);
+    }
+
+    /// Сохраняет ввод и снимает разрешения и передачи прежней цели.
+    fn reset_destination(&mut self, destination: Destination, cx: &mut Context<Self>) {
         // Сохраняем текущий снимок, чтобы вернуть ввод после подтверждения области.
         self.persist_draft(cx);
         self.discard_new_attachments(cx);
         self.plain_target = None;
-        self.destination = Destination::Unchecked;
+        self.destination = destination;
         self.editor
             .update(cx, |editor, cx| editor.set_reference_suggestions(false, cx));
         self.time_insert = None;

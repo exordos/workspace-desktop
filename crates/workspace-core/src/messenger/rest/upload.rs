@@ -1,6 +1,6 @@
 //! Передаёт файл через multipart, сверяет квитанцию и отправляет отдельный запрос очистки.
 
-use std::convert::Infallible;
+use std::{convert::Infallible, time::Duration};
 
 use futures::stream;
 use reqwest::{

@@ -1,0 +1,18 @@
+{
+  "mail.attachments.choose": "Choose files to attach",
+  "mail.attachments.unnamed": "Attachment",
+  "mail.attachments.checking": "Loading attachment details…",
+  "mail.attachments.unavailable": "Attachment unavailable",
+  "mail.attachments.uploading": "Adding attachments…",
+  "mail.attachments.picker_error": "Could not open the file picker",
+  "mail.attachments.read_error": "Could not read this file",
+  "mail.attachments.upload_too_large": "Choose a file no larger than 49 MiB",
+  "mail.attachments.download_too_large": "This app can save files up to 50 MiB",
+  "mail.attachments.upload_error": "Could not upload this file",
+  "mail.attachments.upload_unknown": "Could not confirm this upload. The file was not attached",
+  "mail.attachments.saved": "File saved",
+  "mail.attachments.occupied": "This name is taken. Choose another name",
+  "mail.attachments.bytes": "B",
+  "mail.attachments.kib": "KiB",
+  "mail.attachments.mib": "MiB"
+}

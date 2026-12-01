@@ -15,6 +15,7 @@ from identities import CLIENT, PROJECT, USERS
 ORIGIN = "https://gateway"
 CA = "/keys/ca.pem"
 MESSENGER = "/api/workspace/v1/messenger"
+EXTERNAL_ACCOUNTS = "/api/workspace/v1/external_accounts/"
 
 
 def login(letter):
@@ -54,10 +55,23 @@ async def ready(http, cursor):
                     raise RuntimeError(f"WebSocket отклонил курсор: {frame.get('error')}")
 
 
+def check_mail_config():
+    """Проверяет, что бэкенд загрузит ключ для паролей внешних ящиков."""
+    from oslo_config import cfg
+    from workspace.services import groupware_credentials
+
+    groupware_credentials.groupware_opts.register_opts()
+    cfg.CONF(["--config-file", "/stand/backend.conf"])
+    if groupware_credentials.configured_store() is None:
+        raise RuntimeError("В конфигурации стенда отсутствует ключ почтовых подключений")
+
+
 def check(prepare):
-    """Проверяет REST и WSS, при первом пуске открывает личку A и B."""
+    """Проверяет REST, WSS и конфигурацию почты, при первом пуске открывает личку A и B."""
+    check_mail_config()
     requests.get("http://s3:9000/minio/health/ready", timeout=3).raise_for_status()
     with login("A") as http:
+        http.get(f"{ORIGIN}{EXTERNAL_ACCOUNTS}", timeout=3).raise_for_status()
         if prepare:
             response = http.post(f"{ORIGIN}{MESSENGER}/streams/", json={
                 "name": "Stand A / B", "direct_user_uuid": USERS["stand-b"]["uuid"],

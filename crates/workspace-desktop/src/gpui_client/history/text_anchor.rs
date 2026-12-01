@@ -5,10 +5,23 @@ use std::{collections::HashSet, ops::Range};
 
 use gpui::{App, AvailableSpace, IntoElement, Pixels, TextLayout, Window, point, px, size};
 
+/// Разметка текста бабла, который можно использовать как опору чтения.
+#[derive(Clone)]
+pub(super) struct BubbleTextLayout {
+    pub(super) layout: TextLayout, // Отрисованный текст.
+}
+
+impl BubbleTextLayout {
+    /// Возвращает текст, который показывается в бабле.
+    pub(super) fn body(&self) -> String {
+        self.layout.text()
+    }
+}
+
 /// Положение текста, которое человек видел до правки.
 pub(super) struct ReadingLine {
-    layout: TextLayout,   // Разметка реально нарисованного текста с переносами.
-    viewport_top: Pixels, // Верх списка в координатах того же кадра.
+    text: BubbleTextLayout, // Разметка реально нарисованного текста с переносами.
+    viewport_top: Pixels,   // Верх списка в координатах того же кадра.
 }
 
 /// Байтовая позиция в новой версии и её целевая высота в области прокрутки.
@@ -20,21 +33,20 @@ pub(super) struct LineTarget {
 
 impl ReadingLine {
     /// Берёт опору внутри текста, если верх области прокрутки пересекает этот текст.
-    pub(super) fn at_top(layout: TextLayout, viewport_top: Pixels) -> Option<Self> {
-        let bounds = layout.bounds();
-        (bounds.top() <= viewport_top && viewport_top < bounds.bottom()).then_some(Self {
-            layout,
-            viewport_top,
-        })
+    pub(super) fn at_top(text: BubbleTextLayout, viewport_top: Pixels) -> Option<Self> {
+        let bounds = text.layout.bounds();
+        (bounds.top() <= viewport_top && viewport_top < bounds.bottom())
+            .then_some(Self { text, viewport_top })
     }
 
     /// Ищет ту же строку. Если её удалили, проверяет соседние по расстоянию в прежнем кадре.
     pub(super) fn target(&self, new: &str) -> Option<LineTarget> {
-        let old = self.layout.text();
-        let wrapped = self.layout.wrapped_text();
+        let layout = &self.text.layout;
+        let old = layout.text();
+        let wrapped = layout.wrapped_text();
         let lines = visual_ranges(&old, &wrapped)?;
-        let line_height = self.layout.line_height();
-        let text_top = self.layout.bounds().top();
+        let line_height = layout.line_height();
+        let text_top = layout.bounds().top();
         let visible = ((self.viewport_top - text_top) / line_height) as usize;
         if visible >= lines.len() {
             return None;
@@ -50,7 +62,9 @@ impl ReadingLine {
                     .flatten()
             }))
             .filter_map(|index| lines.get(index))
+            .filter(|range| range.start < old.len())
             .find_map(|range| {
+                let range = range.start..range.end.min(old.len());
                 let text = old[range.clone()].trim();
                 if text.is_empty() {
                     return None;
@@ -126,33 +140,32 @@ fn shared_edges(old: &str, new: &str) -> (usize, usize) {
     (prefix, suffix)
 }
 
-impl LineTarget {
-    /// Измеряет строку в той же ширине, что и у списка, и возвращает смещение внутри элемента.
-    pub(super) fn measure(
-        self,
-        width: Pixels,
-        window: &mut Window,
-        app: &mut App,
-        row: impl FnOnce(&mut Window, &mut App) -> (gpui::Div, Option<TextLayout>),
-    ) -> Option<Pixels> {
-        // Такой же пробный проход GPUI делает при автопрокрутке. Хитбоксы пробной
-        // строки удаляются из кадра, а окончательный список сразу рисуется со сдвигом.
-        let result: Result<(), Option<Pixels>> = window.transact(|window| {
-            let (row, layout) = row(window, app);
-            let Some(layout) = layout else {
-                return Err(None);
-            };
-            let mut row = row.into_any_element();
-            row.prepaint_as_root(
-                point(px(0.), px(0.)),
-                size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
-                window,
-                app,
-            );
-            Err(layout
-                .position_for_index(self.byte)
-                .map(|point| point.y - self.y))
-        });
-        result.err().flatten()
-    }
+/// Измеряет новую строку и находит опору по тем байтам, которые показывает GPUI.
+pub(super) fn measure_line(
+    width: Pixels,
+    window: &mut Window,
+    app: &mut App,
+    target: impl FnOnce(&BubbleTextLayout) -> Option<LineTarget>,
+    row: impl FnOnce(&mut Window, &mut App) -> (gpui::Div, Option<BubbleTextLayout>),
+) -> Option<(LineTarget, Pixels)> {
+    // Такой же пробный проход GPUI делает при автопрокрутке. Хитбоксы пробной
+    // строки удаляются из кадра, а окончательный список сразу рисуется со сдвигом.
+    let result: Result<(), _> = window.transact(|window| {
+        let (row, text) = row(window, app);
+        let Some(text) = text else {
+            return Err(None);
+        };
+        let mut row = row.into_any_element();
+        row.prepaint_as_root(
+            point(px(0.), px(0.)),
+            size(AvailableSpace::Definite(width), AvailableSpace::MinContent),
+            window,
+            app,
+        );
+        Err(target(&text).and_then(|target| {
+            let point = text.layout.position_for_index(target.byte)?;
+            Some((target, point.y - target.y))
+        }))
+    });
+    result.err().flatten()
 }

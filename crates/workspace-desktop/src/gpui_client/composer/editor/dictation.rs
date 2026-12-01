@@ -5,6 +5,7 @@ use std::ops::Range;
 
 use gpui::{Context, EventEmitter};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::Editor;
 
@@ -15,15 +16,15 @@ impl EventEmitter<DictationEdited> for Editor {}
 
 /// Хранит участок редактора, который обновляют снимки одной сессии распознавания.
 pub(super) struct SessionState {
-    session_id: Uuid,       // Отделяет снимки текущей записи от поздних ответов старой.
-    revision: Option<u64>,  // Последняя применённая версия полного распознанного текста.
-    range: Range<usize>,    // Байты временного текста диктовки и нужных пробелов.
-    original_text: String,  // Выделение до первого результата, чтобы отмена его восстановила.
-    original_anchor: usize, // Положение неподвижного конца выделения до записи.
-    original_caret: usize,  // Положение курсора до записи.
-    has_transcript: bool,   // Показывает, успела ли модель заменить исходное выделение.
-    add_space_before: bool, // Сохраняет слово слева отделённым от диктовки.
-    add_space_after: bool,  // Сохраняет слово справа отделённым от диктовки.
+    session_id: Uuid,      // Отделяет снимки текущей записи от поздних ответов старой.
+    revision: Option<u64>, // Последняя применённая версия полного распознанного текста.
+    range: Range<usize>,   // Байты временного текста диктовки и нужных пробелов.
+    original_text: Zeroizing<String>, // Выделение до первого результата, чтобы отмена его восстановила.
+    original_anchor: usize,           // Положение неподвижного конца выделения до записи.
+    original_caret: usize,            // Положение курсора до записи.
+    has_transcript: bool,             // Показывает, успела ли модель заменить исходное выделение.
+    add_space_before: bool,           // Сохраняет слово слева отделённым от диктовки.
+    add_space_after: bool,            // Сохраняет слово справа отделённым от диктовки.
     expected_anchor: usize, // Курсор при последнем обновлении, если пользователь его не двигал.
     expected_caret: usize,  // Подвижный конец выделения при последнем обновлении.
     changed: Option<Range<usize>>, // Часть текста, которую нужно кратко подсветить.
@@ -40,6 +41,12 @@ pub(super) struct TextEffect {
 impl Editor {
     /// Начинает голосовой ввод в текущем курсоре, заменяя выделенный текст, если он есть.
     pub(crate) fn begin_dictation(&mut self, session_id: Uuid, cx: &mut Context<Self>) -> bool {
+        self.with_current_input(|editor| editor.begin_current_dictation(session_id, cx))
+            .unwrap_or(false)
+    }
+
+    /// Сохраняет выбранный диапазон под действующим допуском редактора.
+    fn begin_current_dictation(&mut self, session_id: Uuid, cx: &mut Context<Self>) -> bool {
         if self.dictation.is_some() || self.composing() || self.text_menu.is_open() {
             return false;
         }
@@ -51,7 +58,7 @@ impl Editor {
         let right = self.text[selection.end..].chars().next();
         let add_space_before = needs_space_before(left);
         let add_space_after = needs_space_after(right);
-        let original_text = self.text[selection.clone()].to_owned();
+        let original_text = Zeroizing::new(self.text[selection.clone()].to_owned());
         let range = selection;
         self.dictation = Some(SessionState {
             session_id,
@@ -73,6 +80,20 @@ impl Editor {
 
     /// Подставляет полный новый снимок, не меняя текст снаружи диапазона диктовки.
     pub(crate) fn apply_dictation_snapshot(
+        &mut self,
+        session_id: Uuid,
+        revision: u64,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.with_current_input(|editor| {
+            editor.apply_current_dictation_snapshot(session_id, revision, text, cx)
+        })
+        .unwrap_or(false)
+    }
+
+    /// Обновляет действующий диапазон с учётом позиции курсора и версии снимка.
+    fn apply_current_dictation_snapshot(
         &mut self,
         session_id: Uuid,
         revision: u64,
@@ -186,20 +207,15 @@ impl Editor {
         if state.session_id != session_id {
             return false;
         }
-        let range = state.range.clone();
-        let original_text = state.original_text.clone();
-        let original_anchor = state.original_anchor;
-        let original_caret = state.original_caret;
-        let has_transcript = state.has_transcript;
-        self.dictation = None;
-        if discard_text && has_transcript {
-            self.replace_with_spans(range, &original_text, Vec::new(), cx);
-            self.anchor = original_anchor;
-            self.caret = original_caret;
-            cx.notify();
-        } else {
-            cx.notify();
+        let state = self.dictation.take().expect("сессия проверена выше");
+        if discard_text && state.has_transcript {
+            let _ = self.with_current_input(|editor| {
+                editor.replace_with_spans(state.range, &state.original_text, Vec::new(), cx);
+                editor.anchor = state.original_anchor;
+                editor.caret = state.original_caret;
+            });
         }
+        cx.notify();
         true
     }
 

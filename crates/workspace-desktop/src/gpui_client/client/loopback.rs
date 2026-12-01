@@ -8,6 +8,7 @@ mod encryption;
 mod fragment_forward;
 mod gallery;
 mod key_lifecycle;
+mod mail;
 mod media;
 mod message_navigation;
 mod new_chats;
@@ -357,6 +358,7 @@ impl DetailsFixture {
 /// Записывает наблюдения сервера о готовности подключений и принятой отправке.
 #[derive(Default)]
 struct Received {
+    mail: Option<mail::Fixture>, // Почтовые ящики и управляемые ответы страниц.
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
     media: Option<media::Fixture>, // Карточка фото из обычного сообщения и наблюдения HTTPS.
     composer_attachments: Option<composer_attachments::Fixture>, // Multipart, удаление и отправка вложений.
@@ -544,7 +546,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.recovery.is_some()
             || state.topic.is_some()
             || state.protected_wire.is_some()
-            || state.new_chats.is_some();
+            || state.new_chats.is_some()
+            || state.mail.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
@@ -651,12 +654,18 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.recovery.is_some()
                 || state.topic.is_some()
                 || state.protected_wire.is_some()
-                || state.new_chats.is_some() =>
+                || state.new_chats.is_some()
+                || state.mail.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
+    if let Some(mail) = &state.mail
+        && mail::handles(path)
+    {
+        return mail.respond(request, user).await;
+    }
     if let Some(fixture) = &state.shared
         && fixture.handles(&request)
     {

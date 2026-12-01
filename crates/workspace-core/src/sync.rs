@@ -18,6 +18,7 @@ use crate::{
     auth::{Auth, AuthError},
     context::{OwnerContext, SessionGeneration},
     directory::AvatarLoads,
+    mail::MailChange,
     messenger::{
         details::{AvatarCache, SidebarCache, SidebarChange},
         encryption::fragments::has_protected_draft,
@@ -85,6 +86,7 @@ pub enum SyncChange {
     MessengerReset,    // Кэш очищен. Счётчик неизвестен до снимка с сервера.
     ActivityChanged,   // Полученная отметка или новый снимок счётчиков требует обновить активность.
     MessengerSourceReady, // WebSocket Messenger догнал журнал и готов получать новые события.
+    MailChanged(MailChange), // Подтверждённый курсором сигнал перечитать данные почты.
     HistoryMessageCreated {
         scope: HistoryScope,    // Стрим и тема сохранённого сообщения.
         message_id: uuid::Uuid, // UUID новой строки в базе.
@@ -199,6 +201,10 @@ pub enum Event {
         cursor: Cursor, // Позиция изменения метаданных в журнале Workspace.
         file_id: Uuid,  // UUID файла, сохранённые сведения о котором устарели.
     },
+    MailChanged {
+        cursor: Cursor,     // Позиция почтового события в общем журнале Workspace.
+        change: MailChange, // UUID затронутого ресурса и возможные связи со снимком.
+    },
     UnreadChanged {
         cursor: Cursor, // Позиция события обновления папки в журнале.
         count: u32,     // Новый счётчик папки «Все чаты».
@@ -235,6 +241,7 @@ impl Event {
             | Self::UserUpdated { cursor, .. }
             | Self::FileDeleted { cursor, .. }
             | Self::FileUpdated { cursor, .. }
+            | Self::MailChanged { cursor, .. }
             | Self::UnreadChanged { cursor, .. }
             | Self::FolderChanged { cursor, .. }
             | Self::CatalogCountsChanged { cursor, .. }
@@ -1500,6 +1507,9 @@ impl Sync {
                 }
             }
             if saved.outcome == ApplyOutcome::Applied && source == crate::messenger::SOURCE_ID {
+                if let Event::MailChanged { change, .. } = &event {
+                    self.publish(owner, generation, SyncChange::MailChanged(*change));
+                }
                 if let Some(message_id) = saved.reaction_message {
                     self.publish(
                         owner,

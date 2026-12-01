@@ -15,6 +15,11 @@ pub(in crate::gpui_client) struct MessageMetadataSize {
 }
 
 impl MessageMetadataSize {
+    /// Возвращает ширину последней строки вместе с отступом и метаданными.
+    pub(in crate::gpui_client) fn trailing_width(self, last_line_width: Pixels) -> Pixels {
+        last_line_width + px(8.) + self.width
+    }
+
     /// Дополняет геометрию текста местом под метаданные.
     pub(in crate::gpui_client) fn reserve(
         self,
@@ -26,7 +31,7 @@ impl MessageMetadataSize {
         let last_line_width = last_line
             .and_then(|line| line.position_for_index(line.len(), line_height))
             .map_or(px(0.), |end| end.x.ceil());
-        let trailing_width = last_line_width + px(8.) + self.width;
+        let trailing_width = self.trailing_width(last_line_width);
         if wrap_width.is_none_or(|width| trailing_width <= width) {
             size(text.width.max(trailing_width), text.height.max(self.height))
         } else {

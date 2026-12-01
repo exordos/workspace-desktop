@@ -9,8 +9,13 @@ use super::*;
 
 const ORIGINAL: &str = "10000000-0000-4000-8000-000000000042";
 const SECRET: &str = "PRIVATE-FORWARD-FIXTURE";
-// Синтетический конверт для ключа [7;32], вычислен отдельно через Node/OpenSSL.
-const SNAPSHOT: &str = "до   [первый секрет](urn:secret:v1:10000000-0000-4000-8000-000000000005:10000000-0000-4000-8000-000000000080:FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzS7qvkRcF5D89oetxPZ5cK3tfeCp8PQ-abZkA4ZwxWKxd0A0sAgR-g) между   словами [второй секрет](urn:secret:v1:10000000-0000-4000-8000-000000000005:10000000-0000-4000-8000-000000000080:FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzS7qvkRcF5D89oetxPZ5cK3tfeCp8PQ-abZkA4ZwxWKxd0A0sAgR-g) после";
+// Синтетические конверты для ключа [7;32], вычисленные через Node/OpenSSL.
+const SNAPSHOT: &str = concat!(
+    "до   [первый секрет](urn:secret:v1:10000000-0000-4000-8000-000000000005:10000000-0000-4000-8000-000000000080:",
+    "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ_7bFgVHIyYlqQOUKOyfJ828iXSPopOoh5APHt5tldhaHiEYQ2kVNWMIT8ij77tGCPL0yORt5xjqBfz_oQAcmNIWAM6ijH_nb9DjWQX2fOdO6EBEGrfOuViUwtmj-MHjn6srKx0_A1Jix0j2Imp2rLphqiseE47nNVq5HHwfmQ6v3zNmGv4MkjDFCAFdyV27WTkTSSBPnSOmwBlUJnz5gcUxmt8NXoJMTuv97znQ5MoYD3lNhWIoJC7LgtN8FBoJ3A45tzHJ-_m9NJ6_bV7XH6MKpKe_l2G1pm6RQpxTeRCpGD4GwAfUOzJf_s179MTUfQJJN57VJwVz8_-C9z22l8MGCTsNTeN7by5PJIEn5IQCDoMJB01YRF3xG24zSIE6254ISLQteEchIjGCAPZNGfpgAJN4Hl7W9cJqRoSJkOdXsyfzxz",
+    ") между   словами [второй секрет](urn:secret:v1:10000000-0000-4000-8000-000000000005:10000000-0000-4000-8000-000000000080:",
+    "FRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzS7qvkRcF5D89oetxPZ5cK3tfeCp8PQ-abZkA4ZwxWKxd0A0sAgR-g) после"
+);
 
 /// Нативная смешанная строка и её подтверждённая пересылка в тему другого канала.
 #[derive(Default)]
@@ -383,6 +388,30 @@ fn forward_dialog_posts_canonical_fragment_and_reveal_uses_origin_key(cx: &mut T
             .all(|selector| ui.debug_bounds(selector).is_some()),
         "оба фрагмента раскрыты перед отзывом ключа"
     );
+    let frame: &'static str =
+        Box::leak(format!("history-forward-{id}-{ORIGINAL}").into_boxed_str());
+    let mut measure = |width| {
+        ui.simulate_resize(size(px(width), px(900.)));
+        ui.run_until_parked();
+        let frame = ui.debug_bounds(frame).expect("видна карточка пересылки");
+        let text = ui
+            .debug_bounds(revealed[0])
+            .expect("первый спойлер остаётся раскрытым");
+        assert!(
+            text.right() <= frame.right() + px(1.),
+            "{text:?}, {frame:?}"
+        );
+        assert!(
+            text.bottom() <= frame.bottom() + px(1.),
+            "{text:?}, {frame:?}"
+        );
+        text.size
+    };
+    let wide = measure(1400.);
+    assert!(wide.height > px(20.));
+    let narrow = measure(780.);
+    assert!(narrow.width < wide.width && narrow.height > wide.height);
+    assert_eq!(measure(1400.), wide);
     engine.remove_key(&activation, origin, key_id).unwrap();
     until(
         ui,

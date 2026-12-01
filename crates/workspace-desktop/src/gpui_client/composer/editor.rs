@@ -7,6 +7,7 @@ use std::{cell::RefCell, ops::Range, rc::Rc, sync::Arc};
 use workspace_core::messenger::encryption::fragments::FragmentEdit;
 use zeroize::Zeroize;
 
+use super::EditAccess;
 use crate::gpui_client::{
     preferences::{Language, Preferences},
     ui::Palette,
@@ -21,7 +22,7 @@ mod references;
 mod text_menu;
 
 pub(crate) use dictation::DictationEdited;
-pub(super) use formatting::Format;
+pub(in crate::gpui_client) use formatting::Format;
 
 #[cfg(target_os = "macos")]
 use gpui::Animation;
@@ -93,23 +94,24 @@ pub(super) struct PasteFilesRequested {
 
 impl EventEmitter<PasteFilesRequested> for Editor {}
 
-/// Черновик разговора и локальное состояние выделения. Индексы считаются в байтах UTF-8.
+/// Текст поля и локальное состояние выделения. Индексы считаются в байтах UTF-8.
 pub struct Editor {
     version: u64,        // Меняется при каждом изменении текста, даже если его восстановили.
     framed_probe: bool,  // Демонстрационные окна сохраняют нейтральную рамку прототипа.
     send_on_enter: bool, // В рабочем поле Enter передаёт намерение отправки.
+    plain_placeholder: Option<&'static str>, // Подсказка поля, которое вставляет обычный текст.
     text: String,        // Текст с системными переводами строк, приведёнными к LF.
-    fragment_edit: Option<Arc<FragmentEdit>>, // Разрешение на показ и экспорт текста смешанной правки.
-    anchor: usize,                            // Неподвижный конец выделения.
-    caret: usize,                             // Положение курсора или подвижный конец выделения.
-    marked: Option<Range<usize>>,             // Незавершённая композиция IME.
-    focus: FocusHandle,                       // Связь состояния редактора с фокусом GPUI.
-    layout: Option<TextLayout>,               // Последняя нарисованная геометрия для мыши и IME.
-    layout_current: bool,                     // Геометрия относится к текущей версии текста.
-    follow_caret: bool,                       // Редактор сам удерживает курсор в видимой области.
-    dragging: bool,                           // Зажата кнопка мыши при выделении текста.
-    text_menu: TextMenu,                      // Доступность и фокус контекстных команд поля.
-    references: References,                   // UUID выбранных ссылок и источники подсказок.
+    protected_edit: Option<EditAccess>, // Допуск к показу, копированию и вводу при защищённой правке.
+    anchor: usize,                      // Неподвижный конец выделения.
+    caret: usize,                       // Положение курсора или подвижный конец выделения.
+    marked: Option<Range<usize>>,       // Незавершённая композиция IME.
+    focus: FocusHandle,                 // Связь состояния редактора с фокусом GPUI.
+    layout: Option<TextLayout>,         // Последняя нарисованная геометрия для мыши и IME.
+    layout_current: bool,               // Геометрия относится к текущей версии текста.
+    follow_caret: bool,                 // Редактор сам удерживает курсор в видимой области.
+    dragging: bool,                     // Зажата кнопка мыши при выделении текста.
+    text_menu: TextMenu,                // Доступность и фокус контекстных команд поля.
+    references: References,             // UUID выбранных ссылок и источники подсказок.
     dictation: Option<dictation::SessionState>, // Временный диапазон, который обновляет распознавание.
     composer_surface: bool, // Поле сообщения использует постоянные цвета тёмной поверхности.
 }
@@ -121,8 +123,9 @@ impl Editor {
             version: 0,
             framed_probe: true,
             send_on_enter: false,
+            plain_placeholder: None,
             text: String::new(),
-            fragment_edit: None,
+            protected_edit: None,
             anchor: 0,
             caret: 0,
             marked: None,
@@ -143,6 +146,29 @@ impl Editor {
         Self {
             framed_probe: false,
             ..Self::new(cx)
+        }
+    }
+
+    /// Создаёт многострочное поле с обычным текстом и подсказкой вызывающего экрана.
+    pub(in crate::gpui_client) fn for_plain_text(
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            plain_placeholder: Some(placeholder),
+            ..Self::for_conversation(cx)
+        }
+    }
+
+    /// Меняет подсказку при смене языка, сохраняя текст и выделение.
+    pub(in crate::gpui_client) fn set_plain_text_placeholder(
+        &mut self,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.plain_placeholder != Some(placeholder) {
+            self.plain_placeholder = Some(placeholder);
+            cx.notify();
         }
     }
 
@@ -175,6 +201,11 @@ impl Editor {
         self.replace_markup(0..self.text.len(), text, cx);
     }
 
+    /// Загружает обычный текст черновика без преобразования ссылок мессенджера.
+    pub(in crate::gpui_client) fn show_plain_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.replace(0..self.text.len(), text, cx);
+    }
+
     /// Показывает открытые фрагменты под разрешением всех исходных ключей.
     pub(super) fn show_fragment_edit(
         &mut self,
@@ -182,18 +213,31 @@ impl Editor {
         access: Arc<FragmentEdit>,
         cx: &mut Context<Self>,
     ) {
-        self.fragment_edit = Some(access);
+        self.show_protected_edit(text, EditAccess::Fragments(access), cx);
+    }
+
+    /// Открывает правку под допуском исходного сообщения вместо обычного черновика.
+    pub(super) fn show_protected_edit(
+        &mut self,
+        text: &str,
+        access: EditAccess,
+        cx: &mut Context<Self>,
+    ) {
+        self.interrupt_dictation(cx);
+        self.protected_edit = Some(access);
         self.layout = None;
-        self.show_reply(text, cx);
+        let _ = self.with_current_input(|editor| editor.show_reply(text, cx));
     }
 
     /// Сразу убирает текст и его геометрию, прежде чем вернуть прежний черновик.
-    pub(super) fn finish_fragment_edit(&mut self) {
-        if self.fragment_edit.take().is_some() {
+    pub(super) fn finish_protected_edit(&mut self, cx: &mut Context<Self>) {
+        if self.protected_edit.take().is_some() {
+            self.interrupt_dictation(cx);
             self.text.zeroize();
             self.references.clear_content();
             self.anchor = 0;
             self.caret = 0;
+            self.marked = None;
             self.layout = None;
             self.layout_current = false;
             self.version = self.version.wrapping_add(1);
@@ -202,9 +246,18 @@ impl Editor {
 
     /// Выполняет чтение отредактированного текста до отзыва исходного доступа.
     fn with_current_text<T>(&self, read: impl FnOnce() -> T) -> Option<T> {
-        match &self.fragment_edit {
-            Some(edit) => edit.with_markdown(|_| read()),
+        match &self.protected_edit {
+            Some(edit) => edit.with_current(read),
             None => Some(read()),
+        }
+    }
+
+    /// Пропускает системный ввод, только пока исходную правку ещё можно читать.
+    fn with_current_input<T>(&mut self, apply: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        if let Some(edit) = self.protected_edit.clone() {
+            edit.with_current(|| apply(self))
+        } else {
+            Some(apply(self))
         }
     }
 
@@ -267,11 +320,11 @@ impl Editor {
 
     /// Проверяет, доступно ли форматирование текущего выделения.
     pub(super) fn can_format(&self) -> bool {
-        !self.composing() && !self.text_menu.is_open()
+        !self.composing() && !self.text_menu.is_open() && self.with_current_text(|| ()).is_some()
     }
 
     /// Выполняет действие панели или сочетания клавиш тем же путём, что и обычный ввод.
-    pub(super) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
+    pub(in crate::gpui_client) fn apply_format(&mut self, format: Format, cx: &mut Context<Self>) {
         if !self.can_format() {
             return;
         }
@@ -320,15 +373,17 @@ impl Editor {
         if self.composing() {
             return;
         }
-        let selection = self.selection();
-        if self.send_on_enter
-            && selection.is_empty()
-            && let Some((range, text)) = formatting::list_newline(&self.text, self.caret)
-        {
-            self.replace(range, &text, cx);
-        } else {
-            self.replace(selection, "\n", cx);
-        }
+        let _ = self.with_current_input(|editor| {
+            let selection = editor.selection();
+            if editor.send_on_enter
+                && selection.is_empty()
+                && let Some((range, text)) = formatting::list_newline(&editor.text, editor.caret)
+            {
+                editor.replace(range, &text, cx);
+            } else {
+                editor.replace(selection, "\n", cx);
+            }
+        });
     }
 
     /// Возвращает границы выделения независимо от направления.
@@ -382,12 +437,14 @@ impl Editor {
 
     /// Удаляет выделение или один соседний символ.
     fn delete(&mut self, right: bool, cx: &mut Context<Self>) {
-        let mut range = self.selection();
-        if range.is_empty() {
-            self.horizontal(right, true, cx);
-            range = self.selection();
-        }
-        self.replace(range, "", cx);
+        let _ = self.with_current_input(|editor| {
+            let mut range = editor.selection();
+            if range.is_empty() {
+                editor.horizontal(right, true, cx);
+                range = editor.selection();
+            }
+            editor.replace(range, "", cx);
+        });
     }
 
     /// Меняет выделенную область и возвращает байты вставленного текста.
@@ -405,11 +462,8 @@ impl Editor {
     ) -> Range<usize> {
         let changed = self.text[range.clone()] != *text;
         let replaces_text = changed || !spans.is_empty() || self.references.touches_span(&range);
-        if replaces_text && self.dictation.take().is_some() {
-            // Поздние распознанные снимки больше не должны заменять ручную правку.
-            cx.emit(DictationEdited);
-        }
         if replaces_text {
+            self.interrupt_dictation(cx);
             self.follow_caret = true;
             self.text.replace_range(range.clone(), text);
             self.references
@@ -425,6 +479,13 @@ impl Editor {
         self.marked = None;
         cx.notify();
         range.start..end
+    }
+
+    /// Прерывает запись при ручном вводе или смене текста, к которому она относилась.
+    fn interrupt_dictation(&mut self, cx: &mut Context<Self>) {
+        if self.dictation.take().is_some() {
+            cx.emit(DictationEdited);
+        }
     }
 
     /// Отдаёт приоритет системному диапазону, затем композиции и обычному выделению.
@@ -459,6 +520,9 @@ impl Editor {
 
     /// Вставляет обычный текст, приводя переводы строк из буфера к LF.
     fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.with_current_text(|| ()).is_none() {
+            return;
+        }
         let item = cx.read_from_clipboard();
         if self.send_on_enter && !self.composing() {
             let paths = crate::platform::clipboard::file_paths();
@@ -484,9 +548,16 @@ impl Editor {
         }
     }
 
-    /// Вставляет текстовую часть буфера штатной заменой ссылок и переводов строк.
+    /// Вставляет текст буфера. Распознаёт ссылки Workspace только в режиме разметки.
     pub(super) fn paste_clipboard_text(&mut self, text: &str, cx: &mut Context<Self>) {
-        self.paste_markup(&normalize_lines(text), cx);
+        let _ = self.with_current_input(|editor| {
+            let text = normalize_lines(text);
+            if editor.plain_placeholder.is_some() {
+                editor.replace(editor.input_range(None), &text, cx);
+            } else {
+                editor.paste_markup(&text, cx);
+            }
+        });
     }
 
     /// Ставится в позицию клика и начинает выделение перетаскиванием.
@@ -613,24 +684,30 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let selection = self.selection();
-        Some(UTF16Selection {
-            range: utf16_offset(&self.text, selection.start)
-                ..utf16_offset(&self.text, selection.end),
-            reversed: self.caret < self.anchor,
+        self.with_current_text(|| {
+            let selection = self.selection();
+            UTF16Selection {
+                range: utf16_offset(&self.text, selection.start)
+                    ..utf16_offset(&self.text, selection.end),
+                reversed: self.caret < self.anchor,
+            }
         })
     }
 
     /// Возвращает системный диапазон незавершённой композиции.
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
         let marked = self.marked.as_ref()?;
-        Some(utf16_offset(&self.text, marked.start)..utf16_offset(&self.text, marked.end))
+        self.with_current_text(|| {
+            utf16_offset(&self.text, marked.start)..utf16_offset(&self.text, marked.end)
+        })
     }
 
     /// Оставляет текст композиции в черновике и снимает её подчёркивание.
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
-        cx.notify();
+        let _ = self.with_current_input(|editor| {
+            editor.marked = None;
+            cx.notify();
+        });
     }
 
     /// Применяет обычный ввод и подтверждённую композицию через тот же путь редактирования.
@@ -641,7 +718,9 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace(self.input_range(range), &normalize_lines(text), cx);
+        let _ = self.with_current_input(|editor| {
+            editor.replace(editor.input_range(range), &normalize_lines(text), cx);
+        });
     }
 
     /// Обновляет композицию и переводит её относительное выделение из UTF-16.
@@ -653,13 +732,15 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let marked = self.replace(self.input_range(range), text, cx);
-        if let Some(selected) = selected {
-            let bytes = utf8_range(text, selected);
-            self.anchor = marked.start + bytes.start;
-            self.caret = marked.start + bytes.end;
-        }
-        self.marked = (!marked.is_empty()).then_some(marked);
+        let _ = self.with_current_input(|editor| {
+            let marked = editor.replace(editor.input_range(range), text, cx);
+            if let Some(selected) = selected {
+                let bytes = utf8_range(text, selected);
+                editor.anchor = marked.start + bytes.start;
+                editor.caret = marked.start + bytes.end;
+            }
+            editor.marked = (!marked.is_empty()).then_some(marked);
+        });
     }
 
     /// Даёт AppKit позицию для окна вариантов ввода на первой строке диапазона.
@@ -670,19 +751,22 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let layout = self.current_layout()?;
-        let range = utf8_range(&self.text, range);
-        let start = layout.position(range.start)?;
-        let end = layout.position(range.end)?;
-        let right = if end.y == start.y {
-            end.x
-        } else {
-            layout.bounds.right()
-        };
-        Some(Bounds::new(
-            start,
-            size((right - start.x).max(px(1.)), layout.line_height),
-        ))
+        self.with_current_text(|| {
+            let layout = self.current_layout()?;
+            let range = utf8_range(&self.text, range);
+            let start = layout.position(range.start)?;
+            let end = layout.position(range.end)?;
+            let right = if end.y == start.y {
+                end.x
+            } else {
+                layout.bounds.right()
+            };
+            Some(Bounds::new(
+                start,
+                size((right - start.x).max(px(1.)), layout.line_height),
+            ))
+        })
+        .flatten()
     }
 
     /// Переводит координату из системы в индекс UTF-16.
@@ -692,10 +776,13 @@ impl EntityInputHandler for Editor {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
-        Some(utf16_offset(
-            &self.text,
-            self.current_layout()?.index_at(point),
-        ))
+        self.with_current_text(|| {
+            Some(utf16_offset(
+                &self.text,
+                self.current_layout()?.index_at(point),
+            ))
+        })
+        .flatten()
     }
 }
 
@@ -796,8 +883,12 @@ impl Render for Editor {
             .on_action(cx.listener(|editor, _: &keys::Copy, _, cx| editor.copy(false, cx)))
             .on_action(cx.listener(|editor, _: &keys::Cut, _, cx| editor.copy(true, cx)))
             .on_action(cx.listener(|editor, _: &keys::Paste, _, cx| editor.paste(cx)))
-            .child(self.render_surface(cx))
-            .children(self.render_reference_menu(window, cx))
+            .child(
+                div()
+                    .relative()
+                    .child(self.render_surface(cx))
+                    .children(self.render_reference_menu(window, cx)),
+            )
             .children(self.render_text_menu(window, cx))
     }
 }
@@ -806,7 +897,9 @@ impl Editor {
     /// Вставляет отложенный символ через ту же замену, что использует обычный ввод.
     pub(super) fn insert_dictation_replay(&mut self, text: &str, cx: &mut Context<Self>) {
         if !self.composing() && !self.text_menu.is_open() {
-            self.replace(self.selection(), text, cx);
+            let _ = self.with_current_input(|editor| {
+                editor.replace(editor.selection(), text, cx);
+            });
         }
     }
 
@@ -1026,6 +1119,8 @@ fn measure_current_text(
     let placeholder = editor.text.is_empty();
     let text = if !placeholder {
         editor.text()
+    } else if let Some(text) = editor.plain_placeholder {
+        text
     } else if editor.framed_probe {
         locale.tr("desktop.messenger.composer.compactPlaceholder")
     } else {
@@ -1286,7 +1381,7 @@ impl Element for EditorSurface {
         } else {
             Palette::for_window(window, cx).accent
         };
-        let permission = editor.fragment_edit.clone();
+        let permission = editor.protected_edit.clone();
         let mut draw = || {
             window.handle_input(
                 &focus,
@@ -1331,8 +1426,12 @@ impl Element for EditorSurface {
             });
         };
         if let Some(permission) = permission {
-            if permission.with_markdown(|_| draw()).is_none() {
+            if permission.with_current(draw).is_none() {
                 layout.lines.clear();
+                self.editor.update(cx, |editor, _| {
+                    editor.layout = None;
+                    editor.layout_current = false;
+                });
                 return;
             }
         } else {
@@ -1351,3 +1450,6 @@ impl Element for EditorSurface {
         });
     }
 }
+
+#[cfg(all(test, feature = "gpui-test"))]
+mod tests;

@@ -116,6 +116,8 @@ enum MenuRow {
 /// Самостоятельный компонент верхней панели; меню живёт вместе с окном.
 pub struct TopBar {
     section: TopBarSection,       // Выбранный раздел из состояния окна.
+    mail_preview: bool,           // В галерее почты видны три раздела из макета.
+    mail_unread: Option<u64>,     // Подтверждённая сводка почты выбранного входа.
     accounts: Vec<TopBarAccount>, // Последний снимок из оболочки.
     quick_focus: Vec<(AccountSession, FocusHandle)>, // Фокус быстрых кнопок закреплён за входом.
     trigger_focus: FocusHandle,   // Сюда возвращается фокус после закрытия меню.
@@ -135,6 +137,8 @@ impl TopBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             section: TopBarSection::default(),
+            mail_preview: false,
+            mail_unread: None,
             accounts: Vec::new(),
             quick_focus: Vec::new(),
             trigger_focus: cx.focus_handle(),
@@ -145,6 +149,11 @@ impl TopBar {
             menu_scroll: ScrollHandle::new(),
             highlight: None,
         }
+    }
+
+    /// Ограничивает разделы панели сценой галереи почты.
+    pub(in crate::gpui_client) fn use_mail_preview_sections(&mut self) {
+        self.mail_preview = true;
     }
 
     /// Подменяет инициалы готовым изображением указанного входа.
@@ -175,6 +184,18 @@ impl TopBar {
     pub(crate) fn set_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
         self.section = section;
         cx.notify();
+    }
+
+    /// Обновляет счётчик кнопки «Почта» для выбранного входа.
+    pub(in crate::gpui_client) fn set_mail_unread(
+        &mut self,
+        unread: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mail_unread != unread {
+            self.mail_unread = unread;
+            cx.notify();
+        }
     }
 
     /// Ограничивает обработку клавиш открытым списком, не меняя обход остальных полей окна.
@@ -534,7 +555,11 @@ impl TopBar {
         let icon = section
             .icon()
             .element(
-                px(size.min(SECTION_ICON_SIZE)),
+                px(size.min(if self.mail_preview {
+                    40.
+                } else {
+                    SECTION_ICON_SIZE
+                })),
                 if active { palette.text } else { palette.icon },
             )
             .when(available, |icon| {
@@ -557,7 +582,25 @@ impl TopBar {
                 gpui::transparent_black()
             })
             .when(active, |button| button.bg(palette.card_selected))
-            .child(icon);
+            .relative()
+            .child(icon)
+            .when(
+                available && section == TopBarSection::Mail && !self.mail_preview,
+                |button| {
+                    button.children(
+                        self.mail_unread
+                            .and_then(|count| unread_badge(palette, count, BadgeTone::Accent))
+                            .map(|badge| {
+                                div()
+                                    .absolute()
+                                    .top(px(1.))
+                                    .right(px(1.))
+                                    .debug_selector(|| "workspace-mail-unread".into())
+                                    .child(badge)
+                            }),
+                    )
+                },
+            );
         if !available {
             return button;
         }
@@ -689,12 +732,24 @@ impl Render for TopBar {
         let palette = Palette::for_window(window, cx);
         let viewport = window.viewport_size();
         let width = f32::from(viewport.width);
-        let count = TopBarSection::ALL.len() as f32;
+        let sections: &[TopBarSection] = if self.mail_preview {
+            &TopBarSection::ALL[..3]
+        } else {
+            &TopBarSection::ALL
+        };
+        let count = sections.len() as f32;
         let available = (width - 2. * TRIGGER_SIZE).max(0.);
-        let section_gap = SECTION_GAP.min(available / (count * 2.));
+        let section_gap =
+            (if self.mail_preview { 20. } else { SECTION_GAP }).min(available / (count * 2.));
         let gaps = (count - 1.) * section_gap;
         let section_size = SECTION_SIZE.min((available - gaps) / count);
-        let side = (width - (section_size * count + gaps)) / 2.;
+        let preview_scale = ((available - gaps) / 144.).clamp(0., 1.);
+        let sections_width = if self.mail_preview {
+            144. * preview_scale
+        } else {
+            section_size * count
+        };
+        let side = (width - (sections_width + gaps)) / 2.;
         let quick = quick_count(self.accounts.len(), side);
         let hidden = self.accounts.len() - quick;
         let quick_width = quick as f32 * (QUICK_SIZE + GAP);
@@ -770,10 +825,18 @@ impl Render for TopBar {
                     .flex_none()
                     .flex()
                     .gap(px(section_gap))
-                    .children(
-                        TopBarSection::ALL
-                            .map(|section| self.section_button(section, section_size, palette, cx)),
-                    ),
+                    .children(sections.iter().copied().map(|section| {
+                        let size = if self.mail_preview {
+                            (if section == TopBarSection::Mail {
+                                64.
+                            } else {
+                                40.
+                            }) * preview_scale
+                        } else {
+                            section_size
+                        };
+                        self.section_button(section, size, palette, cx)
+                    })),
             )
             .children(
                 self.accounts

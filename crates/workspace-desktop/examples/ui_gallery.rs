@@ -1,17 +1,18 @@
-//! Показывает компоненты рабочего окна GPUI на фиксированных примерах.
-//! Галерея хранит выбранные строки и черновики только в памяти окна.
+//! Показывает галерею компонентов или демонстрационный экран почты.
 
 #[cfg(target_os = "macos")]
 mod gallery;
+#[path = "mail_gallery/mod.rs"]
+mod mail_gallery;
 
-/// Запускает отдельное окно компонентов на macOS.
-#[cfg(target_os = "macos")]
+/// Выбирает галерею почты по аргументу, иначе сохраняет прежний запуск.
 fn main() {
+    if std::env::args().any(|argument| argument == "--mail") {
+        mail_gallery::run();
+        return;
+    }
+    #[cfg(target_os = "macos")]
     gallery::run();
-}
-
-/// Сообщает об ограничении запуска на других платформах.
-#[cfg(not(target_os = "macos"))]
-fn main() {
-    eprintln!("Галерея GPUI запускается на macOS");
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("Галерея GPUI запускается на macOS; для почты добавьте --mail");
 }

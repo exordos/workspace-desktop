@@ -1,5 +1,8 @@
 //! Открывает рабочий список с задержкой страниц и изменяемыми блоками внутри сообщений.
 
+#[path = "lab_visual.rs"]
+mod visual;
+
 use std::{collections::HashSet, time::Duration};
 
 use gpui::{
@@ -405,8 +408,11 @@ fn extend_history(history: &mut HistoryWindow, direction: HistoryDirection) {
     }
 }
 
-/// Открывает стенд на macOS и завершает приложение при закрытии окна.
+/// Открывает выбранную сцену и завершает приложение при закрытии окна.
 pub fn run() {
+    if visual::run_from_args() {
+        return;
+    }
     Application::new()
         .with_assets(WorkspaceAssets)
         .run(|cx: &mut App| {

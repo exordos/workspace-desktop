@@ -8,7 +8,7 @@ use std::{
 
 use gpui::{
     Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels, Point,
-    SharedString, Stateful, StyledText, TextLayout, WeakEntity, Window, div, prelude::*,
+    SharedString, Stateful, TextLayout, WeakEntity, Window, div, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
@@ -19,7 +19,11 @@ use workspace_core::messenger::{
     references::{WorkspaceReferenceTarget, external_link_references},
 };
 
-use super::{Conversation, State, inline_references::references, message_menu::MenuHit};
+use super::{
+    Conversation, State,
+    inline_references::{measure_styled_text, references},
+    message_menu::MenuHit,
+};
 use crate::gpui_client::{
     composer::{ReplyAction, ReplyQuote, ReplyText, short_reply_text},
     preferences::Language,
@@ -201,7 +205,7 @@ impl ReplyControls {
         }
     }
 
-    /// Показывает часть тела и сохраняет выделение в координатах исходного сообщения.
+    /// Показывает участок подписи с резервом времени и выделением по исходным байтам.
     pub(super) fn selectable_span(
         &self,
         id: Uuid,
@@ -209,7 +213,7 @@ impl ReplyControls {
         span: Range<usize>,
         visible: SharedString,
         metadata: Option<MessageMetadataSize>,
-        palette: Palette,
+        (palette, window): (Palette, &Window),
     ) -> Stateful<Div> {
         let body = body.clone();
         let start = span.start;
@@ -226,7 +230,14 @@ impl ReplyControls {
                 )]
             })
             .unwrap_or_default();
-        let styled = StyledText::new(visible.clone()).with_highlights(highlights.iter().cloned());
+        let mut text = text_role(palette, TextRole::Body);
+        let (styled, width) = measure_styled_text(
+            visible.clone(),
+            highlights.iter().cloned(),
+            &mut text,
+            window,
+            metadata,
+        );
         let layout = styled.layout().clone();
         let drag_layout = layout.clone();
         let mouse_layout = layout.clone();
@@ -237,7 +248,9 @@ impl ReplyControls {
         let drag = self.clone();
         let drag_visible = visible.clone();
         let mouse_visible = visible.clone();
-        text_role(palette, TextRole::Body)
+        text.w(width)
+            .min_w_0()
+            .max_w_full()
             .id(SharedString::from(format!(
                 "selectable-history-{id}-{start}"
             )))
@@ -700,7 +713,7 @@ mod tests {
 
 #[cfg(all(test, feature = "gpui-test"))]
 mod tail_selection_gpui_tests {
-    use gpui::{Context, Render, TestAppContext, div, px, size};
+    use gpui::{Context, Render, StyledText, TestAppContext, div, px, size};
 
     use super::*;
     use crate::gpui_client::ui::{Palette, TextRole, text_role};

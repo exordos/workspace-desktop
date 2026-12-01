@@ -5,7 +5,7 @@ use std::{ops::Range, rc::Rc, sync::Arc};
 use gpui::{
     BorderStyle, Bounds, Corners, Div, Edges, ElementId, HighlightStyle, InteractiveText,
     MouseButton, Pixels, SharedString, Size, Stateful, StyledText, TextLayout, UnderlineStyle,
-    WeakEntity, canvas, point, prelude::*, px, quad,
+    WeakEntity, Window, canvas, combine_highlights, point, prelude::*, px, quad,
 };
 use uuid::Uuid;
 use workspace_core::messenger::{
@@ -342,7 +342,8 @@ impl InlineText {
             if time_chips && matches!(link.target, Some(Target::Time(_))) {
                 visible.push_str(TIME_CHIP_LEADING);
             }
-            visible.push_str(&link.caption(language, &member_name));
+            let caption = link.caption(language, &member_name);
+            visible.push_str(&caption);
             if time_chips && matches!(link.target, Some(Target::Time(_))) {
                 visible.push_str(TIME_CHIP_TRAILING);
             }
@@ -353,15 +354,26 @@ impl InlineText {
                 target: link.target.clone(),
                 exact: false,
             });
-            let label_range = link
+            let label_runs = link
                 .label_range
                 .as_ref()
-                .map(|range| owner_range.start + range.start..owner_range.start + range.end);
-            if link.caption(language, &member_name) == link.label
-                && let Some(label_range) = label_range
-            {
+                .filter(|_| caption == link.label)
+                .map(|range| {
+                    document.visible_runs_in(
+                        owner_range.start + range.start..owner_range.start + range.end,
+                    )
+                })
+                .filter(|runs| {
+                    // При схлопнутых пробелах исходные байты уже не совпадают с подписью.
+                    runs.iter()
+                        .try_fold(&visible[display.clone()], |rest, run| {
+                            rest.strip_prefix(run.text.as_ref())
+                        })
+                        .is_some_and(str::is_empty)
+                });
+            if let Some(runs) = label_runs {
                 let mut display_cursor = display.start;
-                for run in document.visible_runs_in(label_range) {
+                for run in runs {
                     let end = display_cursor + run.text.len();
                     if display_cursor < end
                         && let Some(style) =
@@ -388,8 +400,12 @@ impl InlineText {
         (visible, targets, highlights)
     }
 
-    /// Оставляет участки в общей разметке строки и направляет действие в открытый разговор.
-    pub(super) fn render(&self, input: InlineRender<'_>) -> (Stateful<Div>, TextLayout) {
+    /// Измеряет естественную ширину текста и оставляет ссылки и выделение в общей разметке.
+    pub(super) fn render(
+        &self,
+        input: InlineRender<'_>,
+        window: &Window,
+    ) -> (Stateful<Div>, TextLayout) {
         let InlineRender {
             id,
             row,
@@ -428,9 +444,19 @@ impl InlineText {
             )?;
             Some(display_position(&targets, range.start)..display_position(&targets, range.end))
         });
-        let mut highlights = markdown_highlights;
-        highlights.extend(highlight_ranges(&targets, palette, selection_range.clone()));
-        let styled = StyledText::new(visible.clone()).with_highlights(highlights.iter().cloned());
+        let highlights: Vec<_> = combine_highlights(
+            markdown_highlights,
+            highlight_ranges(&targets, palette, selection_range.clone()),
+        )
+        .collect();
+        let mut base = text_role(palette, TextRole::Body);
+        let (styled, width) = measure_styled_text(
+            visible.clone(),
+            highlights.iter().cloned(),
+            &mut base,
+            window,
+            metadata,
+        );
         let layout = styled.layout().clone();
         let targets = Rc::new(targets);
         let hints = targets.clone();
@@ -448,7 +474,7 @@ impl InlineText {
                 Some(tooltip(palette, hint.into(), cx))
             });
         let debug_id = id.to_string();
-        let mut text = text_role(palette, TextRole::Body)
+        let mut text = base
             .id(id)
             .min_w_0()
             .max_w_full()
@@ -553,25 +579,72 @@ impl InlineText {
                 cx.stop_propagation();
             });
         }
-        let content = text.child(if let Some(metadata) = metadata {
+        let text = text.child(if let Some(metadata) = metadata {
             metadata.wrap(widget, visible, highlights)
         } else {
             widget.into_any_element()
         });
-        if has_selection {
-            (
-                gpui::div()
-                    .id(SharedString::from(format!("history-reply-wrapper-{row}")))
-                    .min_w_0()
-                    .max_w_full()
-                    .child(content)
-                    .debug_selector(move || format!("history-reply-body-{row}")),
-                layout,
-            )
+        let content = if has_selection {
+            gpui::div()
+                .id(SharedString::from(format!("history-reply-wrapper-{row}")))
+                .min_w_0()
+                .max_w_full()
+                .child(text)
+                .debug_selector(move || format!("history-reply-body-{row}"))
         } else {
-            (content, layout)
-        }
+            text
+        };
+        (content.w(width).flex_shrink_0(), layout)
     }
+}
+
+/// Готовит оформленный текст и измеряет его самую широкую строку до переноса.
+pub(super) fn measure_styled_text(
+    text: SharedString,
+    highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
+    base: &mut Div,
+    window: &Window,
+    metadata: Option<MessageMetadataSize>,
+) -> (StyledText, Pixels) {
+    let mut style = window.text_style();
+    if let Some(refinement) = base.text_style() {
+        style.refine(refinement);
+    }
+    let mut runs = Vec::new();
+    let mut offset = 0;
+    for (range, highlight) in highlights {
+        if range.start < offset
+            || range.start >= range.end
+            || !text.is_char_boundary(range.start)
+            || !text.is_char_boundary(range.end)
+        {
+            continue;
+        }
+        if offset < range.start {
+            runs.push(style.to_run(range.start - offset));
+        }
+        runs.push(style.clone().highlight(highlight).to_run(range.len()));
+        offset = range.end;
+    }
+    if offset < text.len() {
+        runs.push(style.to_run(text.len() - offset));
+    }
+    // Собственная ширина не зависит от пробного замера Taffy. Родитель ограничит
+    // её доступным местом, а GPUI перенесёт эти же глифы при отрисовке.
+    let font_size = style.font_size.to_pixels(window.rem_size());
+    let lines = window
+        .text_system()
+        .shape_text(text.clone(), font_size, &runs, None, None)
+        .unwrap_or_default();
+    let width = lines
+        .iter()
+        .fold(px(0.), |width, line| width.max(line.width()))
+        .ceil();
+    let width = metadata.map_or(width, |metadata| {
+        let last_line = lines.last().map_or(px(0.), |line| line.width().ceil());
+        width.max(metadata.trailing_width(last_line))
+    });
+    (StyledText::new(text).with_runs(runs), width)
 }
 
 /// Рисует подложки и часы под глифами после того, как GPUI разложил текст по строкам.
@@ -861,6 +934,22 @@ fn mapped_markdown_segments(
     let mut line_start = true;
     while cursor < source.len() {
         let rest = &source[cursor..];
+        if matches!(kind, MarkdownTokenKind::Plain | MarkdownTokenKind::ImageAlt)
+            && matches!(rest.as_bytes()[0], b' ' | b'\t')
+        {
+            let length = rest
+                .bytes()
+                .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                .count();
+            // В абзаце серия пробелов занимает одно место, а выделение сохраняет все исходные байты.
+            segments.push((
+                offset + cursor..offset + cursor + length,
+                " ".to_owned(),
+                length == 1 && rest.starts_with(' '),
+            ));
+            cursor += length;
+            continue;
+        }
         if kind == MarkdownTokenKind::IndentedCode && line_start {
             let indent = rest
                 .bytes()
@@ -1118,17 +1207,20 @@ mod tests {
                 window: &mut gpui::Window,
                 cx: &mut gpui::Context<Self>,
             ) -> impl IntoElement {
-                let (inline, layout) = self.inline.render(InlineRender {
-                    id: "narrow-time-chip".into(),
-                    row: Uuid::nil(),
-                    palette: Palette::for_window(window, cx),
-                    language: Language::En,
-                    conversation: None,
-                    names: &MentionNames::default(),
-                    selection: None,
-                    metadata: None,
-                    markdown: None,
-                });
+                let (inline, layout) = self.inline.render(
+                    InlineRender {
+                        id: "narrow-time-chip".into(),
+                        row: Uuid::nil(),
+                        palette: Palette::for_window(window, cx),
+                        language: Language::En,
+                        conversation: None,
+                        names: &MentionNames::default(),
+                        selection: None,
+                        metadata: None,
+                        markdown: None,
+                    },
+                    window,
+                );
                 self.layout = Some(layout);
                 gpui::div().w(px(100.)).child(inline)
             }
@@ -1236,5 +1328,57 @@ mod tests {
             original_position(&mapped, shown.find("second").unwrap()),
             indented.find("second").unwrap()
         );
+    }
+
+    /// Схлопывает пробелы в абзаце и сохраняет исходные границы выделения, NBSP и отступы кода.
+    #[test]
+    fn markdown_collapses_paragraph_spacing_with_source_mapping() {
+        let source = "До  \t   после\u{a0}\u{a0}NBSP\n\n```\na  b\n```";
+        let document = MarkdownDocument::new(source, &[]);
+        let mut visible = String::new();
+        let mut targets = Vec::new();
+        append_markdown_slice(
+            &document,
+            0,
+            source,
+            0..source.len(),
+            &mut visible,
+            &mut targets,
+            &mut Vec::new(),
+        );
+
+        assert!(visible.starts_with("До после\u{a0}\u{a0}NBSP"));
+        assert!(visible.contains("a  b"));
+        let original = source.find("после").unwrap();
+        let display = visible.find("после").unwrap();
+        let space_start = "До".len();
+        assert_eq!(original_position(&targets, space_start), space_start);
+        assert_eq!(original_position(&targets, display), original);
+        assert_eq!(&source[space_start..original], "  \t   ");
+        assert_eq!(display_position(&targets, original), display);
+    }
+
+    /// Привязывает стиль жирной ссылки к видимой подписи после схлопывания пробелов.
+    #[test]
+    fn markdown_link_style_uses_the_rendered_label_bounds() {
+        let source = "[**а  б**](https://example.test)";
+        let inline = InlineText::new(source.into(), 0, &open_references(source)).unwrap();
+        let document = MarkdownDocument::new(source, &[]);
+        let (shown, _, highlights) = inline.compose_markdown(
+            &document,
+            0..source.len(),
+            Language::Ru,
+            |_| None,
+            true,
+            Palette::for_mode(crate::gpui_client::ui::ThemeMode::Light),
+        );
+
+        assert_eq!(shown, "а б");
+        assert!(highlights.iter().all(|(range, _)| {
+            shown.is_char_boundary(range.start) && shown.is_char_boundary(range.end)
+        }));
+        assert!(highlights.iter().any(|(range, style)| {
+            range == &(0..shown.len()) && style.font_weight == Some(gpui::FontWeight::BOLD)
+        }));
     }
 }

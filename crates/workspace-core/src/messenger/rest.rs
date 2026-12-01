@@ -10,6 +10,8 @@ mod fragments;
 mod history_read;
 mod key_lifecycle;
 mod key_service;
+#[cfg(test)]
+mod mail_events_tests;
 mod message_actions;
 pub(super) mod mutations;
 mod own_profile;
@@ -22,11 +24,9 @@ mod sidebar_actions;
 mod summary_settings;
 mod upload;
 
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
-use reqwest::{
-    Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT, redirect::Policy,
-};
+use reqwest::{Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::{
     context::OwnerContext,
     directory::normalize_avatar_reference,
+    mail,
     runtime::SourceError,
     storage::{
         Cursor, FolderChange, HistoryChange, HistoryEdge, HistoryMessage, HistoryMetadata,
@@ -41,7 +42,7 @@ use crate::{
         PreparedSendBody,
     },
     sync::{AvatarUpdate, Event},
-    workspace_direct::WorkspaceRoute,
+    workspace_direct::{WorkspaceRoute, https_origin},
 };
 
 use super::catalog::CatalogCounts;
@@ -229,26 +230,15 @@ impl RestClient {
         no_retry: bool,
         route: &WorkspaceRoute,
     ) -> Result<Client, SourceError> {
-        let mut builder = Client::builder()
-            .https_only(true)
-            .redirect(Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(20));
+        let certificate = private_ca
+            .map(Certificate::from_der)
+            .transpose()
+            .map_err(|_| SourceError::InvalidResponse)?;
+        let mut builder = route.https(certificate);
         if no_retry {
             builder = builder.retry(reqwest::retry::never());
         }
-        if let Some(private_ca) = private_ca {
-            let certificate =
-                Certificate::from_der(private_ca).map_err(|_| SourceError::InvalidResponse)?;
-            builder = builder
-                .tls_built_in_root_certs(false)
-                .add_root_certificate(certificate);
-        }
-        let client = route
-            .messenger_https(builder)
-            .build()
-            .map_err(|_| SourceError::Temporary)?;
-        Ok(client)
+        builder.build().map_err(|_| SourceError::Temporary)
     }
 
     /// Читает ссылку регистрации из публичных настроек, доступных до входа.
@@ -265,7 +255,7 @@ impl RestClient {
 
     /// Читает публичную конфигурацию организации без передачи токена.
     pub(super) async fn public_settings(&self, server: &str) -> Result<Value, SourceError> {
-        let mut url = https_origin(server)?;
+        let mut url = https_origin(server).ok_or(SourceError::InvalidResponse)?;
         url.set_path(SERVER_SETTINGS_PATH);
         get_json(self.read.get(url).header(ACCEPT, "application/json")).await
     }
@@ -982,23 +972,7 @@ fn required_title(value: Option<String>) -> Result<String, SourceError> {
 
 /// Проверяет, что адрес владельца содержит базовый HTTPS-адрес сервера.
 pub(super) fn workspace_origin(owner: &OwnerContext) -> Result<Url, SourceError> {
-    https_origin(&owner.server)
-}
-
-/// Проверяет базовый адрес Workspace, который можно использовать для загрузки данных.
-fn https_origin(server: &str) -> Result<Url, SourceError> {
-    let url = Url::parse(server).map_err(|_| SourceError::InvalidResponse)?;
-    if url.scheme() != "https"
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.path() != "/"
-        || url.query().is_some()
-        || url.fragment().is_some()
-    {
-        return Err(SourceError::InvalidResponse);
-    }
-    Ok(url)
+    https_origin(&owner.server).ok_or(SourceError::InvalidResponse)
 }
 
 /// Возвращает абсолютную HTTPS-ссылку без учётных данных для системного браузера.
@@ -1603,6 +1577,13 @@ pub(super) fn wire_event(
         .is_some_and(|value| value != epoch)
     {
         return Err(SourceError::CursorPruned);
+    }
+
+    if let Some(change) =
+        mail::decode_change(owner, &wire.object_type, &wire.action, &value["payload"])
+            .map_err(|_| SourceError::InvalidResponse)?
+    {
+        return Ok((Event::MailChanged { cursor, change }, None));
     }
 
     let message_created = wire.object_type == "message" && wire.action == "created";

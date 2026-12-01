@@ -63,6 +63,21 @@ report() {
     printf 'Workspace Stand %s\nBackend %s\n' "$origin" "$revision"
 }
 
+# Берёт ключ уже настроенного стенда, если отдельный файл ещё не создан.
+create_groupware_key() {
+    local key="" config="$state_dir/bundle/backend.conf"
+    [[ ! -e "$state_dir/groupware.key" ]] || return 0
+    if [[ -f "$config" ]]; then
+        key=$(sed -n '/^[[:space:]]*\[groupware\][[:space:]]*$/,/^[[:space:]]*\[/s/^[[:space:]]*secret[-_]encryption[-_]key[[:space:]]*=[[:space:]]*//p' "$config")
+        key=${key%$'\r'}
+    fi
+    if [[ -z "$key" ]]; then
+        key=$(openssl rand -hex 32)
+    fi
+    [[ "$key" =~ ^[[:xdigit:]]{64}$ ]] || die "Некорректный ключ шифрования почтовых подключений."
+    printf '%s\n' "$key" > "$state_dir/groupware.key"
+}
+
 create_keys() {
     local tls="$state_dir/tls"
     mkdir -p "$tls"
@@ -76,6 +91,8 @@ create_keys() {
     if [[ ! -s "$state_dir/jwt.key" ]]; then
         openssl genrsa -out "$state_dir/jwt.key" 2048
     fi
+    create_groupware_key
+    render_backend_config >/dev/null
     if [[ ! -s "$tls/ca.pem" || ! -s "$tls/ca.key" ]]; then
         openssl genrsa -out "$tls/ca.key" 2048
         cat > "$tls/ca.cnf" <<'CA'
@@ -111,6 +128,24 @@ TLS
     fi
 }
 
+# Подставляет постоянный ключ стенда в конфигурацию API и почтового обработчика.
+render_backend_config() {
+    local config key
+    config=$(cat "$tool_dir/backend.conf") || return
+    key=$(cat "$state_dir/groupware.key") || return
+    key=${key%$'\r'}
+    [[ "$key" =~ ^[[:xdigit:]]{64}$ ]] || die "Некорректный ключ шифрования почтовых подключений."
+    printf '%s\n' "${config//__WORKSPACE_STAND_GROUPWARE_KEY__/$key}"
+}
+
+# Устанавливает настройки и пробу, которые могут измениться между перезапусками.
+install_mail_config() {
+    local config
+    config=$(render_backend_config)
+    printf '%s\n' "$config" > "$state_dir/bundle/backend.conf"
+    cp "$tool_dir/"{iam.py,probe.py} "$state_dir/bundle/"
+}
+
 backend_revision() {
     local cache="$state_dir/backend.git"
     if [[ ! -d "$cache" ]]; then
@@ -141,7 +176,8 @@ install_bundle() {
     fi
     mkdir -p "$state_dir/bundle"
     cp "$tool_dir/compose.yaml" "$state_dir/compose.yaml"
-    cp "$tool_dir/"{backend.conf,nginx.conf,identities.py,iam.py,init.py,probe.py} "$state_dir/bundle/"
+    cp "$tool_dir/"{nginx.conf,identities.py,init.py} "$state_dir/bundle/"
+    install_mail_config
     rm -f "$state_dir/backend.sha"
     printf 'WORKSPACE_STAND_IMAGE=%s\nWORKSPACE_STAND_MINIO_IMAGE=%s\nWORKSPACE_STAND_PORT=%s\n' \
         "$image" "$minio_image" "$port" \
@@ -198,6 +234,7 @@ case "$action" in
         [[ -s "$state_dir/backend.sha" ]] || die "Сначала запусти cargo stand."
         create_keys
         compose stop gateway api events worker iam
+        install_mail_config
         compose restart db s3
         compose up -d --wait --wait-timeout 60 db s3
         compose up -d iam api events worker gateway
@@ -205,7 +242,9 @@ case "$action" in
         report
         exit ;;
     start)
-        if [[ -s "$state_dir/backend.sha" ]] && ready >/dev/null 2>&1; then
+        if [[ -s "$state_dir/backend.sha" ]] &&
+            render_backend_config 2>/dev/null | cmp -s - "$state_dir/bundle/backend.conf" &&
+            ready >/dev/null 2>&1; then
             report
             exit
         fi ;;
@@ -219,9 +258,10 @@ minio_image="workspace-desktop-stand-minio:$minio_recipe"
 if [[ "$action" == update && -s "$state_dir/backend.sha" ]] &&
     grep -Fxq "WORKSPACE_STAND_IMAGE=$image" "$state_dir/runtime.env" &&
     grep -Fxq "WORKSPACE_STAND_MINIO_IMAGE=$minio_image" "$state_dir/runtime.env" &&
+    render_backend_config 2>/dev/null | cmp -s - "$state_dir/bundle/backend.conf" &&
     cmp -s "$tool_dir/compose.yaml" "$state_dir/compose.yaml"; then
     unchanged=1
-    for file in backend.conf nginx.conf identities.py iam.py init.py probe.py; do
+    for file in nginx.conf identities.py iam.py init.py probe.py; do
         cmp -s "$tool_dir/$file" "$state_dir/bundle/$file" || unchanged=0
     done
     if (( unchanged )) && ready >/dev/null 2>&1; then

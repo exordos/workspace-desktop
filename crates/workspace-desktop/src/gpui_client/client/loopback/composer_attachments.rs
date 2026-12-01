@@ -1,6 +1,7 @@
 //! Проверяет вставку фото из буфера, прогресс, снятие карточки и отправку через рабочее окно.
 
 use super::*;
+use workspace_core::messenger::encryption::GroupKey;
 
 const FILES: &str = "/api/workspace/v1/messenger/files/";
 const REMOVED: Uuid = Uuid::from_u128(201);
@@ -11,7 +12,8 @@ const AVATAR_HASH: &str = "c5c2ac5ab393ee13a3af546d0eaa810419fbe28a9c7b90ad8fa9b
 #[derive(Default)]
 pub(super) struct Fixture {
     uploaded: AtomicUsize,        // Число полностью принятых тел файлов.
-    release: tokio::sync::Notify, // Разрешает первый ответ после проверки блокировки отправки.
+    held_upload: usize,           // Индекс ответа, который задерживает тест.
+    release: tokio::sync::Notify, // Разрешает отправить удерживаемую квитанцию.
     deletes: Mutex<Vec<Uuid>>, // UUID, для которых клиент действительно попытался вызвать DELETE.
     posted: Mutex<Vec<Value>>, // Принятые снимки обычных сообщений.
 }
@@ -83,11 +85,12 @@ impl Fixture {
             .nth(1)
             .and_then(|part| part.lines().next())
             .expect("имя загруженного фото");
-        let id = match self.uploaded.fetch_add(1, Ordering::SeqCst) {
-            0 => {
-                self.release.notified().await;
-                REMOVED
-            }
+        let index = self.uploaded.fetch_add(1, Ordering::SeqCst);
+        if index == self.held_upload {
+            self.release.notified().await;
+        }
+        let id = match index {
+            0 => REMOVED,
             1 => RETAINED,
             _ => panic!("лишняя загрузка фото"),
         };
@@ -100,6 +103,145 @@ impl Fixture {
             }),
         )
     }
+}
+
+/// Выдача и удаление старого ключа не меняют отправку с текущим поколением.
+#[gpui::test]
+fn historical_key_changes_keep_encrypted_attachments_and_focus(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let server = Server::serve(Received {
+        composer_attachments: Some(Fixture {
+            held_upload: 1,
+            ..Fixture::default()
+        }),
+        encrypted_history: true,
+        direct_encrypted: AtomicBool::new(true),
+        protected_wire: Some(super::encryption::ProtectedWire::default()),
+        ..Received::default()
+    });
+    let wire = server.state.composer_attachments.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1440.), px(900.)));
+    until(
+        ui,
+        "защищённая личка доступна",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    let account = ui.read(|app| client.read(app).shell.selected().unwrap().clone());
+    let (keys, activation) = runtime.message_encryption(&account).unwrap();
+    let stream = STREAM.parse().unwrap();
+    let current = super::encryption::KEY.parse().unwrap();
+    let historical = Uuid::from_u128(203);
+    keys.save_key(&activation, stream, current, &GroupKey::from_bytes([7; 32]))
+        .unwrap();
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "ключ текущего поколения открывает загрузку",
+        |ui| ui.debug_bounds("composer-attach-file").is_some(),
+    );
+    const DRAFT: &str = "Черновик при смене исторического ключа";
+    click(ui, "workspace-composer-editor");
+    ui.simulate_input(DRAFT);
+    ui.update(|_, app| {
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, AVATAR_PNG.to_vec());
+        app.write_to_clipboard(ClipboardItem::new_image(&image));
+    });
+    ui.simulate_keystrokes("secondary-v");
+    until(ui, "первая квитанция принята", |ui| {
+        ui.debug_bounds("composer-attachment-ready-0").is_some()
+    });
+    ui.simulate_keystrokes("secondary-v");
+    until(
+        ui,
+        "вторая квитанция удерживается после загрузки",
+        |ui| {
+            wire.uploaded.load(Ordering::SeqCst) == 2
+                && ui.debug_bounds("composer-attachment-uploading-1").is_some()
+        },
+    );
+    let conversation = ui.read(|app| client.read(app).conversation.as_ref().unwrap().clone());
+    let revision = |ui: &VisualTestContext| {
+        ui.read(|app| conversation.read(app).tested_key_event_revision().unwrap())
+    };
+    let assert_editor = |ui: &mut VisualTestContext| {
+        assert!(ui.debug_bounds("composer-attachment-ready-0").is_some());
+        assert!(ui.debug_bounds("composer-attachment-uploading-1").is_some());
+        ui.update(|window, app| {
+            let view = conversation.read(app);
+            assert_eq!(view.keyboard_focus(window, app), Some("редактор"));
+            assert_eq!(view.tested_composer().unwrap().read(app).draft(app), DRAFT);
+        });
+        assert!(wire.deletes.lock().unwrap().is_empty());
+    };
+    let before = revision(ui);
+    keys.save_key(
+        &activation,
+        stream,
+        historical,
+        &GroupKey::from_bytes([8; 32]),
+    )
+    .unwrap();
+    until(
+        ui,
+        "экран обработал выдачу исторического ключа",
+        |ui| revision(ui) > before,
+    );
+    assert_editor(ui);
+
+    let before = revision(ui);
+    keys.remove_key(&activation, stream, historical).unwrap();
+    until(
+        ui,
+        "экран обработал отзыв исторического ключа",
+        |ui| revision(ui) > before,
+    );
+    assert_editor(ui);
+    wire.release.notify_one();
+    until(
+        ui,
+        "вторая карточка приняла свою квитанцию",
+        |ui| ui.debug_bounds("composer-attachment-ready-1").is_some(),
+    );
+    click(ui, "conversation-send");
+    until(
+        ui,
+        "сервер принял зашифрованное сообщение",
+        |_| !wire.posted.lock().unwrap().is_empty(),
+    );
+    let payload = wire.posted.lock().unwrap()[0]["payload"].clone();
+    assert_eq!(payload["kind"], "e2ee");
+    assert_eq!(payload["key_uuid"], super::encryption::KEY);
+    let envelope = payload["content"].as_str().unwrap();
+    let body = keys
+        .accept(
+            keys.prepare(&activation, stream, current)
+                .unwrap()
+                .decrypt(envelope),
+        )
+        .unwrap();
+    body.with_body(|markdown| {
+        assert!(markdown.contains(DRAFT));
+        let files = workspace_core::messenger::references::media_references(markdown);
+        assert_eq!(
+            files.iter().map(|file| file.file_id).collect::<Vec<_>>(),
+            [REMOVED, RETAINED]
+        );
+    })
+    .unwrap();
+    assert!(wire.deletes.lock().unwrap().is_empty());
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
 }
 
 /// Вычисляет публичный UUID тем же способом, что сервер обычного сообщения.

@@ -31,6 +31,8 @@ mod background_baseline;
 mod catalog_revocation;
 #[path = "support/direct_history.rs"]
 mod direct_history;
+#[path = "support/mail.rs"]
+mod mail;
 #[path = "support/message_actions.rs"]
 mod message_actions;
 #[path = "support/read_boundary.rs"]
