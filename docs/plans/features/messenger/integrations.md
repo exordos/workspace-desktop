@@ -6,6 +6,8 @@
 
 ## Внешний аккаунт и чаты
 
+[Карточка переноса Zulip в Desktop](../../roadmap/messenger-external-chats.md)
+
 | ID | Функция | Сценарий и границы | Основание | Арх. | Проект | Код |
 | --- | --- | --- | --- | --- | --- | --- |
 | <a id="msg-int-001"></a>MSG-INT-001 | Подключить аккаунт Zulip | Ввести данные подключения, проверить их и пройти начальный выбор чатов. Показать состояние и ошибки подключения. | Референс · [подключение и настройка](../../../../../workspace_ui/packages/web/src/features/connect-external-account/connect-external-account-dialog.ui.tsx) | □ | □ | □ |
