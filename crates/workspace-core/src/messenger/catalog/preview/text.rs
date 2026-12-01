@@ -6,6 +6,7 @@ use crate::messenger::{
     encryption::fragments::{FragmentDisplayKind, fragment_display_spans},
     forward::forward_spans,
     references::{WorkspaceReferenceTarget, workspace_references},
+    sticker_reference::standalone_sticker_id,
 };
 
 /// Часть превью без адресов и содержимого защищённых фрагментов.
@@ -15,6 +16,7 @@ pub enum PreviewPart {
     Link,              // Адрес или ссылка без собственной подписи.
     ProtectedFragment, // Закрытый фрагмент сообщения.
     Forwarded,         // Карточка пересланного сообщения.
+    Sticker,           // Отдельное сообщение со стикером Workspace.
     Time(String),      // Нормализованный момент UTC для отображения в поясе получателя.
     UnknownMention,    // Старое упоминание без имени в исходном тексте.
 }
@@ -41,6 +43,9 @@ impl MessagePreview {
 
     /// Расставляет служебные подписи и сохраняет ссылки превью без адресов и снимков.
     fn project(markdown: &str, include_inline: bool) -> Self {
+        if standalone_sticker_id(markdown).is_some() {
+            return Self(vec![PreviewPart::Sticker]);
+        }
         let fragments = fragment_display_spans(markdown).into_iter().map(|span| {
             let part = (span.kind != FragmentDisplayKind::Definition)
                 .then_some(PreviewPart::ProtectedFragment);
@@ -257,6 +262,20 @@ impl Zeroize for MessagePreview {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Превью стикера оставляет локализуемую подпись без UUID или сырого Markdown.
+    #[test]
+    fn sticker_preview_is_a_localizable_part() {
+        let body = crate::messenger::sticker_reference::sticker_markdown(uuid::Uuid::from_u128(1));
+        assert_eq!(
+            MessagePreview::short(&body, 240).parts(),
+            &[PreviewPart::Sticker]
+        );
+        assert_eq!(
+            MessagePreview::plain_forward(&body).parts(),
+            &[PreviewPart::Sticker]
+        );
+    }
 
     /// Отличает авторские подписи от служебных маркеров и убирает адреса.
     #[test]

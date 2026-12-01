@@ -10,6 +10,7 @@ use workspace_core::{
         encryption::fragments::fragment_display_spans,
         quote::{self, Block},
         references::{WorkspaceReferenceTarget, media_references},
+        sticker_reference::standalone_sticker_id,
     },
     storage::media::MediaKind,
 };
@@ -38,6 +39,7 @@ enum Part {
     Text(Range<usize>), // Диапазон тела, которое перечитывается непосредственно при layout.
     RichText(Vec<InlinePart>), // Диапазоны видимого текста и подписей ссылок без их содержимого.
     Quote(Uuid),        // Публичный UUID исходного сообщения, которое проверит Core.
+    Sticker(Uuid),      // Публичный UUID каталога из расшифрованного отдельного сообщения.
     File {
         id: Uuid,        // Публичный ID вложения.
         kind: MediaKind, // Общий тип карточки файла.
@@ -101,28 +103,32 @@ impl ProtectedLayout {
             .collect::<Vec<_>>();
         let markdown = Arc::new(MarkdownFormatMap::new(text, &opaque_ranges));
         let mut parts = Vec::new();
-        for block in quote::blocks(text) {
-            match block {
-                Block::Quote(quote) => parts.push(Part::Quote(quote.message_id)),
-                Block::Text(block) => {
-                    let start = block.as_ptr().addr() - text.as_ptr().addr();
-                    let end = start + block.len();
-                    let mut cursor = start;
-                    for (position, file) in media
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, file)| file.range.start >= start && file.range.end <= end)
-                    {
-                        append_text(text, cursor..file.range.start, &links, &mut parts);
-                        parts.push(Part::File {
-                            id: file.file_id,
-                            kind: file.kind,
-                            position,
-                            ratio: media_album::reference_ratio(file),
-                        });
-                        cursor = file.range.end;
+        if let Some(id) = standalone_sticker_id(text) {
+            parts.push(Part::Sticker(id));
+        } else {
+            for block in quote::blocks(text) {
+                match block {
+                    Block::Quote(quote) => parts.push(Part::Quote(quote.message_id)),
+                    Block::Text(block) => {
+                        let start = block.as_ptr().addr() - text.as_ptr().addr();
+                        let end = start + block.len();
+                        let mut cursor = start;
+                        for (position, file) in media
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, file)| file.range.start >= start && file.range.end <= end)
+                        {
+                            append_text(text, cursor..file.range.start, &links, &mut parts);
+                            parts.push(Part::File {
+                                id: file.file_id,
+                                kind: file.kind,
+                                position,
+                                ratio: media_album::reference_ratio(file),
+                            });
+                            cursor = file.range.end;
+                        }
+                        append_text(text, cursor..end, &links, &mut parts);
                     }
-                    append_text(text, cursor..end, &links, &mut parts);
                 }
             }
         }
@@ -263,6 +269,26 @@ impl ProtectedLayout {
                     let item = quote(quote_position, palette, own, media);
                     quote_position += 1;
                     item
+                }
+                Part::Sticker(sticker) => {
+                    let Some((cards, app, language)) = media.as_mut() else {
+                        content = content.child(crate::gpui_client::ui::label(
+                            palette,
+                            TextRole::Caption,
+                            references
+                                .language
+                                .tr("desktop.messenger.stickers.unavailable"),
+                        ));
+                        continue;
+                    };
+                    cards.render_sticker(
+                        *sticker,
+                        id,
+                        Some(access.clone()),
+                        *language,
+                        palette,
+                        app,
+                    )
                 }
                 Part::File {
                     id: file,

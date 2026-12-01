@@ -947,6 +947,35 @@ fn stale_write_rejection_keeps_the_latest_destination_confirmation(cx: &mut Test
     publish(&requests, Load::Read(7), vec![], vec![], ui);
 }
 
+/// Выбор стикера сразу передаёт ссылку в очередь и оставляет черновик после ответа.
+#[gpui::test]
+fn sticker_submission_preserves_the_composer_draft(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+    paste(ui, "Незаконченный текст");
+    let sticker = Uuid::from_u128(123);
+    let composer = ui.read(|app| view.read(app).tested_composer().unwrap().clone());
+    ui.update(|_, app| {
+        composer.update(app, |composer, cx| {
+            composer.submit_sticker(sticker, cx);
+            composer.submit_sticker(sticker, cx);
+        });
+    });
+    ui.run_until_parked();
+    let submission = next(&requests.save, "Отправка выбранного стикера");
+    assert_eq!(submission.input.topic, TOPIC);
+    assert_eq!(
+        submission.input.markdown,
+        format!("![sticker](urn:sticker:{sticker})"),
+    );
+    assert!(submission.input.quote_sources.is_empty());
+    assert!(requests.save.try_recv().is_err());
+    saved(submission, Some(MESSAGE), ui);
+    assert_eq!(draft(&view, ui), "Незаконченный текст");
+    publish(&requests, Load::Read(7), vec![], vec![], ui);
+}
+
 /// Рабочий редактор передаёт Enter один раз, а AppKit подтверждает композицию отдельно.
 #[gpui::test]
 fn editor_keyboard_and_ime_share_the_same_send_path(cx: &mut TestAppContext) {

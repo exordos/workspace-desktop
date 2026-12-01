@@ -20,6 +20,7 @@ pub mod runtime;
 pub mod shell;
 pub mod sidebar;
 mod sign_in;
+mod stickers;
 mod test_profile;
 pub mod ui;
 
