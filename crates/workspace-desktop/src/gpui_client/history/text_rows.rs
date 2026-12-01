@@ -10,11 +10,11 @@ use std::{
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, ImageSource, Pixels, Render, StyleRefinement,
-    TextLayout, Window, canvas, prelude::*,
+    Window, canvas, prelude::*,
 };
 use uuid::Uuid;
 
-use super::{HistoryControls, PeerLabel, Row, RowBodyExtras, message_row};
+use super::{BubbleTextLayout, HistoryControls, PeerLabel, Row, RowBodyExtras, message_row};
 use crate::gpui_client::ui::Palette;
 
 /// Видимое обычное сообщение с размером последнего кадра.
@@ -25,7 +25,7 @@ struct Bubble {
     photo: Option<ImageSource>,                     // Снимок аватара собственной группы.
     controls: Rc<HistoryControls>,                  // Действия того же экрана истории.
     dimensions: Rc<Cell<Option<(Pixels, Pixels)>>>, // Ширина списка и измеренная высота бабла.
-    layout: Rc<RefCell<Option<TextLayout>>>,        // Текстовая геометрия последнего прохода.
+    layout: Rc<RefCell<Option<BubbleTextLayout>>>,  // Текстовая геометрия последнего прохода.
     width: Rc<Cell<Pixels>>,                        // Актуальная ширина списка перед отрисовкой.
     #[cfg(all(test, feature = "gpui-test"))]
     renders: Rc<Cell<usize>>, // Вызовы настоящего Render бабла в тесте.
@@ -80,7 +80,7 @@ pub(super) struct BubbleInput<'a> {
 /// Готовый элемент и геометрия текста, которой пользуется внешняя опора списка.
 pub(super) struct CachedBubble {
     pub element: AnyElement, // Собрано или переиспользовано средствами GPUI.
-    pub layout: Rc<RefCell<Option<TextLayout>>>, // Обновляется перед paint, если требовался Render.
+    pub layout: Rc<RefCell<Option<BubbleTextLayout>>>, // Обновляется перед paint, если требовался Render.
 }
 
 /// Держит представления недавно показанных обычных сообщений по стабильным UUID.

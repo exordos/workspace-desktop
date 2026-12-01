@@ -866,6 +866,247 @@ fn encrypted_history_keeps_reading_anchor_in_the_first_frame(cx: &mut TestAppCon
     assert!(new_height > height);
 }
 
+/// Проверяет автоматические и заданные автором переносы в видимой истории.
+#[gpui::test]
+fn history_wraps_text_only_when_needed(cx: &mut TestAppContext) {
+    const SENTENCE: &str = "Это сообщение помещается в одну строку";
+    const FIRST_LINE: &str = "Первая строка";
+    const SECOND_LINE: &str = "Вторая строка";
+    let address = address(ChatEntry::Latest);
+    let (view, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        1..4,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    page.messages[0].body = MessageBody::Markdown(SENTENCE.into());
+    page.messages[1].body = MessageBody::Markdown(format!("{FIRST_LINE}  \n{SECOND_LINE}"));
+    page.messages[2].body = MessageBody::Markdown(format!("Начало{}конец", " ".repeat(200)));
+    let sentence_id = page.messages[0].id;
+    let multiline_id = page.messages[1].id;
+    let spaces_id = page.messages[2].id;
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+
+    // Возвращаем прежнюю ширину, чтобы проверить повторную раскладку той же строки истории.
+    for (width, should_wrap) in [(630., false), (340., true), (630., false)] {
+        ui.simulate_resize(size(px(width), px(560.)));
+        ui.run_until_parked();
+        ui.read(|app| {
+            let viewport = &view.read(app).viewport;
+            let sentence = viewport
+                .tested_text_layout(sentence_id)
+                .expect("сообщение видно в истории");
+            let last_letter = SENTENCE.char_indices().last().unwrap().0;
+            let first = sentence.position_for_index(0).expect("начало сообщения");
+            let last = sentence
+                .position_for_index(last_letter)
+                .expect("последняя буква сообщения");
+            assert_eq!(
+                last.y > first.y,
+                should_wrap,
+                "ширина окна {width}: {:?}",
+                sentence.wrapped_text()
+            );
+            let multiline = viewport
+                .tested_text_layout(multiline_id)
+                .expect("сообщение с явным переносом видно в истории");
+            assert!(
+                multiline
+                    .wrapped_text()
+                    .starts_with(&format!("{FIRST_LINE}\n{SECOND_LINE}")),
+                "ширина окна {width}: {:?}",
+                multiline.wrapped_text()
+            );
+            let spaces = viewport
+                .tested_text_layout(spaces_id)
+                .expect("сообщение с пробелами видно в истории");
+            assert!(
+                spaces.wrapped_text().starts_with("Начало конец"),
+                "пробелы в абзаце не должны растягивать строку при ширине {width}"
+            );
+        });
+    }
+}
+
+/// Даёт входящему сообщению нужную ширину после смены реакций и размера окна.
+#[gpui::test]
+fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
+    const SENTENCE: &str =
+        "ща прокачу девсборку графаны и если все ок, то волью ее и проставлю тег";
+    const CHIP: &str = "history-reaction-chip-00000000-0000-0000-0000-000000000002-👍";
+    let address = address(ChatEntry::Latest);
+    cx.update(|app| {
+        Preferences::select(app, Some(&address.route.owner));
+        Preferences::update(app, |settings| settings.language = Language::Ru).unwrap();
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, _events) = RuntimeClient::start_in(profile.path().to_owned()).unwrap();
+    let local =
+        chrono::NaiveDateTime::parse_from_str("2026-11-18 20:26", "%Y-%m-%d %H:%M").unwrap();
+    let timestamp = crate::platform::message_time::local_datetime_to_utc(local)
+        .expect("для тестовой даты существует местное время 20:26");
+    let last_letter = SENTENCE.char_indices().last().unwrap().0;
+    let variants = [
+        ("обычный текст", SENTENCE.to_owned(), false),
+        ("конечный пробел с кэшем", format!("{SENTENCE} "), true),
+        (
+            "форматирование и ссылка",
+            SENTENCE.replace(
+                "девсборку графаны",
+                "**девсборку** [графаны](https://example.test/)",
+            ),
+            false,
+        ),
+    ];
+    for (variant, markdown, with_cache) in variants {
+        let (view, ui, requests) = scenario(cx, &address);
+        // История приходит из тестового источника, а рабочие кнопки реакций требуют Runtime.
+        ui.update(|_, app| {
+            view.update(app, |view, _| view.avatar_runtime = Some(runtime.clone()));
+        });
+        let mut page = window(
+            address.route.scope,
+            (if with_cache { 1 } else { 2 })..3,
+            HistoryEdge::End,
+            HistoryEdge::End,
+        );
+        if with_cache {
+            // Закрытый сосед включает кэш вида для обычного сообщения в рабочем списке.
+            page.messages[0].body = MessageBody::Encrypted {
+                key_id: Uuid::from_u128(9),
+                ciphertext: "test".into(),
+            };
+        }
+        let target = page.messages.last_mut().unwrap();
+        target.body = MessageBody::Markdown(markdown);
+        target.metadata.created_at = timestamp.clone();
+        let message_id = target.id;
+        ui.simulate_resize(size(px(1000.), px(620.)));
+
+        for (step, with_reaction) in [true, false, true].into_iter().enumerate() {
+            let reactions = &mut page.messages.last_mut().unwrap().reactions;
+            reactions.clear();
+            if with_reaction {
+                reactions.push(workspace_core::storage::MessageReaction {
+                    emoji: "👍".into(),
+                    count: 1,
+                    users: None,
+                    is_own: false,
+                });
+            }
+            let load = if step == 0 {
+                Load::Open(ChatEntry::Latest)
+            } else {
+                sync(
+                    &view,
+                    ui,
+                    &address,
+                    SyncChange::HistoryMessageReactionsChanged { message_id },
+                );
+                Load::Read(page.id)
+            };
+            answer(request(&requests, load), page.clone(), ui);
+            let accepted = ui.read(|app| {
+                let State::Ready(history) = &view.read(app).state else {
+                    panic!("{variant}, шаг {step}: история не принята");
+                };
+                history
+                    .messages
+                    .iter()
+                    .find(|message| message.id == message_id)
+                    .expect("сообщение осталось в истории")
+                    .reactions
+                    .iter()
+                    .any(|reaction| reaction.emoji == "👍" && reaction.count == 1)
+            });
+            assert_eq!(
+                accepted, with_reaction,
+                "{variant}, шаг {step}: снимок реакций"
+            );
+
+            for (width, expected_lines) in [(1000., 1..=1), (360., 2..=6), (1000., 1..=1)] {
+                ui.simulate_resize(size(px(width), px(620.)));
+                ui.run_until_parked();
+                let (layout, row) = ui.read(|app| {
+                    let viewport = &view.read(app).viewport;
+                    (
+                        viewport
+                            .tested_text_layout(message_id)
+                            .expect("текст виден"),
+                        viewport.tested_bounds(message_id).expect("бабл виден"),
+                    )
+                });
+                let text = layout.text();
+                let (visible, has_tail) = text
+                    .split_once(crate::gpui_client::ui::BUBBLE_TAIL_BREAK)
+                    .map_or((text.as_str(), false), |(body, _)| (body, true));
+                let context = format!("{variant}, шаг {step}, ширина окна {width}");
+                assert_eq!(visible.trim_end(), SENTENCE, "{context}");
+                // GPUI хранит debug_bounds и для исчезнувших элементов. Смену раскладки
+                // проверяем по тексту текущего кадра, где резерв возвращается без реакции.
+                assert_eq!(has_tail, !with_reaction, "{context}: резерв времени");
+                let first = layout.position_for_index(0).expect("первая буква");
+                let last = layout
+                    .position_for_index(last_letter)
+                    .expect("последняя буква");
+                let lines = ((last.y - first.y) / layout.line_height()).round() as usize + 1;
+                assert!(
+                    expected_lines.contains(&lines),
+                    "{context}, границы {:?}, строки {:?}",
+                    layout.bounds(),
+                    layout.wrapped_text()
+                );
+                if with_cache {
+                    // При повторном использовании кадра GPUI не записывает тестовые селекторы.
+                    ui.update(|window, app| {
+                        window.refresh();
+                        window.draw(app).clear();
+                    });
+                }
+                if with_reaction {
+                    let chip = ui.debug_bounds(CHIP).expect("реакция видна");
+                    let time = ui
+                        .debug_bounds("message-block-footer-time")
+                        .expect("время видно под текстом");
+                    assert!(
+                        time.top() >= last.y + layout.line_height() - px(1.),
+                        "{context}: время под последней строкой текста"
+                    );
+                    assert!(
+                        time.bottom() <= row.bottom() + px(1.),
+                        "{context}: время внутри бабла"
+                    );
+                    assert!(
+                        chip.top() >= last.y + layout.line_height() - px(1.),
+                        "{context}: реакция под текстом"
+                    );
+                    assert!(
+                        chip.bottom() <= row.bottom() + px(1.),
+                        "{context}: реакция внутри бабла"
+                    );
+                } else {
+                    let body = ui
+                        .debug_bounds("message-body")
+                        .expect("время снова внутри тела");
+                    let time = ui.debug_bounds("message-meta").expect("время видно");
+                    assert_eq!(
+                        time.bottom(),
+                        body.bottom(),
+                        "{context}: нижний край времени"
+                    );
+                    assert_eq!(time.right(), body.right(), "{context}: правый край времени");
+                }
+            }
+        }
+    }
+
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        crate::gpui_client::contracts::RuntimeExit::Clean
+    );
+}
+
 /// Сохраняет резерв времени в обычном абзаце после карточки цитаты.
 #[gpui::test]
 fn mixed_quote_and_terminal_paragraph_keep_inline_metadata(cx: &mut TestAppContext) {
@@ -900,6 +1141,41 @@ fn mixed_quote_and_terminal_paragraph_keep_inline_metadata(cx: &mut TestAppConte
     assert_eq!(metadata.right(), body.right());
 }
 
+/// Рисует обе строки блока кода после цитаты в рабочей истории.
+#[gpui::test]
+fn fenced_code_after_quote_keeps_two_lines(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let (_, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        1..2,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let original = Uuid::from_u128(900);
+    page.messages[0].body = MessageBody::Markdown(format!(
+        "[Участник](urn:quote:{original})\n\n~~~rust\nlet a = 1;\nlet b = 2;\n~~~\n"
+    ));
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+
+    let code = [
+        "history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-0",
+        "history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-1",
+    ]
+    .into_iter()
+    .find_map(|selector| ui.debug_bounds(selector))
+    .expect("блок кода после цитаты виден");
+    let slot = ui
+        .debug_bounds("history-message-00000000-0000-0000-0000-000000000001")
+        .expect("доступная ширина строки измерена");
+    let bubble = ui
+        .debug_bounds("message-bubble-surface")
+        .expect("бабл виден");
+    assert!((code.size.height - px(40.)).abs() <= px(1.), "{code:?}");
+    assert!(code.size.width > px(0.) && code.right() <= bubble.right() + px(1.));
+    assert!(bubble.size.width <= slot.size.width * 0.88 + px(1.));
+}
+
 /// Пересылка в теле не мешает резерву завершающего обычного абзаца.
 #[gpui::test]
 fn terminal_paragraph_after_forward_keeps_inline_metadata(cx: &mut TestAppContext) {
@@ -929,6 +1205,51 @@ fn terminal_paragraph_after_forward_keeps_inline_metadata(cx: &mut TestAppContex
     assert!(terminal.size.height >= px(30.));
     assert_eq!(metadata.bottom(), body.bottom());
     assert_eq!(metadata.right(), body.right());
+}
+
+/// Оставляет ссылку, закрытый фрагмент и соседний текст в одном ряду, пока хватает места.
+#[gpui::test]
+fn history_wraps_mixed_inline_parts_only_when_needed(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let (_, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        1..2,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let stream = "956f084e-8992-4334-a6de-fe84ac055e46";
+    let key = "e70f0d95-6784-4125-8dfd-83eac755cecf";
+    page.messages[0].body = MessageBody::Markdown(format!(
+        "Перед [обычной ссылкой](https://example.test) [спойлером](urn:secret:v1:{stream}:{key}:AQID) после"
+    ));
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+
+    for (width, fits) in [(630., true), (340., false), (630., true)] {
+        ui.simulate_resize(size(px(width), px(560.)));
+        ui.run_until_parked();
+        let link = ui
+            .debug_bounds("history-inline-00000000-0000-0000-0000-000000000001-0")
+            .expect("открытый текст и ссылка видны");
+        let fragment = ui
+            .debug_bounds("history-fragment-flow-00000000-0000-0000-0000-000000000001-0")
+            .expect("закрытый фрагмент виден");
+        let trailing_word = ui
+            .debug_bounds(
+                "history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-1",
+            )
+            .expect("слово после фрагмента видно");
+        assert_eq!(
+            (trailing_word.top() - link.top()).abs() <= px(1.),
+            fits,
+            "ширина окна {width}: ссылка {link:?}, фрагмент {fragment:?}, слово {trailing_word:?}"
+        );
+        if fits {
+            assert!((fragment.top() - link.top()).abs() <= px(1.));
+            assert!(link.right() <= fragment.left() + px(1.));
+            assert!(fragment.right() <= trailing_word.left() + px(1.));
+        }
+    }
 }
 
 /// Проверяет перенос открытого текста и времени после двух защищённых фрагментов.
@@ -1470,6 +1791,51 @@ fn fixed_topic_groups_and_wraps_at_both_panel_sizes(cx: &mut TestAppContext) {
         narrow.size.height > wide.size.height,
         "Длинная строка переносится: {wide:?} → {narrow:?}"
     );
+}
+
+/// Измеряет снимок выделения из Electron по его полному тексту при изменении ширины.
+#[gpui::test]
+fn plain_forward_snapshot_wraps_at_available_width(cx: &mut TestAppContext) {
+    use workspace_core::messenger::forward::ForwardReference;
+
+    let address = address(ChatEntry::Latest);
+    let (_, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        1..2,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let target = Uuid::from_u128(41);
+    page.messages[0].body = MessageBody::Markdown(
+        ForwardReference {
+            id: target,
+            author: "А".into(),
+            snapshot: "Снимок пересылки занимает одну строку, когда места достаточно".into(),
+            plain: true,
+            source: None,
+        }
+        .to_markdown(),
+    );
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+
+    let mut measure = |width| {
+        ui.simulate_resize(size(px(width), px(560.)));
+        ui.run_until_parked();
+        let frame = ui
+            .debug_bounds("history-forward-00000000-0000-0000-0000-000000000001-00000000-0000-0000-0000-000000000029")
+            .expect("карточка пересылки видна");
+        let text = ui
+            .debug_bounds("history-flow-text-history-forward-body-00000000-0000-0000-0000-000000000001-00000000-0000-0000-0000-000000000029-0")
+            .expect("литеральный снимок виден");
+        assert!(text.right() <= frame.right() && text.bottom() <= frame.bottom());
+        text.size
+    };
+    let wide = measure(760.);
+    assert_eq!(wide.height, px(20.));
+    let narrow = measure(340.);
+    assert!(narrow.width < wide.width && narrow.height > wide.height);
+    assert_eq!(measure(760.), wide);
 }
 
 /// Укладывает две пересылки подряд и увеличивает высоту текста при сужении окна.
@@ -2090,6 +2456,7 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
         "Продолжение длинного абзаца. ".repeat(4)
     );
     let wrapped = format!("{intro}\n{setup}{paragraph}");
+    let spaced = format!("{visible}{}{next}", " ".repeat(200));
     let cases = [
         (
             "удалили строки выше",
@@ -2126,7 +2493,20 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
             format!("{intro}\n{paragraph}"),
             "Середина абзаца",
         ),
+        (
+            "серия пробелов в видимой строке",
+            format!("{intro}\n{setup}{previous}\n{spaced}\nЗаключение"),
+            next,
+            format!("{intro}\n{spaced}\nЗаключение"),
+            next,
+        ),
     ];
+    // Маркер ищем в показанном тексте, где пробелы могли схлопнуться.
+    let marker_y = move |viewport: &Viewport, marker: &str| {
+        let layout = viewport.tested_text_layout(anchor)?;
+        let byte = layout.text().find(marker)? + marker.chars().next()?.len_utf8();
+        layout.position_for_index(byte).map(|point| point.y)
+    };
     for (step, body, marker, shortened, expected) in cases {
         let (view, ui, requests) = scenario(cx, &address);
         let mut original = window(
@@ -2135,9 +2515,6 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
             HistoryEdge::End,
             HistoryEdge::End,
         );
-        let before_byte = body.find(marker).unwrap() + marker.chars().next().unwrap().len_utf8();
-        let after_byte =
-            shortened.find(expected).unwrap() + expected.chars().next().unwrap().len_utf8();
         original.messages[0].body = MessageBody::Markdown(body);
         answer(
             request(&requests, Load::Open(ChatEntry::Around(anchor))),
@@ -2148,7 +2525,7 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
         let (line_y, top) = ui.read(|app| {
             let viewport = &view.read(app).viewport;
             (
-                viewport.tested_text_y(anchor, before_byte).unwrap(),
+                marker_y(viewport, marker).unwrap(),
                 viewport.list().viewport_bounds().top(),
             )
         });
@@ -2162,7 +2539,7 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
             window.draw(app).clear();
             let viewport = &view.read(app).viewport;
             (
-                viewport.tested_text_y(anchor, before_byte).unwrap(),
+                marker_y(viewport, marker).unwrap(),
                 viewport.list().logical_scroll_top().offset_in_item,
             )
         });
@@ -2193,7 +2570,7 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
                     window.draw(app).clear();
                     let viewport = &view.read(app).viewport;
                     capture.set(Some((
-                        viewport.tested_text_y(anchor, after_byte),
+                        marker_y(viewport, expected),
                         viewport.tested_bounds(anchor),
                     )));
                 }
@@ -2217,12 +2594,7 @@ fn edit_keeps_a_surviving_text_line_on_the_first_frame(cx: &mut TestAppContext) 
         let bounds = bounds.unwrap();
         assert!(bounds.bottom() > top);
         assert!(bounds.size.height < old_offset);
-        let settled = ui.read(|app| {
-            view.read(app)
-                .viewport
-                .tested_text_y(anchor, after_byte)
-                .unwrap()
-        });
+        let settled = ui.read(|app| marker_y(&view.read(app).viewport, expected).unwrap());
         assert!((settled - first).abs() <= px(1.));
     }
 }

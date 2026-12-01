@@ -51,5 +51,5 @@ pub use quote::{QuoteSurface, quote_frame, quote_preview};
 pub(crate) use text_input::{TextInput, TextInputChanged, TextInputSubmitted};
 pub(super) use theme::{CONTROL_BORDER, MESSAGE_BUBBLE_MAX_WIDTH, PANEL_RADIUS, SURFACE_RADIUS};
 pub use theme::{Palette, TextRole, ThemeMode, label};
-pub(in crate::gpui_client) use theme::{ellipsized_label, label_width, text_role};
+pub(in crate::gpui_client) use theme::{ellipsized_label, ellipsized_text, label_width, text_role};
 pub use top_bar::{TopBar, TopBarAccount, TopBarAction, TopBarSection, TopBarSelection};

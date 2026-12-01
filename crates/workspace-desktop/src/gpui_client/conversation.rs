@@ -2302,7 +2302,12 @@ impl Conversation {
 
 impl Conversation {
     /// Показывает шапку и историю, отделяя первые состояния от ошибок догрузки.
-    fn render_chat(&mut self, palette: Palette, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_chat(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let locale = Preferences::read_for(cx, &self.address.route.owner).language;
         let root = div()
             .id("conversation-chat")
@@ -2314,7 +2319,7 @@ impl Conversation {
             .min_h_0()
             .min_w_0()
             .bg(palette.background)
-            .child(self.render_heading(palette, cx))
+            .child(self.render_heading(palette, window, cx))
             .children(self.call_error(palette, cx))
             .children(self.reaction_error(palette, locale));
         let centered = div()
@@ -2608,7 +2613,7 @@ impl Render for Conversation {
                     view.reply_hotkey(event, window, cx);
                 }
             }))
-            .child(self.render_chat(palette, cx))
+            .child(self.render_chat(palette, window, cx))
             .children(menu.into_iter().flatten())
             .children(time_reference.into_iter().flatten())
             .children(photo)

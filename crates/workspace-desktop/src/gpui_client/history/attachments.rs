@@ -11,8 +11,8 @@ use std::{
 
 use gpui::{
     AnyElement, App, Context, Corners, Div, FocusHandle, ImageSource, IntoElement, MouseButton,
-    ObjectFit, RenderImage, SharedString, Stateful, Task, WeakEntity, Window, actions, anchored,
-    canvas, deferred, div, img, point, prelude::*, px, rgba, size,
+    ObjectFit, Pixels, RenderImage, SharedString, Stateful, Task, WeakEntity, Window, actions,
+    anchored, canvas, deferred, div, img, point, prelude::*, px, rgba, size,
 };
 use image::{
     DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage, imageops,
@@ -51,6 +51,7 @@ const VIEWER_CONTEXT: &str = "WorkspacePhotoViewer";
 const MAX_ENCODED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE_SIDE: u32 = 4096;
 const MAX_VIEW_SIDE: u32 = 2048;
+pub(super) const FILE_CARD_WIDTH: Pixels = px(242.);
 
 /// Считает вызовы Canvas и кадры, допущенные к выводу изображений.
 #[cfg(all(test, feature = "gpui-test"))]
@@ -671,7 +672,7 @@ impl Cards {
         let address = protected
             .as_ref()
             .map_or((key, None), ProtectedAttachment::card_address);
-        let card = media_card(address, size(px(242.), px(60.)), palette)
+        let card = media_card(address, size(FILE_CARD_WIDTH, px(60.)), palette)
             .px_2()
             .flex()
             .items_center()
