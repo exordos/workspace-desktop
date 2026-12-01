@@ -1,8 +1,8 @@
 //! Компоненты чатов: аватары, счётчики, строки каталога и пузыри сообщений.
 
 use gpui::{
-    AnyElement, App, Corners, Div, ElementId, FocusHandle, Hsla, ImageSource, ObjectFit, Pixels,
-    SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgba,
+    AnyElement, App, Corners, Div, ElementId, FocusHandle, FontWeight, Hsla, ImageSource,
+    ObjectFit, Pixels, SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -526,6 +526,7 @@ impl BubbleTailReserve {
         &self.suffix
     }
 
+    #[cfg(all(test, feature = "gpui-test"))]
     /// Добавляет резерв к отображаемому тексту, не меняя исходное тело.
     pub(in crate::gpui_client) fn append(&self, text: &str) -> SharedString {
         let mut visible =
@@ -676,7 +677,7 @@ impl MessageBubble {
             .when(full_width, |bubble| bubble.w_full())
             .px(px(12.))
             .py(px(8.))
-            .children(self.author_label(palette))
+            .children(self.author_label(palette).map(|author| author.mb_1()))
             .child(body)
             .children(accessory)
             .children(overlay);
@@ -708,11 +709,11 @@ impl MessageBubble {
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .children(
-                    self.time
-                        .clone()
-                        .map(|time| label(palette, TextRole::Caption, time).text_color(color)),
-                )
+                .children(self.time.clone().map(|time| {
+                    label(palette, TextRole::Caption, time)
+                        .line_height(px(16.))
+                        .text_color(color)
+                }))
                 .children(status)
                 .debug_selector(|| "message-meta".into())
         })
@@ -774,6 +775,7 @@ impl MessageBubble {
             .relative()
             .max_w(relative(0.88))
             .min_w_0()
+            .shadow_sm()
             .debug_selector(|| "message-bubble-surface".into())
             .bg(if self.own {
                 palette.message_own
@@ -782,14 +784,22 @@ impl MessageBubble {
             })
     }
 
-    /// Показывает автора в начале группы сообщений.
+    /// Показывает автора внутри пузыря в начале обычной группы.
     pub(super) fn author_label(&self, palette: Palette) -> Option<Div> {
         self.author.as_ref().map(|author| {
-            label(palette, TextRole::Label, one_line(author))
-                .text_color(palette.accent)
-                .whitespace_nowrap()
-                .overflow_hidden()
+            message_author(palette, author).debug_selector(|| "message-bubble-author".into())
         })
+    }
+
+    /// Переносит подпись автора над пузырём входящего защищённого сообщения.
+    pub(in crate::gpui_client) fn take_author_header(&mut self, palette: Palette) -> Option<Div> {
+        let author = self.author.take()?;
+        Some(
+            message_author(palette, &author)
+                .max_w(relative(0.88))
+                .text_color(palette.text_secondary)
+                .debug_selector(|| "message-bubble-external-author".into()),
+        )
     }
 
     /// Оставляет входящие слева и исходящие справа в ширине той же строки.
@@ -801,6 +811,15 @@ impl MessageBubble {
             .when(self.own, |row| row.justify_end())
             .child(bubble)
     }
+}
+
+/// Рисует имя автора одной компактной строкой.
+fn message_author(palette: Palette, author: &str) -> Div {
+    label(palette, TextRole::Caption, one_line(author))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.accent)
+        .truncate()
 }
 
 /// Размещает подпись и время в одной строке, когда для них достаточно места.
@@ -988,6 +1007,79 @@ mod radius_tests {
     }
 
     #[cfg(feature = "gpui-test")]
+    /// Перенос автора над узким входящим пузырём сохраняет ширину тела и место времени.
+    #[gpui::test]
+    fn message_bubble_keeps_external_author_and_time_in_narrow_row(cx: &mut gpui::TestAppContext) {
+        /// Показывает короткое сообщение с именем, которое шире всей строки.
+        struct IncomingMessage {
+            external_author: bool, // Выбирает положение подписи в начале группы.
+        }
+
+        impl gpui::Render for IncomingMessage {
+            /// Использует тот же пузырь внутри и с вынесенной подписью.
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let palette = Palette::for_window(window, cx);
+                let mut message = MessageBubble {
+                    author: Some("Имя участника с длинной подписью ".repeat(4).into()),
+                    body: "Короткий текст".into(),
+                    time: Some("10:32".into()),
+                    own: false,
+                    delivery: None,
+                };
+                let author = self
+                    .external_author
+                    .then(|| message.take_author_header(palette))
+                    .flatten();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(author)
+                    .child(message.render(palette))
+                    .debug_selector(|| "narrow-message-row".into())
+            }
+        }
+
+        let (_, ui) = cx.add_window_view(|_, _| IncomingMessage {
+            external_author: false,
+        });
+        ui.simulate_resize(gpui::size(px(220.), px(360.)));
+        ui.run_until_parked();
+        let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
+        let inner_author = ui.debug_bounds("message-bubble-author").unwrap();
+        assert!(inner_author.top() >= bubble.top());
+        assert!(inner_author.bottom() <= bubble.bottom());
+        assert!(ui.debug_bounds("message-bubble-external-author").is_none());
+
+        // Новое окно исключает селекторы из старых кадров тестовой платформы.
+        let (_, ui) = cx.add_window_view(|_, _| IncomingMessage {
+            external_author: true,
+        });
+        ui.simulate_resize(gpui::size(px(220.), px(360.)));
+        ui.run_until_parked();
+        let row = ui.debug_bounds("narrow-message-row").unwrap();
+        let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
+        let author = ui.debug_bounds("message-bubble-external-author").unwrap();
+        let time = ui.debug_bounds("message-meta").unwrap();
+        assert!(author.bottom() + px(4.) <= bubble.top());
+        assert_eq!(author.left(), bubble.left());
+        assert!(author.size.width <= row.size.width * 0.88 + px(1.));
+        assert!(bubble.size.width <= row.size.width * 0.88 + px(1.));
+        assert!(
+            bubble.size.height <= px(40.),
+            "время должно помещаться рядом с текстом"
+        );
+        assert!(time.top() >= bubble.top() && time.bottom() <= bubble.bottom());
+        assert!(time.right() <= bubble.right());
+        assert!(ui.debug_bounds("message-bubble-author").is_none());
+    }
+
+    #[cfg(feature = "gpui-test")]
     /// Время занимает зарезервированное место внизу последней строки текста.
     #[gpui::test]
     fn message_tail_reserve_keeps_metadata_on_the_last_text_line(cx: &mut gpui::TestAppContext) {
@@ -1023,7 +1115,7 @@ mod radius_tests {
                 let styled = gpui::StyledText::new(visible.clone()).with_highlights([(
                     body.len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
                     gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
+                        fade_out: Some(1.),
                         ..Default::default()
                     },
                 )]);
@@ -1172,7 +1264,7 @@ mod radius_tests {
                 let caption_text = gpui::StyledText::new(visible.clone()).with_highlights([(
                     text.len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
                     gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
+                        fade_out: Some(1.),
                         ..Default::default()
                     },
                 )]);

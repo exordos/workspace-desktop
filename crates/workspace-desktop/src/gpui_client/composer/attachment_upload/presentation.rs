@@ -15,7 +15,7 @@ use gpui::{
     prelude::*, px,
 };
 use uuid::Uuid;
-use workspace_core::messenger::files::ProtectedPreviewPermit;
+use workspace_core::{messenger::files::ProtectedPreviewPermit, storage::media::MediaKind};
 
 use super::Composer;
 use crate::gpui_client::{
@@ -46,10 +46,11 @@ impl CardId {
 /// Стадия передачи, которую видит пользователь на месте вложения.
 #[derive(Clone, Copy)]
 pub(super) enum CardStatus {
-    Validating,    // Чтение и проверка локального файла.
-    Queued,        // Файл ждёт свободного места для передачи.
-    Uploading(u8), // Доля переданных данных в целых процентах.
-    Ready,         // Ссылку можно отправить с сообщением.
+    Validating,                   // Чтение и проверка локального файла.
+    Queued,                       // Файл ждёт свободного места для передачи.
+    Uploading(u8),                // Доля переданных данных в целых процентах.
+    Ready,                        // Ссылку можно отправить с сообщением.
+    ProtectedOriginal(MediaKind), // Вид опубликованного защищённого вложения для общей подписи.
     Error {
         key: &'static str, // Ключ перевода сообщения об ошибке.
         retryable: bool,   // Можно запустить ещё одну передачу того же файла.
@@ -63,7 +64,7 @@ impl CardStatus {
             Self::Validating => "validating",
             Self::Queued => "queued",
             Self::Uploading(_) => "uploading",
-            Self::Ready => "ready",
+            Self::Ready | Self::ProtectedOriginal(_) => "ready",
             Self::Error { .. } => "error",
         }
     }
@@ -72,6 +73,7 @@ impl CardStatus {
     fn detail(&self, card: &Card, language: Language) -> String {
         match self {
             Self::Ready => metadata(&card.name, card.content_type.as_deref(), card.size),
+            Self::ProtectedOriginal(_) => String::new(),
             Self::Validating => language
                 .tr("desktop.messenger.composer.attachmentValidating")
                 .to_owned(),
@@ -99,6 +101,20 @@ pub(super) struct Card {
     pub(super) can_remove: bool,             // Доступны ли изменение черновика и отмена.
     pub(super) can_inline: bool,             // Можно ли помещать изображение внутрь текста.
     pub(super) in_text: bool,                // Изображение уже находится в тексте.
+}
+
+impl Card {
+    /// Использует для защищённого оригинала ту же общую подпись, что и история.
+    fn caption(&self, language: Language) -> &str {
+        match self.status {
+            CardStatus::ProtectedOriginal(kind) => language.tr(match kind {
+                MediaKind::Image => "desktop.messenger.history.photo",
+                MediaKind::Video => "desktop.messenger.history.video",
+                _ => "desktop.messenger.history.attachment",
+            }),
+            _ => &self.name,
+        }
+    }
 }
 
 /// Кадр карточки из локального файла или из защищённого исходного сообщения.
@@ -232,8 +248,10 @@ fn render_card(
 ) -> Stateful<Div> {
     let id = card.id;
     let selector = card.status.selector();
-    let draggable = matches!(card.status, CardStatus::Ready)
-        && card.can_inline
+    let draggable = matches!(
+        card.status,
+        CardStatus::Ready | CardStatus::ProtectedOriginal(_)
+    ) && card.can_inline
         && !card.in_text
         && card.preview.as_ref().is_some_and(CardPreview::available);
     let removable = card.can_remove;
@@ -267,7 +285,7 @@ fn render_card(
                         Icon::AttachmentRetry,
                         language.tr_with(
                             "desktop.messenger.composer.attachmentRetry",
-                            &[("name", &card.name)],
+                            &[("name", card.caption(language))],
                         ),
                         move |_, app| {
                             let _ = composer.update(app, |composer, cx| {
@@ -288,7 +306,7 @@ fn render_card(
                         id.element_id("remove"),
                         palette,
                         Icon::Close,
-                        language.tr_with(key, &[("name", &card.name)]),
+                        language.tr_with(key, &[("name", card.caption(language))]),
                         move |window, app| {
                             let _ = composer.update(app, |composer, cx| {
                                 composer.remove_attachment_card(id, window, cx);
@@ -361,7 +379,7 @@ fn card_frame(card: &Card, palette: Palette, language: Language, preview: Div) -
                         .font_weight(FontWeight::MEDIUM)
                         .line_height(px(14.))
                         .text_color(palette.text)
-                        .child(card.name.clone()),
+                        .child(card.caption(language).to_owned()),
                 )
                 .child(
                     div()
@@ -390,8 +408,13 @@ fn preview(card: &Card, palette: Palette) -> Div {
         .bg(palette.field);
     match &card.status {
         CardStatus::Uploading(percent) => slot.child(progress_ring(*percent, palette)),
-        CardStatus::Ready => {
-            let icon = file_icon(&card.name, card.content_type.as_deref());
+        CardStatus::Ready | CardStatus::ProtectedOriginal(_) => {
+            let icon = match card.status {
+                CardStatus::ProtectedOriginal(MediaKind::Image) => Icon::GalleryPhoto,
+                CardStatus::ProtectedOriginal(MediaKind::Video) => Icon::GalleryVideo,
+                CardStatus::ProtectedOriginal(_) => Icon::GalleryFile,
+                _ => file_icon(&card.name, card.content_type.as_deref()),
+            };
             match &card.preview {
                 Some(CardPreview::Plain(image)) => {
                     slot.child(img(image.clone()).size_full().rounded(px(8.)))
@@ -710,6 +733,28 @@ mod tests {
             file_icon("renamed.png", Some("application/pdf")),
             Icon::GalleryFile
         );
+    }
+
+    /// Подпись карточки защищённого оригинала не раскрывает имя, формат и размер ссылки.
+    #[test]
+    fn protected_attachment_card_uses_neutral_caption_and_details() {
+        let card = Card {
+            id: CardId::Reference {
+                id: Uuid::from_u128(1),
+                offset: 0,
+            },
+            name: "private-name.png".into(),
+            content_type: Some("image/png".into()),
+            size: Some(1940),
+            status: CardStatus::ProtectedOriginal(MediaKind::Image),
+            preview: None,
+            can_remove: true,
+            can_inline: true,
+            in_text: false,
+        };
+        assert_eq!(card.caption(Language::Ru), "Фото");
+        assert_eq!(card.caption(Language::En), "Photo");
+        assert_eq!(card.status.detail(&card, Language::Ru), "");
     }
 
     /// Проверяет, что кольцо скрывает пустую часть и рисуется на граничных процентах.

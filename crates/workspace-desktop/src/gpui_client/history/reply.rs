@@ -244,7 +244,7 @@ impl ReplyControls {
             highlights.push((
                 tail_range,
                 HighlightStyle {
-                    color: Some(palette.text.opacity(0.)),
+                    fade_out: Some(1.),
                     ..HighlightStyle::default()
                 },
             ));

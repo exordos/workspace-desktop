@@ -206,9 +206,10 @@ impl Composer {
         shown_inline: impl Fn(&str) -> bool,
         editable: bool,
     ) -> Vec<Card> {
-        if self.edit.as_ref().is_none_or(|edit| !edit.access.current()) {
+        let Some(edit) = self.edit.as_ref().filter(|edit| edit.access.current()) else {
             return Vec::new();
-        }
+        };
+        let protected = matches!(&edit.access, super::super::EditAccess::Whole(_));
         self.attachment_upload
             .edit
             .entries
@@ -216,16 +217,32 @@ impl Composer {
             .map(|entry| {
                 let reference = &entry.reference;
                 let image = reference.kind == MediaKind::Image;
+                let (name, content_type, size, status) = if protected {
+                    // Карточка может оставаться в кадре или в перетаскивании после отзыва ключа.
+                    (
+                        String::new(),
+                        None,
+                        None,
+                        CardStatus::ProtectedOriginal(reference.kind),
+                    )
+                } else {
+                    (
+                        reference
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| reference.label.clone()),
+                        reference.metadata.content_type.clone(),
+                        reference.metadata.size_bytes,
+                        CardStatus::Ready,
+                    )
+                };
                 Card {
                     id: entry.id(),
-                    name: reference
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| reference.label.clone()),
-                    content_type: reference.metadata.content_type.clone(),
-                    size: reference.metadata.size_bytes,
+                    name,
+                    content_type,
+                    size,
                     preview: entry.preview.clone(),
-                    status: CardStatus::Ready,
+                    status,
                     can_remove: editable,
                     can_inline: image && editable,
                     in_text: image && shown_inline(entry.markdown.as_str()),
