@@ -25,7 +25,7 @@ use workspace_core::{
 };
 use zeroize::Zeroizing;
 
-use super::Editor;
+use super::{EditAccess, Editor};
 use crate::{
     gpui_client::{
         preferences::{Language, Preferences},
@@ -680,7 +680,7 @@ impl Editor {
         markdown: &str,
         cx: &mut Context<Self>,
     ) {
-        let protected = if self.fragment_edit.is_some() {
+        let protected = if matches!(&self.protected_edit, Some(EditAccess::Fragments(_))) {
             protected_draft_spans(self.text()).collect::<Vec<_>>()
         } else {
             Vec::new()

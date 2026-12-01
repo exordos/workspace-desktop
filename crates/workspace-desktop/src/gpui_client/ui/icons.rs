@@ -114,6 +114,7 @@ workspace_icons! {
     Draw => ("draw.svg", "Внешний вид приложения."),
     DoneAll => ("done_all.svg", "Подтверждённая отправка."),
     Error => ("error.svg", "Ошибка действия."),
+    Warning => ("warning.svg", "Предупреждение в служебном событии."),
     EncryptedSpoiler => ("encrypted_spoiler.svg", "Защищённый фрагмент сообщения."),
     Envelope => ("mail.svg", "Раздел почты."),
     Folder => ("folder.svg", "Папка разговоров."),

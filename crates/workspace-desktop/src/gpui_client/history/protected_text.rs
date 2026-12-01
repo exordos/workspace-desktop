@@ -20,6 +20,7 @@ use gpui::{
     Window, WrappedLine,
 };
 use workspace_core::messenger::{
+    calls::JitsiSettings,
     catalog::ProtectedSidebarSummary,
     encryption::{AcceptedDecryption, ProtectedMessage},
     references::WorkspaceReferenceTarget,
@@ -59,6 +60,11 @@ enum TextSource {
     Quote {
         access: QuoteText, // Исходный и цитирующий ключи с проверенными связью и сроком жизни.
         placeholder: &'static str, // Подпись на языке окна, если фрагмент состоит из ссылки.
+    },
+    CallRoom {
+        access: Arc<ProtectedMessage>, // Исходное зашифрованное приглашение.
+        settings: Option<Arc<JitsiSettings>>, // Сервер, на котором распознаём приглашение.
+        language: Language,            // Язык подписи комнаты без имени.
     },
 }
 
@@ -113,6 +119,20 @@ impl TextSource {
                 access,
                 placeholder,
             } => access.with_text(placeholder, read),
+            Self::CallRoom {
+                access,
+                settings,
+                language,
+            } => access
+                .with_body(|text| {
+                    let link = settings
+                        .as_deref()
+                        .and_then(|settings| settings.recognize_invitation(text))
+                        .or_else(|| JitsiSettings::recognize_public_invitation(text))?;
+                    let room = Zeroizing::new(super::call_room_name(link.as_str(), *language));
+                    Some(read(&room))
+                })
+                .flatten(),
         }
     }
 
@@ -142,7 +162,9 @@ impl TextSource {
     fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
         match self {
             Self::Quote { access, .. } => access.with_current(action),
-            Self::Reference { access, .. } => access.with_current(action),
+            Self::Reference { access, .. } | Self::CallRoom { access, .. } => {
+                access.with_current(action)
+            }
             Self::Sidebar {
                 access, mounted, ..
             } => mounted
@@ -288,6 +310,23 @@ impl GuardedText {
             source: TextSource::Quote {
                 access,
                 placeholder,
+            },
+            tail_suffix: None,
+            markdown: None,
+        }
+    }
+
+    /// Распознаёт и рисует название комнаты только под допуском исходного приглашения.
+    pub(super) fn call_room(
+        access: Arc<ProtectedMessage>,
+        settings: Option<Arc<JitsiSettings>>,
+        language: Language,
+    ) -> Self {
+        Self {
+            source: TextSource::CallRoom {
+                access,
+                settings,
+                language,
             },
             tail_suffix: None,
             markdown: None,

@@ -3,23 +3,27 @@
 
 use std::{
     cell::RefCell,
+    collections::HashMap,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 use gpui::{
     App, Bounds, DispatchPhase, Edges, Element, ElementId, FocusHandle, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, LayoutId, MouseExitEvent, MouseMoveEvent, Pixels, Point,
-    Position, ScrollHandle, SharedString, Size, Style, Task, Window, div, point, prelude::*, px,
+    HitboxBehavior, ImageSource, InspectorElementId, LayoutId, MouseExitEvent, MouseMoveEvent,
+    Pixels, Point, Position, RenderImage, ScrollHandle, SharedString, Size, Style, Task, Window,
+    div, point, prelude::*, px,
 };
 use uuid::Uuid;
-use workspace_core::messenger::quick_reactions::reaction_glyph;
+use workspace_core::{messenger::quick_reactions::reaction_glyph, storage::MessageReaction};
 
 use super::reactions::{QuickReaction, ReactionControls};
 use crate::gpui_client::{
     preferences::{Language, Preferences},
     ui::{
-        Button, ButtonAppearance, Icon, Palette, TextRole, animation::Motion, label, popup::tooltip,
+        Avatar, Button, ButtonAppearance, Icon, Palette, TextRole, animation::Motion, label,
+        popup::tooltip,
     },
 };
 
@@ -345,6 +349,7 @@ impl QuickActions {
                 let mut button = Button::new(command.name, command.label.clone());
                 button.icon = command.icon;
                 button.disabled = command.disabled;
+                let keep_focus = command.disabled && index == 0 && focus.is_focused(window);
                 let name = command.name;
                 let activate = command.activate.clone();
                 toolbar = toolbar.child(
@@ -364,6 +369,14 @@ impl QuickActions {
                         .shadow_md()
                         .border_1()
                         .border_color(palette.border)
+                        // Запрос больше не активируется, но сохраняет уже полученный фокус.
+                        .when(keep_focus, |button| {
+                            button
+                                .track_focus(&focus.clone().tab_stop(false))
+                                .when(palette.keyboard_focus_visible(), |button| {
+                                    button.focus(|style| style.border_color(palette.focus))
+                                })
+                        })
                         .debug_selector(move || format!("{name}-{id}")),
                 );
             }
@@ -656,10 +669,91 @@ fn focus_reaction(
     }
 }
 
-/// Готовит отдельные кнопки со счётчиками и отмечает реакции пользователя.
+/// Подтверждённое имя и запасная подпись аватара в текущем входе.
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct HistoryPerson {
+    pub(super) name: SharedString, // Имя из публичного профиля или известной лички.
+    pub(super) initials: SharedString, // Первая буква для пустого фото.
+}
+
+impl From<String> for HistoryPerson {
+    /// Готовит подписи один раз до обхода списка.
+    fn from(name: String) -> Self {
+        let initial = name
+            .trim()
+            .chars()
+            .next()
+            .map(|letter| letter.to_uppercase().collect::<String>())
+            .unwrap_or_default();
+        Self {
+            name: name.into(),
+            initials: initial.into(),
+        }
+    }
+}
+
+/// Фото или подтверждённая запасная подпись одного участника реакции.
+#[derive(PartialEq)]
+pub(super) enum ReactionAvatar {
+    Photo(Arc<RenderImage>), // Готовые пиксели из кэша текущего входа.
+    Initials(SharedString),  // Инициалы из доступного публичного профиля.
+}
+
+/// Готовые аватары только для тех групп реакции, которые будут показаны вместо счётчика.
+pub(super) type ReactionAvatars = HashMap<String, Vec<ReactionAvatar>>;
+
+/// Поддерживает те же небольшие полные группы, которые показывает Electron.
+fn complete_reaction_users(group: &MessageReaction) -> Option<&[Uuid]> {
+    let users = group.users.as_deref()?;
+    if users.is_empty() || users.len() > 5 || users.len() != group.count as usize {
+        return None;
+    }
+    users
+        .iter()
+        .enumerate()
+        .all(|(index, id)| !id.is_nil() && !users[..index].contains(id))
+        .then_some(users)
+}
+
+/// Возвращает UUID для фотографий и подписей только у полных групп.
+pub(super) fn reaction_participants(groups: &[MessageReaction]) -> impl Iterator<Item = Uuid> + '_ {
+    groups
+        .iter()
+        .filter_map(complete_reaction_users)
+        .flatten()
+        .copied()
+}
+
+/// Берёт фото или инициалы для полного списка, сохраняя порядок участников.
+pub(super) fn reaction_avatars(
+    groups: &[MessageReaction],
+    cached: &HashMap<Uuid, ImageSource>,
+    people: &HashMap<Uuid, HistoryPerson>,
+) -> ReactionAvatars {
+    groups
+        .iter()
+        .filter_map(|group| {
+            let users = complete_reaction_users(group)?;
+            let images = users
+                .iter()
+                .map(|user| match cached.get(user) {
+                    Some(ImageSource::Render(image)) => Some(ReactionAvatar::Photo(image.clone())),
+                    _ => people
+                        .get(user)
+                        .filter(|person| !person.initials.is_empty())
+                        .map(|person| ReactionAvatar::Initials(person.initials.clone())),
+                })
+                .collect::<Option<Vec<_>>>()?;
+            Some((group.emoji.clone(), images))
+        })
+        .collect()
+}
+
+/// Готовит кнопки реакции со счётчиком или аватарами и отмечает собственный выбор.
 pub(super) fn reaction_chips(
     id: Uuid,
     controls: &ReactionControls,
+    avatars: &ReactionAvatars,
     palette: Palette,
     locale: Language,
 ) -> Vec<gpui::AnyElement> {
@@ -669,12 +763,43 @@ pub(super) fn reaction_chips(
         .map(|group| {
             let emoji = SharedString::from(group.emoji.clone());
             let glyph = reaction_glyph(&emoji).into_owned();
-            let caption =
-                SharedString::from(locale.tr_with("a11y.quickReaction", &[("emoji", &glyph)]));
+            let count = group.count.to_string();
+            let caption = SharedString::from(format!(
+                "{} · {count}",
+                locale.tr_with("a11y.quickReaction", &[("emoji", &glyph)])
+            ));
             let mut button = Button::new((ElementId::Uuid(id), emoji.clone()), "");
             button.disabled = controls.read_only || controls.is_pending(id, &emoji);
             let controls = controls.clone();
             let selected = emoji.clone();
+            let participants = avatars.get(emoji.as_ref()).map_or_else(
+                || label(palette, TextRole::Caption, count),
+                |images| {
+                    div().flex().min_w_0().overflow_hidden().children(
+                        images.iter().enumerate().map(|(index, image)| {
+                            let (avatar, kind) = match image {
+                                ReactionAvatar::Photo(image) => {
+                                    let mut avatar = Avatar::from_initials("");
+                                    avatar.image = Some(ImageSource::Render(image.clone()));
+                                    (avatar, "photo")
+                                }
+                                ReactionAvatar::Initials(initials) => {
+                                    (Avatar::from_initials(initials.clone()), "initials")
+                                }
+                            };
+                            let emoji = emoji.clone();
+                            avatar
+                                .render_at(palette, px(18.), palette.background)
+                                .border_1()
+                                .border_color(palette.card)
+                                .when(index > 0, |avatar| avatar.ml(px(-4.)))
+                                .debug_selector(move || {
+                                    format!("history-reaction-person-{id}-{emoji}-{index}-{kind}")
+                                })
+                        }),
+                    )
+                },
+            );
             button
                 .render(palette, None, move |_, cx| {
                     cx.stop_propagation();
@@ -682,6 +807,7 @@ pub(super) fn reaction_chips(
                 })
                 .h(px(22.))
                 .min_w_0()
+                .max_w_full()
                 .px(px(6.))
                 .gap(px(4.))
                 .flex_none()
@@ -700,7 +826,7 @@ pub(super) fn reaction_chips(
                         .overflow_hidden()
                         .child(glyph),
                 )
-                .child(label(palette, TextRole::Caption, group.count.to_string()))
+                .child(participants)
                 .into_any_element()
         })
         .collect()
@@ -849,7 +975,10 @@ impl IntoElement for QuickActions {
 
 #[cfg(all(test, feature = "gpui-test"))]
 mod tests {
-    use gpui::{Context, Modifiers, Render, ScrollDelta, ScrollWheelEvent, TestAppContext};
+    use gpui::{
+        Context, Modifiers, Render, ScrollDelta, ScrollWheelEvent, TestAppContext,
+        VisualTestContext,
+    };
 
     use crate::gpui_client::ui::{ThemeMode, track_focus_input};
 
@@ -860,11 +989,77 @@ mod tests {
     const SECOND_REACTION: &str = "history-quick-reaction-00000000-0000-0000-0000-00000000002a-1";
     const COMMAND_BOUNDS: &str = "quick-test-command-00000000-0000-0000-0000-00000000002a";
 
+    /// Показывает фото и инициалы полного списка, сохраняя порядок и общий счётчик в остальных случаях.
+    #[test]
+    fn reaction_avatars_use_only_complete_available_groups() {
+        let [first, second, missing] = [1, 2, 3].map(Uuid::from_u128);
+        let image = || {
+            Arc::new(RenderImage::new(vec![image::Frame::new(
+                image::RgbaImage::new(1, 1),
+            )]))
+        };
+        let first_image = image();
+        let second_image = image();
+        let mut cache = HashMap::from([(first, ImageSource::Render(first_image.clone()))]);
+        let people = HashMap::from([(second, HistoryPerson::from("Борис".to_owned()))]);
+        let groups = [
+            MessageReaction {
+                emoji: "full".into(),
+                count: 2,
+                users: Some(vec![second, first]),
+                is_own: false,
+            },
+            MessageReaction {
+                emoji: "partial".into(),
+                count: 3,
+                users: Some(vec![first, second]),
+                is_own: false,
+            },
+            MessageReaction {
+                emoji: "missing".into(),
+                count: 2,
+                users: Some(vec![first, missing]),
+                is_own: false,
+            },
+            MessageReaction {
+                emoji: "duplicates".into(),
+                count: 2,
+                users: Some(vec![first, first]),
+                is_own: false,
+            },
+            MessageReaction {
+                emoji: "large".into(),
+                count: 6,
+                users: Some((1..=6).map(Uuid::from_u128).collect()),
+                is_own: false,
+            },
+        ];
+        assert_eq!(
+            reaction_participants(&groups).collect::<Vec<_>>(),
+            [second, first, first, missing]
+        );
+        let avatars = reaction_avatars(&groups, &cache, &people);
+        assert_eq!(avatars.len(), 1);
+        assert!(matches!(
+            avatars["full"].as_slice(),
+            [ReactionAvatar::Initials(initial), ReactionAvatar::Photo(image)]
+                if initial.as_ref() == "Б" && image.id == first_image.id
+        ));
+        cache.insert(second, ImageSource::Render(second_image.clone()));
+        let avatars = reaction_avatars(&groups, &cache, &people);
+        assert!(matches!(
+            avatars["full"].as_slice(),
+            [ReactionAvatar::Photo(second), ReactionAvatar::Photo(first)]
+                if second.id == second_image.id && first.id == first_image.id
+        ));
+    }
+
     gpui::actions!(quick_action_tests, [NextQuickAction]);
 
     /// Окно для проверки реальных рамок и событий без сети и редактора.
     struct Fixture {
         always: bool,                       // Показывает кнопку запроса и скрывает реакции.
+        pending: bool,                      // Блокирует запрос, пока принимается первый клик.
         focus: FocusHandle,                 // Начальная точка отсчёта для перехода по Tab.
         selected: Rc<RefCell<Vec<String>>>, // Команды, которые получили обработчики.
     }
@@ -876,6 +1071,7 @@ mod tests {
             window.focus(&focus);
             Self {
                 always,
+                pending: false,
                 focus,
                 selected: Rc::default(),
             }
@@ -896,7 +1092,7 @@ mod tests {
                 },
             );
             let (command, reactions) = if self.always {
-                (command.always(Icon::ChatLock, false), None)
+                (command.always(Icon::ChatLock, self.pending), None)
             } else {
                 let choices = ["❤️", "👍", "👏", "😂", "😮", "😢"]
                     .into_iter()
@@ -1082,6 +1278,38 @@ mod tests {
         ui.run_until_parked();
         ui.read(|app| assert_eq!(&*root.read(app).selected.borrow(), &["команда"]));
         assert!(ui.debug_bounds(CAPSULE_BOUNDS).is_none());
+    }
+
+    /// Штатный запрос остаётся на месте и сохраняет фокус, пока повтор недоступен.
+    #[gpui::test]
+    fn pending_key_action_preserves_keyboard_focus_and_blocks_repeat(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys([gpui::KeyBinding::new("tab", NextQuickAction, None)]));
+        let (root, ui) = cx.add_window_view(|window, cx| Fixture::new(true, window, cx));
+        let send = |ui: &mut VisualTestContext| {
+            ui.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            ui.run_until_parked();
+        };
+        ui.simulate_keystrokes("tab");
+        send(ui);
+        let command = ui.debug_bounds(COMMAND_BOUNDS).unwrap();
+        let set_pending = |ui: &mut VisualTestContext, pending| {
+            ui.update(|_, app| {
+                root.update(app, |view, cx| {
+                    view.pending = pending;
+                    cx.notify();
+                });
+            });
+            ui.run_until_parked();
+        };
+        set_pending(ui, true);
+        assert_eq!(ui.debug_bounds(COMMAND_BOUNDS), Some(command));
+        send(ui);
+        ui.read(|app| assert_eq!(&*root.read(app).selected.borrow(), &["команда"]));
+        set_pending(ui, false);
+        send(ui);
+        ui.read(|app| assert_eq!(&*root.read(app).selected.borrow(), &["команда", "команда"]));
     }
 
     /// Раскрывает реакции по Tab, перемещает выбор и сворачивает список по Escape.
