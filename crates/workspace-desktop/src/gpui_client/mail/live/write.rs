@@ -146,8 +146,13 @@ impl LiveMail {
                             {
                                 return;
                             }
+                            if change.mailboxes {
+                                page.refresh_folder_snapshot(true, cx);
+                                return;
+                            }
                             change.message
                         } else {
+                            page.refresh_folder_snapshot(true, cx);
                             page.reading.as_ref().map(|reading| reading.id)
                         };
                         if let Some(id) = message {
@@ -637,6 +642,7 @@ impl LiveMail {
             session: self.session.clone(),
             page: self.changes.instance,
             message,
+            mailboxes: false,
         }
     }
 }

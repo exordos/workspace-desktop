@@ -90,6 +90,7 @@ struct MovePost {
 enum Resource {
     Message(Uuid), // Конкретное письмо.
     Folder(Uuid),  // Создаваемая пользовательская папка.
+    Mailbox(Uuid), // Внешний почтовый ящик.
 }
 
 /// Ключ ожидания результата одной операции в конкретном входе.
@@ -106,6 +107,16 @@ pub(super) struct WriteGuard<'a> {
 }
 
 impl PendingWrites {
+    /// Резервирует UUID ящика до подтверждения создания или изменения подключения.
+    pub(super) fn mailbox(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+    ) -> Result<WriteGuard<'_>, MailError> {
+        self.start((owner.clone(), generation, Resource::Mailbox(id)))
+    }
+
     /// Резервирует UUID письма, который сохраняется при переходе черновика в отправку.
     pub(super) fn message(
         &self,

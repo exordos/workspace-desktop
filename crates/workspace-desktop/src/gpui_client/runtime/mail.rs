@@ -20,6 +20,7 @@ pub(in crate::gpui_client) struct MailChange {
     pub session: AccountSession, // Только этот вход имеет право перечитать данные.
     pub page: Uuid,              // Исходная страница получит результат прямо от команды.
     pub message: Option<Uuid>,   // Затронутое письмо или None при создании папки.
+    pub mailboxes: bool,         // Нужно перечитать и подключения, и папки.
 }
 
 impl RuntimeClient {

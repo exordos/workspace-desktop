@@ -7,6 +7,10 @@ mod attachments;
 mod drafts;
 #[path = "mail/events.rs"]
 mod events;
+#[path = "mail/mailboxes.rs"]
+mod mailboxes;
+#[path = "mail/system_folders.rs"]
+mod system_folders;
 #[path = "mail/write.rs"]
 mod write;
 

@@ -4,7 +4,9 @@
 mod attachments;
 mod background;
 mod bulk;
+mod connections;
 mod drafts;
+mod mailbox_form;
 mod trash;
 mod view;
 mod write;
@@ -57,6 +59,7 @@ enum Problem {
     Invalid,    // Данные команды надо исправить.
     Conflict,   // Ресурс изменился или название папки уже занято.
     Unknown,    // Сервер мог выполнить команду, подтверждения пока нет.
+    SentFolder, // Отправка не началась из-за ошибки подготовки папки.
     Unexpected, // Сервер или рабочий поток вернул неподходящий результат.
 }
 
@@ -76,6 +79,7 @@ impl Problem {
             Ok(Err(MailError::Validation)) => Err(Self::Invalid),
             Ok(Err(MailError::Conflict)) => Err(Self::Conflict),
             Ok(Err(MailError::UnknownWrite)) => Err(Self::Unknown),
+            Ok(Err(MailError::SentFolder)) => Err(Self::SentFolder),
             Ok(Err(
                 MailError::Temporary | MailError::Auth(AuthError::Iam(IamError::Temporary)),
             ))
@@ -101,6 +105,7 @@ impl Problem {
             Self::Invalid => "mail.page.validation",
             Self::Conflict => "mail.page.conflict",
             Self::Unknown => "mail.page.unknownWrite",
+            Self::SentFolder => "mail.connections.prepareSentFailed",
             Self::Unexpected => "mail.page.failed",
         }
     }
@@ -108,12 +113,15 @@ impl Problem {
 
 /// Заголовок ящика и его доступные папки в боковой панели.
 struct Group {
-    source: GroupSource,        // Принадлежность помещённых сюда папок.
-    folders: Vec<FolderRow>,    // Реальные папки на сервере в полученном порядке.
-    expanded: bool,             // Пользователь раскрыл группу.
-    focus: FocusHandle,         // Фокус заголовка при обходе.
-    add_focus: FocusHandle,     // Фокус кнопки создания пользовательской папки.
-    starred_focus: FocusHandle, // Фокус перехода в избранное этого ящика.
+    source: GroupSource,         // Принадлежность помещённых сюда папок.
+    folders: Vec<FolderRow>,     // Реальные папки на сервере в полученном порядке.
+    expanded: bool,              // Пользователь раскрыл группу.
+    focus: FocusHandle,          // Фокус заголовка при обходе.
+    add_focus: FocusHandle,      // Фокус кнопки создания пользовательской папки.
+    starred_focus: FocusHandle,  // Фокус перехода в избранное этого ящика.
+    settings_focus: FocusHandle, // Фокус раскрытия действий внешнего ящика.
+    status_focus: FocusHandle,   // Фокус ручной проверки нового подключения.
+    sender_focus: FocusHandle,   // Фокус адреса при выборе отправителя.
 }
 
 /// Определяет подпись группы и приоритет открытия её первой папки.
@@ -195,6 +203,7 @@ pub(in crate::gpui_client) struct LiveMail {
     bulk: bulk::Bulk,                    // Выделение строк и результат массовой команды.
     trash: trash::Trash,                 // Подтверждение и результат окончательного удаления.
     drafts: drafts::Drafts,              // Редактор, список и очередь серверных черновиков.
+    connections: connections::Connections, // Подключения и выбор отправителя нового письма.
     attachments: attachments::PageAttachments, // Загрузка файлов страницы и проверенные карточки.
 }
 
@@ -253,6 +262,7 @@ impl LiveMail {
             bulk: bulk::Bulk::new(cx),
             trash: trash::Trash::new(cx),
             drafts: drafts::Drafts::new(language, cx),
+            connections: connections::Connections::new(cx),
             attachments: Default::default(),
         };
         page.watch_changes(cx);
@@ -326,6 +336,7 @@ impl LiveMail {
         if self.language != language {
             self.language = language;
             self.localize_drafts(cx);
+            self.localize_mailbox_form(cx);
             let stamp = self
                 .reading
                 .as_ref()
@@ -423,6 +434,11 @@ impl LiveMail {
                 .push(Group::new(GroupSource::Other, folders, cx));
         }
         self.update_reader_controls(cx);
+        self.update_mailbox_sender(cx);
+        self.continue_mailbox_compose(cx);
+        if self.open_connected_inbox(cx) {
+            return;
+        }
         let previous_scope = self.starred_scope;
         if previous_scope.is_some_and(|scope| {
             self.groups
@@ -500,6 +516,7 @@ impl LiveMail {
         {
             return;
         }
+        self.cancel_mailbox_navigation();
         self.leave_drafts();
         if self.starred_scope != Some(scope) {
             self.starred_scope = Some(scope);
@@ -644,6 +661,7 @@ impl LiveMail {
         if !self.row_ids.contains(&id) {
             return;
         }
+        self.cancel_mailbox_navigation();
         self.fetch_card(id, true, cx);
     }
 
@@ -755,6 +773,9 @@ impl Group {
             focus: cx.focus_handle().tab_stop(true),
             add_focus: cx.focus_handle().tab_stop(true),
             starred_focus: cx.focus_handle().tab_stop(true),
+            settings_focus: cx.focus_handle().tab_stop(true),
+            status_focus: cx.focus_handle().tab_stop(true),
+            sender_focus: cx.focus_handle().tab_stop(true),
         }
     }
 

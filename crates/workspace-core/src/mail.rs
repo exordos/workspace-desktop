@@ -5,7 +5,9 @@ mod attachments;
 mod body;
 mod drafts;
 mod events;
+mod mailboxes;
 mod reply;
+mod system_folders;
 mod wire;
 mod write;
 
@@ -15,6 +17,7 @@ pub use attachments::{
 pub use drafts::{DraftBody, DraftFields, DraftPage, DraftPageMarker, MailDraft};
 pub(crate) use events::decode_change;
 pub use events::{MailChange, MailChangeKind, MailResource};
+pub use mailboxes::{ConnectMailbox, MailboxConnection, MailboxEndpoint, MailboxTls};
 pub use reply::{ReplyMode, reply_fields};
 pub use write::{CreateFolder, MessageAction, can_move_message};
 
@@ -200,6 +203,8 @@ pub enum MailError {
     Busy, // Предыдущая команда ещё сверяет результат.
     #[error("the mail change could not be confirmed")]
     UnknownWrite, // Команда могла примениться, но итог пока нельзя подтвердить.
+    #[error("the Sent folder could not be prepared before sending")]
+    SentFolder, // Отправка ещё не началась, можно повторить её после подготовки папки.
 }
 
 /// Читает и меняет почту по HTTPS с токеном текущей сессии IAM.

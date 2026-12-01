@@ -10,9 +10,8 @@ use uuid::Uuid;
 
 use self::wire::{CreateDraftWire, DraftRow, ExpectedDraft};
 use super::{
-    DeliveryStatus, FolderKind, MAILBOXES_PATH, MailClient, MailError, Mailbox, MessageDetails,
-    MessageQuery, MessageScope, OwnerContext, SessionGeneration,
-    wire::{MailboxRow, MessageDetailsRow},
+    DeliveryStatus, FolderKind, MailClient, MailError, MessageDetails, MessageQuery, MessageScope,
+    OwnerContext, SessionGeneration, wire::MessageDetailsRow,
 };
 
 pub use wire::{DraftBody, DraftFields, MailDraft};
@@ -325,10 +324,17 @@ impl MailClient {
         if !expected_fields.sendable() {
             return Err(MailError::Validation);
         }
-        let mailbox = self.mailbox_for_send(owner, generation, mailbox_id).await?;
+        let mailbox = self.get_mailbox(owner, generation, mailbox_id).await?;
         if !mailbox.can_send() || mailbox.address.as_deref() != Some(draft.from_address.as_str()) {
             return Err(MailError::Validation);
         }
+        // Если провайдер не отдал папку отправленных, серверу всё равно нужна цель после SMTP.
+        self.ensure_system_folder(owner, generation, mailbox_id, FolderKind::Sent)
+            .await
+            .map_err(|error| match error {
+                MailError::Auth(_) | MailError::Unauthorized => error,
+                _ => MailError::SentFolder,
+            })?;
         let response = self
             .write_response::<MessageDetailsRow, ()>(
                 owner,
@@ -380,29 +386,6 @@ impl MailClient {
             Err(error @ MailError::Auth(_)) => Err(error),
             Err(_) => Err(MailError::UnknownWrite),
         }
-    }
-
-    /// Читает конкретный внешний ящик под тем же IAM-контекстом.
-    async fn mailbox_for_send(
-        &self,
-        owner: &OwnerContext,
-        generation: SessionGeneration,
-        id: Uuid,
-    ) -> Result<Mailbox, MailError> {
-        self.get(
-            owner,
-            generation,
-            &format!("{MAILBOXES_PATH}{id}"),
-            &[],
-            |row: MailboxRow, _| async move {
-                let mailbox = row.into_mailbox(owner)?.ok_or(MailError::NotFound)?;
-                if mailbox.id != id {
-                    return Err(MailError::InvalidResponse);
-                }
-                Ok(mailbox)
-            },
-        )
-        .await
     }
 
     /// Возвращает только исходящее письмо, подтверждающее прежнюю команду отправки.

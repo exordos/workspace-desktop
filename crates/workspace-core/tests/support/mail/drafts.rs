@@ -6,6 +6,7 @@ use workspace_core::mail::{DraftBody, DraftFields, ReplyMode, reply_fields};
 const DRAFT: Uuid = Uuid::from_u128(80);
 const OTHER_DRAFT: Uuid = Uuid::from_u128(81);
 const DRAFTS: Uuid = Uuid::from_u128(82);
+const SENT: Uuid = Uuid::from_u128(83);
 const FROM: &str = "mail@example.org";
 
 /// Возвращает поля типичного незаконченного письма.
@@ -58,6 +59,14 @@ fn folder() -> Value {
         "uuid": DRAFTS, "project_id": "project", "external_account_uuid": ACCOUNT,
         "name": "Черновики", "kind": "drafts", "unread_count": 0
     })
+}
+
+/// Возвращает список с папкой, куда сервер поместит доставленное письмо.
+fn folders_for_send() -> Value {
+    json!([folder(), {
+        "uuid": SENT, "project_id": "project", "external_account_uuid": ACCOUNT,
+        "name": "Отправленные", "kind": "sent", "unread_count": 0
+    }])
 }
 
 /// Возвращает почтовое подключение, которым сервер разрешает пользоваться.
@@ -202,6 +211,7 @@ async fn reconciles_send_without_another_post_and_exposes_delivery_status() {
         Step::get(A, &account, mailbox("syncing")),
         Step::get(A, &draft, saved.clone()),
         Step::get(A, &account, mailbox("active")),
+        Step::get(A, "mail/folders/", folders_for_send()),
         Step::post(A, &send, None, Value::Null).status(503),
         Step::get(A, &mail, Value::Null).status(404),
         Step::get(A, &draft, saved),
@@ -272,6 +282,48 @@ async fn refuses_to_send_a_revision_changed_by_another_client() {
     server.verify().await;
 }
 
+/// Потеря ответа при создании папки останавливает отправку до вызова SMTP.
+#[tokio::test]
+async fn keeps_draft_when_the_sent_folder_write_is_unconfirmed() {
+    let path = format!("mail/drafts/{DRAFT}");
+    let save = stored(DRAFT, &fields());
+    let server = Server::start(vec![
+        Step::get(A, &path, save.clone()),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        Step::get(A, "mail/folders/", json!([folder()])),
+        Step::post(
+            A,
+            "mail/folders/",
+            Some(json!({
+                "external_account_uuid": ACCOUNT, "kind": "sent", "name": "Sent (Workspace)"
+            })),
+            Value::Null,
+        )
+        .lost(),
+        Step::get(A, "mail/folders/", json!([folder()])),
+        Step::get(A, &path, save),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, A);
+    let client = server.client(&fixture);
+    assert_eq!(
+        client
+            .send_draft(&owner, generation, DRAFT, &fields())
+            .await,
+        Err(MailError::SentFolder),
+    );
+    assert_eq!(
+        client
+            .get_draft(&owner, generation, DRAFT)
+            .await
+            .unwrap()
+            .fields,
+        fields()
+    );
+    server.verify().await;
+}
+
 /// Проверяет остановку устаревшей правки и подтверждение уже сохранённой целевой версии.
 #[tokio::test]
 async fn refuses_to_overwrite_a_different_saved_revision() {
@@ -319,6 +371,7 @@ async fn discards_queued_confirmation_after_relogin() {
     let server = Server::start(vec![
         Step::get(A, &draft, stored(DRAFT, &fields())),
         Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        Step::get(A, "mail/folders/", folders_for_send()),
         post,
         Step::get(A, &draft, Value::Null).status(404),
         Step::get(A, format!("mail/messages/{DRAFT}"), outgoing("sent")),

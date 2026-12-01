@@ -15,10 +15,18 @@ use super::{
 /// Поля внешнего подключения, нужные для выбора ящика.
 #[derive(Deserialize)]
 pub(super) struct MailboxRow {
+    #[serde(flatten)]
+    identity: MailboxIdentityRow, // Общие поля внешнего подключения.
+    settings: Option<MailboxSettings>, // Только почтовый адрес из настроек.
+}
+
+/// Общие поля списка и карточки подключения. Настройки провайдера читаются отдельно.
+#[derive(Deserialize)]
+pub(super) struct MailboxIdentityRow {
     uuid: Uuid,                        // Идентификатор подключения на сервере.
     project_id: String,                // Проект, который владеет подключением.
+    owner_user_uuid: Option<String>,   // Пользователь, если сервер его указал.
     provider: String,                  // Тип поставщика внешнего сервиса.
-    settings: Option<MailboxSettings>, // Только почтовый адрес из настроек.
     status: String,                    // Состояние подключения по данным сервера.
     disabled: bool,                    // Остановлена ли синхронизация.
     error_description: Option<String>, // Детали ошибки, когда они есть.
@@ -34,7 +42,44 @@ struct MailboxSettings {
 impl MailboxRow {
     /// Возвращает ящик этого проекта, если подключение обслуживает почту.
     pub(super) fn into_mailbox(self, owner: &OwnerContext) -> Result<Option<Mailbox>, MailError> {
+        self.identity
+            .into_mailbox(owner, self.settings.and_then(|settings| settings.email))
+    }
+
+    /// Возвращает почтовый ящик с тем UUID, который запросил вызывающий код.
+    pub(super) fn into_requested_mailbox(
+        self,
+        owner: &OwnerContext,
+        id: Uuid,
+    ) -> Result<Mailbox, MailError> {
+        self.identity.check_id(id)?;
+        self.into_mailbox(owner)?.ok_or(MailError::NotFound)
+    }
+}
+
+impl MailboxIdentityRow {
+    /// Сверяет UUID карточки с запрошенным подключением.
+    pub(super) fn check_id(&self, id: Uuid) -> Result<(), MailError> {
+        if self.uuid != id {
+            return Err(MailError::InvalidResponse);
+        }
+        Ok(())
+    }
+
+    /// Возвращает поля почтового ящика после проверки проекта и пользователя.
+    pub(super) fn into_mailbox(
+        self,
+        owner: &OwnerContext,
+        address: Option<String>,
+    ) -> Result<Option<Mailbox>, MailError> {
         check_project(owner, &self.project_id, self.uuid)?;
+        if self
+            .owner_user_uuid
+            .as_ref()
+            .is_some_and(|user| user != &owner.user_id)
+        {
+            return Err(MailError::InvalidResponse);
+        }
         if !self
             .capabilities
             .iter()
@@ -52,7 +97,7 @@ impl MailboxRow {
         Ok(Some(Mailbox {
             id: self.uuid,
             provider: self.provider,
-            address: self.settings.and_then(|settings| settings.email),
+            address,
             status,
             disabled: self.disabled,
             error_description: self.error_description,

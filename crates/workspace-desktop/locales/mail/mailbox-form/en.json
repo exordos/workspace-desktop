@@ -1,0 +1,40 @@
+{
+  "mail": {
+    "mailboxForm": {
+      "connectTitle": "Connect a mailbox",
+      "connectAnother": "Connect another mailbox",
+      "connect": "Connect",
+      "email": "Email address",
+      "username": "Username (optional)",
+      "password": "Password or app password",
+      "newPassword": "New password or app password",
+      "imap": "Incoming mail (IMAP)",
+      "smtp": "Outgoing mail (SMTP)",
+      "host": "Server name",
+      "port": "Port",
+      "implicit": "TLS",
+      "startTls": "STARTTLS",
+      "passwordTitle": "Update mailbox password",
+      "savePassword": "Save password",
+      "reconnectTitle": "Reconnect mailbox",
+      "reconnect": "Reconnect",
+      "disableTitle": "Disconnect mailbox",
+      "disable": "Disconnect",
+      "disableExplanation": "Synchronization will stop. Imported messages and drafts will stay in Workspace.",
+      "cancel": "Cancel",
+      "pending": "Please wait…",
+      "retry": "Retry request",
+      "checkStatus": "Check status",
+      "emailInvalid": "Enter a valid email address.",
+      "hostRequired": "Enter the mail server name.",
+      "portInvalid": "Enter a port between 1 and 65535.",
+      "passwordRequired": "Enter the mailbox or app password.",
+      "requestFailed": "Couldn't complete the request. Try again.",
+      "forbidden": "Ask your organization administrator for permission to manage mailboxes.",
+      "unknownResult": "The server hasn't confirmed the result. Check the status or retry the request.",
+      "invalidSettings": "The server rejected the settings. Check the information you entered.",
+      "unavailable": "Mailbox management is currently unavailable.",
+      "notFound": "This mailbox was not found. Refresh the mailbox list."
+    }
+  }
+}

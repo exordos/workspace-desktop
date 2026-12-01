@@ -25,7 +25,7 @@ impl LiveMail {
             .gap_2()
             .child(
                 button
-                    .render(palette, None, move |_, app| {
+                    .render(palette, Some(self.compose_focus()), move |_, app| {
                         let _ = write.update(app, |page, cx| page.new_draft(cx));
                     })
                     .debug_selector(|| "mail-compose".into()),
@@ -38,6 +38,7 @@ impl LiveMail {
                     let _ = list.update(app, |page, cx| page.open_drafts(cx));
                 },
             ));
+        commands = commands.children(self.render_sender_choice(palette, cx));
         if let Some(problem) = self.drafts.problem {
             commands = commands.child(
                 label(palette, TextRole::Caption, self.language.tr(problem))

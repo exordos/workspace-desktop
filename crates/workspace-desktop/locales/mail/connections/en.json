@@ -1,0 +1,14 @@
+{
+  "mail": {
+    "connections": {
+      "menu": "Mailbox actions",
+      "checking": "Checking connection…",
+      "connectionError": "Connection error. Saved messages are still available.",
+      "disableRejected": "Could not disconnect. Wait for outgoing messages to finish sending and try again.",
+      "chooseSender": "Choose a sender address",
+      "preparingDrafts": "Preparing the Drafts folder…",
+      "prepareDraftsFailed": "Could not prepare the Drafts folder",
+      "prepareSentFailed": "Could not prepare the Sent folder. Your message is saved as a draft."
+    }
+  }
+}

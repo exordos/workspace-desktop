@@ -4,6 +4,8 @@
 mod attachments;
 mod background;
 mod compose;
+mod connections;
+mod stand;
 mod write;
 
 use gpui::{ScrollDelta, ScrollWheelEvent, point};
@@ -39,6 +41,7 @@ pub(super) struct Fixture {
     delayed: Option<Delayed>,          // Включается в сценарии быстрых переключений.
     writing: Option<write::Fixture>,   // Включает хранимые сервером флаги и папки.
     compose: Option<compose::Fixture>, // Серверный редактор, черновики и очередь SMTP.
+    connections: Option<connections::Fixture>, // Подключения и служебные папки MAIL-011.
     attachments: Option<attachments::Fixture>, // Метаданные и файлы открытого письма.
     background: Option<background::Fixture>, // Управляемая сводка входящих для двух входов.
 }
@@ -87,6 +90,9 @@ impl Fixture {
         }
         if let Some(compose) = &self.compose {
             return compose.respond(request, owner).await;
+        }
+        if let Some(connections) = &self.connections {
+            return connections.respond(request, owner).await;
         }
         if let Some(writing) = &self.writing {
             return writing.respond(request, owner).await;

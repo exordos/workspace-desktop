@@ -137,7 +137,7 @@ impl LiveMail {
     }
 
     /// Возвращает ящик текущей папки или избранного.
-    fn selected_mailbox(&self) -> Option<Uuid> {
+    pub(super) fn selected_mailbox(&self) -> Option<Uuid> {
         if let Some(scope) = self.starred_scope {
             return match scope {
                 MessageScope::Mailbox(id) => Some(id),
@@ -201,23 +201,94 @@ impl LiveMail {
 
     /// Открывает новое письмо или разворачивает текущий черновик.
     pub(super) fn new_draft(&mut self, cx: &mut Context<Self>) {
+        if self.mailbox_form_is_open() {
+            return;
+        }
         if self.restore_draft(cx) {
             return;
         }
         self.drafts.open_task = None;
-        let mailbox = self.selected_mailbox();
-        if let Some(binding) = self.new_binding(mailbox, mailbox.is_some()) {
-            self.show_editor(binding, DraftFields::default(), ComposeMode::New, false, cx);
-        } else {
-            self.draft_problem("mail.page.noDraftFolder", cx);
+        self.drafts.problem = None;
+        self.choose_compose_mailbox(cx);
+    }
+
+    /// Открывает редактор для конкретного адреса и подтверждённой папки черновиков.
+    pub(super) fn open_mailbox_draft(
+        &mut self,
+        id: Uuid,
+        prepared: Option<&Folder>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.drafts.active.is_some() {
+            return true;
         }
+        let Some(mailbox) = self
+            .connected_mailbox(id)
+            .filter(|mailbox| mailbox.can_send())
+        else {
+            return false;
+        };
+        let binding = if let Some(folder) = prepared
+            .filter(|folder| folder.mailbox_id == Some(id) && folder.kind == FolderKind::Drafts)
+        {
+            DraftBinding {
+                id: Uuid::new_v4(),
+                folder: folder.id,
+                mailbox: Some(id),
+                sender: mailbox.address.clone().unwrap_or_default(),
+                can_send: true,
+            }
+        } else if let Some(binding) = self.new_binding(Some(id), true) {
+            binding
+        } else {
+            return false;
+        };
+        self.show_editor(binding, DraftFields::default(), ComposeMode::New, false, cx);
+        true
+    }
+
+    /// Обновляет возможность отправки, сохраняя адрес, содержимое и фокус редактора.
+    pub(super) fn update_mailbox_sender(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = &self.drafts.active else {
+            return;
+        };
+        let can_send = active
+            .binding
+            .mailbox
+            .and_then(|id| self.connected_mailbox(id))
+            .is_some_and(|mailbox| {
+                mailbox.can_send()
+                    && mailbox.address.as_deref() == Some(active.binding.sender.as_str())
+            });
+        if can_send == active.binding.can_send {
+            return;
+        }
+        let Some(active) = self.drafts.active.as_mut() else {
+            return;
+        };
+        active.binding.can_send = can_send;
+        if matches!(active.phase, Phase::Editing) {
+            if can_send && active.status == Some("mail.page.senderUnavailable") {
+                active.status = None;
+            } else if !can_send {
+                active.status = Some("mail.page.senderUnavailable");
+            }
+        }
+        self.drafts.editor.update(cx, |editor, cx| {
+            editor.set_live_send_available(can_send, cx)
+        });
+        self.sync_editor_status(cx);
     }
 
     /// Читает исходное письмо и применяет общие правила адресов ответа.
     pub(super) fn answer_message(&mut self, request: &ComposeRequest, cx: &mut Context<Self>) {
+        if self.mailbox_form_is_open() {
+            return;
+        }
         if self.restore_draft(cx) {
             return;
         }
+        self.cancel_mailbox_navigation();
         let Ok(id) = Uuid::parse_str(&request.message.id) else {
             return;
         };
@@ -246,7 +317,10 @@ impl LiveMail {
                 .await;
             let _ = page.update(cx, |page, cx| {
                 page.drafts.open_task = None;
-                if page.reader_revision != revision || page.drafts.active.is_some() {
+                if page.reader_revision != revision
+                    || page.drafts.active.is_some()
+                    || page.mailbox_form_is_open()
+                {
                     return;
                 }
                 match Problem::result(result) {
@@ -276,10 +350,24 @@ impl LiveMail {
 
     /// Открывает свежую версию выбранного серверного черновика.
     fn open_draft(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        if self.mailbox_form_is_open() {
+            return;
+        }
         if self.restore_draft(cx) {
             return;
         }
+        self.cancel_mailbox_navigation();
         self.read_draft(id, None, cx);
+    }
+
+    /// Проверяет, открыта ли коллекция черновиков поверх физической папки.
+    pub(super) fn shows_server_drafts(&self) -> bool {
+        self.drafts.list.is_some()
+    }
+
+    /// Отменяет ещё не показанный черновик перед вводом пароля ящика.
+    pub(super) fn cancel_pending_draft_open(&mut self) {
+        self.drafts.open_task = None;
     }
 
     /// Читает серверную версию для открытия или явной замены после конфликта.
@@ -296,7 +384,7 @@ impl LiveMail {
                 } else {
                     page.drafts.list.is_some() && page.drafts.active.is_none()
                 };
-                if !wanted { return; }
+                if !wanted || page.mailbox_form_is_open() { return; }
                 match Problem::result(result) {
                     Ok(draft) => {
                         let can_send = page.groups.iter().any(|group| matches!(&group.source,
@@ -615,6 +703,7 @@ impl LiveMail {
 
     /// Открывает коллекцию Workspace для ящика выбранной папки.
     fn open_drafts(&mut self, cx: &mut Context<Self>) {
+        self.cancel_mailbox_navigation();
         self.close_reader(false, cx);
         self.clear_bulk_selection();
         let scope = self

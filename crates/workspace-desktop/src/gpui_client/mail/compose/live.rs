@@ -116,6 +116,18 @@ impl MailCompose {
         }
     }
 
+    /// Меняет доступность отправки после переподключения или остановки ящика.
+    pub(in crate::gpui_client::mail) fn set_live_send_available(
+        &mut self,
+        can_send: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(live) = &mut self.live {
+            live.can_send = can_send;
+            cx.notify();
+        }
+    }
+
     /// Закрывает редактор только после решения рабочей страницы.
     pub(in crate::gpui_client::mail) fn close_live(&mut self, cx: &mut Context<Self>) {
         self.visible = false;

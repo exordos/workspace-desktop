@@ -803,7 +803,9 @@ impl Client {
             && self.status().is_none()
             && self.mail_session_status() == Some(SessionStatus::Active);
         let Some(session) = self.shell.selected().filter(|_| visible) else {
-            self.mail = None;
+            if let Some(mail) = self.mail.take() {
+                mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+            }
             return;
         };
         let language = super::preferences::Preferences::read(cx).language;
@@ -818,6 +820,9 @@ impl Client {
         let session = session.clone();
         let runtime = self.runtime.clone();
         // Новое представление имеет свои задачи и не принимает ответы прежнего входа.
+        if let Some(mail) = self.mail.take() {
+            mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+        }
         self.mail = Some(cx.new(|cx| LiveMail::new(runtime, session, language, cx)));
     }
 

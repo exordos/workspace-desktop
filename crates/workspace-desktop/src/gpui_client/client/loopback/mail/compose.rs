@@ -6,6 +6,7 @@ use super::*;
 
 const DRAFTS: &str = "/api/workspace/v1/mail/drafts/";
 const STORAGE_FOLDER: &str = "00000000-0000-0000-0000-000000000325";
+const SENT_FOLDER: &str = "00000000-0000-0000-0000-000000000326";
 const OWN_ADDRESS: &str = "alpha@fixture.test";
 
 /// Хранит серверные записи и число фактически принятых команд.
@@ -65,7 +66,8 @@ impl Fixture {
                 BOXES => json!([mailbox()]),
                 FOLDERS => json!([
                     folder(INBOX, "Inbox", "inbox"),
-                    folder(STORAGE_FOLDER, "Drafts", "drafts")
+                    folder(STORAGE_FOLDER, "Drafts", "drafts"),
+                    folder(SENT_FOLDER, "Sent", "sent"),
                 ]),
                 MESSAGES => {
                     if query_value(&request, "folder_uuid") == Some(INBOX) {
@@ -341,7 +343,11 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
     );
     {
         let records = fixture.records.lock().unwrap();
-        let draft = records.drafts.values().next().expect("сохранённый черновик");
+        let draft = records
+            .drafts
+            .values()
+            .next()
+            .expect("сохранённый черновик");
         assert_eq!(
             draft["payload"]["parts"],
             json!([{"kind": "text", "content": "**Body**"}]),
