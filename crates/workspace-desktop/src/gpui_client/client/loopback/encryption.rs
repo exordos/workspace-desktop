@@ -348,6 +348,7 @@ pub(super) struct ProtectedWire {
     quoted_file: bool,  // Оригинал цитаты содержит свой отдельный файл.
     bulk: bool,         // Дополнительная тема известна SQLite, но отсутствует на открытой странице.
     unavailable_reply: Mutex<Option<Uuid>>, // Один точный запрос подтверждения вернёт временный отказ.
+    omitted_from_page: Mutex<Option<Uuid>>, // Прежний оригинал может отсутствовать в новом окне истории.
 }
 
 /// Управляет моментом ответа в проверке открытия звонка.
@@ -449,6 +450,11 @@ impl ProtectedWire {
                     })
                     .cloned(),
             );
+            if let Some(omitted) = *self.omitted_from_page.lock().unwrap() {
+                rows.retain(|row| {
+                    row["uuid"].as_str().and_then(|id| id.parse().ok()) != Some(omitted)
+                });
+            }
             let ascending = query_value(request, "sort_dir") == Some("asc");
             if let Some(marker) = query_value(request, "page_marker") {
                 let offset = rows
@@ -939,6 +945,266 @@ fn protected_history_quote_click_enter_and_key_revocation(cx: &mut TestAppContex
         source_route,
         "после отзыва ключа переход не меняется"
     );
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Показывает защищённое фото над полем ответа и убирает его при отзыве исходного ключа.
+#[gpui::test]
+fn protected_reply_thumbnail_disappears_after_source_key_revocation(cx: &mut TestAppContext) {
+    protected_reply_revocation(cx, ProtectedReplyRevocation::Key);
+}
+
+/// Удаление в Core прекращает вывод защищённой цитаты до получения события окном.
+#[gpui::test]
+fn protected_reply_text_stops_painting_before_history_update_reaches_window(
+    cx: &mut TestAppContext,
+) {
+    protected_reply_revocation(cx, ProtectedReplyRevocation::CurrentWindow);
+}
+
+/// Новое окно скрывает текст, а последующее удаление оригинала снимает саму цитату.
+#[gpui::test]
+fn protected_reply_text_is_revoked_after_source_leaves_history_window(cx: &mut TestAppContext) {
+    protected_reply_revocation(cx, ProtectedReplyRevocation::OtherWindow);
+}
+
+/// Определяет, какой допуск перестаёт действовать в тесте защищённого ответа.
+#[derive(Clone, Copy)]
+enum ProtectedReplyRevocation {
+    Key,           // Удалён сам ключ оригинала.
+    CurrentWindow, // Core удалил оригинал, но окно ещё не приняло событие.
+    OtherWindow,   // Оригинал сначала ушёл из текущего окна, а затем был удалён.
+}
+
+/// Открывает ответ штатной кнопкой и проверяет отзыв при действующем или удалённом ключе.
+fn protected_reply_revocation(cx: &mut TestAppContext, change: ProtectedReplyRevocation) {
+    use workspace_core::{
+        storage::{Cursor, HistoryChange},
+        sync::{SyncChange, SyncUpdate},
+    };
+
+    const BUBBLE: &str = "history-quick-bubble-00000000-0000-0000-0000-0000000000ba";
+    const REPLY: &str = "reply-protected-message-00000000-0000-0000-0000-0000000000ba";
+    const FRAME: &str = "composer-protected-quote-thumbnail-00000000-0000-0000-0000-0000000000ba-0";
+    const TEXT: &str = "composer-protected-quote-text";
+
+    cx.update(bind_keys);
+    let server = Server::serve(Received {
+        direct_encrypted: AtomicBool::new(true),
+        protected_wire: Some(ProtectedWire {
+            presentation: true,
+            ..Default::default()
+        }),
+        ..Received::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    let hold_window_update = Arc::new(AtomicBool::new(false));
+    let skipped = Arc::new(AtomicBool::new(false));
+    ui.update(|_, app| {
+        let hold = hold_window_update.clone();
+        let skipped = skipped.clone();
+        let subscription = events.attach(&client, app, move |client, event, cx| {
+            if hold.load(Ordering::SeqCst) && matches!(event, RuntimeEvent::Sync(_)) {
+                skipped.store(true, Ordering::SeqCst);
+                return;
+            }
+            client.handle_runtime(event, cx);
+        });
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1150.), px(1300.)));
+    until(
+        ui,
+        "доступна защищённая личка",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "история показала закрытый исходник",
+        |ui| ui.debug_bounds(LOCKED_A).is_some(),
+    );
+    let (engine, activation) = ui.read(|app| {
+        runtime
+            .message_encryption(&client.read(app).shell.selected().unwrap().clone())
+            .unwrap()
+    });
+    let stream = STREAM.parse().unwrap();
+    let key_id = KEY.parse().unwrap();
+    engine
+        .save_key(&activation, stream, key_id, &GroupKey::from_bytes([7; 32]))
+        .unwrap();
+    until(
+        ui,
+        "подтверждены открытый исходник и редактор",
+        |ui| {
+            ui.debug_bounds(READABLE_A).is_some()
+                && ui.debug_bounds("workspace-composer-editor").is_some()
+        },
+    );
+    let bubble = ui.debug_bounds(BUBBLE).unwrap().center();
+    ui.simulate_mouse_move(bubble, None, Modifiers::none());
+    until(
+        ui,
+        "доступно действие ответа на защищённое фото",
+        |ui| ui.debug_bounds(REPLY).is_some(),
+    );
+    click_protected(ui, REPLY);
+    until(
+        ui,
+        "в редакторе появилось защищённое превью ответа",
+        |ui| ui.debug_bounds("composer-reply-preview").is_some(),
+    );
+    until(
+        ui,
+        "квадрат первого фото декодирован для композера",
+        |ui| {
+            ui.debug_bounds(FRAME)
+                .is_some_and(|frame| frame.size == size(px(48.), px(48.)))
+        },
+    );
+    until(
+        ui,
+        "точный защищённый исходник показан в композере",
+        |ui| ui.debug_bounds(TEXT).is_some(),
+    );
+
+    let reply_state = |ui: &VisualTestContext| {
+        ui.read(|app| {
+            let view = client.read(app).conversation.as_ref().unwrap().read(app);
+            let editor = view.tested_composer().unwrap().read(app);
+            (
+                view.tested_history_encryption_state(SEALED_A),
+                editor.has_reply_tabs(),
+                editor.draft(app).to_owned(),
+            )
+        })
+    };
+    let assert_fallback_in_fresh_frame = |ui: &mut VisualTestContext, width: f32| {
+        // GPUI оставляет координаты снятых селекторов. Новая ширина отличает текущую подпись от прежней.
+        let previous = ui.debug_bounds("quote-body-text");
+        ui.simulate_resize(size(px(width), px(1300.)));
+        until(
+            ui,
+            "в новом кадре композер показывает нейтральную подпись",
+            |ui| {
+                let Some(frame) = ui.debug_bounds("composer-reply-preview") else {
+                    return false;
+                };
+                ui.debug_bounds("quote-body-text").is_some_and(|body| {
+                    previous != Some(body)
+                        && (frame.right() - body.right() - px(8.)).abs() <= px(1.)
+                        && body.top() >= frame.top()
+                        && body.bottom() <= frame.bottom()
+                })
+            },
+        );
+    };
+    if matches!(change, ProtectedReplyRevocation::Key) {
+        engine.remove_key(&activation, stream, key_id).unwrap();
+        until(
+            ui,
+            "отзыв ключа закрыл цитату редактора и исходник",
+            |ui| {
+                let (origin, reply, _) = reply_state(ui);
+                origin == Some("locked") && !reply
+            },
+        );
+    } else {
+        const DRAFT: &str = "Черновик защищённого ответа";
+        ui.simulate_input(DRAFT);
+        ui.run_until_parked();
+        if matches!(change, ProtectedReplyRevocation::OtherWindow) {
+            *server
+                .state
+                .protected_wire
+                .as_ref()
+                .unwrap()
+                .omitted_from_page
+                .lock()
+                .unwrap() = Some(SEALED_A);
+            ui.update(|_, app| {
+                let conversation = client.read(app).conversation.as_ref().unwrap().clone();
+                conversation.update(app, |view, cx| view.reload(&view.address().clone(), cx));
+            });
+            until(
+                ui,
+                "новое окно подтверждено без прежнего оригинала",
+                |ui| {
+                    ui.read(|app| {
+                        let view = client.read(app).conversation.as_ref().unwrap().read(app);
+                        view.has_access()
+                            && view.tested_history_encryption_state(SEALED_A).is_none()
+                    })
+                },
+            );
+            assert_fallback_in_fresh_frame(ui, 1230.);
+            assert_eq!(reply_state(ui), (None, true, DRAFT.into()));
+        }
+
+        hold_window_update.store(true, Ordering::SeqCst);
+        let session = activation.session().clone();
+        let update_session = session.clone();
+        futures::executor::block_on(runtime.request(move |services| async move {
+            services.sync.apply(
+                &update_session.owner,
+                update_session.generation,
+                SOURCE_ID,
+                Event::HistoryChanged {
+                    cursor: Cursor {
+                        epoch_generation: "local".into(),
+                        epoch_version: 101,
+                    },
+                    change: HistoryChange::RemoveMessage(SEALED_A.to_string()),
+                },
+            )
+        }))
+        .unwrap()
+        .unwrap();
+        until(
+            ui,
+            "удаление записано Core, но ещё не передано в окно",
+            |_| skipped.load(Ordering::SeqCst),
+        );
+        assert!(engine.prepare(&activation, stream, key_id).is_ok());
+        assert_fallback_in_fresh_frame(ui, 1350.);
+        let (origin, reply, draft) = reply_state(ui);
+        if matches!(change, ProtectedReplyRevocation::CurrentWindow) {
+            assert_eq!(origin, Some("readable"));
+        }
+        assert!(reply);
+        assert_eq!(draft, DRAFT);
+
+        ui.update(|_, app| {
+            client.update(app, |view, cx| {
+                view.handle_runtime(
+                    RuntimeEvent::Sync(SyncUpdate {
+                        context: session.owner,
+                        generation: session.generation,
+                        change: SyncChange::HistoryMessageChanged {
+                            message_id: SEALED_A,
+                        },
+                    }),
+                    cx,
+                );
+            });
+        });
+        until(
+            ui,
+            "событие сняло цитату, сохранив ввод",
+            |ui| {
+                let (_, reply, draft) = reply_state(ui);
+                !reply && draft == DRAFT
+            },
+        );
+    }
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

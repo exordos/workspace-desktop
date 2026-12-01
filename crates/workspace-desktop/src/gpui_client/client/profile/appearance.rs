@@ -1,4 +1,4 @@
-//! Панель «Внешний вид». Рисует раскрываемые секции и переключатель анимаций.
+//! Панель «Внешний вид». Рисует раскрываемые секции и переключатели оформления.
 //! Передаёт выбор локальному профилю или панели папок.
 
 use gpui::{
@@ -77,6 +77,7 @@ enum Change {
     Vertical(bool),        // Вертикальная панель папок, иначе горизонтальные вкладки.
     Density(ChatDensity),  // Плотность строк каталога.
     Animations,            // Переключить анимации для локального профиля.
+    FullQuoteText,         // Переключить полный текст цитат для текущего входа.
 }
 
 /// Живое содержимое страницы под общей шапкой стека.
@@ -151,16 +152,16 @@ impl Appearance {
                 Preferences::set_animations_enabled(cx, !enabled)
             }
             change => {
-                let result = Preferences::update(cx, |settings| {
-                    let appearance = &mut settings.appearance;
-                    match change {
-                        Change::Theme(value) => appearance.theme = value,
-                        Change::Palette(value) => appearance.palette = value,
-                        Change::Sort(value) => appearance.sort = value,
-                        Change::Density(value) => appearance.density = value,
-                        Change::Vertical(_) | Change::Animations => {
-                            unreachable!("выбор сохраняется отдельно от настроек аккаунта")
-                        }
+                let result = Preferences::update(cx, |settings| match change {
+                    Change::Theme(value) => settings.appearance.theme = value,
+                    Change::Palette(value) => settings.appearance.palette = value,
+                    Change::Sort(value) => settings.appearance.sort = value,
+                    Change::Density(value) => settings.appearance.density = value,
+                    Change::FullQuoteText => {
+                        settings.show_full_quote_text = !settings.show_full_quote_text;
+                    }
+                    Change::Vertical(_) | Change::Animations => {
+                        unreachable!("выбор сохраняется отдельно от настроек аккаунта")
                     }
                 });
                 window.refresh();
@@ -213,27 +214,24 @@ impl Appearance {
         )
     }
 
-    /// Показывает общий выбор и передаёт нажатие в настройки локального профиля.
-    fn animations_switch(
+    /// Показывает состояние переключателя и передаёт нажатие странице настроек.
+    fn switch(
+        (id, title, icon): (&'static str, &'static str, Icon),
+        enabled: bool,
+        change: Change,
         palette: Palette,
-        language: Language,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let enabled = Preferences::animations_enabled(cx);
+        let state = if enabled { "on" } else { "off" };
         appearance_row(
-            "right-panel-appearance-animations".into(),
-            language.tr("desktop.appearance.interfaceAnimations"),
-            Icon::DesktopWindows.element(px(22.), palette.text_secondary),
-            switch_indicator(palette, enabled).debug_selector(move || {
-                if enabled {
-                    "right-panel-appearance-animations-on".into()
-                } else {
-                    "right-panel-appearance-animations-off".into()
-                }
-            }),
+            format!("right-panel-appearance-{id}"),
+            title,
+            icon.element(px(22.), palette.text_secondary),
+            switch_indicator(palette, enabled)
+                .debug_selector(move || format!("right-panel-appearance-{id}-{state}")),
             true,
             palette,
-            Self::select(cx, Change::Animations),
+            Self::select(cx, change),
         )
     }
 
@@ -358,7 +356,29 @@ impl Render for Appearance {
                 sections = sections.child(self.options(section, palette, language, cx));
             }
         }
-        let sections = sections.child(Self::animations_switch(palette, language, cx));
+        let sections = sections
+            .child(Self::switch(
+                (
+                    "animations",
+                    language.tr("desktop.appearance.interfaceAnimations"),
+                    Icon::DesktopWindows,
+                ),
+                Preferences::animations_enabled(cx),
+                Change::Animations,
+                palette,
+                cx,
+            ))
+            .child(Self::switch(
+                (
+                    "full-quote-text",
+                    language.tr("desktop.appearance.showFullQuoteText"),
+                    Icon::Reply,
+                ),
+                Preferences::read(cx).show_full_quote_text,
+                Change::FullQuoteText,
+                palette,
+                cx,
+            ));
         div()
             .id("profile-appearance-page")
             .debug_selector(|| "profile-appearance-page".into())

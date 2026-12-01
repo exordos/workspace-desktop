@@ -20,7 +20,7 @@ use image::{
 use uuid::Uuid;
 use workspace_core::{
     messenger::{
-        encryption::EncryptionActivation,
+        encryption::{EncryptionActivation, ProtectedMessage},
         files::{MediaFile, ProtectedPreviewPermit},
         history::MediaAccess,
         references::MediaReference,
@@ -44,7 +44,10 @@ mod video;
 use crate::gpui_client::{
     preferences::{Language, Preferences},
     runtime::RuntimeClient,
-    ui::{Button, ButtonAppearance, Icon, Palette, SURFACE_RADIUS, TextRole, activate, label},
+    ui::{
+        Button, ButtonAppearance, Icon, PANEL_RADIUS, Palette, SURFACE_RADIUS, TextRole, activate,
+        label,
+    },
 };
 pub(super) use protected::ProtectedAttachment;
 use protected::{CardAddress, PreviewLoad, ProtectedThumbnails};
@@ -54,6 +57,7 @@ const MAX_ENCODED_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_SOURCE_SIDE: u32 = 4096;
 const MAX_VIEW_SIDE: u32 = 2048;
 pub(super) const FILE_CARD_WIDTH: Pixels = px(242.);
+pub(super) const QUOTE_IMAGE_SIZE: Pixels = px(48.);
 
 /// Считает вызовы Canvas и кадры, допущенные к выводу изображений.
 #[cfg(all(test, feature = "gpui-test"))]
@@ -67,6 +71,45 @@ pub(super) struct AttachmentKey {
     pub message: Uuid,   // Публичный UUID сообщения.
     pub file: Uuid,      // UUID вложения.
     pub position: usize, // Порядок ссылки в исходном тексте.
+}
+
+/// Выбирает имя из метаданных или осмысленную подпись ссылки.
+pub(super) fn media_title(reference: &MediaReference) -> Option<&str> {
+    reference
+        .name
+        .as_deref()
+        .or_else(|| (!reference.label.trim().is_empty()).then_some(reference.label.as_str()))
+}
+
+/// Возвращает ключ подписи по типу вложения, когда имени нет.
+pub(super) fn media_title_key(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "desktop.messenger.history.photo",
+        MediaKind::Video => "desktop.messenger.history.video",
+        _ => "desktop.messenger.history.attachment",
+    }
+}
+
+/// Выбирает первое фото в исходном порядке, включая его точное место для проверки доступа.
+pub(super) fn quote_image_key(message: Uuid, media: &[MediaReference]) -> Option<AttachmentKey> {
+    let (position, reference) = media
+        .iter()
+        .enumerate()
+        .find(|(_, reference)| reference.kind == MediaKind::Image)?;
+    Some(AttachmentKey {
+        message,
+        file: reference.file_id,
+        position,
+    })
+}
+
+/// Задаёт квадратное кадрирование и одинаковое скругление миниатюры цитаты.
+pub(super) fn quote_image_tile() -> Tile {
+    Tile {
+        ratio: 1.,
+        crop: true,
+        corners: Corners::all(PANEL_RADIUS),
+    }
 }
 
 /// Источник открытия определяет способ проверки ссылки и возврат фокуса.
@@ -220,8 +263,18 @@ impl Attachments {
         activation: Option<&EncryptionActivation>,
         cx: &Context<Conversation>,
     ) -> Cards {
+        self.cards_for(address, activation, cx.entity().downgrade())
+    }
+
+    /// Передаёт возможностям вложений владельца экрана и текущий допуск к истории.
+    fn cards_for(
+        &self,
+        address: &ConversationAddress,
+        activation: Option<&EncryptionActivation>,
+        target: WeakEntity<Conversation>,
+    ) -> Cards {
         Cards {
-            target: cx.entity().downgrade(),
+            target: target.clone(),
             enabled: self.runtime.is_some() && self.access.is_some(),
             inline_thumbs: self.inline_thumbs.clone(),
             inline_load: self.runtime.as_ref().zip(self.access.as_ref()).map(
@@ -248,7 +301,7 @@ impl Attachments {
             sticker_load: self.runtime.as_ref().map(|runtime| stickers::Load {
                 runtime: runtime.clone(),
                 address: address.clone(),
-                target: cx.entity().downgrade(),
+                target,
             }),
             focus: self.focus.clone(),
         }
@@ -300,7 +353,7 @@ impl Attachments {
         cx: &mut Context<Conversation>,
     ) {
         self.clipboard.invalidate(&affected);
-        self.inline_thumbs.retain(|key| !affected(key), cx);
+        self.retain_inline(|key| !affected(key), cx);
         self.video.invalidate(|key| !affected(key), cx);
         self.protected_thumbs
             .retain(|source| !affected(source.key), cx);
@@ -342,7 +395,7 @@ impl Attachments {
         protected: impl Fn(&ProtectedAttachment) -> bool,
         cx: &mut Context<Conversation>,
     ) {
-        self.inline_thumbs.retain(&contains, cx);
+        self.retain_inline(&contains, cx);
         self.video.retain_sources(&contains, &protected, cx);
         if self.viewer.as_ref().is_some_and(|viewer| {
             !viewer.from_gallery
@@ -357,6 +410,22 @@ impl Attachments {
             .borrow_mut()
             .retain(|(key, quote), _| quote.is_some() || contains(*key));
         self.protected_thumbs.retain(protected, cx);
+    }
+
+    /// Убирает устаревшие кадры сразу и уведомляет цитаты после обновления окна истории.
+    fn retain_inline(&self, keep: impl Fn(AttachmentKey) -> bool, cx: &mut Context<Conversation>) {
+        let changed_quotes = self.inline_thumbs.retain(keep, cx);
+        if changed_quotes.is_empty() {
+            return;
+        }
+        let target = cx.entity().downgrade();
+        cx.defer(move |app| {
+            let _ = target.update(app, |view, cx| {
+                for source in changed_quotes {
+                    view.quote_thumbnail_changed(source, cx);
+                }
+            });
+        });
     }
 
     /// Рисует самостоятельный слой фото поверх рабочего окна.
@@ -540,6 +609,47 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    /// Показывает миниатюру целой открытой цитаты через кэш и допуск текущей истории.
+    pub(super) fn render_quote_thumbnail(
+        &self,
+        key: AttachmentKey,
+        palette: Palette,
+        app: &mut App,
+    ) -> Option<AnyElement> {
+        Some(self.inline_thumbs.render(
+            key,
+            inline::Frame {
+                kind: MediaKind::Image,
+                tile: quote_image_tile(),
+                display: inline::FrameDisplay::Quote,
+            },
+            self.inline_load.clone()?,
+            self.target.clone(),
+            palette,
+            app,
+        ))
+    }
+
+    /// Рисует закрытый для действий кадр защищённой цитаты над редактором.
+    fn render_protected_reply_thumbnail(
+        &self,
+        source: ProtectedAttachment,
+        palette: Palette,
+        app: &mut App,
+    ) -> Option<AnyElement> {
+        let tile = quote_image_tile();
+        let frame =
+            self.protected_thumbs
+                .render_reply(&source, tile, self.protected_load.as_ref()?, app);
+        Some(
+            tile.round(div().size(QUOTE_IMAGE_SIZE).flex_none().mr_2())
+                .overflow_hidden()
+                .bg(palette.card)
+                .child(frame)
+                .into_any_element(),
+        )
+    }
+
     /// Показывает стикер с авторизованным запросом только при доступной истории.
     pub(super) fn render_sticker(
         &self,
@@ -597,17 +707,8 @@ impl Cards {
         language: Language,
         app: &mut App,
     ) -> Stateful<Div> {
-        let name: SharedString = reference
-            .name
-            .as_deref()
-            .or_else(|| (!reference.label.trim().is_empty()).then_some(reference.label.as_str()))
-            .unwrap_or_else(|| {
-                language.tr(match reference.kind {
-                    MediaKind::Image => "desktop.messenger.history.photo",
-                    MediaKind::Video => "desktop.messenger.history.video",
-                    _ => "desktop.messenger.history.attachment",
-                })
-            })
+        let name: SharedString = media_title(reference)
+            .unwrap_or_else(|| language.tr(media_title_key(reference.kind)))
             .to_owned()
             .into();
         if let Some((tile, load)) = tile.zip(self.inline_load.clone()) {
@@ -615,9 +716,11 @@ impl Cards {
                 key,
                 inline::Frame {
                     kind: reference.kind,
-                    name: name.clone(),
-                    language,
                     tile,
+                    display: inline::FrameDisplay::Album {
+                        name: name.clone(),
+                        language,
+                    },
                 },
                 load,
                 self.target.clone(),
@@ -854,6 +957,62 @@ fn card_element(address: CardAddress) -> Stateful<Div> {
 }
 
 impl Conversation {
+    /// Получает миниатюру редактора из того же окна истории и только с допуском исходного сообщения.
+    pub(super) fn composer_quote_thumbnail(
+        target: &WeakEntity<Self>,
+        id: Uuid,
+        protected: Option<&Arc<ProtectedMessage>>,
+        palette: Palette,
+        app: &mut App,
+    ) -> Option<AnyElement> {
+        let (key, cards) = target
+            .read_with(app, |view, _| {
+                if !view.has_access() {
+                    return None;
+                }
+                let key = if let Some(access) = protected {
+                    if !view.viewport.has_protected_inline_source(id, access) {
+                        return None;
+                    }
+                    view.encryption.as_ref()?.quote_image(id, access)?
+                } else {
+                    view.viewport.quote_image(id)?
+                };
+                let activation = view.encryption.as_ref().map(|value| &value.activation);
+                Some((
+                    key,
+                    view.attachments
+                        .cards_for(&view.address, activation, target.clone()),
+                ))
+            })
+            .ok()??;
+        if let Some(access) = protected {
+            cards.render_protected_reply_thumbnail(
+                ProtectedAttachment::direct(key, access.clone()),
+                palette,
+                app,
+            )
+        } else {
+            cards.render_quote_thumbnail(key, palette, app)
+        }
+    }
+
+    /// Обновляет только редактор, который сейчас показывает это обычное фото.
+    fn refresh_composer_quote_thumbnail(&self, source: Uuid, cx: &mut Context<Self>) {
+        if let Some(sending) = &self.sending
+            && sending.view.read(cx).shows_reply_thumbnail(source)
+        {
+            sending.view.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    /// Обновляет места показа того же оригинала после ошибки или отзыва превью.
+    fn quote_thumbnail_changed(&self, source: Uuid, cx: &mut Context<Self>) {
+        self.viewport.invalidate_quotes_of(source);
+        self.refresh_composer_quote_thumbnail(source, cx);
+        cx.notify();
+    }
+
     /// Использует уже подтверждённый доступ для новой страницы галереи.
     pub(super) fn gallery_access(&self) -> Option<MediaAccess> {
         self.has_access()

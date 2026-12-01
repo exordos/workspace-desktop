@@ -3,7 +3,7 @@
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -16,19 +16,20 @@ use super::body::{MarkdownBreak, MarkdownFormatMap};
 use crate::platform::message_time::format_local_time_zone;
 use gpui::{
     App, AvailableSpace, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
-    IntoElement, LayoutId, Pixels, SharedString, Size, Style, TextAlign, TextRun, WhiteSpace,
-    Window, WrappedLine,
+    IntoElement, LayoutId, Pixels, ShapedLine, SharedString, Size, Style, TextAlign, TextRun,
+    WhiteSpace, Window, WrappedLine,
 };
 use workspace_core::messenger::{
     calls::JitsiSettings,
     catalog::ProtectedSidebarSummary,
     encryption::{AcceptedDecryption, ProtectedMessage},
+    quote::ProtectedReplyText,
     references::WorkspaceReferenceTarget,
 };
 use zeroize::Zeroizing;
 
 use crate::gpui_client::preferences::Language;
-use crate::gpui_client::ui::MessageMetadataSize;
+use crate::gpui_client::ui::{MessageMetadataSize, fit_first_text_line};
 
 /// Отзывный материал сообщения для постановки в layout текущего кадра.
 pub(in crate::gpui_client) struct ProtectedText(pub Arc<ProtectedMessage>); // Core проверяет сессию и версию ключа.
@@ -60,6 +61,13 @@ enum TextSource {
     Quote {
         access: QuoteText, // Исходный и цитирующий ключи с проверенными связью и сроком жизни.
         placeholder: &'static str, // Подпись на языке окна, если фрагмент состоит из ссылки.
+        compact: bool,     // Показывать только первую строку текста.
+    },
+    Reply {
+        access: Arc<ProtectedReplyText>, // Допуск сессии, версии оригинала и его ключа.
+        mounted: Weak<()>, // Источник остаётся принятой записью текущего окна истории.
+        placeholder: &'static str, // Подпись, если у оригинала нет видимого текста.
+        compact: bool,     // Показывать только первую строку текста.
     },
     CallRoom {
         access: Arc<ProtectedMessage>, // Исходное зашифрованное приглашение.
@@ -118,7 +126,16 @@ impl TextSource {
             Self::Quote {
                 access,
                 placeholder,
+                ..
             } => access.with_text(placeholder, read),
+            Self::Reply {
+                access,
+                mounted,
+                placeholder,
+                ..
+            } => mounted
+                .upgrade()
+                .and_then(|_| access.with_text(placeholder, read)),
             Self::CallRoom {
                 access,
                 settings,
@@ -165,6 +182,9 @@ impl TextSource {
             Self::Reference { access, .. } | Self::CallRoom { access, .. } => {
                 access.with_current(action)
             }
+            Self::Reply {
+                access, mounted, ..
+            } => mounted.upgrade().and_then(|_| access.with_current(action)),
             Self::Sidebar {
                 access, mounted, ..
             } => mounted
@@ -286,11 +306,35 @@ impl GuardedText {
     }
 
     /// Рисует цитату, сохраняя разрешение на оба сообщения до вывода глифов.
-    pub(in crate::gpui_client) fn quote(access: QuoteText, placeholder: &'static str) -> Self {
+    pub(in crate::gpui_client) fn quote(
+        access: QuoteText,
+        placeholder: &'static str,
+        full: bool,
+    ) -> Self {
         Self {
             source: TextSource::Quote {
                 access,
                 placeholder,
+                compact: !full,
+            },
+            metadata: None,
+            markdown: None,
+        }
+    }
+
+    /// Показывает текст ответа только в защищённом редакторе с действующим ключом оригинала.
+    pub(in crate::gpui_client) fn reply(
+        access: Arc<ProtectedReplyText>,
+        mounted: Weak<()>,
+        placeholder: &'static str,
+        full: bool,
+    ) -> Self {
+        Self {
+            source: TextSource::Reply {
+                access,
+                mounted,
+                placeholder,
+                compact: !full,
             },
             metadata: None,
             markdown: None,
@@ -355,9 +399,18 @@ impl GuardedText {
 
 /// Геометрия текста одного кадра, без строки, пригодной к дальнейшим действиям.
 pub(in crate::gpui_client) struct FrameText {
-    lines: Rc<RefCell<Vec<WrappedLine>>>, // GPUI временно держит сформированные строки.
-    line_height: Pixels,                  // Высота строки в роли текста бабла.
-    align: TextAlign,                     // Выравнивание внутри вычисленных границ.
+    lines: Rc<RefCell<FrameLines>>, // GPUI временно держит сформированные строки.
+    line_height: Pixels,            // Высота строки в роли текста бабла.
+    align: TextAlign,               // Выравнивание внутри вычисленных границ.
+}
+
+/// Подготовленные глифы компактного или многострочного представления текущего кадра.
+#[derive(Default)]
+enum FrameLines {
+    #[default]
+    Empty, // Нет текста или доступ уже отозван.
+    Single(ShapedLine), // Компактная строка, которая помещается в доступной ширине.
+    Wrapped(Vec<WrappedLine>), // Строки для полного текста с переносами.
 }
 
 impl IntoElement for ProtectedText {
@@ -432,7 +485,25 @@ impl Element for GuardedText {
                     None
                 };
                 let mut prepared = prepared.borrow_mut();
-                prepared.clear();
+                *prepared = FrameLines::Empty;
+                if matches!(
+                    access,
+                    TextSource::Quote { compact: true, .. }
+                        | TextSource::Reply { compact: true, .. }
+                ) {
+                    let line = access
+                        .with_text(|text| fit_first_text_line(text, width, &style, window))
+                        .flatten();
+                    let Some(line) = line else {
+                        return Size::default();
+                    };
+                    let result = Size {
+                        width: line.width.ceil(),
+                        height: line_height,
+                    };
+                    *prepared = FrameLines::Single(line);
+                    return result;
+                }
                 let text = match &access {
                     TextSource::Body(..) | TextSource::Fragment(..) => access
                         .with_markdown_source(markdown.clone(), |source, range, map| {
@@ -465,7 +536,7 @@ impl Element for GuardedText {
                 } else {
                     result
                 };
-                prepared.extend(lines);
+                *prepared = FrameLines::Wrapped(lines.into_vec());
                 result
             });
         (layout, frame)
@@ -483,7 +554,7 @@ impl Element for GuardedText {
     ) -> bool {
         let allowed = self.source.with_current(|| ()).is_some();
         if !allowed {
-            frame.lines.borrow_mut().clear();
+            *frame.lines.borrow_mut() = FrameLines::Empty;
         }
         allowed
     }
@@ -500,18 +571,24 @@ impl Element for GuardedText {
         cx: &mut App,
     ) {
         if *allowed {
-            let _ = self.source.with_current(|| {
-                let mut origin = bounds.origin;
-                for line in frame.lines.borrow().iter() {
-                    let _ = line.paint(
-                        origin,
-                        frame.line_height,
-                        frame.align,
-                        Some(bounds),
-                        window,
-                        cx,
-                    );
-                    origin.y += line.size(frame.line_height).height;
+            let _ = self.source.with_current(|| match &*frame.lines.borrow() {
+                FrameLines::Empty => {}
+                FrameLines::Single(line) => {
+                    let _ = line.paint(bounds.origin, frame.line_height, window, cx);
+                }
+                FrameLines::Wrapped(lines) => {
+                    let mut origin = bounds.origin;
+                    for line in lines {
+                        let _ = line.paint(
+                            origin,
+                            frame.line_height,
+                            frame.align,
+                            Some(bounds),
+                            window,
+                            cx,
+                        );
+                        origin.y += line.size(frame.line_height).height;
+                    }
                 }
             });
         }
@@ -695,16 +772,17 @@ mod tests {
                     };
                     // Canvas упорядочивает реальный request_layout и Taffy measure в одном кадре.
                     let (layout, frame) = element.request_layout(None, None, window, cx);
-                    engine.remove_key(&activation, stream, key).unwrap();
-                    window.compute_layout(
-                        layout,
-                        size(
-                            AvailableSpace::Definite(px(240.)),
-                            AvailableSpace::MinContent,
-                        ),
-                        cx,
+                    let available = size(
+                        AvailableSpace::Definite(px(240.)),
+                        AvailableSpace::MinContent,
                     );
-                    observed.set(Some(frame.lines.borrow().len()));
+                    engine.remove_key(&activation, stream, key).unwrap();
+                    window.compute_layout(layout, available, cx);
+                    observed.set(Some(match &*frame.lines.borrow() {
+                        FrameLines::Empty => 0,
+                        FrameLines::Single(_) => 1,
+                        FrameLines::Wrapped(lines) => lines.len(),
+                    }));
                 },
                 |_, (), _, _| (),
             )

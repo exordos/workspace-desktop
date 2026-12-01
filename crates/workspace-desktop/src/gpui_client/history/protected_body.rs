@@ -23,7 +23,7 @@ use super::{
         MentionNames, Reference, TIME_CHIP_ICON, TIME_CHIP_RADIUS, reference_in_range, references,
     },
     media_album,
-    reply::history_quote,
+    reply::{HistoryQuote, history_quote},
     viewport::GuardedText,
 };
 use crate::gpui_client::{
@@ -169,6 +169,23 @@ impl ProtectedLayout {
             Part::File {
                 id, kind, position, ..
             } if *position == index => Some((*id, *kind)),
+            _ => None,
+        })
+    }
+
+    /// Находит первое фото в исходном порядке по структуре уже раскрытого сообщения.
+    pub(super) fn quote_image(&self, message: Uuid) -> Option<AttachmentKey> {
+        self.0.iter().find_map(|part| match part {
+            Part::File {
+                id,
+                kind: MediaKind::Image,
+                position,
+                ..
+            } => Some(AttachmentKey {
+                message,
+                file: *id,
+                position: *position,
+            }),
             _ => None,
         })
     }
@@ -506,10 +523,10 @@ pub(super) fn unavailable_quote(palette: Palette, own: bool, language: Language)
     history_quote(
         palette,
         own,
-        language.tr("composer.quote").into(),
-        "".into(),
-        false,
-        false,
+        HistoryQuote {
+            author: language.tr("composer.quote").into(),
+            ..HistoryQuote::default()
+        },
         language,
     )
     .into_any_element()

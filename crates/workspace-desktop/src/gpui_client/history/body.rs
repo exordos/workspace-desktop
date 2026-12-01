@@ -15,10 +15,14 @@ use workspace_core::messenger::{
     references::{MediaReference, WorkspaceReferenceTarget},
     sticker_reference::standalone_sticker_id,
 };
+use workspace_core::storage::media::MediaKind;
 use zeroize::Zeroizing;
 
-use super::super::inline_references::{InlineText, Reference, open_references};
-use crate::gpui_client::{composer::short_reply_text, preferences::Language};
+use super::super::{
+    attachments::{media_title, media_title_key},
+    inline_references::{InlineText, Reference, open_references},
+};
+use crate::gpui_client::preferences::Language;
 
 /// Стиль обычного Markdown, привязанный к байтам исходного сообщения.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -909,9 +913,8 @@ fn collect_format_children(
 /// Данные тела, которыми могут пользоваться несколько проходов layout и paint.
 #[derive(Eq, PartialEq)]
 pub(super) struct Body {
-    pub text: SharedString,        // Исходный обычный текст, нужен для выделения.
-    pub parts: Vec<BodyPart>,      // Разобранный текст и ссылки на цитаты.
-    excerpt: Option<SharedString>, // Короткий текст, если в исходном сообщении он есть.
+    pub text: SharedString,   // Исходный обычный текст, нужен для выделения.
+    pub parts: Vec<BodyPart>, // Разобранный текст и ссылки на цитаты.
     pub caption: Option<MediaCaption>, // Подпись после извлечения карточек, если у строки есть медиа.
     pub has_fragments: bool, // Нужны спойлеры или скрытие служебного адреса из исходного текста.
     pub markdown: MarkdownDocument, // Единая карта стилей и диапазонов исходного Markdown.
@@ -999,60 +1002,75 @@ impl Body {
         let caption = (!media.is_empty()).then(|| MediaCaption::new(text, media, &links));
         let text: SharedString = text.to_owned().into();
         let (parts, has_fragments) = parse(&text, 0, &mut 0, &links);
-        let excerpt = parts.iter().find_map(|part| match part {
-            BodyPart::Text { text: line, .. } if !line.trim().is_empty() => {
-                Some(short_reply_text(line).into())
-            }
-            _ => None,
-        });
         Self {
             text,
             parts,
-            excerpt,
             caption,
             has_fragments,
             markdown,
         }
     }
 
-    /// Показывает превью источника, подставляя подпись на языке открытого окна.
-    pub(super) fn excerpt(&self, language: Language) -> SharedString {
+    /// Собирает доступный текст цитаты без служебных адресов и вложенных снимков.
+    pub(super) fn quote_text(&self, language: Language, media: &[MediaReference]) -> SharedString {
         if standalone_sticker_id(&self.text).is_some() {
             return language
                 .tr("desktop.messenger.stickers.messagePreview")
                 .into();
         }
-        for part in &self.parts {
+        let parts = self
+            .caption
+            .as_ref()
+            .map_or(&self.parts, |caption| &caption.parts);
+        let mut visible = String::new();
+        for part in parts {
             match part {
-                BodyPart::Text { text: line, .. } if !line.trim().is_empty() => break,
+                BodyPart::Text { text, .. } => visible.push_str(text),
                 BodyPart::Inline { text, .. } => {
-                    return short_reply_text(&text.visible(language)).into();
+                    visible.push_str(&text.visible(language));
                 }
-                _ => {}
+                BodyPart::Fragment { .. } => visible.push_str(language.tr("e2ee.secretFragment")),
+                BodyPart::Forward { .. } => visible.push_str(language.tr("message.forwarded")),
+                BodyPart::Preview(preview) => visible.push_str(&language.preview_text(preview)),
+                BodyPart::Quote { .. } if !visible.ends_with('\n') => visible.push('\n'),
+                BodyPart::Quote { .. } => {}
             }
         }
-        self.excerpt.clone().unwrap_or_else(|| {
-            language
-                .tr(
-                    if self
-                        .parts
-                        .iter()
-                        .any(|part| matches!(part, BodyPart::Forward { .. }))
-                    {
-                        "message.forwarded"
-                    } else if self.has_fragments {
-                        "e2ee.secretFragment"
-                    } else {
-                        "composer.quote"
-                    },
-                )
-                .into()
-        })
+        let mut visible = visible.trim().to_owned();
+        for file in media.iter().filter(|file| file.kind != MediaKind::Image) {
+            if !visible.is_empty() {
+                visible.push('\n');
+            }
+            visible.push_str(
+                media_title(file).unwrap_or_else(|| language.tr(media_title_key(file.kind))),
+            );
+        }
+        if !visible.is_empty() {
+            return visible.into();
+        }
+        media
+            .first()
+            .map_or_else(
+                || language.tr("composer.quote"),
+                |file| language.tr(media_title_key(file.kind)),
+            )
+            .into()
     }
 
     /// Узнаёт текст без ссылок на отдельные цитаты, в том числе при наличии карточек.
     pub(super) fn plain(&self) -> bool {
         !self.has_fragments && matches!(self.parts.as_slice(), [BodyPart::Text { .. }])
+    }
+
+    /// Перечисляет оригиналы цитат, которые определяют высоту сообщения или его подписи.
+    pub(super) fn quote_sources(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.parts
+            .iter()
+            .chain(self.caption.iter().flat_map(|caption| &caption.parts))
+            .filter_map(|part| match part {
+                BodyPart::Quote { id, .. } => Some(*id),
+                _ => None,
+            })
     }
 
     /// Узнаёт открытую подпись, пригодную для точного выделения фрагментов.
@@ -1382,8 +1400,32 @@ mod tests {
     #[test]
     fn quote_excerpt_uses_the_render_language() {
         let body = Body::new("", &[]);
-        assert_eq!(body.excerpt(Language::Ru).as_ref(), "Цитата");
-        assert_eq!(body.excerpt(Language::En).as_ref(), "Quote");
+        assert_eq!(body.quote_text(Language::Ru, &[]).as_ref(), "Цитата");
+        assert_eq!(body.quote_text(Language::En, &[]).as_ref(), "Quote");
+    }
+
+    /// Цитата истории сохраняет авторскую подпись и имя документа рядом с миниатюрой.
+    #[test]
+    fn history_quote_text_keeps_caption_and_document_name() {
+        let photo =
+            "[source.png](urn:file:00000000-0000-0000-0000-000000000001?content_type=image/png)";
+        let file = "[план](urn:file:00000000-0000-0000-0000-000000000003?name=plan.pdf&content_type=application/pdf)";
+        let markdown = format!("Подпись\n\n{photo}\n\n{file}");
+        let files = workspace_core::messenger::references::media_references(&markdown);
+        assert_eq!(files.len(), 2);
+        assert_eq!(
+            Body::new(&markdown, &files)
+                .quote_text(Language::En, &files)
+                .as_ref(),
+            "Подпись\nplan.pdf"
+        );
+        let files = workspace_core::messenger::references::media_references(photo);
+        assert_eq!(
+            Body::new(photo, &files)
+                .quote_text(Language::En, &files)
+                .as_ref(),
+            "Photo"
+        );
     }
 
     /// Разбирает отображаемые фрагменты отдельно от их адресов и от закрытой ошибки.

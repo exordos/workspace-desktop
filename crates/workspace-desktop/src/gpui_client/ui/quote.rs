@@ -1,10 +1,10 @@
 //! Рисует общую рамку цитаты для истории и короткий предпросмотр для композера.
 
-use gpui::{Div, FontWeight, SharedString, div, prelude::*, px};
+use gpui::{AnyElement, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use super::{
     Palette, TextRole, ellipsized_label, label,
-    theme::{CONTROL_RADIUS, PANEL_RADIUS},
+    theme::{CONTROL_RADIUS, PANEL_RADIUS, first_line_label},
 };
 
 /// Выбирает фон рамки там, где экран показывает цитату.
@@ -58,6 +58,13 @@ pub(in crate::gpui_client) fn quote_frame_with_header(
     heading: impl IntoElement,
     body: impl IntoElement,
 ) -> Div {
+    quote_frame_surface(palette, surface)
+        .child(heading)
+        .child(body)
+}
+
+/// Задаёт поля, цвет и акцентную границу карточки цитаты.
+fn quote_frame_surface(palette: Palette, surface: QuoteSurface) -> Div {
     let (fill, radius, vertical_padding, gap) = match surface {
         QuoteSurface::Message => (palette.field, PANEL_RADIUS, px(6.), px(2.)),
         QuoteSurface::TintedMessage => (palette.accent_soft, PANEL_RADIUS, px(6.), px(2.)),
@@ -75,8 +82,52 @@ pub(in crate::gpui_client) fn quote_frame_with_header(
         .border_l_2()
         .border_color(palette.accent)
         .bg(fill)
-        .child(heading)
-        .child(body)
+}
+
+/// Показывает текст цитаты в одну строку или с переносами по выбору пользователя.
+pub(in crate::gpui_client) fn quote_body_text(
+    palette: Palette,
+    snippet: SharedString,
+    full: bool,
+) -> Option<Div> {
+    (!snippet.is_empty()).then(|| {
+        if full {
+            label(palette, TextRole::Body, snippet).min_w_0()
+        } else {
+            first_line_label(palette, TextRole::Body, &snippet)
+        }
+        .debug_selector(|| "quote-body-text".into())
+    })
+}
+
+/// Размещает квадратную миниатюру слева от автора и тела цитаты.
+pub(in crate::gpui_client) fn reply_quote_frame(
+    palette: Palette,
+    surface: QuoteSurface,
+    heading: impl Into<SharedString>,
+    body: Div,
+    thumbnail: Option<AnyElement>,
+) -> Div {
+    let heading = quote_frame_heading(palette, surface, heading);
+    if let Some(thumbnail) = thumbnail {
+        let text = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .gap(px(2.))
+            .child(heading)
+            .child(body);
+        let content = div()
+            .flex()
+            .items_start()
+            .min_w_0()
+            .child(thumbnail)
+            .child(text);
+        quote_frame_surface(palette, surface).child(content)
+    } else {
+        quote_frame_with_header(palette, surface, heading, body)
+    }
 }
 
 /// Показывает готовый текст ответа над полем. Состав и источник фрагмента задаёт экран.
@@ -84,15 +135,11 @@ pub fn quote_preview(
     palette: Palette,
     heading: impl Into<SharedString>,
     snippet: impl Into<SharedString>,
+    full: bool,
+    thumbnail: Option<AnyElement>,
 ) -> Div {
-    let snippet = snippet.into();
-    let body = div().min_w_0().when(!snippet.is_empty(), |body| {
-        // Ограничение высоты учитывает и переносы, и явные переводы строки в тексте.
-        body.child(
-            label(palette, TextRole::Body, snippet)
-                .line_clamp(2)
-                .max_h(px(40.)),
-        )
-    });
-    quote_frame(palette, QuoteSurface::Composer, heading, body)
+    let body = div()
+        .min_w_0()
+        .children(quote_body_text(palette, snippet.into(), full));
+    reply_quote_frame(palette, QuoteSurface::Composer, heading, body, thumbnail)
 }

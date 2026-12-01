@@ -8,9 +8,7 @@ use std::{
     },
 };
 
-use gpui::{
-    AnyElement, ClickEvent, Context, Corners, IntoElement, WeakEntity, div, prelude::*, px,
-};
+use gpui::{AnyElement, ClickEvent, Context, IntoElement, div, prelude::*, px};
 use uuid::Uuid;
 use workspace_core::{
     messenger::{encryption::ProtectedMessage, quote::ProtectedQuote},
@@ -19,10 +17,9 @@ use workspace_core::{
 
 use super::{
     Conversation, State,
-    attachments::{AttachmentKey, Cards, ProtectedAttachment},
-    media_album::Tile,
+    attachments::{AttachmentKey, Cards, ProtectedAttachment, QUOTE_IMAGE_SIZE, quote_image_tile},
     protected_body::unavailable_quote,
-    viewport::GuardedText,
+    viewport::{GuardedText, HistoryControls},
 };
 use crate::gpui_client::{
     preferences::Language,
@@ -244,10 +241,10 @@ pub(super) fn render_quote(
     palette: Palette,
     own: bool,
     slot: QuoteSlot,
-    language: Language,
     media: Option<(&Cards, &mut gpui::App, Language)>,
-    conversation: Option<&WeakEntity<Conversation>>,
+    controls: &HistoryControls,
 ) -> AnyElement {
+    let language = controls.locale;
     let Some(projection) =
         projection.filter(|projection| projection.access.with_current(|| ()).is_some())
     else {
@@ -264,7 +261,11 @@ pub(super) fn render_quote(
         "desktop.messenger.participant"
     });
     let access = projection.access.clone();
-    let text = GuardedText::quote(access.clone(), language.tr("composer.quote"));
+    let text = GuardedText::quote(
+        access.clone(),
+        language.tr("composer.quote"),
+        controls.show_full_quote_text,
+    );
     let header = div()
         .flex()
         .flex_col()
@@ -272,7 +273,7 @@ pub(super) fn render_quote(
         .gap(px(2.))
         .child(quote_frame_heading(palette, surface, author))
         .child(text_role(palette, TextRole::Body).child(text));
-    let header = if let Some(conversation) = conversation.cloned() {
+    let header = if let Some(conversation) = controls.conversation.clone() {
         let access = access.clone();
         activate_click(
             div()
@@ -309,7 +310,11 @@ pub(super) fn render_quote(
     let mut leading = None;
     let mut remaining = Vec::new();
     if let Some((cards, app, language)) = media {
+        let mut image_seen = false;
         for (position, (file, kind)) in projection.access.attachments().into_iter().enumerate() {
+            if kind == MediaKind::Image && std::mem::replace(&mut image_seen, true) {
+                continue;
+            }
             let key = AttachmentKey {
                 message: projection.access.source,
                 file,
@@ -318,15 +323,10 @@ pub(super) fn render_quote(
             let attachment = ProtectedAttachment::quoted(key, slot, projection.access.clone());
             // Фото в заголовке использует тот же допуск обеих строк, что и отдельная карточка.
             let tile =
-                (leading.is_none() && kind == MediaKind::Image && cards.shows_protected_inline())
-                    .then_some(Tile {
-                        ratio: 1.,
-                        crop: true,
-                        corners: Corners::all(px(6.)),
-                    });
+                (kind == MediaKind::Image && cards.shows_protected_inline()).then(quote_image_tile);
             let card = cards.render_protected(attachment, kind, tile, palette, language, app);
             if tile.is_some() {
-                leading = Some(card.w(px(48.)).min_h(px(48.)).flex_none());
+                leading = Some(card.size(QUOTE_IMAGE_SIZE).flex_none());
             } else {
                 remaining.push(card);
             }
@@ -336,6 +336,7 @@ pub(super) fn render_quote(
         div()
             .flex()
             .min_w_0()
+            .items_start()
             .gap_2()
             .child(leading)
             .child(div().min_w_0().flex_1().child(header))

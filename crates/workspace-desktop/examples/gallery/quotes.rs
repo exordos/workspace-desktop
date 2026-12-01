@@ -1,4 +1,4 @@
-//! Показывает рамки цитат в сообщениях и короткий предпросмотр в композере.
+//! Показывает рамки цитат в сообщениях и оба режима предпросмотра в композере.
 
 use gpui::{Div, div, prelude::*, px};
 use workspace_desktop::gpui_client::ui::{
@@ -69,11 +69,23 @@ pub(super) fn messages(palette: Palette) -> Div {
         )
 }
 
-/// Показывает длинный фрагмент в том же месте, где он появится при ответе.
-pub(super) fn composer_preview(palette: Palette) -> Div {
-    quote_preview(
-        palette,
-        "Ответить: Мария Петрова",
-        "Подготовила план встречи и приложила примеры.\nПроверьте второй пример, пожалуйста.\nСоберём вопросы перед встречей.",
-    )
+/// Показывает один и тот же многострочный текст в двух режимах над редактором.
+pub(super) fn composer_preview(palette: Palette, panel_id: &'static str) -> Div {
+    let author = "Ответить: Мария Петрова";
+    let text = "Подготовила подробный план встречи, добавила к нему примеры для обсуждения и собрала вопросы, по которым нужно принять решение.\nПроверьте второй пример перед встречей, пожалуйста.";
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap_1()
+        .child(label(palette, TextRole::Caption, "Компактный режим"))
+        .child(
+            quote_preview(palette, author, text, false, None)
+                .debug_selector(move || format!("{panel_id}-reply-preview")),
+        )
+        .child(label(palette, TextRole::Caption, "Полный текст"))
+        .child(
+            quote_preview(palette, author, text, true, None)
+                .debug_selector(move || format!("{panel_id}-reply-full-preview")),
+        )
 }

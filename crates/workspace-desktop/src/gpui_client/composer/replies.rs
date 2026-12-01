@@ -2,19 +2,31 @@
 
 mod draft;
 
-use std::{borrow::Cow, cell::Cell, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::Cell,
+    rc::{Rc, Weak},
+    sync::Arc,
+};
 
 use gpui::{Context, Div, FocusHandle, Pixels, ScrollHandle, Window, div, prelude::*, px};
 use uuid::Uuid;
 use workspace_core::{
-    messenger::{encryption::ProtectedMessage, quote},
+    messenger::{
+        encryption::ProtectedMessage,
+        quote::{self, ProtectedReplyText},
+    },
     storage::{HistoryMessage, HistoryTime},
 };
 
 use super::Composer;
 use crate::gpui_client::{
-    preferences::Language,
-    ui::{Button, ButtonAppearance, Palette, quote_preview},
+    conversation::GuardedText,
+    preferences::{Language, Preferences},
+    ui::{
+        Button, ButtonAppearance, Palette, QuoteSurface, TextRole, quote_preview,
+        reply_quote_frame, text_role,
+    },
 };
 
 mod drag;
@@ -60,19 +72,9 @@ impl ReplyText {
                 for part in parts {
                     text.push_str(&part.display(language));
                 }
-                Cow::Owned(short_reply_text(&text))
+                Cow::Owned(text)
             }
         }
-    }
-}
-
-/// Ограничивает предпросмотр одним коротким фрагментом без разрезания UTF-8.
-pub(in crate::gpui_client) fn short_reply_text(text: &str) -> String {
-    const WIDTH: usize = 80;
-    let text = text.trim();
-    match text.char_indices().nth(WIDTH) {
-        Some((end, _)) => format!("{}…", text[..end].trim_end()),
-        None => text.to_owned(),
     }
 }
 
@@ -92,6 +94,8 @@ struct Tab {
 struct ProtectedReply {
     original: HistoryMessage, // Версия конверта, которую Core сверит перед отправкой.
     access: Arc<ProtectedMessage>, // После отзыва ответ не отправляется из прежней вкладки.
+    mounted: Weak<()>,        // Источник остаётся принятой записью текущего окна истории.
+    preview: Option<Arc<ProtectedReplyText>>, // Допуск исходника после проверки рабочего потока.
 }
 
 /// Ответы и отложенный обычный черновик одного открытого разговора.
@@ -348,6 +352,16 @@ enum TabAction {
 }
 
 impl Composer {
+    /// Проверяет, нужен ли открытому предпросмотру кадр из обновившегося источника.
+    pub(in crate::gpui_client) fn shows_reply_thumbnail(&self, id: Uuid) -> bool {
+        self.replies
+            .tabs
+            .get(self.replies.active)
+            .is_some_and(|tab| {
+                tab.quote.id == id && tab.quote.fragment.is_none() && tab.protected.is_none()
+            })
+    }
+
     /// Ставит цитату в текущий доступный редактор и возвращает фокус ответа.
     pub(in crate::gpui_client) fn reply(
         &mut self,
@@ -369,16 +383,17 @@ impl Composer {
         &mut self,
         original: HistoryMessage,
         access: Arc<ProtectedMessage>,
+        mounted: Weak<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let editor = self.editor.read(cx);
         if !self.can_edit_protected()
             || self.edit.is_some()
             || editor.composing()
             || access.with_body(|text| !text.trim().is_empty()) != Some(true)
         {
-            return;
+            return false;
         }
         let quote = ReplyQuote {
             id: original.id,
@@ -389,11 +404,44 @@ impl Composer {
         let text = self.replies.quote(
             ReplyAction::Replace,
             quote,
-            Some(ProtectedReply { original, access }),
+            Some(ProtectedReply {
+                original,
+                access,
+                mounted,
+                preview: None,
+            }),
             editor.text(),
             cx,
         );
         self.show_reply_text(text, true, window, cx);
+        true
+    }
+
+    /// Принимает допуск только для текущей вкладки с той же версией открытого исходника.
+    pub(in crate::gpui_client) fn accept_protected_reply_text(
+        &mut self,
+        original: &HistoryMessage,
+        access: &Arc<ProtectedMessage>,
+        preview: ProtectedReplyText,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self
+            .replies
+            .tabs
+            .iter_mut()
+            .filter_map(|tab| tab.protected.as_mut())
+            .find(|source| {
+                source.mounted.strong_count() > 0
+                    && Arc::ptr_eq(&source.access, access)
+                    && source.original.same_content(original)
+            })
+        else {
+            return;
+        };
+        if preview.with_current(|| ()).is_some() {
+            source.preview = Some(Arc::new(preview));
+            cx.notify();
+        }
     }
 
     /// Снимает ссылки на изменившийся или отозванный оригинал, сохраняя написанный ответ.
@@ -489,10 +537,23 @@ impl Composer {
         &self,
         palette: Palette,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> Option<Div> {
         let current = self.replies.tabs.get(self.replies.active)?;
         let language = self.language(cx);
+        let full = Preferences::read_for(cx, &self.address.route.owner).show_full_quote_text;
+        let thumbnail = if current.quote.fragment.is_none() {
+            self.reply_thumbnail.as_ref().and_then(|render| {
+                render(
+                    current.quote.id,
+                    current.protected.as_ref().map(|source| &source.access),
+                    palette,
+                    cx,
+                )
+            })
+        } else {
+            None
+        };
         let multiple = self.replies.tabs.len() > 1;
         let reveal_index = self.replies.reveal_index(window);
         let revision = self.replies.revision;
@@ -577,15 +638,47 @@ impl Composer {
                     .and_then(|_| self.replies.drop_slot(window.mouse_position()))
                     .map(|slot| slot.indicator(palette)),
             );
-        let preview = quote_preview(
-            palette,
-            language.tr_with(
-                "desktop.messenger.composer.replyToAuthor",
-                &[("author", &current.quote.author.display(language))],
-            ),
-            current.quote.preview.display(language).into_owned(),
-        )
+        let heading = language.tr_with(
+            "desktop.messenger.composer.replyToAuthor",
+            &[("author", &current.quote.author.display(language))],
+        );
+        let protected_text = current.protected.as_ref().and_then(|source| {
+            let preview = source.preview.as_ref()?;
+            (source.mounted.strong_count() > 0 && preview.with_current(|| ()).is_some()).then(
+                || {
+                    GuardedText::reply(
+                        preview.clone(),
+                        source.mounted.clone(),
+                        language.tr("desktop.messenger.history.encryptedMessage"),
+                        full,
+                    )
+                },
+            )
+        });
+        let preview = if let Some(protected_text) = protected_text {
+            reply_quote_frame(
+                palette,
+                QuoteSurface::Composer,
+                heading,
+                text_role(palette, TextRole::Body)
+                    .min_w_0()
+                    .child(protected_text)
+                    .debug_selector(|| "composer-protected-quote-text".into()),
+                thumbnail,
+            )
+        } else {
+            quote_preview(
+                palette,
+                heading,
+                current.quote.preview.display(language).trim().to_owned(),
+                full,
+                thumbnail,
+            )
+        }
         .flex_1()
+        .id("composer-reply-preview-scroll")
+        // Длинная цитата прокручивается внутри карточки и оставляет место для ввода.
+        .when(full, |preview| preview.max_h(px(200.)).overflow_y_scroll())
         .debug_selector(|| "composer-reply-preview".into());
         let close = self
             .reply_button(

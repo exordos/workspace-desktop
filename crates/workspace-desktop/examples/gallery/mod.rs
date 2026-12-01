@@ -281,10 +281,7 @@ impl Render for Panel {
                     .gap_1()
                     .p_4()
                     .bg(palette.surface)
-                    .child(
-                        quotes::composer_preview(palette)
-                            .debug_selector(move || format!("{panel_id}-reply-preview")),
-                    )
+                    .child(quotes::composer_preview(palette, panel_id))
                     .child(
                         field(palette, appearance, self.draft.clone())
                             .debug_selector(move || format!("{panel_id}-reply-field")),
@@ -466,24 +463,49 @@ mod tests {
         });
     }
 
-    /// Проверяет отступы и ограничение длинного фрагмента над полем в узком окне.
+    /// Проверяет компактную и полную цитаты над полем при сужении окна.
     #[gpui::test]
     fn reply_preview_fits_above_editor_in_both_themes(cx: &mut TestAppContext) {
         let (_, ui) = cx.add_window_view(|window, cx| Gallery::new(false, window, cx));
+        let previews = [
+            (
+                "light-reply-preview",
+                "light-reply-full-preview",
+                "light-reply-field",
+            ),
+            (
+                "dark-reply-preview",
+                "dark-reply-full-preview",
+                "dark-reply-field",
+            ),
+        ];
+        ui.simulate_resize(size(px(960.), px(680.)));
+        ui.run_until_parked();
+        let wide = previews.map(|(compact_id, full_id, _)| {
+            (
+                ui.debug_bounds(compact_id).expect("компактная цитата").size,
+                ui.debug_bounds(full_id).expect("полная цитата").size,
+            )
+        });
         ui.simulate_resize(size(px(600.), px(680.)));
         ui.run_until_parked();
 
-        for (preview_id, field_id) in [
-            ("light-reply-preview", "light-reply-field"),
-            ("dark-reply-preview", "dark-reply-field"),
-        ] {
-            let preview = ui.debug_bounds(preview_id).expect("цитата над полем");
+        for ((compact_id, full_id, field_id), (wide_compact, wide_full)) in
+            previews.into_iter().zip(wide)
+        {
+            let compact = ui.debug_bounds(compact_id).expect("компактная цитата");
+            let full = ui.debug_bounds(full_id).expect("полная цитата");
             let field = ui.debug_bounds(field_id).expect("поле ответа");
 
-            assert_eq!(preview.origin.x, field.origin.x);
-            assert_eq!(preview.size.width, field.size.width);
-            assert_eq!(preview.bottom() + px(4.), field.origin.y);
-            assert_eq!(preview.size.height, px(80.));
+            assert_eq!(compact.origin.x, field.origin.x);
+            assert_eq!(full.origin.x, field.origin.x);
+            assert_eq!(compact.size.width, field.size.width);
+            assert_eq!(full.size.width, field.size.width);
+            assert!(compact.size.width < wide_compact.width);
+            assert_eq!(compact.size.height, wide_compact.height);
+            assert!(full.size.height > wide_full.height);
+            assert!(compact.bottom() < full.origin.y);
+            assert_eq!(full.bottom() + px(4.), field.origin.y);
         }
     }
 }

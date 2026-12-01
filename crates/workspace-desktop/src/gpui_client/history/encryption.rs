@@ -2,6 +2,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    rc::{Rc, Weak},
     sync::Arc,
 };
 
@@ -51,6 +52,7 @@ struct Presented {
     ciphertext: String,                   // Точное тело для отбрасывания устаревшей подготовки.
     state: EncryptedPresentation, // Материал для окна, который удаляется при отзыве доступа.
     layout: Option<Arc<ProtectedLayout>>, // Диапазоны и ID без копии Markdown.
+    mounted: Rc<()>,              // Единственный владелец допуска к показу в этом окне истории.
 }
 
 /// Результат подготовки одного сообщения перед возвратом в GPUI.
@@ -286,6 +288,13 @@ impl HistoryEncryption {
         self.by_id.get(&id).map(|body| &body.state)
     }
 
+    /// Привязывает предпросмотр композера к той же раскрытой строке текущего окна.
+    fn reply_mount(&self, id: Uuid, source: &Arc<ProtectedMessage>) -> Option<Weak<()>> {
+        let body = self.by_id.get(&id)?;
+        matches!(&body.state, EncryptedPresentation::Ready(current) if Arc::ptr_eq(current, source))
+            .then(|| Rc::downgrade(&body.mounted))
+    }
+
     /// Возвращает строки, у которых повтор ещё ждёт результата.
     pub(super) fn retrying(&self) -> HashSet<Uuid> {
         self.retrying.keys().copied().collect()
@@ -297,6 +306,20 @@ impl HistoryEncryption {
             .iter()
             .filter_map(|(id, body)| Some((*id, body.layout.clone()?)))
             .collect()
+    }
+
+    /// Возвращает первое фото текущего исходника только при том же раскрытом конверте.
+    pub(super) fn quote_image(
+        &self,
+        id: Uuid,
+        access: &Arc<ProtectedMessage>,
+    ) -> Option<super::attachments::AttachmentKey> {
+        let body = self.by_id.get(&id)?;
+        if !matches!(&body.state, EncryptedPresentation::Ready(current) if Arc::ptr_eq(current, access))
+        {
+            return None;
+        }
+        access.with_current(|| body.layout.as_ref()?.quote_image(id))?
     }
 
     /// Выбирает ссылки из ещё раскрытых баблов, удерживая точную версию каждого.
@@ -426,6 +449,7 @@ impl HistoryEncryption {
                     ciphertext: body.ciphertext,
                     state,
                     layout,
+                    mounted: Rc::new(()),
                 },
             );
             self.pending_messages.remove(&body.id);
@@ -484,10 +508,55 @@ impl Conversation {
         let Some(original) = self.protected_action_source(id, &access) else {
             return;
         };
+        let Some(encryption) = &self.encryption else {
+            return;
+        };
+        let Some(mounted) = encryption.reply_mount(id, &access) else {
+            return;
+        };
         let Some(sending) = &self.sending else { return };
-        sending.view.update(cx, |composer, cx| {
-            composer.reply_protected(original.clone(), access, window, cx)
-        });
+        if !sending.view.update(cx, |composer, cx| {
+            composer.reply_protected(original.clone(), access.clone(), mounted, window, cx)
+        }) {
+            return;
+        }
+        cx.notify();
+        let (Some(runtime), Some(history_access)) =
+            (&self.avatar_runtime, &self.attachments.access)
+        else {
+            return;
+        };
+        let (runtime, address) = (runtime.clone(), self.address.clone());
+        let (activation, history_access) = (encryption.activation.clone(), history_access.clone());
+        let original = original.clone();
+        cx.spawn(async move |entity, cx| {
+            let reply = runtime
+                .conversation(address, move |services, _| async move {
+                    let preview = services.messenger.capture_protected_reply_text(
+                        &services.sync,
+                        &activation,
+                        &history_access,
+                        &original,
+                        access.clone(),
+                    )?;
+                    Some((original, access, preview))
+                })
+                .await;
+            let _ = entity.update(cx, |view, cx| {
+                let Some((original, access, preview)) = reply
+                    .for_current(Some(&view.address))
+                    .and_then(Result::ok)
+                    .flatten()
+                else {
+                    return;
+                };
+                let Some(sending) = &view.sending else { return };
+                sending.view.update(cx, |composer, cx| {
+                    composer.accept_protected_reply_text(&original, &access, preview, cx);
+                });
+            });
+        })
+        .detach();
     }
 
     /// Не позволяет отложенному событию кнопки использовать holder от прежней версии строки.
@@ -570,6 +639,12 @@ impl Conversation {
 
     /// Известная правка или удаление скрывает старый текст до нового окна из SQLite.
     pub(super) fn encrypted_message_changed(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        // Цитата может остаться в редакторе после перехода к другому окну истории.
+        if let Some(sending) = &self.sending {
+            sending.view.update(cx, |composer, cx| {
+                composer.revoke_protected_replies(Some(id), cx)
+            });
+        }
         let Some(encryption) = &mut self.encryption else {
             return;
         };
@@ -586,7 +661,6 @@ impl Conversation {
         if displayed && let Some(sending) = &self.sending {
             sending.view.update(cx, |composer, cx| {
                 composer.cancel_protected_edit(Some(id), cx);
-                composer.revoke_protected_replies(Some(id), cx);
             });
         }
         let body_changed = displayed

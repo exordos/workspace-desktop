@@ -152,6 +152,69 @@ fn hover_reply_opens_the_live_conversation_composer(cx: &mut TestAppContext) {
     assert_eq!(draft(&view, ui), "Черновик ответа");
 }
 
+/// Меняет высоту уже видимых цитат в списке и над полем и сохраняет черновик ответа.
+#[gpui::test]
+fn full_quote_preference_reflows_history_and_composer(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    let text = format!(
+        "{}\nВторая строка.\nПоследняя строка.",
+        "длинная первая строка ".repeat(7)
+    );
+    let reply = format!("{}\n\nОтвет", quote::reference(MESSAGE, "Автор", None));
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        vec![
+            server_message(MESSAGE, &text, false, "00"),
+            server_message(SECOND, &reply, true, "01"),
+        ],
+        vec![],
+        ui,
+    );
+    allow(&requests, Ok(TOPIC), ui);
+    choose(ui, MESSAGE, "history-reply-replace");
+    paste(ui, "Черновик ответа");
+    let quote_in_history = "history-quote-00000000-0000-0000-0000-0000000007d3-0";
+    let height = |ui: &mut VisualTestContext, selector: &'static str| {
+        ui.debug_bounds(selector).expect(selector).size.height
+    };
+    let compact_history = height(ui, quote_in_history);
+    let compact_composer = height(ui, "composer-reply-preview");
+    let owner = ui.read(|app| view.read(app).address().route.owner.clone());
+
+    for full in [true, false] {
+        ui.update(|_, app| {
+            Preferences::select(app, Some(&owner));
+            Preferences::update(app, |settings| settings.show_full_quote_text = full).unwrap();
+            app.refresh_windows();
+        });
+        ui.run_until_parked();
+        let history = height(ui, quote_in_history);
+        let composer = height(ui, "composer-reply-preview");
+        if full {
+            assert!(history >= compact_history + px(40.));
+            assert!(composer >= compact_composer + px(40.));
+            ui.update(|_, app| view.update(app, |view, cx| view.refresh_outbox(cx)));
+            ui.run_until_parked();
+            publish(
+                &requests,
+                Load::Read(7),
+                vec![
+                    server_message(MESSAGE, "Короткая правка.", false, "00"),
+                    server_message(SECOND, &reply, true, "01"),
+                ],
+                vec![],
+                ui,
+            );
+            assert_eq!(height(ui, quote_in_history), compact_history);
+        } else {
+            assert_eq!(history, compact_history);
+            assert_eq!(composer, compact_composer);
+        }
+        assert_eq!(draft(&view, ui), "Черновик ответа");
+    }
+}
+
 /// Проверяет восстановление разных текстов, удаление соседней и общей кнопкой закрытия.
 #[gpui::test]
 fn reply_tabs_remove_individually_and_restore_normal_draft(cx: &mut TestAppContext) {

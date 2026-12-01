@@ -84,6 +84,7 @@ pub(super) struct PreferenceValues {
     pub(super) hotkeys_enabled: bool,      // Включены изменяемые сочетания.
     pub(super) hotkeys: BTreeMap<String, Option<String>>, // Нет записи — стандартное сочетание; None — выключено.
     pub(super) appearance: appearance::AppearancePreferences, // Тема и вид мессенджера.
+    pub(super) show_full_quote_text: bool,                // Показывать весь текст цитаты в ответе.
     pub(super) manual_away: Option<bool>, // Последний явный выбор отсутствия. None — пользователь ещё не выбирал.
     pub(super) activity_expanded: bool,   // Показывать подписи вместо компактного ряда значков.
     pub(super) dictation_memory_saver: bool, // Выгружать модель диктовки после пяти минут простоя.
@@ -107,6 +108,7 @@ impl Default for PreferenceValues {
             hotkeys_enabled: true,
             hotkeys: BTreeMap::new(),
             appearance: appearance::AppearancePreferences::default(),
+            show_full_quote_text: false,
             manual_away: None,
             activity_expanded: false,
             dictation_memory_saver: false,
@@ -295,12 +297,15 @@ mod tests {
         assert_eq!(values.language, Language::En);
         assert!(!values.dock_bounce);
         assert!(values.hotkeys_enabled);
+        assert!(!values.show_full_quote_text);
         values.chat_click = ChatClick::LatestTopic;
+        values.show_full_quote_text = true;
         values.hotkeys.insert("navigation.chatSearch".into(), None);
         persist(&path, &records).unwrap();
         let restored = read_file(&path).remove(&None).unwrap();
         assert_eq!(restored.language, Language::En);
         assert_eq!(restored.chat_click, ChatClick::LatestTopic);
+        assert!(restored.show_full_quote_text);
         assert_eq!(restored.hotkeys, records[&None].hotkeys);
     }
 

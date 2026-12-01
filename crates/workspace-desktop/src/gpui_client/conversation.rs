@@ -815,7 +815,14 @@ impl Conversation {
         right_panel: Option<Entity<RightPanel>>,
         cx: &mut Context<Self>,
     ) {
-        let view = cx.new(|cx| Composer::new_with_panel(self.address.clone(), right_panel, cx));
+        let target = cx.entity().downgrade();
+        let view = cx.new(|cx| {
+            let mut composer = Composer::new_with_panel(self.address.clone(), right_panel, cx);
+            composer.set_reply_thumbnail(move |id, protected, palette, app| {
+                Self::composer_quote_thumbnail(&target, id, protected, palette, app)
+            });
+            composer
+        });
         let intents =
             cx.subscribe(
                 &view,
@@ -2182,7 +2189,7 @@ impl Conversation {
             let Some(width) = self
                 .view_width
                 .get()
-                .filter(|_| self.has_encrypted_history())
+                .filter(|_| self.has_encrypted_history() && !editor.has_reply_tabs())
             else {
                 sending.measured.set(None);
                 return sending.view.clone().into_any_element();
@@ -2463,6 +2470,11 @@ impl Conversation {
                                     Preferences::animations_enabled(cx),
                                 )),
                                 reply,
+                                show_full_quote_text: Preferences::read_for(
+                                    cx,
+                                    &self.address.route.owner,
+                                )
+                                .show_full_quote_text,
                                 quick_reply,
                                 reactions: self.reaction_controls(locale, cx),
                                 people: self.history_people.labels.clone(),

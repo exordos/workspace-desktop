@@ -5,7 +5,7 @@ mod resolved;
 
 pub(in crate::messenger) use protected::{ProtectedReferences, project_owned, project_protected};
 pub(in crate::messenger) use resolved::ProtectedQuoteMediaPermit;
-pub use resolved::{ProtectedQuote, ResolvedProtectedQuote};
+pub use resolved::{ProtectedQuote, ProtectedReplyText, ResolvedProtectedQuote};
 
 use std::{collections::HashMap, fmt::Write, ops::Range};
 

@@ -47,9 +47,13 @@ pub use icons::{Icon, SEARCH_ICON_SIZE, WorkspaceAssets};
 pub(in crate::gpui_client) use message_metadata::MessageMetadataSize;
 pub use person_row::PersonRow;
 pub use quote::{QuoteSurface, quote_frame, quote_preview};
-pub(in crate::gpui_client) use quote::{quote_frame_heading, quote_frame_with_header};
+pub(in crate::gpui_client) use quote::{
+    quote_body_text, quote_frame_heading, quote_frame_with_header, reply_quote_frame,
+};
 pub(crate) use text_input::{TextInput, TextInputChanged, TextInputSubmitted};
 pub(super) use theme::{CONTROL_BORDER, MESSAGE_BUBBLE_MAX_WIDTH, PANEL_RADIUS, SURFACE_RADIUS};
 pub use theme::{Palette, TextRole, ThemeMode, label};
-pub(in crate::gpui_client) use theme::{ellipsized_label, ellipsized_text, label_width, text_role};
+pub(in crate::gpui_client) use theme::{
+    ellipsized_label, ellipsized_text, fit_first_text_line, label_width, text_role,
+};
 pub use top_bar::{TopBar, TopBarAccount, TopBarAction, TopBarSection, TopBarSelection};

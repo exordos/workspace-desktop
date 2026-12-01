@@ -159,6 +159,7 @@ impl ProtectedAttachment {
 /// Миниатюра на месте одной видимой карточки. Изменение уведомляет этот лист GPUI.
 struct Thumbnail {
     source: ProtectedAttachment,       // Проверка источника при каждом paint.
+    reply: bool,                       // Кадр над редактором, со своими пропорциями.
     kind: MediaKind,                   // Изображение или первый кадр видео.
     tile: Option<Tile>,                // Геометрия кадра в альбоме прямого сообщения.
     picture: Option<ProtectedPicture>, // Кадр в памяти с версией исходного файла.
@@ -200,13 +201,18 @@ impl Render for Thumbnail {
                 ))
                 .debug_selector({
                     let address = self.source.card_address();
-                    move || match address.1 {
-                        Some(slot) => format!(
+                    let reply = self.reply;
+                    move || match (address.1, reply) {
+                        (Some(slot), _) => format!(
                             "history-protected-quote-thumbnail-{}-{}-{}",
                             slot.message, slot.position, address.0.position
                         ),
-                        None => format!(
+                        (None, false) => format!(
                             "history-protected-thumbnail-{}-{}",
+                            address.0.message, address.0.position
+                        ),
+                        (None, true) => format!(
+                            "composer-protected-quote-thumbnail-{}-{}",
                             address.0.message, address.0.position
                         ),
                     }
@@ -229,7 +235,7 @@ pub(super) struct PreviewLoad {
 }
 
 /// Подготовленные карточки от старых к недавно показанным.
-type ThumbnailQueue = VecDeque<(CardAddress, Entity<Thumbnail>)>;
+type ThumbnailQueue = VecDeque<((CardAddress, bool), Entity<Thumbnail>)>;
 
 /// Кадры и попытки текущих карточек с независимым временем жизни по месту в списке.
 #[derive(Clone, Default)]
@@ -239,10 +245,9 @@ impl ProtectedThumbnails {
     /// Возвращает число попыток и разрешённых кадров миниатюры.
     #[cfg(all(test, feature = "gpui-test"))]
     pub(super) fn tested_paints(&self, key: CardAddress, app: &App) -> Option<(usize, usize)> {
-        self.0
-            .borrow()
-            .iter()
-            .find_map(|(address, entry)| (*address == key).then(|| entry.read(app).paints.get()))
+        self.0.borrow().iter().find_map(|(address, entry)| {
+            (*address == (key, false)).then(|| entry.read(app).paints.get())
+        })
     }
 
     /// Убирает результаты старой версии, снимая сетевую задачу и возможность paint в этом кадре.
@@ -271,7 +276,31 @@ impl ProtectedThumbnails {
         load: &PreviewLoad,
         app: &mut App,
     ) -> impl IntoElement + use<> {
-        let key = source.card_address();
+        self.render_frame(source, kind, tile, false, load, app)
+    }
+
+    /// Использует тот же защищённый путь чтения для квадратного кадра над полем ввода.
+    pub(super) fn render_reply(
+        &self,
+        source: &ProtectedAttachment,
+        tile: Tile,
+        load: &PreviewLoad,
+        app: &mut App,
+    ) -> impl IntoElement + use<> {
+        self.render_frame(source, MediaKind::Image, Some(tile), true, load, app)
+    }
+
+    /// Переиспользует готовые пиксели только для того же места и допуска.
+    fn render_frame(
+        &self,
+        source: &ProtectedAttachment,
+        kind: MediaKind,
+        tile: Option<Tile>,
+        reply: bool,
+        load: &PreviewLoad,
+        app: &mut App,
+    ) -> Entity<Thumbnail> {
+        let key = (source.card_address(), reply);
         let mut entries = self.0.borrow_mut();
         if let Some(index) = entries.iter().position(|(address, _)| *address == key)
             && let Some((_, entry)) = entries.remove(index)
@@ -338,6 +367,7 @@ impl ProtectedThumbnails {
             });
             Thumbnail {
                 source,
+                reply,
                 kind,
                 tile,
                 picture: None,

@@ -14,9 +14,11 @@ mod time_insert;
 mod toolbar;
 mod toolbar_preferences;
 
+use std::sync::Arc;
+
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Pixels, Render,
-    SharedString, Subscription, Window, div, prelude::*, px, rgb,
+    AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Pixels,
+    Render, SharedString, Subscription, Window, div, prelude::*, px, rgb,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -33,7 +35,7 @@ use workspace_core::{
 pub(super) use self::draft::DraftBuffer;
 pub use self::editor::Editor;
 pub(in crate::gpui_client) use self::editor::Format;
-pub(super) use self::replies::{ReplyAction, ReplyQuote, ReplyText, short_reply_text};
+pub(super) use self::replies::{ReplyAction, ReplyQuote, ReplyText};
 pub(super) use self::source::{
     DestinationError, QueueWriteOutcome, ResolvedDestination, SendSource,
 };
@@ -196,6 +198,10 @@ impl EditAccess {
     }
 }
 
+/// Получает кадр через экран, который держит актуальный допуск к источнику цитаты.
+type ReplyThumbnail =
+    Box<dyn Fn(Uuid, Option<&Arc<ProtectedMessage>>, Palette, &mut App) -> Option<AnyElement>>;
+
 /// Редактор одного открытого разговора. Текст живёт в дочернем поле.
 pub(super) struct Composer {
     address: ConversationAddress, // Снимок адреса разговора на момент открытия.
@@ -211,6 +217,7 @@ pub(super) struct Composer {
     #[cfg(target_os = "macos")]
     _command_keys: Option<crate::platform::command_keys::CommandKeyObserver>, // Состояние сторон Command текущего окна.
     replies: Replies, // Отдельные ответы и цитаты текущего разговора.
+    reply_thumbnail: Option<ReplyThumbnail>, // Показывает фото только из действующей истории.
     draft_runtime: Option<RuntimeClient>, // Рабочая запись есть у редактора штатного окна.
     draft_session: Option<DraftSession>, // Точная локальная версия открытого поля.
     early_draft_id: Option<Uuid>, // Явный UUID раннего открытия, если он задан.
@@ -240,6 +247,15 @@ pub(super) struct Composer {
 }
 
 impl Composer {
+    /// Подключает превью, если редактор открыли вместе с рабочей историей.
+    pub(super) fn set_reply_thumbnail(
+        &mut self,
+        render: impl Fn(Uuid, Option<&Arc<ProtectedMessage>>, Palette, &mut App) -> Option<AnyElement>
+        + 'static,
+    ) {
+        self.reply_thumbnail = Some(Box::new(render));
+    }
+
     /// Использует язык владельца этого разговора для подписей редактора.
     fn language(&self, app: &App) -> Language {
         Preferences::read_for(app, &self.address.route.owner).language
@@ -345,6 +361,7 @@ impl Composer {
             #[cfg(target_os = "macos")]
             _command_keys: None,
             replies: Replies::default(),
+            reply_thumbnail: None,
             draft_runtime: None,
             draft_session: None,
             early_draft_id: None,

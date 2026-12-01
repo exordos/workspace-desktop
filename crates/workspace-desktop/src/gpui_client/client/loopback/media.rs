@@ -5,6 +5,12 @@ use gpui::{KeyUpEvent, Keystroke};
 use super::*;
 
 const FILE: Uuid = Uuid::from_u128(90);
+const QUOTE_OTHER_FILE: Uuid = Uuid::from_u128(519);
+const QUOTE_ROW: Uuid = Uuid::from_u128(520);
+const QUOTE_SELECTED_ROW: Uuid = Uuid::from_u128(521);
+const QUOTE_DENIED_SOURCE: Uuid = Uuid::from_u128(522);
+const QUOTE_DENIED_ROW: Uuid = Uuid::from_u128(523);
+const QUOTE_DENIED_FILE: Uuid = Uuid::from_u128(524);
 const CARD: &str = "history-attachment-00000000-0000-0000-0000-000000000048-0";
 const DOCUMENT_CARD: &str = "history-attachment-00000000-0000-0000-0000-000000000048-1";
 const ROW: &str = "history-message-00000000-0000-0000-0000-000000000048";
@@ -15,13 +21,16 @@ const VIDEO: &[u8] = include_bytes!("../../../../../../tests/fixtures/media/synt
 pub(super) struct Fixture {
     pub(super) requests: AtomicUsize, // Включает запросы членства и истории.
     pub(super) downloads: AtomicUsize, // Запросы оригиналов вложений.
+    refused_downloads: AtomicUsize,   // Файловые запросы, на которые сервер вернул 403.
+    file_deleted: AtomicBool,         // Основное фото больше нельзя получить по HTTPS.
     pub(super) live: broadcast::Sender<RecoverySignal>, // События файлов на локальном WSS.
     gallery: bool,                    // Включает референсы обеих тем канала и четыре типа записей.
     video: bool,                      // Подменяет снимок коротким синтетическим роликом.
     album: bool,                      // Добавляет четыре кадра с портретом первым.
     document: bool,                   // Добавляет отдельный документ после фото.
-    image_width: u32,                 // Ширина фото в метаданных ссылки.
-    image_height: u32,                // Высота фото в метаданных ссылки.
+    quotes: bool, // Показывает обычные цитаты, выделенный фрагмент и отказ чтения файла.
+    image_width: u32, // Ширина фото в метаданных ссылки.
+    image_height: u32, // Высота фото в метаданных ссылки.
 }
 
 impl Fixture {
@@ -30,11 +39,14 @@ impl Fixture {
         Self {
             requests: AtomicUsize::new(0),
             downloads: AtomicUsize::new(0),
+            refused_downloads: AtomicUsize::new(0),
+            file_deleted: AtomicBool::new(false),
             live: broadcast::channel(16).0,
             gallery: false,
             video: false,
             album: false,
             document: false,
+            quotes: false,
             image_width: 600,
             image_height: 1200,
         }
@@ -74,8 +86,19 @@ impl Fixture {
         } else {
             ("image/png", "photo.png", AVATAR_PNG)
         };
-        if path == format!("/api/workspace/v1/messenger/files/{FILE}/actions/download") {
+        let is_first_image =
+            path == format!("/api/workspace/v1/messenger/files/{FILE}/actions/download");
+        if is_first_image
+            || (self.quotes
+                && path
+                    == format!(
+                        "/api/workspace/v1/messenger/files/{QUOTE_OTHER_FILE}/actions/download"
+                    ))
+        {
             assert_eq!((request.method(), user), (&Method::GET, USER));
+            if is_first_image && self.file_deleted.load(Ordering::SeqCst) {
+                return Some(json_response(StatusCode::NOT_FOUND, Value::Null));
+            }
             self.downloads.fetch_add(1, Ordering::SeqCst);
             return Some(
                 Response::builder()
@@ -85,14 +108,39 @@ impl Fixture {
                     .unwrap(),
             );
         }
-        (path == MESSAGES && request.method() == Method::GET
+        if self.quotes
+            && path
+                == format!("/api/workspace/v1/messenger/files/{QUOTE_DENIED_FILE}/actions/download")
+        {
+            assert_eq!((request.method(), user), (&Method::GET, USER));
+            self.refused_downloads.fetch_add(1, Ordering::SeqCst);
+            return Some(json_response(StatusCode::FORBIDDEN, Value::Null));
+        }
+        (path == MESSAGES
+            && request.method() == Method::GET
             && query_value(request, "stream_uuid") == Some(STREAM))
-            .then(|| json_response(StatusCode::OK, json!([{
-                "uuid": FRESH_ROW, "stream_uuid": STREAM, "topic_uuid": TOPIC,
-                "project_id": PROJECT, "user_uuid": user, "author_uuid": peer,
-                "created_at": "2026-11-17T10:00:00Z",
-                "payload": {"kind": "markdown", "content": self.message(name, mime, bytes.len())},
-            }])))
+        .then(|| {
+            let mut messages = vec![(FRESH_ROW, self.message(name, mime, bytes.len()))];
+            if self.quotes {
+                append_quote_messages(&mut messages);
+            }
+            let mut rows: Vec<_> = messages
+                .into_iter()
+                .enumerate()
+                .map(|(index, (id, content))| {
+                    json!({
+                        "uuid": id, "stream_uuid": STREAM, "topic_uuid": TOPIC,
+                        "project_id": PROJECT, "user_uuid": user, "author_uuid": peer,
+                        "created_at": format!("2026-11-17T10:00:{index:02}Z"),
+                        "payload": {"kind": "markdown", "content": content},
+                    })
+                })
+                .collect();
+            if query_value(request, "sort_dir") != Some("asc") {
+                rows.reverse();
+            }
+            json_response(StatusCode::OK, json!(rows))
+        })
     }
 
     /// Готовит одиночное фото с подписью, видео без подписи или подборку из четырёх плиток.
@@ -127,6 +175,181 @@ impl Fixture {
             message
         }
     }
+}
+
+/// Добавляет документ перед фото, второе фото и ответы на доступные и недоступные части.
+fn append_quote_messages(messages: &mut Vec<(Uuid, String)>) {
+    use workspace_core::messenger::quote::reference;
+
+    let image = |id| {
+        format!(
+            "[other.png](urn:file:{id}?name=other.png&content_type=image/png&w=1000&h=150&size={})",
+            AVATAR_PNG.len()
+        )
+    };
+    let first = &mut messages[0].1;
+    let document = Uuid::from_u128(526);
+    first.insert_str(
+        0,
+        &format!(
+            "[document.pdf](urn:file:{document}?name=document.pdf&content_type=application/pdf)\n\n"
+        ),
+    );
+    first.push_str("\n\n");
+    first.push_str(&image(QUOTE_OTHER_FILE));
+    messages.extend([
+        (QUOTE_ROW, reference(FRESH_ROW, "Автор", None)),
+        (
+            QUOTE_SELECTED_ROW,
+            reference(FRESH_ROW, "Автор", Some("Подпись")),
+        ),
+        (
+            QUOTE_DENIED_SOURCE,
+            format!("Подпись к фото\n\n{}", image(QUOTE_DENIED_FILE)),
+        ),
+        (
+            QUOTE_DENIED_ROW,
+            reference(QUOTE_DENIED_SOURCE, "Автор", None),
+        ),
+    ]);
+}
+
+/// Показывает первый авторизованный квадрат слева от текста и сохраняет цитату при отказе.
+#[gpui::test]
+fn reply_quotes_show_only_first_image_in_history_and_composer(cx: &mut TestAppContext) {
+    const HISTORY_QUOTE: &str = "history-quote-00000000-0000-0000-0000-000000000208-0";
+    const SELECTED_QUOTE: &str = "history-quote-00000000-0000-0000-0000-000000000209-0";
+    const DENIED_QUOTE: &str = "history-quote-00000000-0000-0000-0000-00000000020b-0";
+    const IMAGE: &str = "reply-quote-image-00000000-0000-0000-0000-000000000048-00000000-0000-0000-0000-00000000005a";
+    const OTHER_IMAGE: &str = "reply-quote-image-00000000-0000-0000-0000-000000000048-00000000-0000-0000-0000-000000000207";
+    const SOURCE_BUBBLE: &str = "history-quick-bubble-00000000-0000-0000-0000-000000000048";
+    const REPLY: &str = "history-reply-00000000-0000-0000-0000-000000000048";
+
+    cx.update(bind_keys);
+    let server = Server::serve(Received {
+        media: Some(Fixture {
+            quotes: true,
+            image_width: 1000,
+            image_height: 150,
+            ..Fixture::new()
+        }),
+        ..Received::default()
+    });
+    let media = server.state.media.as_ref().unwrap();
+    let downloads = &media.downloads;
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1440.), px(1200.)));
+    until(
+        ui,
+        "каталог сохранённого входа",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "история отрисовала источник с двумя фото",
+        |ui| ui.debug_bounds(SOURCE_BUBBLE).is_some(),
+    );
+    until(
+        ui,
+        "история отрисовала карточку целой цитаты",
+        |ui| ui.debug_bounds(HISTORY_QUOTE).is_some(),
+    );
+    until(
+        ui,
+        "история отрисовала первое фото внутри целой цитаты",
+        |ui| ui.debug_bounds(IMAGE).is_some(),
+    );
+    until(
+        ui,
+        "в исходном сообщении загрузились оба файла",
+        |_| downloads.load(Ordering::SeqCst) >= 2,
+    );
+    until(
+        ui,
+        "сервер отказал в чтении первого фото другой цитаты",
+        |_| media.refused_downloads.load(Ordering::SeqCst) > 0,
+    );
+    assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    let quote = ui.debug_bounds(HISTORY_QUOTE).unwrap();
+    let image = ui.debug_bounds(IMAGE).unwrap();
+    assert_eq!(image.size, size(px(48.), px(48.)));
+    assert!(quote.contains(&image.center()));
+    assert!(image.left() - quote.left() < px(16.));
+    assert!(ui.debug_bounds(SELECTED_QUOTE).unwrap().size.height < quote.size.height);
+    // У исчезнувших элементов GPUI может оставить прежние координаты в тестовой карте.
+    // Изменение высоты живой карточки показывает, что кадр освободил место и текст сохранился.
+    until(
+        ui,
+        "карточка после 403 оставила место только для автора и текста",
+        |ui| {
+            ui.debug_bounds(DENIED_QUOTE).is_some_and(|denied| {
+                denied.size.height >= px(42.) && denied.size.height < quote.size.height
+            })
+        },
+    );
+    assert!(ui.debug_bounds(OTHER_IMAGE).is_none());
+
+    let source = ui.debug_bounds(SOURCE_BUBBLE).unwrap();
+    ui.simulate_mouse_move(source.center(), None, Modifiers::none());
+    until(
+        ui,
+        "доступна кнопка ответа на фото",
+        |ui| ui.debug_bounds(REPLY).is_some(),
+    );
+    click(ui, REPLY);
+    until(
+        ui,
+        "предпросмотр редактора показывает квадрат из кэша",
+        |ui| {
+            let Some(preview) = ui.debug_bounds("composer-reply-preview") else {
+                return false;
+            };
+            ui.debug_bounds(IMAGE).is_some_and(|image| {
+                image.size == size(px(48.), px(48.)) && preview.contains(&image.center())
+            })
+        },
+    );
+    assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    let preview = ui.debug_bounds("composer-reply-preview").unwrap();
+
+    media.file_deleted.store(true, Ordering::SeqCst);
+    assert!(
+        media
+            .live
+            .send(RecoverySignal::Event(json!({
+                "schema_version": 1, "uuid": Uuid::from_u128(525),
+                "epoch_generation": "local", "epoch_version": 2,
+                "project_id": PROJECT, "user_uuid": USER,
+                "object_type": "file", "action": "deleted",
+                "payload": {"kind": "file.deleted", "uuid": FILE},
+            })))
+            .is_ok()
+    );
+    until(
+        ui,
+        "удалённый кадр исчез из обеих открытых цитат",
+        |ui| {
+            ui.debug_bounds("composer-reply-preview")
+                .is_some_and(|bounds| bounds.size.height < preview.size.height)
+                && ui.debug_bounds(HISTORY_QUOTE).is_some_and(|bounds| {
+                    bounds.size.height >= px(42.) && bounds.size.height < quote.size.height
+                })
+        },
+    );
+    assert_eq!(downloads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
 }
 
 /// Находит конкретный сохранённый оригинал, проверяя его байты.

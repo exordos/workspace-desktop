@@ -29,7 +29,7 @@ use workspace_core::{
 
 use super::{
     Conversation, ReadingAnchor,
-    attachments::{AttachmentKey, Cards, FILE_CARD_WIDTH, ProtectedAttachment},
+    attachments::{AttachmentKey, Cards, FILE_CARD_WIDTH, ProtectedAttachment, quote_image_key},
     calls::join_card,
     encryption::{EncryptedPresentation, HistoryEncryption},
     fragments::{FragmentRuntime, FragmentViews},
@@ -46,7 +46,7 @@ use super::{
         reaction_avatars, reaction_chips, reaction_participants,
     },
     reactions::ReactionControls,
-    reply::{ReplyControls, Selection, byte_at, history_quote},
+    reply::{HistoryQuote, ReplyControls, Selection, byte_at, history_quote},
 };
 
 #[path = "body.rs"]
@@ -157,6 +157,7 @@ pub(super) struct HistoryControls {
     pub pending_reads: HashSet<Uuid>, // Строки, до которых сейчас идёт серверная отметка.
     pub read_motion: Option<Motion>,  // Общая настройка импульса, None у стенда без Core.
     pub reply: Option<ReplyControls>, // Выделение текста и меню подтверждённых строк.
+    pub show_full_quote_text: bool,   // Показывать тело цитаты с переносами.
     pub quick_reply: bool,            // Готовый обычный редактор позволяет показать быструю кнопку.
     pub quick_hidden: bool,           // Активное контекстное меню закрывает быстрые действия.
     pub reactions: Option<ReactionControls>, // Состояние реакций в текущем разговоре.
@@ -334,6 +335,7 @@ pub(super) struct Viewport {
     pub(super) fragment_views: FragmentViews, // Отдельные элементы спойлеров со своим состоянием.
     time_zone: String,  // Пояс, в котором рассчитаны даты текущих строк.
     prepared_bodies: HashMap<Uuid, CachedBody>, // Подготовка последних снимков текущего разговора.
+    show_full_quote_text: bool, // Режим, для которого измерены строки с цитатами.
 }
 
 impl Viewport {
@@ -360,6 +362,7 @@ impl Viewport {
             fragment_views: FragmentViews::default(),
             time_zone: String::new(),
             prepared_bodies: HashMap::new(),
+            show_full_quote_text: false,
         }
     }
 
@@ -664,6 +667,24 @@ impl Viewport {
                 prefix..self.rows.len() - suffix,
                 rows.len() - prefix - suffix,
             );
+            // У неизменившейся строки высота цитаты зависит от доступной версии оригинала.
+            for item in (0..prefix).chain(rows.len() - suffix..rows.len()) {
+                let row = &rows[item];
+                let changed = row.body.quote_sources().any(|id| {
+                    let before = quote_source(id, row.id, (&self.rows, &self.index));
+                    let after = quote_source(id, row.id, (&rows, &index));
+                    match (before, after) {
+                        (Some(a), Some(b)) => {
+                            a.body != b.body || a.media != b.media || a.own != b.own
+                        }
+                        (None, None) => false,
+                        _ => true,
+                    }
+                });
+                if changed {
+                    self.list.splice(item..item + 1, 1);
+                }
+            }
             self.rows = Rc::new(rows);
         }
         for group in self.service_groups.layout.iter() {
@@ -916,6 +937,26 @@ impl Viewport {
             .filter(|reference| reference.file_id == key.file)
     }
 
+    /// Ищет первое фото только в доступной подтверждённой строке открытой истории.
+    pub(super) fn quote_image(&self, id: Uuid) -> Option<AttachmentKey> {
+        let row = &self.rows[*self.index.get(&id)?];
+        if !row.confirmed() || row.encrypted.is_some() || row.service.is_some() {
+            return None;
+        }
+        super::attachments::quote_image_key(id, &row.media)
+    }
+
+    /// Заново измеряет цитаты, в которых исчезло место недоступной миниатюры.
+    pub(super) fn invalidate_quotes_of(&self, source: Uuid) {
+        for row in self.rows.iter() {
+            if row.body.parts.iter().any(
+                |part| matches!(part, BodyPart::Quote { id, fragment: None, .. } if *id == source),
+            ) {
+                self.invalidate_row_height(row.id);
+            }
+        }
+    }
+
     /// Проверяет, есть ли у карточки показанная строка, куда можно вернуть фокус.
     pub(super) fn has_visible_attachment(&self, key: AttachmentKey) -> bool {
         self.has_attachment(key) && self.has_visible_message(key.message)
@@ -957,6 +998,26 @@ impl Viewport {
             }
             self.list.splice(index..index + 1, 1);
             self.list.scroll_to(position);
+        }
+    }
+
+    /// Перемеряет цитаты после переключения режима, сохраняя позицию списка или хвост.
+    fn sync_quote_layout(&mut self, full: bool) {
+        if self.show_full_quote_text == full {
+            return;
+        }
+        self.show_full_quote_text = full;
+        let tail = self.at_tail();
+        for row in self.rows.iter() {
+            if row.encrypted.is_some() || row.body.quote_sources().next().is_some() {
+                self.invalidate_row_height(row.id);
+            }
+        }
+        if tail {
+            self.list.scroll_to(ListOffset {
+                item_ix: self.rows.len(),
+                offset_in_item: px(0.),
+            });
         }
     }
 
@@ -1021,6 +1082,7 @@ impl Viewport {
         cards: Option<Cards>,
         accessory: impl Fn(Uuid) -> Option<AnyElement> + 'static,
     ) -> impl IntoElement {
+        self.sync_quote_layout(controls.show_full_quote_text);
         let previous_width = self.list.viewport_bounds().size.width;
         let previous_scroll = self.list.logical_scroll_top();
         let following_tail = self.at_tail();
@@ -1909,9 +1971,8 @@ fn message_row(
                                 palette,
                                 own,
                                 slot,
-                                controls.locale,
                                 media,
-                                controls.conversation.as_ref(),
+                                controls,
                             )
                         },
                     )
@@ -2028,7 +2089,12 @@ fn message_row(
                 peer,
                 (rows, index),
                 None,
-                FragmentContent::new(controls, extras.fragments, extras.app.as_deref_mut()),
+                FragmentContent::new(
+                    controls,
+                    extras.fragments,
+                    extras.media,
+                    extras.app.as_deref_mut(),
+                ),
             );
             has_terminal_text &= !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
@@ -2124,7 +2190,12 @@ fn message_row(
                 peer,
                 (rows, index),
                 reply,
-                FragmentContent::new(controls, extras.fragments, extras.app.as_deref_mut()),
+                FragmentContent::new(
+                    controls,
+                    extras.fragments,
+                    extras.media,
+                    extras.app.as_deref_mut(),
+                ),
             )
         }
     };
@@ -3093,7 +3164,9 @@ struct FragmentContent<'a> {
     views: Option<&'a FragmentViews>, // Ячейки с отдельным состоянием спойлеров.
     runtime: Option<&'a FragmentRuntime>, // Действующий владелец рабочего запроса.
     app: Option<&'a mut App>,         // Контекст при создании элемента из строки списка.
+    media: Option<&'a Cards>,         // Действующая загрузка миниатюр из подтверждённых сообщений.
     locale: Language,                 // Язык нейтрального заполнителя.
+    show_full_quote_text: bool,       // Режим текста для открытых цитат в этом сообщении.
     conversation: Option<&'a WeakEntity<Conversation>>, // Владелец переходов к оригиналам.
     inline_index: usize, // Место текстового блока с действиями, включая вложенные пересылки.
     mention_names: &'a MentionNames, // Имена участников из снимка текущего входа.
@@ -3104,17 +3177,27 @@ impl<'a> FragmentContent<'a> {
     fn new(
         controls: &'a HistoryControls,
         views: Option<&'a FragmentViews>,
+        media: Option<&'a Cards>,
         app: Option<&'a mut App>,
     ) -> Self {
         Self {
             views,
             runtime: controls.fragments.as_ref(),
             app,
+            media,
             locale: controls.locale,
+            show_full_quote_text: controls.show_full_quote_text,
             conversation: controls.conversation.as_ref(),
             inline_index: 0,
             mention_names: &controls.mention_names,
         }
+    }
+
+    /// Показывает первое фото подтверждённого оригинала через штатную загрузку вложений.
+    fn quote_thumbnail(&mut self, source: &Row, palette: Palette) -> Option<AnyElement> {
+        let key = quote_image_key(source.id, &source.media)?;
+        self.media?
+            .render_quote_thumbnail(key, palette, self.app.as_deref_mut()?)
     }
 
     /// Выдаёт ключ интерактивному тексту, который встраивается между карточками.
@@ -3301,15 +3384,7 @@ fn quote_content(
                 fragment,
             } => {
                 body = flow.append_to(body);
-                let source = index
-                    .get(source_id)
-                    .map(|&index| &rows[index])
-                    .filter(|source| {
-                        source.id != id
-                            && source.confirmed()
-                            && source.encrypted.is_none()
-                            && source.service.is_none()
-                    });
+                let source = quote_source(*source_id, id, (rows, index));
                 let author = source
                     .and_then(|source| {
                         if source.own {
@@ -3328,7 +3403,9 @@ fn quote_content(
                         .is_empty()
                             && workspace_core::messenger::forward::forward_spans(text).is_empty()
                     })
-                    .or_else(|| source.map(|source| source.body.excerpt(fragments.locale)))
+                    .or_else(|| {
+                        source.map(|source| source.body.quote_text(fragments.locale, &source.media))
+                    })
                     .unwrap_or_default();
                 let openable = row.confirmed()
                     && row.encrypted.is_none()
@@ -3336,13 +3413,22 @@ fn quote_content(
                     && *source_id != id
                     && fragments.conversation.is_some();
                 let target = *source_id;
+                let thumbnail = if fragment.is_none() {
+                    source.and_then(|source| fragments.quote_thumbnail(source, palette))
+                } else {
+                    None
+                };
                 let quote = history_quote(
                     palette,
                     row.own,
-                    author,
-                    snippet,
-                    source.is_some(),
-                    openable,
+                    HistoryQuote {
+                        author,
+                        snippet,
+                        available: source.is_some(),
+                        openable,
+                        full: fragments.show_full_quote_text,
+                        thumbnail,
+                    },
                     fragments.locale,
                 )
                 .debug_selector(move || format!("history-quote-{id}-{position}"));
@@ -3374,6 +3460,17 @@ fn quote_content(
         }
     }
     Some(flow.append_to(body).into_any_element())
+}
+
+/// Возвращает доступный обычный оригинал из того же подтверждённого окна истории.
+fn quote_source<'a>(
+    source: Uuid,
+    citing: Uuid,
+    (rows, index): (&'a [Row], &HashMap<Uuid, usize>),
+) -> Option<&'a Row> {
+    index.get(&source).map(|&index| &rows[index]).filter(|row| {
+        source != citing && row.confirmed() && row.encrypted.is_none() && row.service.is_none()
+    })
 }
 
 /// Отличает самостоятельные снимки от ссылок на оригинал внутри текста.

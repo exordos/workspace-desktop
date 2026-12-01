@@ -1,4 +1,4 @@
-//! Загружает превью видимых фото и видео и держит ограниченный набор кадров ленты.
+//! Загружает превью видимых фото и видео и держит ограниченный набор кадров ленты и цитат.
 
 use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, sync::Arc};
 
@@ -7,19 +7,22 @@ use gpui::{
     RenderImage, SharedString, Task, WeakEntity, Window, canvas, div, img, prelude::*, px, rgba,
 };
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 use workspace_core::{
     messenger::{files::MediaFile, history::MediaAccess},
     storage::media::MediaKind,
 };
 
 use super::super::media_album::Tile;
-use super::{AttachmentKey, Conversation, PictureError, decode_original, render_image};
+use super::{
+    AttachmentKey, Conversation, PictureError, QUOTE_IMAGE_SIZE, decode_original, render_image,
+};
 use crate::{
     gpui_client::{
         contracts::ConversationAddress,
         preferences::Language,
         runtime::RuntimeClient,
-        ui::{Icon, Palette, TextRole, label},
+        ui::{Icon, PANEL_RADIUS, Palette, TextRole, label},
     },
     platform::media,
 };
@@ -38,15 +41,32 @@ pub(super) struct Load {
 /// Вид и подпись одного кадра, независимые от состояния загрузки.
 #[derive(Clone)]
 pub(super) struct Frame {
-    pub(super) kind: MediaKind,    // Источник пикселей и вид заглушки.
-    pub(super) name: SharedString, // Имя файла для заглушки ошибки.
-    pub(super) language: Language, // Язык аккаунта для текста ошибки.
-    pub(super) tile: Tile,         // Пропорции, режим кадрирования и скругления плитки.
+    pub(super) kind: MediaKind,       // Источник пикселей и вид заглушки.
+    pub(super) tile: Tile,            // Пропорции, режим кадрирования и скругления плитки.
+    pub(super) display: FrameDisplay, // Оформление превью в альбоме или цитате.
+}
+
+/// Разводит кадры альбома и цитат одного и того же файла.
+#[derive(Clone)]
+pub(super) enum FrameDisplay {
+    Album {
+        name: SharedString, // Имя файла для заглушки ошибки.
+        language: Language, // Язык аккаунта для текста ошибки.
+    },
+    Quote, // Квадрат слева от текста цитаты.
+}
+
+/// Один файл может иметь разные пропорции в альбоме и цитате.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PreviewKey {
+    source: AttachmentKey, // Точное вложение исходной строки.
+    quote: bool,           // Квадрат цитаты имеет отдельные пиксели и состояние загрузки.
 }
 
 /// Кадр и состояние текущей попытки для одного места в ленте.
 struct Thumbnail {
-    frame: Frame,                                           // Вид и подпись файла.
+    key: AttachmentKey, // Проверенный исходный файл.
+    frame: Frame,       // Вид и подпись файла.
     result: Option<Result<Arc<RenderImage>, PictureError>>, // None, пока идёт запрос.
     task: Option<Task<()>>, // При удалении карточки отменяет ожидание и сеть.
 }
@@ -58,24 +78,39 @@ impl Thumbnail {
         if let Some(Ok(image)) = self.result.take() {
             cx.defer(move |app| app.drop_image(image, None));
         }
+        if self.frame.is_quote() {
+            cx.notify();
+        }
     }
 }
 
 impl Render for Thumbnail {
     /// Сохраняет размеры родительской карточки для любого состояния загрузки.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.frame
-            .render(self.result.as_ref(), Palette::for_window(window, cx))
+        self.frame.render(
+            self.key,
+            self.result.as_ref(),
+            Palette::for_window(window, cx),
+        )
     }
 }
 
 impl Frame {
+    /// Отличает квадратный кадр от превью этого же оригинала в альбоме.
+    fn is_quote(&self) -> bool {
+        matches!(self.display, FrameDisplay::Quote)
+    }
+
     /// Показывает ожидающий, готовый или недоступный кадр в одних границах.
     fn render(
         &self,
+        key: AttachmentKey,
         result: Option<&Result<Arc<RenderImage>, PictureError>>,
         palette: Palette,
     ) -> Div {
+        let FrameDisplay::Album { name, language } = &self.display else {
+            return quote_frame(key, result, palette);
+        };
         let video = self.kind == MediaKind::Video;
         let frame = div()
             .relative()
@@ -104,15 +139,14 @@ impl Frame {
             }
             Some(Err(_)) => frame
                 .child(
-                    label(palette, TextRole::Label, self.name.clone())
+                    label(palette, TextRole::Label, name.clone())
                         .max_w_full()
                         .truncate(),
                 )
                 .child(label(
                     palette,
                     TextRole::Caption,
-                    self.language
-                        .tr("desktop.messenger.history.mediaPreviewUnavailable"),
+                    language.tr("desktop.messenger.history.mediaPreviewUnavailable"),
                 )),
             None if !video => frame.child(Icon::Image.element(px(24.), palette.text_secondary)),
             None => frame,
@@ -123,6 +157,32 @@ impl Frame {
             frame
         }
     }
+}
+
+/// Рисует маленький кадр целой цитаты и освобождает место при отказе загрузки.
+fn quote_frame(
+    key: AttachmentKey,
+    result: Option<&Result<Arc<RenderImage>, PictureError>>,
+    palette: Palette,
+) -> Div {
+    if matches!(result, Some(Err(_))) {
+        return div().size(px(0.)).flex_none();
+    }
+    div()
+        .relative()
+        .size(QUOTE_IMAGE_SIZE)
+        .flex_none()
+        .mr_2()
+        .rounded(PANEL_RADIUS)
+        .overflow_hidden()
+        .bg(palette.card)
+        .children(result.and_then(|result| result.as_ref().ok()).map(|image| {
+            img(ImageSource::Render(image.clone()))
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .rounded(PANEL_RADIUS)
+                .debug_selector(move || format!("reply-quote-image-{}-{}", key.message, key.file))
+        }))
 }
 
 /// Показывает действие воспроизведения поверх кадра или до его загрузки.
@@ -147,7 +207,7 @@ pub(super) fn play_indicator() -> Div {
 }
 
 /// Очередь от давно показанных карточек к недавно показанным.
-type Entries = VecDeque<(AttachmentKey, Entity<Thumbnail>)>;
+type Entries = VecDeque<(PreviewKey, Entity<Thumbnail>)>;
 
 /// Ограничивает число декодированных кадров и одновременных запросов одного разговора.
 #[derive(Clone)]
@@ -182,7 +242,7 @@ impl Thumbnails {
             .entries
             .borrow()
             .iter()
-            .find(|(stored, _)| *stored == key)
+            .find(|(stored, _)| stored.source == key && !stored.quote)
         {
             entry.update(app, |thumbnail, cx| {
                 if matches!(thumbnail.result, Some(Err(_))) {
@@ -193,15 +253,20 @@ impl Thumbnails {
         }
     }
 
-    /// Отменяет запросы и удаляет готовые кадры изменившихся или отозванных вложений.
-    pub(super) fn retain(&self, keep: impl Fn(AttachmentKey) -> bool, app: &mut App) {
+    /// Убирает устаревшие кадры и возвращает оригиналы, изменившие превью в цитатах.
+    pub(super) fn retain(&self, keep: impl Fn(AttachmentKey) -> bool, app: &mut App) -> Vec<Uuid> {
+        let mut changed_quotes = Vec::new();
         self.entries.borrow_mut().retain(|(key, entry)| {
-            if keep(*key) {
+            if keep(key.source) {
                 return true;
             }
             entry.update(app, Thumbnail::retire);
+            if key.quote {
+                changed_quotes.push(key.source.message);
+            }
             false
         });
+        changed_quotes
     }
 
     /// Показывает готовый кадр или ждёт, пока пустая карточка появится в области прокрутки.
@@ -215,8 +280,12 @@ impl Thumbnails {
         palette: Palette,
         app: &mut App,
     ) -> AnyElement {
+        let preview = PreviewKey {
+            source: key,
+            quote: frame.is_quote(),
+        };
         let mut entries = self.entries.borrow_mut();
-        if let Some(index) = entries.iter().position(|(stored, _)| *stored == key)
+        if let Some(index) = entries.iter().position(|(stored, _)| *stored == preview)
             && let Some((_, entry)) = entries.remove(index)
         {
             let previous_tile = entry.read(app).frame.tile;
@@ -227,12 +296,12 @@ impl Thumbnails {
                         cx.notify();
                     });
                 }
-                entries.push_back((key, entry.clone()));
+                entries.push_back((preview, entry.clone()));
                 return entry.into_any_element();
             }
             entry.update(app, Thumbnail::retire);
         }
-        let placeholder = frame.render(None, palette);
+        let placeholder = frame.render(key, None, palette);
         placeholder
             .child(
                 canvas(
@@ -243,9 +312,18 @@ impl Thumbnails {
                                 let _ = target.update(app, |view, cx| {
                                     if view.has_access()
                                         && view.address == load.address
-                                        && view.viewport.has_attachment(key)
+                                        && if preview.quote {
+                                            view.viewport.quote_image(key.message) == Some(key)
+                                        } else {
+                                            view.viewport.has_attachment(key)
+                                        }
                                     {
-                                        view.attachments.inline_thumbs.start(key, frame, load, cx);
+                                        view.attachments
+                                            .inline_thumbs
+                                            .start(preview, frame, load, cx);
+                                        if preview.quote {
+                                            view.refresh_composer_quote_thumbnail(key.message, cx);
+                                        }
                                     }
                                 });
                             });
@@ -259,9 +337,10 @@ impl Thumbnails {
     }
 
     /// Запускает одну попытку для карточки, попавшей в область прокрутки.
-    fn start(&self, key: AttachmentKey, frame: Frame, load: Load, cx: &mut Context<Conversation>) {
+    fn start(&self, preview: PreviewKey, frame: Frame, load: Load, cx: &mut Context<Conversation>) {
+        let key = preview.source;
         let mut entries = self.entries.borrow_mut();
-        if entries.iter().any(|(stored, _)| *stored == key) {
+        if entries.iter().any(|(stored, _)| *stored == preview) {
             return;
         }
         if entries.len() == MAX_THUMBNAILS
@@ -273,6 +352,7 @@ impl Thumbnails {
         let kind = frame.kind;
         let ratio = frame.tile.ratio;
         let crop = frame.tile.crop;
+        let target = cx.entity().downgrade();
         let entry = cx.new(|cx: &mut Context<Thumbnail>| {
             let task = cx.spawn(async move |entry, cx| {
                 let Ok(_slot) = slots.acquire().await else {
@@ -292,23 +372,31 @@ impl Thumbnails {
                             .map_err(|_| PictureError::Unavailable)?
                     })
                     .await;
-                let _ = entry.update(cx, |thumbnail, cx| {
+                let failed = entry.update(cx, |thumbnail, cx| {
                     if thumbnail.task.is_some() {
                         thumbnail.result = result
                             .for_current(Some(&address))
                             .and_then(Result::ok)
                             .or(Some(Err(PictureError::Unavailable)));
                         cx.notify();
+                        return matches!(thumbnail.result, Some(Err(_)));
                     }
+                    false
                 });
+                if preview.quote && failed.unwrap_or_default() {
+                    let _ = target.update(cx, |view, cx| {
+                        view.quote_thumbnail_changed(key.message, cx);
+                    });
+                }
             });
             Thumbnail {
+                key,
                 frame,
                 result: None,
                 task: Some(task),
             }
         });
-        entries.push_back((key, entry));
+        entries.push_back((preview, entry));
         cx.notify();
     }
 }

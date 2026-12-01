@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels, Point,
-    SharedString, Stateful, TextLayout, WeakEntity, Window, div, prelude::*,
+    AnyElement, Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels,
+    Point, SharedString, Stateful, TextLayout, WeakEntity, Window, div, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
@@ -16,19 +16,24 @@ use workspace_core::messenger::{
     encryption::fragments::{FragmentDisplayKind, fragment_display_spans},
     forward::forward_spans,
     quote::{self, Block},
-    references::{WorkspaceReferenceTarget, external_link_references},
+    references::{WorkspaceReferenceTarget, external_link_references, media_references},
     sticker_reference::standalone_sticker_id,
 };
+use workspace_core::storage::media::MediaKind;
 
 use super::{
     Conversation, State,
+    attachments::{media_title, media_title_key},
     inline_references::{measure_styled_text, references},
     message_menu::MenuHit,
 };
 use crate::gpui_client::{
-    composer::{ReplyAction, ReplyQuote, ReplyText, short_reply_text},
+    composer::{ReplyAction, ReplyQuote, ReplyText},
     preferences::Language,
-    ui::{MessageMetadataSize, Palette, QuoteSurface, TextRole, label, quote_frame, text_role},
+    ui::{
+        MessageMetadataSize, Palette, QuoteSurface, TextRole, label, quote_body_text,
+        reply_quote_frame, text_role,
+    },
 };
 
 /// Выделение одного проверенного снимка тела.
@@ -447,6 +452,7 @@ impl Conversation {
         sending
             .view
             .update(cx, |composer, cx| composer.reply(action, quote, window, cx));
+        cx.notify();
         true
     }
 
@@ -516,43 +522,51 @@ impl Conversation {
     }
 }
 
+/// Данные цитаты из текущего окна истории и режим её отображения.
+#[derive(Default)]
+pub(super) struct HistoryQuote {
+    pub author: SharedString,          // Подпись автора оригинала.
+    pub snippet: SharedString,         // Весь доступный текст или точный выбранный фрагмент.
+    pub available: bool,               // Оригинал найден в подтверждённой истории.
+    pub openable: bool,                // Можно запросить переход к оригиналу.
+    pub full: bool,                    // Показывать тело с переносами.
+    pub thumbnail: Option<AnyElement>, // Первая картинка оригинала целой цитаты.
+}
+
 /// Показывает доступную в истории цитату или честное пояснение при отсутствии источника.
 pub(super) fn history_quote(
     palette: Palette,
     own: bool,
-    author: SharedString,
-    snippet: SharedString,
-    available: bool,
-    openable: bool,
+    quote: HistoryQuote,
     language: Language,
 ) -> Div {
     let body = div()
         .flex()
         .flex_col()
         .gap_1()
-        .when(!snippet.is_empty(), |body| {
-            body.child(label(palette, TextRole::Body, snippet))
-        })
-        .when(!available, |body| {
+        .min_w_0()
+        .children(quote_body_text(palette, quote.snippet, quote.full))
+        .when(!quote.available, |body| {
             body.child(label(
                 palette,
                 TextRole::Caption,
-                language.tr(if openable {
+                language.tr(if quote.openable {
                     "desktop.messenger.history.openOriginal"
                 } else {
                     "desktop.messenger.history.sourceUnavailable"
                 }),
             ))
         });
-    quote_frame(
+    reply_quote_frame(
         palette,
         if own {
             QuoteSurface::TintedMessage
         } else {
             QuoteSurface::Message
         },
-        author,
+        quote.author,
         body,
+        quote.thumbnail,
     )
 }
 
@@ -596,23 +610,50 @@ fn reply_preview(markdown: &str, skip_quotes: bool) -> ReplyText {
             (reference.range, Some(caption))
         }))
         .collect();
+    let media = if skip_quotes {
+        media_references(markdown)
+    } else {
+        Vec::new()
+    };
+    // У фото будет одна миниатюра. Документы и видео сохраняют свои текстовые подписи.
+    for file in &media {
+        let caption = (file.kind != MediaKind::Image).then(|| {
+            media_title(file).map_or_else(
+                || ReplyText::Label(media_title_key(file.kind)),
+                |name| ReplyText::Source(name.to_owned()),
+            )
+        });
+        spans.push((file.range.clone(), caption));
+    }
     spans.sort_by_key(|(range, _)| (range.start, std::cmp::Reverse(range.end)));
     let blocks = if skip_quotes {
         quote::blocks(markdown)
     } else {
         vec![Block::Text(markdown)]
     };
-    blocks
-        .into_iter()
-        .find_map(|part| {
-            let Block::Text(text) = part else {
-                return None;
-            };
-            // Блок ссылается на тот же Markdown, в котором найдены служебные ссылки.
-            let start = text.as_ptr().addr() - markdown.as_ptr().addr();
-            preview_block(text, start, &spans)
-        })
-        .unwrap_or(ReplyText::Label("composer.quote"))
+    let mut preview = Vec::new();
+    for part in blocks {
+        let Block::Text(text) = part else {
+            continue;
+        };
+        // Блок ссылается на тот же Markdown, в котором найдены служебные ссылки.
+        let start = text.as_ptr().addr() - markdown.as_ptr().addr();
+        if let Some(text) = preview_block(text, start, &spans) {
+            if !preview.is_empty() {
+                preview.push(ReplyText::Source("\n".into()));
+            }
+            preview.push(text);
+        }
+    }
+    if preview.is_empty() {
+        ReplyText::Label(
+            media
+                .first()
+                .map_or("composer.quote", |file| media_title_key(file.kind)),
+        )
+    } else {
+        ReplyText::Mixed(preview)
+    }
 }
 
 /// Превращает размеченные ссылки в подписи, оставляя авторский текст дословно.
@@ -641,7 +682,7 @@ fn preview_block(
         cursor = visible_end;
     }
     if parts.is_empty() {
-        return (!text.trim().is_empty()).then(|| ReplyText::Source(short_reply_text(text)));
+        return (!text.trim().is_empty()).then(|| ReplyText::Source(text.to_owned()));
     }
     parts.push(ReplyText::Source(text[cursor - start..].to_owned()));
     parts
@@ -671,6 +712,45 @@ mod tests {
                 preview.display(Language::Ru),
                 "Зашифрованный фрагмент Зашифрованный фрагмент Пересланное сообщение"
             );
+        }
+    }
+
+    /// Предпросмотр получает полный текст по обе стороны вложенной цитаты.
+    #[test]
+    fn reply_preview_keeps_visible_text_beyond_the_short_preview() {
+        let first = "Начало длинного сообщения ".repeat(10);
+        let first = first.trim_end();
+        let nested = quote::reference(Uuid::from_u128(42), "Скрытый автор", None);
+        let markdown = format!("{first}\n\n{nested}\n\nВторая часть\nПоследняя строка");
+        let preview = reply_preview(&markdown, true);
+        assert_eq!(
+            preview.display(Language::Ru).trim(),
+            format!("{first}\nВторая часть\nПоследняя строка")
+        );
+    }
+
+    /// Сохраняет подпись и имя документа, а для одних фото показывает общий тип.
+    #[test]
+    fn quote_text_keeps_attachment_names_and_localized_photo_fallback() {
+        let photo =
+            "[source.png](urn:file:00000000-0000-0000-0000-000000000001?content_type=image/png)";
+        let second_photo =
+            "[other.png](urn:file:00000000-0000-0000-0000-000000000002?content_type=image/png)";
+        let file = "[план](urn:file:00000000-0000-0000-0000-000000000003?name=plan.pdf&content_type=application/pdf)";
+        let videos = "[clip.mov](urn:file:00000000-0000-0000-0000-000000000004?content_type=video/quicktime)";
+        let markdown = format!("Подпись\n\n{photo}\n\n{second_photo}\n\n{file}\n\n{videos}");
+        let files = media_references(&markdown);
+        assert_eq!(files.len(), 4);
+        let preview = reply_preview(&markdown, true);
+        let text = preview.display(Language::En);
+        assert!(
+            text.contains("Подпись") && text.contains("plan.pdf") && text.contains("clip.mov"),
+            "{text}"
+        );
+        assert!(!text.contains("urn:") && !text.contains(".png"), "{text}");
+        let preview = reply_preview(photo, true);
+        for (locale, title) in [(Language::En, "Photo"), (Language::Ru, "Фото")] {
+            assert_eq!(preview.display(locale), title);
         }
     }
 

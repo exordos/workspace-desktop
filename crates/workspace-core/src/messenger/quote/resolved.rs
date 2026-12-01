@@ -1,4 +1,4 @@
-//! Проверяет исходник защищённой цитаты и готовит короткий отзываемый вывод.
+//! Проверяет исходник защищённой цитаты и готовит отзываемый видимый текст.
 
 use std::sync::Arc;
 
@@ -15,10 +15,9 @@ use crate::{
 use super::{MessengerSource, OpenHistoryError, QuoteSourceFence, project_protected};
 use crate::messenger::{
     encryption::{EncryptionActivation, MessageReadPermission, ProtectedMessage},
+    history::MediaAccess,
     references::media_references,
 };
-
-const EXCERPT_LENGTH: usize = 160;
 
 /// Авторитетное размещение цитаты, включая исходник без ключа на этом устройстве.
 pub struct ResolvedProtectedQuote {
@@ -28,14 +27,14 @@ pub struct ResolvedProtectedQuote {
     pub content: Option<ProtectedQuote>, // Отзываемое содержимое, если оно раскрыто.
 }
 
-/// Разрешает только подготовленную выдержку и IDs вложений, не выдавая тела оригинала.
+/// Разрешает подготовленный видимый текст и IDs вложений вместо исходного Markdown.
 pub struct ProtectedQuote {
-    access: QuoteAccess,                // Действующие версии двух строк и их ключей.
-    source: Uuid,                       // Публичный UUID исходного сообщения.
-    citing_scope: HistoryScope,         // Точная тема цитирующего сообщения.
-    excerpt: Option<Zeroizing<String>>, // Только проверенная открытая строка для цитаты.
-    files: Vec<(Uuid, MediaKind)>,      // Публичные ссылки из целого исходника, без подписей.
-    generation: ActiveGeneration,       // Проверка входа без SQLite, сети и владения профилем.
+    access: QuoteAccess,             // Действующие версии двух строк и их ключей.
+    source: Uuid,                    // Публичный UUID исходного сообщения.
+    citing_scope: HistoryScope,      // Точная тема цитирующего сообщения.
+    text: Option<Zeroizing<String>>, // Видимые части оригинала или подтверждённое выделение.
+    files: Vec<(Uuid, MediaKind)>,   // Публичные ссылки из целого исходника, без подписей.
+    generation: ActiveGeneration,    // Проверка входа без SQLite, сети и владения профилем.
 }
 
 /// Разрешения двух строк, которыми можно пользоваться независимо от их отображения.
@@ -99,9 +98,9 @@ impl ProtectedQuote {
             .flatten()
     }
 
-    /// Передаёт только проверенную строку либо визуальную подпись для пустого оригинала.
+    /// Передаёт проверенный текст либо визуальную подпись для пустого оригинала.
     pub fn with_text<T>(&self, placeholder: &str, read: impl FnOnce(&str) -> T) -> Option<T> {
-        self.with_current(|| read(self.excerpt.as_deref().map_or(placeholder, String::as_str)))
+        self.with_current(|| read(self.text.as_deref().map_or(placeholder, String::as_str)))
     }
 
     /// Возвращает IDs вложений из целого защищённого оригинала под теми же разрешениями.
@@ -135,7 +134,83 @@ impl ProtectedQuote {
     }
 }
 
+/// Разрешает предпросмотр исходника, пока действуют вход, точная версия строки и ключ.
+pub struct ProtectedReplyText {
+    source: Arc<ProtectedMessage>, // Открытое тело с проверкой исходного ключа.
+    origin: QuoteOriginPermit,     // Отзывается записью правки, удаления или потери доступа.
+    generation: ActiveGeneration,  // Заданная сессия владельца истории.
+}
+
+impl ProtectedReplyText {
+    /// Выполняет короткое действие под теми же условиями, что и чтение текста.
+    pub fn with_current<T>(&self, action: impl FnOnce() -> T) -> Option<T> {
+        self.with_origin(|| self.source.with_current(action))
+    }
+
+    /// Отдаёт видимые части исходника только до завершения одного действия GPUI.
+    pub fn with_text<T>(&self, placeholder: &str, read: impl FnOnce(&str) -> T) -> Option<T> {
+        self.with_origin(|| {
+            self.source.with_body(|markdown| {
+                let visible = visible_quote_text(markdown, None);
+                read(visible.as_deref().map_or(placeholder, String::as_str))
+            })
+        })
+    }
+
+    /// Удерживает версию оригинала в той же сессии, в которой его открыли.
+    fn with_origin<T>(&self, action: impl FnOnce() -> Option<T>) -> Option<T> {
+        self.generation
+            .with_current(|| self.origin.with_current(action).flatten())
+            .flatten()
+    }
+}
+
 impl MessengerSource {
+    /// Закрепляет текущий оригинал из локальной истории для предпросмотра нового ответа.
+    pub fn capture_protected_reply_text(
+        &self,
+        sync: &Sync,
+        activation: &EncryptionActivation,
+        access: &MediaAccess,
+        original: &HistoryMessage,
+        source: Arc<ProtectedMessage>,
+    ) -> Option<ProtectedReplyText> {
+        let session = activation.session();
+        if access.owner != session.owner
+            || access.generation != session.generation
+            || access.scope.stream_id != original.stream_id
+            || access
+                .scope
+                .topic_id
+                .is_some_and(|topic| topic != original.topic_id)
+            || !source.matches_activation(activation)
+            || !source.matches_envelope(original)
+        {
+            return None;
+        }
+        let auth = sync.auth();
+        let origin = auth
+            .with_active_generation(&session.owner, session.generation, || {
+                access.verify(sync).ok()?;
+                if !sync
+                    .storage()
+                    .matches_encrypted_edit(&session.owner, original)
+                    .ok()?
+                {
+                    return None;
+                }
+                sync.capture_quote_origin(&session.owner, session.generation, original)
+            })
+            .ok()??;
+        let preview = ProtectedReplyText {
+            source,
+            origin,
+            generation: auth.active_generation(&session.owner, session.generation),
+        };
+        preview.with_current(|| ())?;
+        Some(preview)
+    }
+
     /// Подтверждает точную ссылку, доступ и версию оригинала до подготовки отзываемого текста.
     pub async fn resolve_protected_quote(
         &self,
@@ -223,7 +298,7 @@ impl MessengerSource {
             match original.body {
                 MessageBody::Markdown(text) => {
                     let (projected, _) = project_protected(&text);
-                    Some((None, visible_excerpt(&projected, excerpt), Vec::new()))
+                    Some((None, visible_quote_text(&projected, excerpt), Vec::new()))
                 }
                 MessageBody::Encrypted { key_id, ciphertext } => {
                     let holder = engine
@@ -243,7 +318,7 @@ impl MessengerSource {
                         } else {
                             Vec::new()
                         };
-                        (visible_excerpt(markdown, excerpt), media)
+                        (visible_quote_text(markdown, excerpt), media)
                     })?;
                     Some((Some(holder.into_permission()), excerpt, media))
                 }
@@ -252,7 +327,7 @@ impl MessengerSource {
         })
         .await
         .map_err(|_| OpenHistoryError::StaleWindow)?;
-        let content = prepared.and_then(|(original_key, excerpt, files)| {
+        let content = prepared.and_then(|(original_key, text, files)| {
             let content = ProtectedQuote {
                 access: QuoteAccess {
                     citing,
@@ -262,7 +337,7 @@ impl MessengerSource {
                 },
                 source,
                 citing_scope,
-                excerpt,
+                text,
                 files,
                 generation: sync
                     .auth()
@@ -279,25 +354,26 @@ impl MessengerSource {
     }
 }
 
-/// Ищет старую подсказку только в видимом тексте, не разрезая вложенные ссылки и блоки.
-fn visible_excerpt(markdown: &str, selected: Option<&str>) -> Option<Zeroizing<String>> {
+/// Собирает доступные абзацы или сверяет старое выделение с одним видимым участком.
+fn visible_quote_text(markdown: &str, selected: Option<&str>) -> Option<Zeroizing<String>> {
     let document = to_mdast(markdown, &ParseOptions::gfm()).ok()?;
     let mut segments = Vec::new();
     let mut current = Zeroizing::new(String::new());
     visible_text(&document, &mut current, &mut segments);
     finish_segment(&mut current, &mut segments);
-    let text = selected
-        .filter(|selected| {
-            !selected.trim().is_empty() && segments.iter().any(|span| span.contains(selected))
-        })
-        .or_else(|| segments.first().map(|span| span.as_str()))?;
-    let line = text.trim().lines().next()?;
-    let mut chars = line.chars();
-    let mut result = Zeroizing::new(chars.by_ref().take(EXCERPT_LENGTH).collect::<String>());
-    if chars.next().is_some() {
-        result.push('…');
+    let first = segments.first()?.trim();
+    if let Some(selected) = selected {
+        let checked =
+            !selected.trim().is_empty() && segments.iter().any(|span| span.contains(selected));
+        let text = if checked { selected.trim() } else { first };
+        return Some(Zeroizing::new(text.to_owned()));
     }
-    Some(result)
+    let mut visible = Zeroizing::new(first.to_owned());
+    for segment in segments.iter().skip(1) {
+        visible.push_str("\n\n");
+        visible.push_str(segment.trim());
+    }
+    Some(visible)
 }
 
 /// Собирает непрерывный видимый текст. Закрытые и вложенные ссылки разрывают участки.
@@ -385,7 +461,7 @@ mod tests {
         let text = format!("Visible **source** text\n\n{only_protected}\n\nLast *visible piece*");
         let (safe, _) = project_protected(&text);
         assert_eq!(
-            visible_excerpt(&safe, Some("visible piece"))
+            visible_quote_text(&safe, Some("visible piece"))
                 .as_deref()
                 .map(String::as_str),
             Some("visible piece")
@@ -398,12 +474,24 @@ mod tests {
             "forward-private",
         ] {
             assert_eq!(
-                visible_excerpt(&safe, Some(selected))
+                visible_quote_text(&safe, Some(selected))
                     .as_deref()
                     .map(String::as_str),
                 Some("Visible source text")
             );
-            assert!(visible_excerpt(&only_protected, Some(selected)).is_none());
+            assert!(visible_quote_text(&only_protected, Some(selected)).is_none());
         }
+    }
+
+    /// Целая цитата сохраняет длинный первый абзац и открытый текст после закрытого блока.
+    #[test]
+    fn whole_quote_text_preserves_all_visible_paragraphs() {
+        let first = "Начало первого абзаца. ".repeat(12);
+        let markdown = format!("{first}\n\n[hidden](urn:secret:v1:private)\n\nВторой абзац");
+        let projected = visible_quote_text(&markdown, None).unwrap();
+        assert_eq!(
+            projected.as_str(),
+            format!("{}\n\nВторой абзац", first.trim())
+        );
     }
 }

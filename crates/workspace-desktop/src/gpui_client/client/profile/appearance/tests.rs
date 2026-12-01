@@ -1,4 +1,4 @@
-//! Проверяет настройку анимаций, темы, папок и фона из профиля рабочего окна.
+//! Проверяет настройки цитат, анимаций, темы, папок и фона из профиля рабочего окна.
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -157,6 +157,18 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
     click(ui, animations);
     assert!(!ui.read(Preferences::animations_enabled));
 
+    let full_quote_text = "right-panel-appearance-full-quote-text";
+    let full_quote_text_on = "right-panel-appearance-full-quote-text-on";
+    let full_quote_text_off = "right-panel-appearance-full-quote-text-off";
+    assert!(ui.debug_bounds(full_quote_text_off).is_some());
+    click(ui, full_quote_text);
+    assert!(ui.debug_bounds(full_quote_text_on).is_some());
+    assert!(ui.read(|app| Preferences::read_for(app, &owner).show_full_quote_text));
+    click(ui, full_quote_text);
+    assert!(ui.debug_bounds(full_quote_text_off).is_some());
+    assert!(!ui.read(|app| Preferences::read_for(app, &owner).show_full_quote_text));
+    click(ui, full_quote_text);
+
     click(ui, "right-panel-appearance-theme-trigger");
     let theme = ui
         .debug_bounds("right-panel-appearance-theme-options")
@@ -221,6 +233,12 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
         Preferences::install(directory.path(), app);
         Preferences::select(app, Some(&owner));
         assert!(!Preferences::animations_enabled(app));
+        assert!(Preferences::read(app).show_full_quote_text);
+        let other_project = OwnerContext {
+            project_id: "other-project".into(),
+            ..owner.clone()
+        };
+        assert!(!Preferences::read_for(app, &other_project).show_full_quote_text);
         #[cfg(target_os = "macos")]
         assert!(!Preferences::dictation_memory_saver(app));
         let appearance = &Preferences::read(app).appearance;

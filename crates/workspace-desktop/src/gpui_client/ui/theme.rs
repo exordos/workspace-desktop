@@ -268,7 +268,7 @@ pub(in crate::gpui_client) fn ellipsized_label(
 /// Сокращает оформленную строку по её фактической ширине.
 /// Если передано окно, строка сама сообщает свою естественную ширину родителю.
 pub(in crate::gpui_client) fn ellipsized_text(
-    mut base: Div,
+    base: Div,
     text: impl Into<SharedString>,
     height: Pixels,
     trailing: Option<(usize, HighlightStyle)>,
@@ -278,6 +278,36 @@ pub(in crate::gpui_client) fn ellipsized_text(
     if text.contains(['\n', '\r']) {
         text = text.replace(['\n', '\r'], " ").into();
     }
+    single_line_text(base, text, height, trailing, compact, false)
+}
+
+/// Показывает одну строку многострочного текста с многоточием для скрытого продолжения.
+pub(in crate::gpui_client) fn first_line_label(
+    palette: Palette,
+    role: TextRole,
+    text: &str,
+) -> Div {
+    let (_, height, _, _) = role.style(palette);
+    let (line, more) = first_text_line(text);
+    single_line_text(
+        text_role(palette, role),
+        SharedString::new(line),
+        height,
+        None,
+        None,
+        more,
+    )
+}
+
+/// Рисует однострочный текст после получения фактических границ GPUI.
+fn single_line_text(
+    mut base: Div,
+    text: SharedString,
+    height: Pixels,
+    trailing: Option<(usize, HighlightStyle)>,
+    compact: Option<&Window>,
+    more: bool,
+) -> Div {
     let refinement = base.text_style().clone();
     let shape = move |window: &Window, text: SharedString, prefix: usize| {
         let mut style = window.text_style();
@@ -295,7 +325,7 @@ pub(in crate::gpui_client) fn ellipsized_text(
     base.h(height).overflow_hidden().child(
         canvas(
             move |bounds, window, _| {
-                fit_line(&text, bounds.size.width, |text, prefix| {
+                fit_line(&text, bounds.size.width, more, |text, prefix| {
                     shape(window, text, prefix)
                 })
             },
@@ -307,6 +337,31 @@ pub(in crate::gpui_client) fn ellipsized_text(
         )
         .size_full(),
     )
+}
+
+/// Подбирает первую строку для элемента, которому доступен текст только во время замера.
+pub(in crate::gpui_client) fn fit_first_text_line(
+    text: &str,
+    width: Option<Pixels>,
+    style: &TextStyle,
+    window: &Window,
+) -> Option<ShapedLine> {
+    let (line, more) = first_text_line(text);
+    let line = SharedString::new(line);
+    fit_line(
+        &line,
+        width.unwrap_or(px(f32::MAX)),
+        more,
+        |text, prefix| shape_styled_line(window, text, prefix, style, None),
+    )
+}
+
+/// Читает первую строку и проверяет, осталось ли под ней видимое продолжение.
+fn first_text_line(text: &str) -> (&str, bool) {
+    text.split_once(['\r', '\n'])
+        .map_or((text, false), |(line, rest)| {
+            (line.trim_end(), !rest.trim().is_empty())
+        })
 }
 
 /// Сохраняет начертание и цвет начала и окончания строки при каждом замере.
@@ -336,12 +391,20 @@ fn shape_styled_line(
 fn fit_line(
     text: &SharedString,
     width: Pixels,
+    more: bool,
     shape: impl Fn(SharedString, usize) -> ShapedLine,
 ) -> Option<ShapedLine> {
-    if text.is_empty() || width <= px(0.) {
+    if (!more && text.is_empty()) || width <= px(0.) {
         return None;
     }
-    let original = shape(text.clone(), text.len());
+    let original = shape(
+        if more {
+            format!("{text}…").into()
+        } else {
+            text.clone()
+        },
+        text.len(),
+    );
     if original.width <= width {
         return Some(original);
     }
@@ -441,10 +504,76 @@ mod tests {
                 let style = window.text_style();
                 let shape =
                     |text, prefix| shape_styled_line(window, text, prefix, &style, trailing());
-                let line = fit_line(&title, bounds.size.width, shape).expect("видимая строка");
+                let line =
+                    fit_line(&title, bounds.size.width, false, shape).expect("видимая строка");
                 assert_eq!(line.text.as_ref(), expected);
                 assert!(line.width <= bounds.size.width);
-                assert!(fit_line(&title, px(0.), shape).is_none());
+                assert!(fit_line(&title, px(0.), false, shape).is_none());
+            });
+        }
+    }
+
+    /// Показывает длинный текст тем же однострочным элементом, что и компактная цитата.
+    struct CompactQuote {
+        text: String, // Первая строка длиннее прежнего лимита, затем идёт отдельный абзац.
+    }
+
+    impl gpui::Render for CompactQuote {
+        /// Оставляет элементу всю текущую ширину области для текста.
+        fn render(
+            &mut self,
+            _: &mut Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let palette = Palette::for_mode(ThemeMode::Light);
+            div().size_full().child(
+                first_line_label(palette, TextRole::Body, &self.text)
+                    .debug_selector(|| "compact-quote-line".into()),
+            )
+        }
+    }
+
+    /// На широком окне помещается вся первая строка, на узком обрезка измеряется заново.
+    #[gpui::test]
+    fn compact_quote_fills_the_first_line_at_each_window_width(cx: &mut gpui::TestAppContext) {
+        let first = "i".repeat(92);
+        let text = format!("{first}\r\nСкрытое продолжение");
+        let (_, ui) = cx.add_window_view(|_, _| CompactQuote { text: text.clone() });
+        let style = ui.update(|window, _| {
+            let mut style = window.text_style();
+            let mut role = text_role(Palette::for_mode(ThemeMode::Light), TextRole::Body);
+            style.refine(role.text_style().as_ref().unwrap());
+            style
+        });
+        let wide = ui.update(|window, _| {
+            fit_first_text_line(&text, None, &style, window)
+                .unwrap()
+                .width
+                .ceil()
+                + px(2.)
+        });
+        let narrow = wide / 2.;
+        for width in [wide, narrow, wide] {
+            ui.simulate_resize(gpui::size(width, px(120.)));
+            ui.run_until_parked();
+            let bounds = ui.debug_bounds("compact-quote-line").unwrap();
+            assert_eq!(bounds.size.height, px(20.));
+            ui.update(|window, _| {
+                let line =
+                    fit_first_text_line(&text, Some(bounds.size.width), &style, window).unwrap();
+                assert!(line.width <= bounds.size.width);
+                assert!(line.text.ends_with('…'));
+                let prefix = line.text.trim_end_matches('…');
+                assert!(first.starts_with(prefix));
+                if width == wide {
+                    assert_eq!(prefix, first);
+                    let single =
+                        fit_first_text_line(&first, Some(bounds.size.width), &style, window)
+                            .unwrap();
+                    assert_eq!(single.text.as_ref(), first);
+                } else {
+                    assert!(prefix.len() < first.len());
+                }
             });
         }
     }
