@@ -1417,14 +1417,8 @@ fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
                     )
                 });
                 let text = layout.text();
-                let (visible, has_tail) = text
-                    .split_once(crate::gpui_client::ui::BUBBLE_TAIL_BREAK)
-                    .map_or((text.as_str(), false), |(body, _)| (body, true));
                 let context = format!("{variant}, шаг {step}, ширина окна {width}");
-                assert_eq!(visible.trim_end(), SENTENCE, "{context}");
-                // GPUI хранит debug_bounds и для исчезнувших элементов. Смену раскладки
-                // проверяем по тексту текущего кадра, где резерв возвращается без реакции.
-                assert_eq!(has_tail, !with_reaction, "{context}: резерв времени");
+                assert_eq!(text.trim_end(), SENTENCE, "{context}");
                 let first = layout.position_for_index(0).expect("первая буква");
                 let last = layout
                     .position_for_index(last_letter)
@@ -1508,7 +1502,7 @@ fn mixed_quote_and_terminal_paragraph_keep_inline_metadata(cx: &mut TestAppConte
     answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
 
     let terminal = ui
-        .debug_bounds("message-terminal-tail-text")
+        .debug_bounds("history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-0")
         .expect("последний текстовый блок получил резерв времени");
     let body = ui.debug_bounds("message-body").unwrap();
     let metadata = ui.debug_bounds("message-meta").unwrap();
@@ -1577,7 +1571,7 @@ fn terminal_paragraph_after_forward_keeps_inline_metadata(cx: &mut TestAppContex
     answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
 
     let terminal = ui
-        .debug_bounds("message-terminal-tail-text")
+        .debug_bounds("history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-0")
         .expect("после карточки пересылки есть завершающий абзац с резервом");
     let body = ui.debug_bounds("message-body").unwrap();
     let metadata = ui.debug_bounds("message-meta").unwrap();

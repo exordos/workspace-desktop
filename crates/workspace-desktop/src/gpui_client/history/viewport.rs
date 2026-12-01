@@ -79,9 +79,10 @@ use crate::gpui_client::{
     composer::ReplyText,
     preferences::Language,
     ui::{
-        Avatar, BubbleContent, Button, DeliveryMark, Icon, MessageBubble, Palette, QuoteSurface,
-        TextRole, activate, activate_click, animation::Motion, click_is_stationary,
-        ellipsized_label, label, label_width, popup::tooltip, quote_frame_with_header, text_role,
+        Avatar, BubbleContent, Button, DeliveryMark, Icon, MessageBubble, MessageMetadataSize,
+        Palette, QuoteSurface, TextRole, activate, activate_click, animation::Motion,
+        click_is_stationary, ellipsized_label, label, label_width, popup::tooltip,
+        quote_frame_with_header, text_role,
     },
 };
 
@@ -1802,11 +1803,9 @@ fn message_row(
         )
     });
     let has_reaction_chips = !chips.is_empty();
-    let tail_reserve =
-        bubble.tail_reserve_without_reactions(bubble_palette, window, has_reaction_chips);
-    let tail_suffix = tail_reserve
-        .as_ref()
-        .map(|reserve| SharedString::from(reserve.suffix().to_owned()));
+    let metadata = (!has_reaction_chips)
+        .then(|| bubble.metadata_size(bubble_palette, window))
+        .flatten();
     let call_link = call_invitation(row, controls);
     let is_call_bubble = call_link.is_some();
     let protected_call = match &row.encrypted {
@@ -1880,14 +1879,7 @@ fn message_row(
                     .protected
                     .get(&id)
                     .is_none_or(|layout| layout.has_terminal_text());
-                let protected_tail =
-                    terminal_text
-                        .then(|| tail_suffix.clone())
-                        .flatten()
-                        .filter(|_| {
-                            text.with_body(|body| !body.ends_with('\n') && !body.ends_with('\r'))
-                                .unwrap_or(false)
-                        });
+                let protected_tail = terminal_text.then_some(metadata).flatten();
                 let body = if let Some(layout) = controls.protected.get(&id) {
                     has_body = !separate_album || layout.has_footer();
                     layout.render(
@@ -1900,7 +1892,7 @@ fn message_row(
                             .zip(extras.app.as_deref_mut())
                             .map(|(cards, app)| (cards, app, controls.locale)),
                         separate_album,
-                        protected_tail.clone(),
+                        protected_tail,
                         ProtectedReferenceControls {
                             conversation: controls.conversation.as_ref(),
                             language: controls.locale,
@@ -1923,10 +1915,9 @@ fn message_row(
                         },
                     )
                 } else {
-                    let protected = match protected_tail.clone() {
-                        Some(suffix) => ProtectedText(text.clone()).with_tail_suffix(suffix),
-                        None => ProtectedText(text.clone()).into_element(),
-                    };
+                    let protected = ProtectedText(text.clone())
+                        .into_element()
+                        .with_metadata(protected_tail);
                     text_role(bubble_palette, TextRole::Body)
                         .min_w_0()
                         .max_w_full()
@@ -1955,22 +1946,25 @@ fn message_row(
             .caption
             .as_ref()
             .expect("подпись для строки с медиа");
-        let caption_tail_suffix = prepared
-            .parts
-            .last()
-            .is_some_and(|part| matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. }))
-            .then(|| {
-                (!prepared.text.ends_with('\n') && !prepared.text.ends_with('\r'))
-                    .then(|| tail_suffix.as_ref())
-                    .flatten()
-            })
-            .flatten();
-        has_inline_tail = caption_tail_suffix.is_some();
+        let mut files = row
+            .media
+            .iter()
+            .enumerate()
+            .filter(|(_, reference)| !cards.shows_inline(reference))
+            .peekable();
+        // Время остаётся после последнего элемента, если за подписью идут карточки файлов.
+        let caption_metadata = (files.peek().is_none()
+            && prepared.parts.last().is_some_and(|part| {
+                matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. })
+            }))
+        .then_some(metadata)
+        .flatten();
+        has_inline_tail = caption_metadata.is_some();
         let caption = if let Some(reply) = reply.filter(|_| row.body.selectable_caption()) {
             let span_count = prepared.spans.len();
             caption.children(prepared.spans.iter().enumerate().map(|(position, span)| {
-                let tail_suffix = (position + 1 == span_count)
-                    .then(|| caption_tail_suffix.cloned())
+                let metadata = (position + 1 == span_count)
+                    .then_some(caption_metadata)
                     .flatten();
                 if let Some(inline) = &span.inline {
                     inline
@@ -1986,7 +1980,7 @@ fn message_row(
                                 language: controls.locale,
                                 conversation: controls.conversation.as_ref(),
                                 names: &controls.mention_names,
-                                tail_suffix,
+                                metadata,
                                 markdown: Some((
                                     &row.body.caption.as_ref().unwrap().markdown,
                                     span.range.clone(),
@@ -2007,7 +2001,7 @@ fn message_row(
                         &row.body.text,
                         span.range.clone(),
                         span.text.clone(),
-                        tail_suffix.as_ref().map(AsRef::as_ref),
+                        metadata,
                         (bubble_palette, window),
                     )
                 }
@@ -2019,31 +2013,20 @@ fn message_row(
                 bubble_palette,
                 palette.accent,
                 window,
-                caption_tail_suffix.cloned(),
+                caption_metadata,
                 peer,
                 (rows, index),
                 None,
                 FragmentContent::new(controls, extras.fragments, extras.app.as_deref_mut()),
             );
-            has_inline_tail = caption_tail_suffix.is_some() && !prepared.text.trim().is_empty();
+            has_inline_tail = caption_metadata.is_some() && !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
-                    caption_text_content(
-                        bubble_palette,
-                        &prepared.text,
-                        caption_tail_suffix.map(|suffix| suffix.as_ref()),
-                        window,
-                    )
+                    caption_text_content(bubble_palette, &prepared.text, caption_metadata, window)
                 })
             });
             caption.children(content)
         };
-        let mut files = row
-            .media
-            .iter()
-            .enumerate()
-            .filter(|(_, reference)| !cards.shows_inline(reference))
-            .peekable();
         if prepared.text.trim().is_empty() && files.peek().is_none() {
             None
         } else {
@@ -2069,10 +2052,7 @@ fn message_row(
         }
     } else {
         if let [BodyPart::Inline { text, range }] = row.body.parts.as_slice() {
-            let tail_suffix = (!row.body.text.ends_with('\n') && !row.body.text.ends_with('\r'))
-                .then(|| tail_suffix.clone())
-                .flatten();
-            has_inline_tail = tail_suffix.is_some();
+            has_inline_tail = metadata.is_some();
             let (body, layout) = text.render(
                 InlineRender {
                     id: SharedString::from(format!("history-inline-{id}-0")).into(),
@@ -2081,7 +2061,7 @@ fn message_row(
                     language: controls.locale,
                     conversation: controls.conversation.as_ref(),
                     names: &controls.mention_names,
-                    tail_suffix,
+                    metadata,
                     markdown: Some((&row.body.markdown, range.clone())),
                     selection: reply.map(|controls| InlineSelection {
                         controls,
@@ -2095,10 +2075,7 @@ fn message_row(
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else if row.body.plain() && !row.body.text.trim().is_empty() {
-            let reserve = (!row.body.text.ends_with('\n') && !row.body.text.ends_with('\r'))
-                .then(|| tail_reserve.as_ref())
-                .flatten();
-            has_inline_tail = reserve.is_some();
+            has_inline_tail = metadata.is_some();
             let inline = InlineText::markdown(row.body.text.clone());
             let (body, layout) = inline.render(
                 InlineRender {
@@ -2114,7 +2091,7 @@ fn message_row(
                         offset: 0,
                         allowed_range: None,
                     }),
-                    tail_suffix: reserve.map(|_| tail_suffix.clone()).flatten(),
+                    metadata,
                     markdown: Some((&row.body.markdown, 0..row.body.text.len())),
                 },
                 window,
@@ -2127,11 +2104,7 @@ fn message_row(
                 .parts
                 .last()
                 .is_some_and(|part| matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. }))
-                .then(|| {
-                    (!row.body.text.ends_with('\n') && !row.body.text.ends_with('\r'))
-                        .then(|| tail_suffix.clone())
-                        .flatten()
-                })
+                .then_some(metadata)
                 .flatten();
             let content = quote_content(
                 row,
@@ -2139,7 +2112,7 @@ fn message_row(
                 bubble_palette,
                 palette.accent,
                 window,
-                terminal_tail.clone(),
+                terminal_tail,
                 peer,
                 (rows, index),
                 reply,
@@ -2412,15 +2385,7 @@ fn message_row(
                 })
                 .child(bubble),
         );
-    let text_layout = text_layout.map(|layout| BubbleTextLayout {
-        layout,
-        tail_bytes: tail_suffix
-            .as_ref()
-            .filter(|_| has_inline_tail)
-            .map_or(0, |suffix| {
-                crate::gpui_client::ui::BUBBLE_TAIL_BREAK.len() + suffix.len()
-            }),
-    });
+    let text_layout = text_layout.map(|layout| BubbleTextLayout { layout });
     (message, text_layout)
 }
 
@@ -3145,7 +3110,7 @@ impl<'a> FragmentContent<'a> {
         markdown: (&MarkdownDocument, std::ops::Range<usize>),
         palette: Palette,
         window: &Window,
-        tail_suffix: Option<SharedString>,
+        metadata: Option<MessageMetadataSize>,
         selection: Option<InlineSelection<'_>>,
     ) -> AnyElement {
         let id = SharedString::from(format!("history-inline-{row}-{}", self.inline_index));
@@ -3158,7 +3123,7 @@ impl<'a> FragmentContent<'a> {
             conversation: self.conversation,
             names: self.mention_names,
             selection,
-            tail_suffix,
+            metadata,
             markdown: Some(markdown),
         };
         text.render(input, window).0.into_any_element()
@@ -3190,36 +3155,25 @@ impl<'a> FragmentContent<'a> {
     }
 }
 
-/// Измеряет простую подпись и при необходимости оставляет место для времени в конце.
+/// Измеряет простую подпись и оставляет место для метаданных у последней строки.
 fn caption_text_content(
     palette: Palette,
     text: &SharedString,
-    suffix: Option<&str>,
+    metadata: Option<MessageMetadataSize>,
     window: &Window,
 ) -> AnyElement {
-    let (visible, highlight) = if let Some(suffix) = suffix {
-        let mut visible = text.to_string();
-        visible.push_str(crate::gpui_client::ui::BUBBLE_TAIL_BREAK);
-        let tail_start = visible.len();
-        visible.push_str(suffix);
-        let highlight = (
-            tail_start..visible.len(),
-            HighlightStyle {
-                fade_out: Some(1.),
-                ..Default::default()
-            },
-        );
-        (visible.into(), Some(highlight))
-    } else {
-        (text.clone(), None)
-    };
     let mut body = text_role(palette, TextRole::Body);
-    let (styled, width) = measure_styled_text(visible, highlight, &mut body, window);
+    let (styled, width) = measure_styled_text(text.clone(), [], &mut body, window, metadata);
+    let styled = if let Some(metadata) = metadata {
+        metadata.wrap(styled, text.clone(), Vec::new())
+    } else {
+        styled.into_any_element()
+    };
     body.w(width)
         .min_w_0()
         .max_w_full()
         .child(styled)
-        .when(suffix.is_some(), |body| {
+        .when(metadata.is_some(), |body| {
             body.debug_selector(|| "message-terminal-tail-text".into())
         })
         .into_any_element()
@@ -3232,7 +3186,7 @@ fn quote_content(
     palette: Palette,
     quote_accent: Hsla,
     window: &Window,
-    tail_suffix: Option<SharedString>,
+    metadata: Option<MessageMetadataSize>,
     peer: Option<&PeerLabel>,
     (rows, index): (&[Row], &HashMap<Uuid, usize>),
     selection: Option<&ReplyControls>,
@@ -3283,7 +3237,7 @@ fn quote_content(
                 markdown,
                 palette,
                 window,
-                is_terminal.then(|| tail_suffix.as_ref()).flatten(),
+                is_terminal.then_some(metadata).flatten(),
             ),
             BodyPart::Inline { text, range } => {
                 let selection = flow.inline_selection(range.clone());
@@ -3293,7 +3247,7 @@ fn quote_content(
                     (markdown, range.clone()),
                     palette,
                     window,
-                    is_terminal.then(|| tail_suffix.clone()).flatten(),
+                    is_terminal.then_some(metadata).flatten(),
                     selection,
                 ));
             }
@@ -3722,7 +3676,7 @@ impl FragmentFlow {
         let index = self.next_run;
         self.next_run += 1;
         let selector = format!("history-flow-text-{}-{index}", self.debug_scope);
-        let (styled, width) = measure_styled_text(text, [], &mut body, window);
+        let (styled, width) = measure_styled_text(text, [], &mut body, window, None);
         let text = body
             .w(width)
             .min_w_0()
@@ -3747,7 +3701,7 @@ impl FragmentFlow {
         markdown: &MarkdownDocument,
         palette: Palette,
         window: &Window,
-        tail_suffix: Option<&SharedString>,
+        metadata: Option<MessageMetadataSize>,
     ) {
         let mut runs = markdown.visible_runs_in(range.clone());
         if runs.is_empty() && !source.is_empty() {
@@ -3806,13 +3760,13 @@ impl FragmentFlow {
             };
             for (chunk_index, (chunk_offset, chunk)) in chunks.iter().enumerate() {
                 let tail = (Some(run_index) == last_text && chunk_index + 1 == chunks.len())
-                    .then_some(tail_suffix)
+                    .then_some(metadata)
                     .flatten();
                 self.push_markdown_text(chunk, &run, tail, palette, window, *chunk_offset);
             }
         }
         if !has_runs {
-            if let Some(suffix) = tail_suffix {
+            if let Some(metadata) = metadata {
                 let fallback = MarkdownRun {
                     source_range: range.clone(),
                     content_range: range.clone(),
@@ -3824,7 +3778,7 @@ impl FragmentFlow {
                     break_kind: None,
                     kind: MarkdownTokenKind::Plain,
                 };
-                self.push_markdown_text(source, &fallback, Some(suffix), palette, window, 0);
+                self.push_markdown_text(source, &fallback, Some(metadata), palette, window, 0);
             }
         }
     }
@@ -3834,7 +3788,7 @@ impl FragmentFlow {
         &mut self,
         text: &str,
         run: &MarkdownRun,
-        tail_suffix: Option<&SharedString>,
+        metadata: Option<MessageMetadataSize>,
         palette: Palette,
         window: &Window,
         chunk_offset: usize,
@@ -3845,7 +3799,7 @@ impl FragmentFlow {
         self.parts.push(render_markdown_text(
             text,
             run,
-            tail_suffix,
+            metadata,
             palette,
             selector.into(),
             window,
@@ -3928,19 +3882,18 @@ fn split_whitespace_runs(text: &str) -> Vec<(usize, &str)> {
     chunks
 }
 
-/// Создаёт одно видимое слово со стилями Markdown и невидимым запасом для времени.
+/// Рисует Markdown и выделяет место для метаданных в последнем фрагменте.
 fn render_markdown_text(
     text: &str,
     run: &MarkdownRun,
-    tail_suffix: Option<&SharedString>,
+    metadata: Option<MessageMetadataSize>,
     palette: Palette,
     selector: SharedString,
     window: &Window,
     selection: Option<(Uuid, ReplyControls, SharedString, std::ops::Range<usize>)>,
     chunk_offset: usize,
 ) -> AnyElement {
-    let mut visible = text.to_owned();
-    let mut highlights = Vec::new();
+    let visible: SharedString = text.to_owned().into();
     let style = HighlightStyle {
         font_weight: run.bold.then_some(FontWeight::BOLD),
         font_style: run.italic.then_some(FontStyle::Italic),
@@ -3951,34 +3904,40 @@ fn render_markdown_text(
         background_color: run.code.then_some(palette.surface),
         ..Default::default()
     };
-    if !text.is_empty() && (run.bold || run.italic || run.strike || run.code) {
-        highlights.push((0..text.len(), style));
-    }
-    if let Some(suffix) = tail_suffix {
-        visible.push_str(crate::gpui_client::ui::BUBBLE_TAIL_BREAK);
-        let tail_start = visible.len();
-        visible.push_str(suffix);
-        highlights.push((
-            tail_start..visible.len(),
-            HighlightStyle {
-                fade_out: Some(1.),
-                ..Default::default()
-            },
-        ));
-    }
+    let highlights = if !text.is_empty() && (run.bold || run.italic || run.strike || run.code) {
+        vec![(0..text.len(), style)]
+    } else {
+        Vec::new()
+    };
     let mut body = text_role(palette, TextRole::Body);
     if run.code {
         body = body.font_family("monospace");
     }
-    let (styled, width) =
-        measure_styled_text(visible.clone().into(), highlights, &mut body, window);
+    let (styled, width) = measure_styled_text(
+        visible.clone(),
+        highlights.iter().cloned(),
+        &mut body,
+        window,
+        None,
+    );
     let layout = styled.layout().clone();
     let mut element = body
-        .w(width)
+        .when_else(
+            metadata.is_some(),
+            |element| {
+                // Flex переносит фрагмент по ширине его текста, затем отдаёт ему остаток ряда.
+                element.flex_basis(width).flex_grow()
+            },
+            |element| element.w(width),
+        )
         .min_w_0()
         .flex_shrink_0()
         .max_w_full()
-        .child(styled)
+        .child(if let Some(metadata) = metadata {
+            metadata.wrap(styled, visible.clone(), highlights)
+        } else {
+            styled.into_any_element()
+        })
         .debug_selector(move || selector.to_string());
     if let Some((row, controls, body, allowed)) = selection {
         let mouse_layout = layout.clone();

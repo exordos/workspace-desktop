@@ -5,19 +5,16 @@ use std::{collections::HashSet, ops::Range};
 
 use gpui::{App, AvailableSpace, IntoElement, Pixels, TextLayout, Window, point, px, size};
 
-/// Разметка бабла и граница текста, который можно использовать как опору чтения.
+/// Разметка текста бабла, который можно использовать как опору чтения.
 #[derive(Clone)]
 pub(super) struct BubbleTextLayout {
-    pub(super) layout: TextLayout, // Отрисованный текст вместе с резервом под время.
-    pub(super) tail_bytes: usize,  // Длина невидимого резерва в конце текста, в байтах UTF-8.
+    pub(super) layout: TextLayout, // Отрисованный текст.
 }
 
 impl BubbleTextLayout {
-    /// Возвращает видимый текст без резерва под время.
+    /// Возвращает текст, который показывается в бабле.
     pub(super) fn body(&self) -> String {
-        let mut text = self.layout.text();
-        text.truncate(text.len().saturating_sub(self.tail_bytes));
-        text
+        self.layout.text()
     }
 }
 
@@ -45,10 +42,9 @@ impl ReadingLine {
     /// Ищет ту же строку. Если её удалили, проверяет соседние по расстоянию в прежнем кадре.
     pub(super) fn target(&self, new: &str) -> Option<LineTarget> {
         let layout = &self.text.layout;
-        let mut old = layout.text();
+        let old = layout.text();
         let wrapped = layout.wrapped_text();
         let lines = visual_ranges(&old, &wrapped)?;
-        old.truncate(old.len().saturating_sub(self.text.tail_bytes));
         let line_height = layout.line_height();
         let text_top = layout.bounds().top();
         let visible = ((self.viewport_top - text_top) / line_height) as usize;

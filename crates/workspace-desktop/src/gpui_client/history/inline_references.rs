@@ -26,7 +26,7 @@ use super::{
 };
 use crate::gpui_client::{
     preferences::Language,
-    ui::{BUBBLE_TAIL_BREAK, Icon, Palette, TextRole, popup::tooltip, text_role},
+    ui::{Icon, MessageMetadataSize, Palette, TextRole, popup::tooltip, text_role},
 };
 use crate::platform::message_time::{format_local_time, format_local_time_zone};
 
@@ -226,7 +226,7 @@ pub(super) struct InlineRender<'a> {
     pub conversation: Option<&'a WeakEntity<Conversation>>, // Владелец действий ссылки.
     pub names: &'a MentionNames, // Уже известные имена старых упоминаний.
     pub selection: Option<InlineSelection<'a>>, // Общая координата выделения открытого текста.
-    pub tail_suffix: Option<SharedString>, // Невидимый резерв времени после последнего символа.
+    pub metadata: Option<MessageMetadataSize>, // Место для времени и статуса у последней строки.
     pub markdown: Option<(&'a MarkdownDocument, Range<usize>)>, // Полный разбор владельца текста.
 }
 
@@ -414,11 +414,11 @@ impl InlineText {
             conversation,
             names,
             selection,
-            tail_suffix,
+            metadata,
             markdown,
         } = input;
         let source_length = self.source.len();
-        let (mut visible, targets, markdown_highlights) = markdown.map_or_else(
+        let (visible, targets, markdown_highlights) = markdown.map_or_else(
             || {
                 let (visible, targets) = self.compose(language, |user| names.get(user), true);
                 (visible, targets, Vec::new())
@@ -434,12 +434,6 @@ impl InlineText {
                 )
             },
         );
-        let tail_range = tail_suffix.map(|suffix| {
-            visible.push_str(BUBBLE_TAIL_BREAK);
-            let start = visible.len();
-            visible.push_str(&suffix);
-            start..visible.len()
-        });
         let visible = SharedString::from(visible);
         let has_selection = selection.is_some();
         let selection_range = selection.as_ref().and_then(|selection| {
@@ -450,22 +444,18 @@ impl InlineText {
             )?;
             Some(display_position(&targets, range.start)..display_position(&targets, range.end))
         });
-        let mut highlights = highlight_ranges(&targets, palette, selection_range.clone());
-        if let Some(range) = tail_range {
-            highlights.push((
-                range,
-                gpui::HighlightStyle {
-                    fade_out: Some(1.),
-                    ..Default::default()
-                },
-            ));
-        }
+        let highlights: Vec<_> = combine_highlights(
+            markdown_highlights,
+            highlight_ranges(&targets, palette, selection_range.clone()),
+        )
+        .collect();
         let mut base = text_role(palette, TextRole::Body);
         let (styled, width) = measure_styled_text(
             visible.clone(),
-            combine_highlights(markdown_highlights, highlights),
+            highlights.iter().cloned(),
             &mut base,
             window,
+            metadata,
         );
         let layout = styled.layout().clone();
         let targets = Rc::new(targets);
@@ -589,7 +579,11 @@ impl InlineText {
                 cx.stop_propagation();
             });
         }
-        let text = text.child(widget);
+        let text = text.child(if let Some(metadata) = metadata {
+            metadata.wrap(widget, visible, highlights)
+        } else {
+            widget.into_any_element()
+        });
         let content = if has_selection {
             gpui::div()
                 .id(SharedString::from(format!("history-reply-wrapper-{row}")))
@@ -610,6 +604,7 @@ pub(super) fn measure_styled_text(
     highlights: impl IntoIterator<Item = (Range<usize>, HighlightStyle)>,
     base: &mut Div,
     window: &Window,
+    metadata: Option<MessageMetadataSize>,
 ) -> (StyledText, Pixels) {
     let mut style = window.text_style();
     if let Some(refinement) = base.text_style() {
@@ -637,13 +632,18 @@ pub(super) fn measure_styled_text(
     // Собственная ширина не зависит от пробного замера Taffy. Родитель ограничит
     // её доступным местом, а GPUI перенесёт эти же глифы при отрисовке.
     let font_size = style.font_size.to_pixels(window.rem_size());
-    let width = window
+    let lines = window
         .text_system()
         .shape_text(text.clone(), font_size, &runs, None, None)
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let width = lines
         .iter()
         .fold(px(0.), |width, line| width.max(line.width()))
         .ceil();
+    let width = metadata.map_or(width, |metadata| {
+        let last_line = lines.last().map_or(px(0.), |line| line.width().ceil());
+        width.max(metadata.trailing_width(last_line))
+    });
     (StyledText::new(text).with_runs(runs), width)
 }
 
@@ -1216,7 +1216,7 @@ mod tests {
                         conversation: None,
                         names: &MentionNames::default(),
                         selection: None,
-                        tail_suffix: None,
+                        metadata: None,
                         markdown: None,
                     },
                     window,

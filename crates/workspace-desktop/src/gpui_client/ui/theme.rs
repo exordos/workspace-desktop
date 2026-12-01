@@ -208,7 +208,7 @@ pub enum TextRole {
 
 impl TextRole {
     /// Возвращает размер, высоту строки, насыщенность и цвет для этой роли.
-    fn style(self, palette: Palette) -> (Pixels, Pixels, FontWeight, Hsla) {
+    pub(super) fn style(self, palette: Palette) -> (Pixels, Pixels, FontWeight, Hsla) {
         let (size, height, weight, color) = match self {
             TextRole::Heading => (16., 22., FontWeight::SEMIBOLD, palette.text),
             TextRole::ProfileHeading => (20., 24., FontWeight::MEDIUM, palette.text),

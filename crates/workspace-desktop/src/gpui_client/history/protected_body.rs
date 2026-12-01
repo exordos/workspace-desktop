@@ -27,7 +27,7 @@ use super::{
 };
 use crate::gpui_client::{
     preferences::Language,
-    ui::{Icon, Palette, TextRole, activate, text_role},
+    ui::{Icon, MessageMetadataSize, Palette, TextRole, activate, text_role},
 };
 
 /// Структура Markdown для одного отзываемого представления. Содержит только позиции и UUID.
@@ -212,7 +212,7 @@ impl ProtectedLayout {
         own: bool,
         media: Option<(&Cards, &mut App, Language)>,
         separate_album: bool,
-        tail_suffix: Option<gpui::SharedString>,
+        metadata: Option<MessageMetadataSize>,
         references: ProtectedReferenceControls<'_>,
         quote: impl Fn(usize, Palette, bool, Option<(&Cards, &mut App, Language)>) -> AnyElement,
     ) -> Div {
@@ -227,19 +227,12 @@ impl ProtectedLayout {
             let is_terminal = position + 1 == self.0.len();
             let item = match part {
                 Part::Text(range) => {
-                    let text = match (is_terminal, tail_suffix.clone()) {
-                        (true, Some(suffix)) => GuardedText::range_with_tail_and_markdown_map(
-                            access.clone(),
-                            range.clone(),
-                            suffix,
-                            Some(markdown.clone()),
-                        ),
-                        _ => GuardedText::range_with_markdown_map(
-                            access.clone(),
-                            range.clone(),
-                            Some(markdown.clone()),
-                        ),
-                    };
+                    let text = GuardedText::range_with_markdown_map(
+                        access.clone(),
+                        range.clone(),
+                        Some(markdown.clone()),
+                    )
+                    .with_metadata(is_terminal.then_some(metadata).flatten());
                     text_role(palette, TextRole::Body)
                         .min_w_0()
                         .max_w_full()
@@ -251,7 +244,7 @@ impl ProtectedLayout {
                     access,
                     palette,
                     parts,
-                    is_terminal.then(|| tail_suffix.clone()).flatten(),
+                    is_terminal.then_some(metadata).flatten(),
                     &references,
                     markdown.clone(),
                 )
@@ -370,7 +363,7 @@ fn render_reference_line(
     access: &Arc<ProtectedMessage>,
     palette: Palette,
     parts: &[InlinePart],
-    tail_suffix: Option<gpui::SharedString>,
+    metadata: Option<MessageMetadataSize>,
     controls: &ProtectedReferenceControls<'_>,
     markdown: Arc<MarkdownFormatMap>,
 ) -> Div {
@@ -383,19 +376,12 @@ fn render_reference_line(
             let is_terminal = position + 1 == parts.len();
             match part {
                 InlinePart::Text(range) => {
-                    let text = match (is_terminal, tail_suffix.clone()) {
-                        (true, Some(suffix)) => GuardedText::range_with_tail_and_markdown_map(
-                            access.clone(),
-                            range.clone(),
-                            suffix,
-                            Some(markdown.clone()),
-                        ),
-                        _ => GuardedText::range_with_markdown_map(
-                            access.clone(),
-                            range.clone(),
-                            Some(markdown.clone()),
-                        ),
-                    };
+                    let text = GuardedText::range_with_markdown_map(
+                        access.clone(),
+                        range.clone(),
+                        Some(markdown.clone()),
+                    )
+                    .with_metadata(is_terminal.then_some(metadata).flatten());
                     text_role(palette, TextRole::Body)
                         .min_w_0()
                         .max_w_full()
