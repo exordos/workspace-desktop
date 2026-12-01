@@ -17,6 +17,7 @@ use workspace_core::messenger::{
     forward::forward_spans,
     quote::{self, Block},
     references::{WorkspaceReferenceTarget, external_link_references},
+    sticker_reference::standalone_sticker_id,
 };
 
 use super::{Conversation, State, inline_references::references, message_menu::MenuHit};
@@ -612,6 +613,9 @@ pub(super) fn history_quote(
 
 /// Оставляет открытый текст и ключи подписей, чтобы превью меняло язык вместе с вкладкой.
 fn reply_preview(markdown: &str, skip_quotes: bool) -> ReplyText {
+    if standalone_sticker_id(markdown).is_some() {
+        return ReplyText::Label("desktop.messenger.stickers.messagePreview");
+    }
     let mut spans: Vec<_> = fragment_display_spans(markdown)
         .into_iter()
         .map(|span| {

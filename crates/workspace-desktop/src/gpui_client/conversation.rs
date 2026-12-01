@@ -818,6 +818,9 @@ impl Conversation {
                     ComposerEvent::Send(submission) => {
                         conversation.save_submission(sender, submission, cx)
                     }
+                    ComposerEvent::StickerDeleted(id) => {
+                        conversation.attachments.invalidate_sticker(*id, cx);
+                    }
                     ComposerEvent::DestinationChanged => {
                         let editor = sender.read(cx);
                         if editor.destination_error() == Some(DestinationError::TopicClosed) {

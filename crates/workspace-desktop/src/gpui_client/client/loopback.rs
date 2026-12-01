@@ -16,6 +16,7 @@ mod reactions;
 mod read_boundary;
 mod shared_scenario;
 mod stand_scenario;
+mod stickers;
 
 use std::{
     convert::Infallible,
@@ -360,7 +361,8 @@ struct Received {
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
     media: Option<media::Fixture>, // Карточка фото из обычного сообщения и наблюдения HTTPS.
     composer_attachments: Option<composer_attachments::Fixture>, // Multipart, удаление и отправка вложений.
-    drafting: Option<drafts::Fixture>, // Сообщения и задержка проверки цитаты для черновиков.
+    stickers: Option<stickers::Fixture>, // Каталог, медиа и сообщения со стикерами.
+    drafting: Option<drafts::Fixture>,   // Сообщения и задержка проверки цитаты для черновиков.
     server_drafts: Option<activity_drafts::Fixture>, // Страницы, чтение и удаление серверных черновиков.
     encrypted_history: bool,                         // Штатный каталог и история защищённой лички.
     fragment_forward: Option<fragment_forward::Fixture>, // Снимок и отправка защищённого фрагмента.
@@ -668,6 +670,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         return response;
     }
     if let Some(fixture) = &state.composer_attachments
+        && fixture.handles(&request)
+    {
+        return fixture.response(request, user).await;
+    }
+    if let Some(fixture) = &state.stickers
         && fixture.handles(&request)
     {
         return fixture.response(request, user).await;
