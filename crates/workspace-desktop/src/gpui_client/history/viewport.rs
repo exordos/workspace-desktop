@@ -1865,7 +1865,7 @@ fn message_row(
     };
     let (rows, index) = history;
     let mut text_layout = None;
-    let mut has_inline_tail = false;
+    let mut has_terminal_text = false;
     let mut readable = protected_call.is_some();
     let mut compact_placeholder = false;
     let content = if is_call_bubble || protected_call.is_some() {
@@ -1876,11 +1876,11 @@ fn message_row(
                 readable = true;
                 let separate_album = protected_album.is_some() && !media.is_empty();
                 let mut has_body = true;
-                let terminal_text = controls
+                has_terminal_text = controls
                     .protected
                     .get(&id)
                     .is_none_or(|layout| layout.has_terminal_text());
-                let protected_tail = terminal_text.then_some(metadata).flatten();
+                let protected_tail = has_terminal_text.then_some(metadata).flatten();
                 let body = if let Some(layout) = controls.protected.get(&id) {
                     has_body = !separate_album || layout.has_footer();
                     layout.render(
@@ -1924,7 +1924,6 @@ fn message_row(
                         .max_w_full()
                         .child(protected)
                 };
-                has_inline_tail = protected_tail.is_some();
                 has_body.then(|| body.into_any_element())
             }
             _ => None,
@@ -1967,13 +1966,11 @@ fn message_row(
             .filter(|(_, reference)| !cards.shows_inline(reference))
             .peekable();
         // Время остаётся после последнего элемента, если за подписью идут карточки файлов.
-        let caption_metadata = (files.peek().is_none()
+        has_terminal_text = files.peek().is_none()
             && prepared.parts.last().is_some_and(|part| {
                 matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. })
-            }))
-        .then_some(metadata)
-        .flatten();
-        has_inline_tail = caption_metadata.is_some();
+            });
+        let caption_metadata = has_terminal_text.then_some(metadata).flatten();
         let caption = if let Some(reply) = reply.filter(|_| row.body.selectable_caption()) {
             let span_count = prepared.spans.len();
             caption.children(prepared.spans.iter().enumerate().map(|(position, span)| {
@@ -2033,7 +2030,7 @@ fn message_row(
                 None,
                 FragmentContent::new(controls, extras.fragments, extras.app.as_deref_mut()),
             );
-            has_inline_tail = caption_metadata.is_some() && !prepared.text.trim().is_empty();
+            has_terminal_text &= !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
                     caption_text_content(bubble_palette, &prepared.text, caption_metadata, window)
@@ -2066,7 +2063,7 @@ fn message_row(
         }
     } else {
         if let [BodyPart::Inline { text, range }] = row.body.parts.as_slice() {
-            has_inline_tail = metadata.is_some();
+            has_terminal_text = true;
             let (body, layout) = text.render(
                 InlineRender {
                     id: SharedString::from(format!("history-inline-{id}-0")).into(),
@@ -2089,7 +2086,7 @@ fn message_row(
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else if row.body.plain() && !row.body.text.trim().is_empty() {
-            has_inline_tail = metadata.is_some();
+            has_terminal_text = true;
             let inline = InlineText::markdown(row.body.text.clone());
             let (body, layout) = inline.render(
                 InlineRender {
@@ -2113,14 +2110,11 @@ fn message_row(
             text_layout = Some(layout);
             Some(body.into_any_element())
         } else {
-            let terminal_tail = row
-                .body
-                .parts
-                .last()
-                .is_some_and(|part| matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. }))
-                .then_some(metadata)
-                .flatten();
-            let content = quote_content(
+            has_terminal_text = row.body.parts.last().is_some_and(|part| {
+                matches!(part, BodyPart::Text { .. } | BodyPart::Inline { .. })
+            });
+            let terminal_tail = has_terminal_text.then_some(metadata).flatten();
+            quote_content(
                 row,
                 false,
                 bubble_palette,
@@ -2131,9 +2125,7 @@ fn message_row(
                 (rows, index),
                 reply,
                 FragmentContent::new(controls, extras.fragments, extras.app.as_deref_mut()),
-            );
-            has_inline_tail = content.is_some() && terminal_tail.is_some();
-            content
+            )
         }
     };
     let accessory = extras.accessory.or_else(|| {
@@ -2159,8 +2151,17 @@ fn message_row(
         .map_or(row.body.parts.as_slice(), |caption| {
             caption.parts.as_slice()
         });
-    let inline_tail = has_inline_tail && !has_reaction_chips;
-    let (content, accessory) = if content.is_some() && has_forward_cards(parts) && !inline_tail {
+    let inline_tail = has_terminal_text && metadata.is_some();
+    let text_reaction_footer = has_terminal_text && has_reaction_chips && media.is_empty();
+    let (content, accessory) = if text_reaction_footer && content.is_some() {
+        (
+            content.map(|content| BubbleContent::TextWithReactions {
+                content,
+                reactions: chips,
+            }),
+            accessory,
+        )
+    } else if content.is_some() && has_forward_cards(parts) && !inline_tail {
         (
             content.map(|content| BubbleContent::Blocks {
                 content,

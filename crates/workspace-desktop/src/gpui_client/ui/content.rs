@@ -500,6 +500,10 @@ pub struct MessageBubble {
 pub(in crate::gpui_client) enum BubbleContent {
     Inline(AnyElement),     // Текст может перейти на безопасную строку времени.
     InlineTail(AnyElement), // Последняя строка оставляет место для метаданных.
+    TextWithReactions {
+        content: AnyElement,        // Тело заканчивается текстом без резерва для времени.
+        reactions: Vec<AnyElement>, // Чипы переносятся в левой части нижнего ряда.
+    },
     Blocks {
         content: AnyElement,        // Самостоятельные карточки занимают всю ширину тела.
         reactions: Vec<AnyElement>, // Кнопки и время укладываются одним потоком.
@@ -512,7 +516,12 @@ impl BubbleContent {
         match self {
             Self::Inline(content) => message_body(content, metadata, false),
             Self::InlineTail(content) => message_body(content, metadata, true),
-            Self::Blocks { content, reactions } => message_blocks(content, reactions, metadata),
+            Self::TextWithReactions { content, reactions } => {
+                message_blocks(content, reactions, metadata, true)
+            }
+            Self::Blocks { content, reactions } => {
+                message_blocks(content, reactions, metadata, false)
+            }
         }
     }
 }
@@ -806,22 +815,43 @@ fn message_body(content: impl IntoElement, metadata: Option<Div>, has_tail: bool
         .children(metadata)
 }
 
-/// Оставляет карточкам ширину тела. Время может перенестись под реакции в узком пузыре.
-fn message_blocks(content: AnyElement, reactions: Vec<AnyElement>, metadata: Option<Div>) -> Div {
+/// Ставит нижний ряд после тела. У текста с реакциями переносит только чипы.
+fn message_blocks(
+    content: AnyElement,
+    reactions: Vec<AnyElement>,
+    metadata: Option<Div>,
+    wrap_chips_only: bool,
+) -> Div {
     let footer = (!reactions.is_empty() || metadata.is_some()).then(|| {
-        div()
+        let row = div()
             .flex()
-            .flex_wrap()
             .min_w_0()
             .items_end()
-            .gap_1()
             .mt_1()
-            .children(reactions)
-            .children(metadata.map(|time| {
-                time.pl_1()
-                    .debug_selector(|| "message-block-footer-time".into())
-            }))
-            .debug_selector(|| "message-block-footer".into())
+            .debug_selector(|| "message-block-footer".into());
+        let metadata = metadata.map(|time| {
+            time.when(!wrap_chips_only, |time| time.pl_1())
+                .debug_selector(|| "message-block-footer-time".into())
+        });
+        if wrap_chips_only {
+            // Сначала отдаём время и статус правому углу, а чипам оставляем остальную ширину.
+            row.gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .flex_wrap()
+                        .min_w_0()
+                        .gap_1()
+                        .children(reactions),
+                )
+                .children(metadata)
+        } else {
+            row.flex_wrap()
+                .gap_1()
+                .children(reactions)
+                .children(metadata)
+        }
     });
     // У flex-колонки GPUI сначала измеряет текст в нулевой ширине. Блочная
     // раскладка берёт естественную ширину текста до переноса по границе бабла.
@@ -1126,25 +1156,28 @@ mod radius_tests {
                 let palette = Palette::for_window(window, cx);
                 let message = MessageBubble {
                     author: None,
-                    body: "Коротко".into(),
+                    body: "Ок".into(),
                     time: Some("10:32".into()),
-                    own: false,
-                    delivery: None,
+                    own: true,
+                    delivery: Some(DeliveryMark::Sent),
                 };
                 let chip = div()
+                    .w(px(40.))
                     .h(px(22.))
+                    .flex_none()
+                    .max_w_full()
                     .px(px(6.))
                     .child("👍 1")
                     .debug_selector(|| "test-reaction-chip".into())
                     .into_any_element();
                 let reactions = vec![chip];
                 let content = super::super::text_role(palette, TextRole::Body)
-                    .child("Коротко")
+                    .child("Ок")
                     .debug_selector(|| "reaction-footer-body".into())
                     .into_any_element();
                 message.render_with_content(
                     palette,
-                    Some(BubbleContent::Blocks { content, reactions }),
+                    Some(BubbleContent::TextWithReactions { content, reactions }),
                     true,
                     None,
                     None,
@@ -1159,8 +1192,14 @@ mod radius_tests {
         let body = ui.debug_bounds("reaction-footer-body").unwrap();
         let metadata = ui.debug_bounds("message-block-footer-time").unwrap();
         let chip = ui.debug_bounds("test-reaction-chip").unwrap();
+        let surface = ui.debug_bounds("message-bubble-surface").unwrap();
         assert!(metadata.top() >= body.bottom());
         assert!(chip.top() >= body.bottom());
+        assert_eq!(chip.size.width, px(40.));
+        assert!(chip.right() < metadata.left());
+        assert_eq!(metadata.right(), surface.right() - px(12.));
+        assert_eq!(metadata.bottom(), surface.bottom() - px(8.));
+        assert_eq!(chip.bottom(), metadata.bottom());
     }
 
     #[cfg(feature = "gpui-test")]

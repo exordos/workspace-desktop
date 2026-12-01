@@ -1308,12 +1308,45 @@ fn history_wraps_text_only_when_needed(cx: &mut TestAppContext) {
     }
 }
 
-/// Даёт входящему сообщению нужную ширину после смены реакций и размера окна.
+/// Сохраняет ширину входящего текста и прижимает время к углу полосы реакций.
 #[gpui::test]
 fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
     const SENTENCE: &str =
         "ща прокачу девсборку графаны и если все ок, то волью ее и проставлю тег";
-    const CHIP: &str = "history-reaction-chip-00000000-0000-0000-0000-000000000002-👍";
+    const REACTIONS: [(&str, &str); 8] = [
+        (
+            "👍",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-👍",
+        ),
+        (
+            "😂",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-😂",
+        ),
+        (
+            "😮",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-😮",
+        ),
+        (
+            "😢",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-😢",
+        ),
+        (
+            "👏",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-👏",
+        ),
+        (
+            "🔥",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-🔥",
+        ),
+        (
+            "🎉",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-🎉",
+        ),
+        (
+            "🚀",
+            "history-reaction-chip-00000000-0000-0000-0000-000000000002-🚀",
+        ),
+    ];
     let address = address(ChatEntry::Latest);
     cx.update(|app| {
         Preferences::select(app, Some(&address.route.owner));
@@ -1363,17 +1396,17 @@ fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
         let message_id = target.id;
         ui.simulate_resize(size(px(1000.), px(620.)));
 
-        for (step, with_reaction) in [true, false, true].into_iter().enumerate() {
-            let reactions = &mut page.messages.last_mut().unwrap().reactions;
-            reactions.clear();
-            if with_reaction {
-                reactions.push(workspace_core::storage::MessageReaction {
-                    emoji: "👍".into(),
+        for (step, reaction_count) in [1, 0, 1, REACTIONS.len()].into_iter().enumerate() {
+            let reactions = &REACTIONS[..reaction_count];
+            page.messages.last_mut().unwrap().reactions = reactions
+                .iter()
+                .map(|&(emoji, _)| workspace_core::storage::MessageReaction {
+                    emoji: emoji.into(),
                     count: 1,
                     users: None,
                     is_own: false,
-                });
-            }
+                })
+                .collect();
             let load = if step == 0 {
                 Load::Open(ChatEntry::Latest)
             } else {
@@ -1396,11 +1429,10 @@ fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
                     .find(|message| message.id == message_id)
                     .expect("сообщение осталось в истории")
                     .reactions
-                    .iter()
-                    .any(|reaction| reaction.emoji == "👍" && reaction.count == 1)
+                    .len()
             });
             assert_eq!(
-                accepted, with_reaction,
+                accepted, reaction_count,
                 "{variant}, шаг {step}: снимок реакций"
             );
 
@@ -1437,8 +1469,10 @@ fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
                         window.draw(app).clear();
                     });
                 }
-                if with_reaction {
-                    let chip = ui.debug_bounds(CHIP).expect("реакция видна");
+                if !reactions.is_empty() {
+                    let footer = ui
+                        .debug_bounds("message-block-footer")
+                        .expect("нижняя секция видна");
                     let time = ui
                         .debug_bounds("message-block-footer-time")
                         .expect("время видно под текстом");
@@ -1450,14 +1484,40 @@ fn reaction_does_not_narrow_the_incoming_message(cx: &mut TestAppContext) {
                         time.bottom() <= row.bottom() + px(1.),
                         "{context}: время внутри бабла"
                     );
-                    assert!(
-                        chip.top() >= last.y + layout.line_height() - px(1.),
-                        "{context}: реакция под текстом"
+                    let chips = reactions
+                        .iter()
+                        .map(|&(_, selector)| ui.debug_bounds(selector).expect("реакция видна"))
+                        .collect::<Vec<_>>();
+                    for chip in &chips {
+                        assert!(
+                            chip.top() >= last.y + layout.line_height() - px(1.),
+                            "{context}: реакция под текстом"
+                        );
+                        assert!(
+                            chip.right() < time.left(),
+                            "{context}: справа от реакций есть место для времени"
+                        );
+                    }
+                    let last_chip_bottom = chips.iter().map(|chip| chip.bottom()).max().unwrap();
+                    assert_eq!(time.right(), footer.right(), "{context}: время справа");
+                    assert_eq!(time.bottom(), footer.bottom(), "{context}: время внизу");
+                    if !with_cache {
+                        // В окне с одним сообщением селектор поверхности однозначен.
+                        let surface = ui.debug_bounds("message-bubble-surface").unwrap();
+                        assert_eq!(time.right(), surface.right() - px(12.), "{context}");
+                        assert_eq!(time.bottom(), surface.bottom() - px(8.), "{context}");
+                    }
+                    assert_eq!(
+                        last_chip_bottom,
+                        time.bottom(),
+                        "{context}: последний ряд реакций и время на одном уровне"
                     );
-                    assert!(
-                        chip.bottom() <= row.bottom() + px(1.),
-                        "{context}: реакция внутри бабла"
-                    );
+                    if reaction_count > 1 && width == 360. {
+                        assert!(
+                            chips.iter().any(|chip| chip.bottom() < last_chip_bottom),
+                            "{context}: на узком окне реакции переносятся"
+                        );
+                    }
                 } else {
                     let body = ui
                         .debug_bounds("message-body")
