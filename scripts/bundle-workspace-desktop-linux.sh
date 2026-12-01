@@ -27,7 +27,7 @@ Extract the archive and run ./workspace-desktop from a Wayland or X11 session.
 The build targets Ubuntu 24.04 and uses Vulkan and Secret Service. For a minimal
 Ubuntu desktop, install the runtime dependencies if they are missing:
 
-  sudo apt install libdbus-1-3 libfontconfig1 libfreetype6 libvulkan1 \
+  sudo apt install libasound2t64 libdbus-1-3 libfontconfig1 libfreetype6 libvulkan1 \
     mesa-vulkan-drivers libwayland-client0 libwayland-cursor0 libx11-6 \
     libx11-xcb1 libxcb1 libxkbcommon0 libxkbcommon-x11-0 gnome-keyring
 

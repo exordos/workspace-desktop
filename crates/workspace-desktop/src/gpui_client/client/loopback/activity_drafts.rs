@@ -195,7 +195,10 @@ fn opens_and_deletes_only_the_selected_draft_in_a_shared_topic(cx: &mut TestAppC
     );
     let rows = futures::executor::block_on(runtime.list_local_drafts(session.clone())).unwrap();
     assert_eq!(rows.len(), 2);
-    assert!(rows.iter().any(|row| row.preview == UPDATED_FIRST_TEXT.into()));
+    assert!(
+        rows.iter()
+            .any(|row| row.preview == UPDATED_FIRST_TEXT.into())
+    );
     click(ui, OPEN_SECOND);
     until(
         ui,

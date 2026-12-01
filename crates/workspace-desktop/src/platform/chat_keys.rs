@@ -154,7 +154,9 @@ impl ProfileChatKeys {
         #[cfg(target_os = "macos")]
         return Self::keychain();
         #[cfg(not(target_os = "macos"))]
-        Self { records: Mutex::new(Records::Protected(ProtectedRecords::new(_profile, SERVICE))) }
+        Self {
+            records: Mutex::new(Records::Protected(ProtectedRecords::new(_profile, SERVICE))),
+        }
     }
 
     /// Подключает тот же формат в отдельной памяти временного или тестового профиля.

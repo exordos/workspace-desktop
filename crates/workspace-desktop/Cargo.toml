@@ -15,10 +15,11 @@ log = "0.4"
 markdown = "1.0.0"
 rpassword = "7"
 rust-i18n = { version = "4.2.4", optional = true }
+semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["net", "rt", "signal", "sync", "time"] }
 unicode-segmentation = { version = "1", optional = true }
 uuid = "1"
 workspace-core = { path = "../workspace-core" }
@@ -27,19 +28,26 @@ zeroize = { version = "1", optional = true }
 [target.'cfg(unix)'.dependencies]
 libc = { version = "0.2", optional = true }
 
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
+cpal = { version = "0.18.2", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots", "stream"], optional = true }
+sha2 = { version = "0.10.9", optional = true }
+tracing = { version = "0.1", optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 block2 = { version = "0.5", optional = true }
 objc2 = { version = "0.5", optional = true }
-objc2-app-kit = { version = "0.2", features = ["NSAppearance", "NSApplication", "NSGraphics", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSound", "NSView", "NSWindow", "NSWorkspace"], optional = true }
+objc2-app-kit = { version = "0.2", features = ["NSAppearance", "NSApplication", "NSGraphics", "NSEvent", "NSPasteboard", "NSPasteboardItem", "NSResponder", "NSSound", "NSView", "NSWindow", "NSWorkspace", "block2"], optional = true }
 objc2-foundation = { version = "0.2", features = ["NSBundle", "NSDate", "NSDateFormatter", "NSFormatter", "NSLocale", "NSTimeZone", "NSUUID", "NSOperation", "NSThread", "block2"], optional = true }
 objc2-user-notifications = { version = "0.2", features = ["UNError", "UNNotification", "UNNotificationContent", "UNNotificationRequest", "UNNotificationResponse", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter", "block2"], optional = true }
 security-framework = "3"
 system-configuration = { version = "0.6", optional = true }
+whisper-rs = { version = "0.16.0", default-features = false, features = ["metal"], optional = true }
+raw-window-handle = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
-sha2 = { version = "0.10", optional = true }
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -48,11 +56,12 @@ keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"]
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
+whisper-rs = { version = "0.16.0", default-features = false, optional = true }
 
 [features]
 default = ["gpui"]
-macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications"]
-gpui = ["dep:base64", "dep:chrono", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:rust-i18n", "dep:sha2", "dep:system-configuration", "dep:unicode-segmentation", "dep:windows-sys", "dep:zeroize", "macos-adapters"]
+macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:raw-window-handle"]
+gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:whisper-rs", "dep:windows-sys", "dep:zeroize", "macos-adapters"]
 gpui-test = ["gpui", "gpui/test-support"]
 
 [dev-dependencies]
@@ -91,7 +100,6 @@ required-features = ["gpui"]
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
-raw-window-handle = "0.6"
 
 [[example]]
 name = "ui_scene"

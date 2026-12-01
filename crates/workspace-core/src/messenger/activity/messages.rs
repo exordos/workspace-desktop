@@ -29,8 +29,8 @@ pub enum ActivityMessageFilter {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ActivityMessagePreview {
     Text(MessagePreview), // Короткие части Markdown без адресов вложений.
-    Encrypted,    // Зашифрованное сообщение, его текст запрашивается только в разговоре.
-    Unsupported,  // Формат сообщения пока не отображается в карточке.
+    Encrypted,            // Зашифрованное сообщение, его текст запрашивается только в разговоре.
+    Unsupported,          // Формат сообщения пока не отображается в карточке.
 }
 
 /// Строка списка с серверным адресом исходного сообщения.

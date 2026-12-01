@@ -13,9 +13,9 @@ mod gpui_tests {
         storage::HistoryScope,
     };
 
-    use super::super::{NotificationClick, apply_click, notification_text};
     #[cfg(target_os = "macos")]
     use super::super::bind_menu_labels;
+    use super::super::{NotificationClick, apply_click, notification_text};
     use crate::gpui_client::{
         contracts::{
             AccountSession, AccountSnapshot, ChatEntry, ChatRoute, NotificationReply, RuntimeEvent,

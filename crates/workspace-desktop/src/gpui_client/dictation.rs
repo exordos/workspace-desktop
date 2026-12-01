@@ -1,0 +1,50 @@
+//! Подключает локальную модель, аудиозахват и распознавание для голосового ввода.
+//! Сначала доступны модель и события для GPUI, затем идут отдельные части захвата и распознавания.
+
+mod audio;
+mod model;
+mod recognition;
+
+pub(super) use model::{DownloadProgress, LocalModelStore, ModelError, ModelStatus};
+pub(super) use recognition::{
+    ModelCacheStatus, model_cache_status, set_memory_saver, subscribe_model_cache_status,
+    unload_model_now,
+};
+#[allow(unused_imports)] // Снимки входят в контракт диктовки для соседних частей GPUI-клиента.
+pub use recognition::{RecognitionError, RecognitionEvent, RecognitionSession, TranscriptSnapshot};
+
+use std::path::Path;
+
+use crate::gpui_client::preferences::Preferences;
+use gpui::App;
+
+/// Регистрирует путь модели в профиле и проверяет её наличие без чтения всего файла.
+pub(super) fn install(profile: &Path, app: &mut App) {
+    model::install(profile, app);
+    let memory_saver = Preferences::dictation_memory_saver(app);
+    if let Some(store) = model::from_app(app) {
+        recognition::install_model_cache(store, memory_saver);
+    }
+}
+
+/// Возвращает хранилище модели, установленное перед созданием окна.
+pub(super) fn model_store(app: &App) -> LocalModelStore {
+    model::from_app(app).expect("хранилище модели устанавливается до создания окна")
+}
+
+/// Возвращает быстрое состояние доступности модели для интерфейса композера.
+pub(super) fn model_status(app: &App) -> ModelStatus {
+    model::app_status(app)
+}
+
+/// Обновляет быстрое состояние после завершения или отмены скачивания модели.
+pub(super) fn refresh_model_status(app: &mut App) -> ModelStatus {
+    let status = model::refresh(app);
+    if matches!(status, ModelStatus::Ready(_))
+        && let Some(store) = model::from_app(app)
+    {
+        // Первое скачивание прогревается сразу; при следующем запуске Economy не прогревается.
+        recognition::warm_model_async(store);
+    }
+    status
+}

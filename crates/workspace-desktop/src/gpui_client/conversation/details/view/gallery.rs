@@ -401,11 +401,11 @@ fn tile(
                     TextRole::Caption,
                     language.tr("desktop.conversation.gallery.save"),
                 )
-                    .absolute()
-                    .bottom_2()
-                    .left_2()
-                    .right_2()
-                    .truncate(),
+                .absolute()
+                .bottom_2()
+                .left_2()
+                .right_2()
+                .truncate(),
             );
         }
         let action = language.tr(if category == GalleryCategory::Photos {

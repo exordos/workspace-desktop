@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="Workspace Desktop" Language="1033" Version="$(var.Version)"
+           Manufacturer="Exordos" UpgradeCode="D727284B-7CC1-48C0-84C3-276F1B493414">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" />
+    <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Workspace Desktop is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- MSI сравнивает только числовую версию. RC проверяет, не установлен ли уже стабильный выпуск с тем же номером. -->
+    <?if $(var.Prerelease) = yes ?>
+      <Property Id="WORKSPACE_INSTALLED_STABLE_VERSION">
+        <RegistrySearch Id="InstalledStableVersion" Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                        Name="StableVersion" Type="raw" Win64="yes" />
+      </Property>
+      <Condition Message="The stable release of this version of Workspace Desktop is already installed.">
+        Installed OR NOT (WORKSPACE_INSTALLED_STABLE_VERSION = ProductVersion)
+      </Condition>
+    <?endif?>
+
+    <!-- Файлы клиента отделены от профиля с аккаунтами в LocalAppData. -->
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="LocalPrograms" Name="Programs">
+          <Directory Id="INSTALLFOLDER" Name="Workspace Desktop">
+            <Component Id="DesktopClient" Guid="03EA48E7-05FE-47E0-AB65-4F490EAB5199" Win64="yes">
+              <File Id="DesktopExe" Source="$(var.Executable)" Name="workspace-desktop.exe">
+                <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
+                          Name="Workspace Desktop" Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+              </File>
+              <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+              <RemoveFolder Id="RemoveLocalPrograms" Directory="LocalPrograms" On="uninstall" />
+              <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                             Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
+            <?if $(var.Prerelease) = no ?>
+              <Component Id="StableChannel" Guid="26A321E3-C357-4E91-98CE-5FE8CFA84627" Win64="yes">
+                <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                               Name="StableVersion" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+              </Component>
+            <?endif?>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+    <Feature Id="Desktop" Level="1">
+      <ComponentRef Id="DesktopClient" />
+      <?if $(var.Prerelease) = no ?>
+        <ComponentRef Id="StableChannel" />
+      <?endif?>
+    </Feature>
+  </Product>
+</Wix>

@@ -8,9 +8,9 @@ pub(super) use key_exchange::{IncomingKey, key_exchange_is_permanent};
 mod local_drafts;
 mod login;
 mod mail;
-mod self_chat;
 mod new_chat_catalog;
 mod new_chat_creation;
+mod self_chat;
 
 pub(super) use local_drafts::LocalDraftError;
 pub use login::{LoginAttempt, LoginError};
@@ -59,9 +59,9 @@ use super::contracts::{
 };
 use super::preferences::workspace_direct;
 use super::test_profile::{MemorySecrets, TestLogin};
-use crate::platform::chat_keys::{ProfileChatKeys, device_id};
 #[cfg(target_os = "macos")]
 use crate::platform::MacKeychain;
+use crate::platform::chat_keys::{ProfileChatKeys, device_id};
 #[cfg(not(target_os = "macos"))]
 use crate::platform::protected::ProfileSecrets;
 use crate::platform::{JsonAccountStore, state_directory};
@@ -339,7 +339,10 @@ impl RuntimeClient {
     }
 
     /// Переключает вход шифрования вместе с оболочкой и отзывает результаты прежнего входа.
-    pub(super) fn select_encryption_session(&self, account: Option<&AccountSession>) -> Option<EncryptionActivation> {
+    pub(super) fn select_encryption_session(
+        &self,
+        account: Option<&AccountSession>,
+    ) -> Option<EncryptionActivation> {
         self.encryption.get()?.select(account)
     }
 
@@ -709,9 +712,9 @@ impl WorkerParts {
         } else {
             match device_id(&directory) {
                 Ok(device_id) => Some(ProfileEncryption {
-                    engine: Arc::new(MessageEncryption::new(
-                        Arc::new(ProfileChatKeys::open(&directory)),
-                    )),
+                    engine: Arc::new(MessageEncryption::new(Arc::new(ProfileChatKeys::open(
+                        &directory,
+                    )))),
                     device_id,
                     active: Mutex::default(),
                     received_keys: key_exchange::ReceivedKeys::default(),

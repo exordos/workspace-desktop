@@ -159,9 +159,11 @@ fn open_channel_forms(ui: &mut VisualTestContext) {
         ui.debug_bounds("new-chats-create-channel").is_some()
     });
     click(ui, "new-chats-create-channel");
-    until(ui, "форма предлагает защищённый канал", |ui| {
-        ui.debug_bounds("e2ee-create-channel").is_some()
-    });
+    until(
+        ui,
+        "форма предлагает защищённый канал",
+        |ui| ui.debug_bounds("e2ee-create-channel").is_some(),
+    );
 }
 
 /// Терминальный отказ возвращает форму к новой операции с другим серверным UUID.
@@ -169,13 +171,18 @@ fn open_channel_forms(ui: &mut VisualTestContext) {
 fn rejected_channel_creation_allows_a_new_attempt(cx: &mut TestAppContext) {
     cx.update(bind_keys);
     let server = Server::serve(Received {
-        lifecycle_wire: Some(Fixture { reject_first: true, ..Default::default() }),
+        lifecycle_wire: Some(Fixture {
+            reject_first: true,
+            ..Default::default()
+        }),
         ..Default::default()
     });
     let fixture = server.state.lifecycle_wire.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
-    let (runtime, events) = start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
-    let (client, ui) = cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
     ui.update(|_, app| {
         let subscription = events.attach(&client, app, Client::handle_runtime);
         client.update(app, |view, cx| view.attach(subscription, cx));
@@ -185,19 +192,32 @@ fn rejected_channel_creation_allows_a_new_attempt(cx: &mut TestAppContext) {
     ui.simulate_input("GPUI encrypted channel");
     click(ui, "e2ee-create-channel");
     let member = format!("e2ee-invite-member-{PEER}").leak();
-    until(ui, "форма готова", |ui| ui.debug_bounds(member).is_some());
-    click(ui, "e2ee-channel-submit");
-    until(ui, "форма показывает известный отказ без продолжения", |ui| {
-        fixture.creates.load(Ordering::SeqCst) == 1
-            && ui.debug_bounds("e2ee-channel-failure").is_some()
-            && ui.debug_bounds("e2ee-channel-resume").is_none()
+    until(ui, "форма готова", |ui| {
+        ui.debug_bounds(member).is_some()
     });
+    click(ui, "e2ee-channel-submit");
+    until(
+        ui,
+        "форма показывает известный отказ без продолжения",
+        |ui| {
+            fixture.creates.load(Ordering::SeqCst) == 1
+                && ui.debug_bounds("e2ee-channel-failure").is_some()
+                && ui.debug_bounds("e2ee-channel-resume").is_none()
+        },
+    );
     assert!(fixture.stream.lock().unwrap().is_none());
     click(ui, "e2ee-channel-submit");
-    until(ui, "сервер получил новый запрос", |_| fixture.creates.load(Ordering::SeqCst) == 2);
+    until(
+        ui,
+        "сервер получил новый запрос",
+        |_| fixture.creates.load(Ordering::SeqCst) == 2,
+    );
     let requested = fixture.requested_ids.lock().unwrap().clone();
     assert_ne!(requested[0], requested[1]);
-    assert_eq!(futures::executor::block_on(runtime.shutdown()), RuntimeExit::Clean);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
 }
 
 /// Декодирует только синтетический HTTP body в памяти.

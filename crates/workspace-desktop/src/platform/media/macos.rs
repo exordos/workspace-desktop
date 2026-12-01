@@ -1,12 +1,6 @@
 //! Готовит уменьшенные изображения и первые кадры видео, открывает проигрыватель macOS.
 
-use std::{
-    cell::RefCell,
-    ffi::c_void,
-    io::Read,
-    path::Path,
-    ptr::NonNull,
-};
+use std::{cell::RefCell, ffi::c_void, io::Read, path::Path, ptr::NonNull};
 
 use block2::RcBlock;
 use objc2::{

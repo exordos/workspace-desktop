@@ -151,6 +151,15 @@ pub(crate) mod message_time;
 ))]
 pub(crate) mod media;
 
+#[cfg(all(
+    feature = "gpui",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+pub(crate) mod microphone;
+
+#[cfg(all(target_os = "macos", feature = "gpui"))]
+pub(crate) mod command_keys;
+
 #[cfg(feature = "macos-adapters")]
 pub mod notifications;
 

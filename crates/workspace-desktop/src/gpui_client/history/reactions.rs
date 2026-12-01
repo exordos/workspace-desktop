@@ -127,7 +127,7 @@ impl ReactionRow {
 /// Данные и маршрут действий, общие для кнопок у пузыря и будущей полосы в меню.
 #[derive(Clone)]
 pub(super) struct ReactionControls {
-    pub read_only: bool, // В архиве разрешено видеть счётчики реакций.
+    pub read_only: bool,   // В архиве разрешено видеть счётчики реакций.
     choices: Rc<[Choice]>, // Популярные и базовые эмодзи в порядке Core.
     rows: Rc<HashMap<Uuid, ReactionRow>>, // Только подтверждённые доступные сообщения окна.
     conversation: WeakEntity<Conversation>, // Действие пропадает вместе с экраном.

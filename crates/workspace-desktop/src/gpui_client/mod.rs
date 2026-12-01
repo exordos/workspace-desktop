@@ -7,6 +7,7 @@ mod client;
 pub mod composer;
 pub mod contracts;
 pub mod conversation;
+mod dictation;
 mod i18n;
 pub mod mail;
 mod message_preview;
@@ -89,6 +90,7 @@ fn run_in(
         bind_keys(app);
         mail::register_fonts(app);
         preferences::Preferences::install(&profile, app);
+        dictation::install(&profile, app);
         #[cfg(target_os = "macos")]
         bind_native_theme(app);
         composer::install_toolbar_preferences(&profile, app);

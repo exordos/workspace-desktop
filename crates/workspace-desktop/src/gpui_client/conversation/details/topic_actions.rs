@@ -188,9 +188,10 @@ impl Conversation {
                         .h(px(28.))
                         .flex_1()
                         .tab_stop(false)
-                        .when(active || mode == topic.notification_mode.displayed(direct), |row| {
-                            row.bg(palette.card)
-                        })
+                        .when(
+                            active || mode == topic.notification_mode.displayed(direct),
+                            |row| row.bg(palette.card),
+                        )
                         .when(active, |row| row.border_color(palette.focus))
                         .tooltip(move |_, app| tooltip(palette, name.into(), app))
                         .debug_selector(move || id.into()),
@@ -242,7 +243,11 @@ impl Conversation {
         let Some((channel, topic)) = panel.actionable_topic(target.topic) else {
             return;
         };
-        let items = items_for(topic, channel.notification_mode, channel.direct_peer.is_some());
+        let items = items_for(
+            topic,
+            channel.notification_mode,
+            channel.direct_peer.is_some(),
+        );
         let last = items.len() - 1;
         if matches!(input, MenuInput::Select) {
             let item = items[target.selected.min(last)];
@@ -278,7 +283,10 @@ impl Conversation {
         };
         let command = match item {
             Item::Notifications(mode)
-                if mode != topic.notification_mode.displayed(channel.direct_peer.is_some()) =>
+                if mode
+                    != topic
+                        .notification_mode
+                        .displayed(channel.direct_peer.is_some()) =>
             {
                 SidebarTopicAction::SetNotifications(mode)
             }
@@ -323,7 +331,9 @@ impl Conversation {
 /// Сохраняет порядок пунктов и показывает явное включение только когда оно уместно.
 fn items_for(topic: &SidebarTopic, stream_mode: StreamNotificationMode, direct: bool) -> Vec<Item> {
     let mut items: Vec<_> = TopicNotificationMode::choices(
-        direct, stream_mode == StreamNotificationMode::Muted, topic.notification_mode,
+        direct,
+        stream_mode == StreamNotificationMode::Muted,
+        topic.notification_mode,
     )
     .iter()
     .copied()

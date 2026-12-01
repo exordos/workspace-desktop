@@ -5,6 +5,7 @@ mod conversation_notices;
 mod new_chat_components;
 mod pickers;
 mod polls;
+mod progress;
 mod quotes;
 
 use std::time::Duration;
@@ -39,7 +40,7 @@ struct Panel {
     draft: Entity<Editor>,        // Общий редактор с локальным черновиком.
     retrying_notice: bool,        // Пример плашки временно показывает повторную проверку.
     polls: polls::Examples,       // Выбор в демонстрационном опросе и видимость большого примера.
-    pickers: pickers::Pickers,     // Календарь и часы со своим выбором в этой теме.
+    pickers: pickers::Pickers,    // Календарь и часы со своим выбором в этой теме.
     pickers_only: bool,           // Показывает только примеры календаря и часов.
 }
 
@@ -193,6 +194,7 @@ impl Panel {
                     .text_color(palette.text_muted),
             ))
             .child(self.polls.render(palette, self.id, cx))
+            .child(progress::examples(palette, self.id))
             .child(self.pickers.render(palette, cx))
     }
 

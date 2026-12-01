@@ -29,7 +29,9 @@ pub use content::{
 pub(in crate::gpui_client) use content::{
     BUBBLE_TAIL_BREAK, BubbleContent, calendar_date_label, profile_joined_date,
 };
-pub use controls::{Button, ButtonAppearance, FieldAppearance, field};
+pub use controls::{
+    Button, ButtonAppearance, ButtonProgress, FieldAppearance, download_progress_ring, field,
+};
 pub(in crate::gpui_client) use controls::{
     activate, activate_click, click_is_stationary, rounded_surface_corners, sidebar_item,
     switch_indicator,

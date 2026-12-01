@@ -12,29 +12,55 @@ use futures::StreamExt;
 #[cfg(target_os = "macos")]
 use futures::channel::mpsc;
 use gpui::{
-    AnyWindowHandle, App, AppContext, Entity, Global, KeyBinding, Subscription,
-    Task, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, px, size,
+    AnyWindowHandle, App, AppContext, Entity, Global, KeyBinding, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, actions, px, size,
 };
 #[cfg(target_os = "macos")]
 use gpui::{Menu, MenuItem};
+#[cfg(target_os = "macos")]
+use objc2::runtime::AnyObject;
+#[cfg(target_os = "macos")]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use workspace_core::context::{AccountId, OwnerContext};
 
-use super::{
-    contracts::RuntimeExit,
-    preferences::Preferences,
-    runtime::RuntimeClient,
+#[cfg(target_os = "macos")]
+use super::preferences::{Language, NotificationSound};
+use super::{contracts::RuntimeExit, preferences::Preferences, runtime::RuntimeClient};
+use crate::platform::notifications::{
+    NotificationClick, NotificationError, NotificationPermission, Notifications,
 };
-use crate::platform::notifications::{NotificationClick, NotificationError, NotificationPermission, Notifications};
 #[cfg(target_os = "macos")]
 use crate::platform::{
     tray::{Command, Tray},
     wake::WakeObserver,
 };
 #[cfg(target_os = "macos")]
-use super::preferences::{Language, NotificationSound};
-#[cfg(target_os = "macos")]
 use macos::NativeWindow;
 use window_size::{SizeObserver, SizeWriter};
+
+/// Привязывает локальный монитор левой и правой Command к нативному окну GPUI.
+#[cfg(target_os = "macos")]
+pub(crate) fn install_command_key_observer(
+    window: &Window,
+    changed: impl FnMut(crate::platform::command_keys::CommandKeyState) + 'static,
+) -> Option<crate::platform::command_keys::CommandKeyObserver> {
+    // Тестовое окно GPUI не имеет NSView и паникует при запросе системного дескриптора.
+    if cfg!(test) {
+        return None;
+    }
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
+        return None;
+    };
+    let view = handle.ns_view.as_ptr().cast::<AnyObject>();
+    // GPUI даёт NSView живого окна, а композер обращается к нему на главном потоке.
+    let native_window: *mut AnyObject = unsafe { objc2::msg_send![view, window] };
+    if native_window.is_null() {
+        return None;
+    }
+    let window_number: isize = unsafe { objc2::msg_send![native_window, windowNumber] };
+    crate::platform::command_keys::CommandKeyObserver::install(window_number, changed)
+}
 
 /// Бэкенды Windows и Linux управляют окном через GPUI.
 #[cfg(not(target_os = "macos"))]
@@ -55,14 +81,14 @@ pub struct WindowPlatform {
     requesting_permission: bool, // Системный запрос занимает кнопку до чтения нового статуса.
     quitting: bool,          // Идёт завершение, повторные действия отбрасываются.
     #[cfg(target_os = "macos")]
-    tray: Option<Tray>,      // Меню Workspace живёт вместе с оконным циклом.
+    tray: Option<Tray>, // Меню Workspace живёт вместе с оконным циклом.
     #[cfg(target_os = "macos")]
-    _wake: WakeObserver,     // Передаёт пробуждение macOS фоновой работе.
+    _wake: WakeObserver, // Передаёт пробуждение macOS фоновой работе.
     _bounds: Entity<SizeObserver>, // Подписка на размеры главного окна.
     size_writer: Option<SizeWriter>, // Ждёт последнюю запись при выходе.
     _closed: Subscription,   // Обычное закрытие окна тоже завершает фон.
     #[cfg(target_os = "macos")]
-    _menu_task: Task<()>,    // Получает действия из меню трея.
+    _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.
 }
 
@@ -210,7 +236,9 @@ impl WindowPlatform {
         #[cfg(target_os = "macos")]
         bind_menu_labels(app, |app, show, quit| {
             set_app_menu(app, quit);
-            if let Some(tray) = app.try_global::<Self>().and_then(|platform| platform.tray.as_ref())
+            if let Some(tray) = app
+                .try_global::<Self>()
+                .and_then(|platform| platform.tray.as_ref())
                 && let Some(main_thread) = macos::main_thread()
             {
                 tray.set_labels(main_thread, show, quit);
@@ -424,12 +452,18 @@ impl WindowPlatform {
 /// Получает тексты системных команд по языку выбранного входа.
 #[cfg(target_os = "macos")]
 fn menu_labels(language: Language) -> (&'static str, &'static str) {
-    (language.tr("desktop.menu.showWindow"), language.tr("desktop.menu.quit"))
+    (
+        language.tr("desktop.menu.showWindow"),
+        language.tr("desktop.menu.quit"),
+    )
 }
 
 /// Передаёт подписи при первом запуске и при смене языка выбранного входа.
 #[cfg(target_os = "macos")]
-fn bind_menu_labels(app: &mut App, mut update: impl FnMut(&mut App, &'static str, &'static str) + 'static) {
+fn bind_menu_labels(
+    app: &mut App,
+    mut update: impl FnMut(&mut App, &'static str, &'static str) + 'static,
+) {
     let mut previous = Preferences::read(app).language;
     let (show, quit) = menu_labels(previous);
     update(app, show, quit);
@@ -441,7 +475,8 @@ fn bind_menu_labels(app: &mut App, mut update: impl FnMut(&mut App, &'static str
         previous = current;
         let (show, quit) = menu_labels(current);
         update(app, show, quit);
-    }).detach();
+    })
+    .detach();
 }
 
 /// Заменяет главное меню GPUI, сохраняя системное действие закрытия приложения.
@@ -463,12 +498,7 @@ fn notification_text(app: &App, owner: &OwnerContext, label: &str) -> (&'static 
 }
 
 /// Возвращает окно из Dock и активирует его текущий экран.
-fn raise_window(
-    app: &mut App,
-    window: AnyWindowHandle,
-    _native: Option<NativeWindow>,
-    op_id: u64,
-) {
+fn raise_window(app: &mut App, window: AnyWindowHandle, _native: Option<NativeWindow>, op_id: u64) {
     #[cfg(target_os = "macos")]
     if let Some(native) = _native {
         // Восстановление вызывает оконные события. Делаем это после выхода из App::update.

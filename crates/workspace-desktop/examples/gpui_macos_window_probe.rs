@@ -77,7 +77,7 @@ mod macos {
             {
                 None
             } else {
-                Tray::install(main_thread, commands)
+                Tray::install(main_thread, commands, "Show", "Quit")
             };
             let has_tray = tray.is_some();
             eprintln!("event=started main_thread=true tray={has_tray}");
