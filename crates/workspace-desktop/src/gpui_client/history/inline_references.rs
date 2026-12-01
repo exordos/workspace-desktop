@@ -26,7 +26,7 @@ use super::{
 };
 use crate::gpui_client::{
     preferences::Language,
-    ui::{BUBBLE_TAIL_BREAK, Icon, Palette, TextRole, popup::tooltip, text_role},
+    ui::{Icon, MessageMetadataSize, Palette, TextRole, popup::tooltip, text_role},
 };
 use crate::platform::message_time::{format_local_time, format_local_time_zone};
 
@@ -226,7 +226,7 @@ pub(super) struct InlineRender<'a> {
     pub conversation: Option<&'a WeakEntity<Conversation>>, // Владелец действий ссылки.
     pub names: &'a MentionNames, // Уже известные имена старых упоминаний.
     pub selection: Option<InlineSelection<'a>>, // Общая координата выделения открытого текста.
-    pub tail_suffix: Option<SharedString>, // Невидимый резерв времени после последнего символа.
+    pub metadata: Option<MessageMetadataSize>, // Место для времени и статуса у последней строки.
     pub markdown: Option<(&'a MarkdownDocument, Range<usize>)>, // Полный разбор владельца текста.
 }
 
@@ -398,11 +398,11 @@ impl InlineText {
             conversation,
             names,
             selection,
-            tail_suffix,
+            metadata,
             markdown,
         } = input;
         let source_length = self.source.len();
-        let (mut visible, targets, markdown_highlights) = markdown.map_or_else(
+        let (visible, targets, markdown_highlights) = markdown.map_or_else(
             || {
                 let (visible, targets) = self.compose(language, |user| names.get(user), true);
                 (visible, targets, Vec::new())
@@ -418,12 +418,6 @@ impl InlineText {
                 )
             },
         );
-        let tail_range = tail_suffix.map(|suffix| {
-            visible.push_str(BUBBLE_TAIL_BREAK);
-            let start = visible.len();
-            visible.push_str(&suffix);
-            start..visible.len()
-        });
         let visible = SharedString::from(visible);
         let has_selection = selection.is_some();
         let selection_range = selection.as_ref().and_then(|selection| {
@@ -436,16 +430,7 @@ impl InlineText {
         });
         let mut highlights = markdown_highlights;
         highlights.extend(highlight_ranges(&targets, palette, selection_range.clone()));
-        if let Some(range) = tail_range {
-            highlights.push((
-                range,
-                gpui::HighlightStyle {
-                    color: Some(palette.text.opacity(0.)),
-                    ..Default::default()
-                },
-            ));
-        }
-        let styled = StyledText::new(visible.clone()).with_highlights(highlights);
+        let styled = StyledText::new(visible.clone()).with_highlights(highlights.iter().cloned());
         let layout = styled.layout().clone();
         let targets = Rc::new(targets);
         let hints = targets.clone();
@@ -568,7 +553,11 @@ impl InlineText {
                 cx.stop_propagation();
             });
         }
-        let content = text.child(widget);
+        let content = text.child(if let Some(metadata) = metadata {
+            metadata.wrap(widget, visible, highlights)
+        } else {
+            widget.into_any_element()
+        });
         if has_selection {
             (
                 gpui::div()
@@ -1137,7 +1126,7 @@ mod tests {
                     conversation: None,
                     names: &MentionNames::default(),
                     selection: None,
-                    tail_suffix: None,
+                    metadata: None,
                     markdown: None,
                 });
                 self.layout = Some(layout);

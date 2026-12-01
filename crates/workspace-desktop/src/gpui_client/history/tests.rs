@@ -888,7 +888,7 @@ fn mixed_quote_and_terminal_paragraph_keep_inline_metadata(cx: &mut TestAppConte
     answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
 
     let terminal = ui
-        .debug_bounds("message-terminal-tail-text")
+        .debug_bounds("history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-0")
         .expect("последний текстовый блок получил резерв времени");
     let body = ui.debug_bounds("message-body").unwrap();
     let metadata = ui.debug_bounds("message-meta").unwrap();
@@ -922,7 +922,7 @@ fn terminal_paragraph_after_forward_keeps_inline_metadata(cx: &mut TestAppContex
     answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
 
     let terminal = ui
-        .debug_bounds("message-terminal-tail-text")
+        .debug_bounds("history-markdown-run-history-body-00000000-0000-0000-0000-000000000001-0")
         .expect("после карточки пересылки есть завершающий абзац с резервом");
     let body = ui.debug_bounds("message-body").unwrap();
     let metadata = ui.debug_bounds("message-meta").unwrap();

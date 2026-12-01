@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-    Icon, Palette, TextRole,
+    Icon, MessageMetadataSize, Palette, TextRole,
     controls::activate,
     label,
     theme::{
@@ -20,9 +20,6 @@ use super::{
         label_width,
     },
 };
-
-/// Невидимая точка переноса перед резервом времени.
-pub(in crate::gpui_client) const BUBBLE_TAIL_BREAK: &str = "\u{200b}";
 
 /// Показывает календарную дату из ISO-строки Workspace на языке профиля.
 pub(in crate::gpui_client) fn profile_joined_date(
@@ -473,6 +470,11 @@ fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
+/// Размер значка статуса в пузыре.
+const MESSAGE_STATUS_SIZE: Pixels = px(16.);
+/// Зазор между временем и значком статуса.
+const MESSAGE_METADATA_GAP: Pixels = px(4.);
+
 /// Значок статуса исходящего сообщения, заданный экраном разговора.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DeliveryMark {
@@ -497,7 +499,7 @@ pub struct MessageBubble {
 #[allow(dead_code)]
 pub(in crate::gpui_client) enum BubbleContent {
     Inline(AnyElement),     // Текст может перейти на безопасную строку времени.
-    InlineTail(AnyElement), // Текст содержит невидимый резерв после последнего символа.
+    InlineTail(AnyElement), // Последняя строка оставляет место для метаданных.
     Blocks {
         content: AnyElement,        // Самостоятельные карточки занимают всю ширину тела.
         reactions: Vec<AnyElement>, // Кнопки и время укладываются одним потоком.
@@ -512,28 +514,6 @@ impl BubbleContent {
             Self::InlineTail(content) => message_body(content, metadata, true),
             Self::Blocks { content, reactions } => message_blocks(content, reactions, metadata),
         }
-    }
-}
-
-/// Невидимый хвост текста, который оставляет место для времени только в последней строке.
-pub(in crate::gpui_client) struct BubbleTailReserve {
-    suffix: SharedString, // Невидимые символы с шириной не меньше метаданных.
-}
-
-impl BubbleTailReserve {
-    /// Возвращает строку, добавляемую после последнего символа содержимого.
-    pub(in crate::gpui_client) fn suffix(&self) -> &str {
-        &self.suffix
-    }
-
-    /// Добавляет резерв к отображаемому тексту, не меняя исходное тело.
-    pub(in crate::gpui_client) fn append(&self, text: &str) -> SharedString {
-        let mut visible =
-            String::with_capacity(text.len() + self.suffix.len() + BUBBLE_TAIL_BREAK.len());
-        visible.push_str(text);
-        visible.push_str(BUBBLE_TAIL_BREAK);
-        visible.push_str(&self.suffix);
-        visible.into()
     }
 }
 
@@ -682,15 +662,19 @@ impl MessageBubble {
             palette.message_time
         };
         let status = self.delivery.filter(|_| self.own).map(|state| match state {
-            DeliveryMark::Pending | DeliveryMark::Unknown => Icon::Pending.element(px(16.), color),
-            DeliveryMark::Sent => Icon::Check.element(px(16.), color),
-            DeliveryMark::Delivered => Icon::DoneAll.element(px(16.), color),
-            DeliveryMark::Read => {
-                Icon::DoneAll.element(px(16.), if on_media { color } else { palette.accent })
+            DeliveryMark::Pending | DeliveryMark::Unknown => {
+                Icon::Pending.element(MESSAGE_STATUS_SIZE, color)
             }
-            DeliveryMark::Failed => {
-                Icon::Error.element(px(16.), if on_media { color } else { palette.danger })
-            }
+            DeliveryMark::Sent => Icon::Check.element(MESSAGE_STATUS_SIZE, color),
+            DeliveryMark::Delivered => Icon::DoneAll.element(MESSAGE_STATUS_SIZE, color),
+            DeliveryMark::Read => Icon::DoneAll.element(
+                MESSAGE_STATUS_SIZE,
+                if on_media { color } else { palette.accent },
+            ),
+            DeliveryMark::Failed => Icon::Error.element(
+                MESSAGE_STATUS_SIZE,
+                if on_media { color } else { palette.danger },
+            ),
         });
         (self.time.is_some() || status.is_some()).then(|| {
             div()
@@ -698,65 +682,46 @@ impl MessageBubble {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
-                .children(
-                    self.time
-                        .clone()
-                        .map(|time| label(palette, TextRole::Caption, time).text_color(color)),
-                )
+                .gap(MESSAGE_METADATA_GAP)
+                .children(self.time.clone().map(|time| {
+                    label(palette, TextRole::Caption, time)
+                        .text_color(color)
+                        .whitespace_nowrap()
+                }))
                 .children(status)
                 .debug_selector(|| "message-meta".into())
         })
     }
 
-    /// Подбирает невидимый хвост по фактической ширине времени и статуса отправки.
-    pub(in crate::gpui_client) fn tail_reserve(
+    /// Измеряет время и статус в единицах раскладки GPUI.
+    pub(in crate::gpui_client) fn metadata_size(
         &self,
         palette: Palette,
         window: &Window,
-    ) -> Option<BubbleTailReserve> {
+    ) -> Option<MessageMetadataSize> {
         let time_width = self
             .time
             .as_ref()
             .map(|time| label_width(palette, TextRole::Caption, time, window));
-        let status = self.own.then_some(self.delivery).flatten();
-        if time_width.is_none() && status.is_none() {
-            return None;
-        }
-        let reserve_width = time_width.unwrap_or(px(0.))
-            + status.map_or(px(0.), |_| px(16.))
-            + if time_width.is_some() && status.is_some() {
-                px(4.)
+        let status = self.own && self.delivery.is_some();
+        let time_height = self
+            .time
+            .as_ref()
+            .map(|_| TextRole::Caption.style(palette).1);
+        (time_width.is_some() || status).then(|| MessageMetadataSize {
+            width: time_width.unwrap_or(px(0.))
+                + if status { MESSAGE_STATUS_SIZE } else { px(0.) }
+                + if time_width.is_some() && status {
+                    MESSAGE_METADATA_GAP
+                } else {
+                    px(0.)
+                },
+            height: time_height.unwrap_or(px(0.)).max(if status {
+                MESSAGE_STATUS_SIZE
             } else {
                 px(0.)
-            };
-        // Буквы задают измеримую ширину и не схлопываются как пробелы в конце строки.
-        let reserve_glyph = SharedString::from("M");
-        let glyph_width = label_width(palette, TextRole::Body, &reserve_glyph, window);
-        if glyph_width <= px(0.) {
-            return None;
-        }
-        let mut count = (f32::from(reserve_width / glyph_width).ceil() as usize).max(1);
-        let mut suffix = reserve_glyph.repeat(count);
-        while label_width(palette, TextRole::Body, &suffix.clone().into(), window) < reserve_width {
-            count += 1;
-            suffix = reserve_glyph.repeat(count);
-        }
-        Some(BubbleTailReserve {
-            suffix: suffix.into(),
+            }),
         })
-    }
-
-    /// Оставляет резерв только когда время останется внутри пузыря.
-    pub(in crate::gpui_client) fn tail_reserve_without_reactions(
-        &self,
-        palette: Palette,
-        window: &Window,
-        has_reaction_chips: bool,
-    ) -> Option<BubbleTailReserve> {
-        (!has_reaction_chips)
-            .then(|| self.tail_reserve(palette, window))
-            .flatten()
     }
 
     /// Ограничивает ширину сообщения и подставляет цвет отправителя.
@@ -982,51 +947,36 @@ mod radius_tests {
     }
 
     #[cfg(feature = "gpui-test")]
-    /// Время занимает зарезервированное место внизу последней строки текста.
+    /// Текст сохраняет свою строку при переносе времени и статуса на следующий ряд.
     #[gpui::test]
-    fn message_tail_reserve_keeps_metadata_on_the_last_text_line(cx: &mut gpui::TestAppContext) {
-        /// Показывает длинный текст с невидимым резервом хвоста.
+    fn message_metadata_wraps_as_one_group_after_the_last_text_line(cx: &mut gpui::TestAppContext) {
         struct TailMessage {
-            layout: Option<gpui::TextLayout>, // Разметка текста с хвостом из последнего кадра.
-            tail_start: usize,                // Начало невидимого резерва в отображаемом тексте.
-            tail_end: usize,                  // Последний байтовый индекс резерва.
-            body_end: usize,                  // Конец исходного текста до резерва.
+            layout: Option<gpui::TextLayout>, // Фактическая разметка текста без резерва в строке.
         }
 
         impl gpui::Render for TailMessage {
-            /// Собирает тот же текстовый пузырь, который использует история.
+            /// Рисует сообщение с шириной, которую ограничивает окно.
             fn render(
                 &mut self,
                 window: &mut gpui::Window,
                 cx: &mut gpui::Context<Self>,
             ) -> impl IntoElement {
                 let palette = Palette::for_window(window, cx);
+                let body: SharedString = "Первая строка\nТекст Текст".into();
                 let message = MessageBubble {
                     author: None,
-                    body: "Текст ".repeat(19).trim_end().to_owned().into(),
+                    body: body.clone(),
                     time: Some("10:32".into()),
                     own: true,
                     delivery: Some(DeliveryMark::Read),
                 };
-                let reserve = message.tail_reserve(palette, window).unwrap();
-                let body = "Текст ".repeat(19).trim_end().to_owned();
-                let visible = reserve.append(&body);
-                self.tail_start = body.len() + BUBBLE_TAIL_BREAK.len();
-                self.tail_end = visible.len() - 1;
-                self.body_end = body.len();
-                let styled = gpui::StyledText::new(visible.clone()).with_highlights([(
-                    body.len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
-                    gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
-                        ..Default::default()
-                    },
-                )]);
+                let metadata = message.metadata_size(palette, window).unwrap();
+                let styled = gpui::StyledText::new(body.clone());
                 self.layout = Some(styled.layout().clone());
                 let content = super::super::text_role(palette, TextRole::Body)
                     .min_w_0()
                     .max_w_full()
-                    .child(styled)
-                    .debug_selector(|| "message-tail-text".into())
+                    .child(metadata.wrap(styled, body, Vec::new()))
                     .into_any_element();
                 div().size_full().child(message.render_with_content(
                     palette,
@@ -1039,43 +989,29 @@ mod radius_tests {
             }
         }
 
-        let (view, ui) = cx.add_window_view(|_, _| TailMessage {
-            layout: None,
-            tail_start: 0,
-            tail_end: 0,
-            body_end: 0,
-        });
-        ui.simulate_resize(gpui::size(px(250.), px(640.)));
-        ui.run_until_parked();
-        let body = ui.debug_bounds("message-tail-text").unwrap();
-        let meta = ui.debug_bounds("message-meta").unwrap();
-        let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
-        ui.read(|app| {
-            let layout = view.read(app).layout.as_ref().unwrap();
-            assert!(layout.wrapped_text().lines().count() > 1);
-            assert!(layout.wrapped_text().ends_with('M'));
-            let tail = layout
-                .position_for_index(view.read(app).tail_start)
-                .unwrap();
-            let tail_end = layout
-                .position_for_index(view.read(app).tail_end)
-                .unwrap();
-            let last_body = layout
-                .position_for_index(view.read(app).body_end - 1)
-                .unwrap();
-            assert!(
-                tail.y > last_body.y,
-                "хвост должен перенестись: {tail:?}, {last_body:?}, body={body:?}, bubble={bubble:?}"
-            );
-            assert!(
-                tail.y - last_body.y <= layout.line_height() + px(1.),
-                "хвост должен занять ровно следующую строку: {tail:?}, {last_body:?}"
-            );
-            assert_eq!(tail_end.y, tail.y, "резерв должен занимать одну строку");
-        });
-        assert_eq!(meta.bottom(), body.bottom());
-        assert_eq!(meta.right(), body.right());
-        assert!(meta.top() >= body.bottom() - px(20.));
+        let (view, ui) = cx.add_window_view(|_, _| TailMessage { layout: None });
+        for (window_width, wraps) in [(240., false), (165., true)] {
+            ui.simulate_resize(gpui::size(px(window_width), px(640.)));
+            ui.run_until_parked();
+            let body = ui.debug_bounds("message-body").unwrap();
+            let meta = ui.debug_bounds("message-meta").unwrap();
+            ui.read(|app| {
+                let layout = view.read(app).layout.as_ref().unwrap();
+                assert_eq!(layout.len(), "Первая строка\nТекст Текст".len());
+                let last = layout.position_for_index(layout.len()).unwrap();
+                assert_eq!(last.y, layout.bounds().top() + layout.line_height());
+                let line_bottom = last.y + layout.line_height();
+                if wraps {
+                    assert!(meta.top() >= line_bottom, "{meta:?}, {last:?}, {body:?}");
+                    assert_eq!(body.bottom(), line_bottom + layout.line_height());
+                } else {
+                    assert!(meta.left() >= last.x + px(7.), "{meta:?}, {last:?}");
+                    assert_eq!(body.bottom(), line_bottom);
+                }
+            });
+            assert_eq!(meta.bottom(), body.bottom());
+            assert_eq!(meta.right(), body.right());
+        }
     }
 
     #[cfg(feature = "gpui-test")]
@@ -1105,9 +1041,6 @@ mod radius_tests {
                     .debug_selector(|| "test-reaction-chip".into())
                     .into_any_element();
                 let reactions = vec![chip];
-                let reserve =
-                    message.tail_reserve_without_reactions(palette, window, !reactions.is_empty());
-                assert!(reserve.is_none());
                 let content = super::super::text_role(palette, TextRole::Body)
                     .child("Коротко")
                     .debug_selector(|| "reaction-footer-body".into())
@@ -1154,15 +1087,12 @@ mod radius_tests {
                     own: false,
                     delivery: None,
                 };
-                let reserve = message.tail_reserve(palette, window).unwrap();
-                let visible = reserve.append("Отец");
-                let caption_text = gpui::StyledText::new(visible.clone()).with_highlights([(
-                    "Отец".len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
-                    gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
-                        ..Default::default()
-                    },
-                )]);
+                let body: SharedString = "Отец".into();
+                let caption_text = message.metadata_size(palette, window).unwrap().wrap(
+                    gpui::StyledText::new(body.clone()),
+                    body,
+                    Vec::new(),
+                );
                 let caption = div()
                     .flex()
                     .flex_col()

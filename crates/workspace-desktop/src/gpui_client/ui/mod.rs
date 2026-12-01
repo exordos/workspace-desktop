@@ -11,6 +11,7 @@ mod dialog_card;
 mod filter_group;
 mod focus;
 mod icons;
+mod message_metadata;
 mod person_row;
 pub mod poll;
 pub(super) mod popup;
@@ -26,9 +27,7 @@ pub use content::{
     Avatar, AvatarPresence, AvatarSize, BadgeTone, ChatRow, ChatRowPreview, DeliveryMark,
     MessageBubble, mention_badge, unread_badge,
 };
-pub(in crate::gpui_client) use content::{
-    BUBBLE_TAIL_BREAK, BubbleContent, calendar_date_label, profile_joined_date,
-};
+pub(in crate::gpui_client) use content::{BubbleContent, calendar_date_label, profile_joined_date};
 pub use controls::{
     Button, ButtonAppearance, ButtonProgress, FieldAppearance, download_progress_ring, field,
 };
@@ -45,6 +44,7 @@ pub use dialog_card::dialog_card;
 pub use filter_group::{FilterGroup, filter_button};
 pub use focus::track_focus_input;
 pub use icons::{Icon, SEARCH_ICON_SIZE, WorkspaceAssets};
+pub(in crate::gpui_client) use message_metadata::MessageMetadataSize;
 pub use person_row::PersonRow;
 pub(in crate::gpui_client) use quote::quote_frame_with_header;
 pub use quote::{QuoteSurface, quote_frame, quote_preview};

@@ -27,7 +27,7 @@ use workspace_core::messenger::{
 use zeroize::Zeroizing;
 
 use crate::gpui_client::preferences::Language;
-use crate::gpui_client::ui::BUBBLE_TAIL_BREAK;
+use crate::gpui_client::ui::MessageMetadataSize;
 
 /// Отзывный материал сообщения для постановки в layout текущего кадра.
 pub(in crate::gpui_client) struct ProtectedText(pub Arc<ProtectedMessage>); // Core проверяет сессию и версию ключа.
@@ -35,7 +35,7 @@ pub(in crate::gpui_client) struct ProtectedText(pub Arc<ProtectedMessage>); // C
 /// Текст с разрешением, которое проверяется при реальном замере и выводе глифов.
 pub(in crate::gpui_client) struct GuardedText {
     source: TextSource, // Снимок либо его байтовый диапазон, действующие только вместе с разрешением.
-    tail_suffix: Option<SharedString>, // Невидимое место под время последней строки обычного тела.
+    metadata: Option<MessageMetadataSize>, // Размеры времени и статуса у последней строки.
     markdown: Option<Arc<MarkdownFormatMap>>, // Карта Markdown хранит только ranges и flags.
 }
 
@@ -167,7 +167,6 @@ fn shape_markdown_text(
     source: &str,
     range: Range<usize>,
     map: &MarkdownFormatMap,
-    tail_suffix: Option<&SharedString>,
 ) -> (Zeroizing<String>, Vec<TextRun>) {
     let mut shaped = Zeroizing::new(String::new());
     let mut runs = Vec::new();
@@ -204,33 +203,15 @@ fn shape_markdown_text(
     if runs.is_empty() {
         runs.push(style.to_run(0));
     }
-    if let Some(suffix) = tail_suffix {
-        shaped.push_str(BUBBLE_TAIL_BREAK);
-        shaped.push_str(suffix);
-        let tail_len = BUBBLE_TAIL_BREAK.len() + suffix.len();
-        let mut tail_run = style.to_run(tail_len);
-        tail_run.color = style.color.opacity(0.);
-        runs.push(tail_run);
-    }
     (shaped, runs)
 }
 
 /// Сохраняет raw служебные подписи без Markdown-преобразования.
-fn shape_raw_text(
-    style: &gpui::TextStyle,
-    text: &str,
-    tail_suffix: Option<&SharedString>,
-) -> (Zeroizing<String>, Vec<TextRun>) {
-    let mut shaped = Zeroizing::new(text.to_owned());
-    let mut runs = vec![style.to_run(text.len())];
-    if let Some(suffix) = tail_suffix {
-        shaped.push_str(BUBBLE_TAIL_BREAK);
-        shaped.push_str(suffix);
-        let mut tail_run = style.to_run(BUBBLE_TAIL_BREAK.len() + suffix.len());
-        tail_run.color = style.color.opacity(0.);
-        runs.push(tail_run);
-    }
-    (shaped, runs)
+fn shape_raw_text(style: &gpui::TextStyle, text: &str) -> (Zeroizing<String>, Vec<TextRun>) {
+    (
+        Zeroizing::new(text.to_owned()),
+        vec![style.to_run(text.len())],
+    )
 }
 
 impl GuardedText {
@@ -249,7 +230,7 @@ impl GuardedText {
                 names,
                 zone: false,
             },
-            tail_suffix: None,
+            metadata: None,
             markdown: None,
         }
     }
@@ -268,7 +249,7 @@ impl GuardedText {
                 names: MentionNames::default(),
                 zone: true,
             },
-            tail_suffix: None,
+            metadata: None,
             markdown: None,
         }
     }
@@ -277,7 +258,7 @@ impl GuardedText {
     pub(in crate::gpui_client) fn fragment(access: Arc<AcceptedDecryption>) -> Self {
         Self {
             source: TextSource::Fragment(access),
-            tail_suffix: None,
+            metadata: None,
             markdown: None,
         }
     }
@@ -289,7 +270,7 @@ impl GuardedText {
                 access,
                 placeholder,
             },
-            tail_suffix: None,
+            metadata: None,
             markdown: None,
         }
     }
@@ -301,33 +282,18 @@ impl GuardedText {
     ) -> Self {
         Self {
             source: TextSource::Body(access, Some(range)),
-            tail_suffix: None,
+            metadata: None,
             markdown,
         }
     }
 
-    /// Добавляет невидимый резерв к проверенному диапазону защищённого тела.
-    #[cfg(test)]
-    pub(in crate::gpui_client) fn range_with_tail(
-        access: Arc<ProtectedMessage>,
-        range: Range<usize>,
-        suffix: SharedString,
+    /// Выделяет место для метаданных во время защищённого замера.
+    pub(in crate::gpui_client) fn with_metadata(
+        mut self,
+        metadata: Option<MessageMetadataSize>,
     ) -> Self {
-        Self::range_with_tail_and_markdown_map(access, range, suffix, None)
-    }
-
-    /// Добавляет карту Markdown и невидимый резерв времени к защищённому срезу.
-    pub(in crate::gpui_client) fn range_with_tail_and_markdown_map(
-        access: Arc<ProtectedMessage>,
-        range: Range<usize>,
-        suffix: SharedString,
-        markdown: Option<Arc<MarkdownFormatMap>>,
-    ) -> Self {
-        Self {
-            source: TextSource::Body(access, Some(range)),
-            tail_suffix: Some(suffix),
-            markdown,
-        }
+        self.metadata = metadata;
+        self
     }
 
     /// Показывает короткое превью под текущим ключом в строке каталога.
@@ -342,18 +308,7 @@ impl GuardedText {
                 mounted,
                 locale,
             },
-            tail_suffix: None,
-            markdown: None,
-        }
-    }
-}
-
-impl ProtectedText {
-    /// Добавляет резерв времени к обычному защищённому телу в рамках того же разрешения.
-    pub(in crate::gpui_client) fn with_tail_suffix(self, suffix: SharedString) -> GuardedText {
-        GuardedText {
-            source: TextSource::Body(self.0, None),
-            tail_suffix: Some(suffix),
+            metadata: None,
             markdown: None,
         }
     }
@@ -373,7 +328,7 @@ impl IntoElement for ProtectedText {
     fn into_element(self) -> Self::Element {
         GuardedText {
             source: TextSource::Body(self.0, None),
-            tail_suffix: None,
+            metadata: None,
             markdown: None,
         }
     }
@@ -425,7 +380,7 @@ impl Element for GuardedText {
         };
         let prepared = frame.lines.clone();
         let access = self.source.clone();
-        let tail_suffix = self.tail_suffix.clone();
+        let metadata = self.metadata;
         let markdown = self.markdown.clone();
         let layout =
             window.request_measured_layout(Style::default(), move |known, available, window, _| {
@@ -440,14 +395,11 @@ impl Element for GuardedText {
                 let mut prepared = prepared.borrow_mut();
                 prepared.clear();
                 let text = match &access {
-                    TextSource::Body(..) | TextSource::Fragment(..) => {
-                        access.with_markdown_source(markdown.clone(), |source, range, map| {
-                            shape_markdown_text(&style, source, range, &map, tail_suffix.as_ref())
-                        })
-                    }
-                    _ => {
-                        access.with_text(|text| shape_raw_text(&style, text, tail_suffix.as_ref()))
-                    }
+                    TextSource::Body(..) | TextSource::Fragment(..) => access
+                        .with_markdown_source(markdown.clone(), |source, range, map| {
+                            shape_markdown_text(&style, source, range, &map)
+                        }),
+                    _ => access.with_text(|text| shape_raw_text(&style, text)),
                 };
                 let Some((shaped, runs)) = text else {
                     return Size::default();
@@ -469,6 +421,11 @@ impl Element for GuardedText {
                         size.width = size.width.max(line.width).ceil();
                         size
                     });
+                let result = if let Some(metadata) = metadata {
+                    metadata.reserve(result, lines.last(), line_height, width)
+                } else {
+                    result
+                };
                 prepared.extend(lines);
                 result
             });
@@ -570,12 +527,6 @@ mod tests {
                 own: true,
                 delivery: Some(DeliveryMark::Read),
             };
-            let suffix = message
-                .tail_reserve(palette, window)
-                .expect("у сообщения есть время и статус")
-                .suffix()
-                .to_owned()
-                .into();
             let layout = self
                 .holder
                 .with_body(ProtectedLayout::parse)
@@ -588,7 +539,7 @@ mod tests {
                 true,
                 None,
                 false,
-                Some(suffix),
+                message.metadata_size(palette, window),
                 ProtectedReferenceControls {
                     conversation: None,
                     language: Language::En,
@@ -677,7 +628,11 @@ mod tests {
         /// Проводит обе фазы в одном кадре, чтобы порядок операций был управляемым.
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let element = self.holder.with_body(|text| 0..text.len()).map(|range| {
-                GuardedText::range_with_tail(self.holder.clone(), range, "MMMMM".into())
+                GuardedText::range_with_markdown_map(self.holder.clone(), range, None)
+                    .with_metadata(Some(MessageMetadataSize {
+                        width: px(52.),
+                        height: px(16.),
+                    }))
             });
             let mut element = element;
             let engine = self.engine.clone();

@@ -23,7 +23,7 @@ use super::{Conversation, State, inline_references::references, message_menu::Me
 use crate::gpui_client::{
     composer::{ReplyAction, ReplyQuote, ReplyText, short_reply_text},
     preferences::Language,
-    ui::{BUBBLE_TAIL_BREAK, Palette, QuoteSurface, TextRole, label, quote_frame, text_role},
+    ui::{MessageMetadataSize, Palette, QuoteSurface, TextRole, label, quote_frame, text_role},
 };
 
 /// Выделение одного проверенного снимка тела.
@@ -208,55 +208,14 @@ impl ReplyControls {
         body: &SharedString,
         span: Range<usize>,
         visible: SharedString,
+        metadata: Option<MessageMetadataSize>,
         palette: Palette,
     ) -> Stateful<Div> {
-        self.selectable_text(id, body, span, visible, None, palette)
-            .0
-    }
-
-    /// Добавляет резерв времени к последнему участку подписи, не меняя границы выделения.
-    pub(super) fn selectable_span_with_tail(
-        &self,
-        id: Uuid,
-        body: &SharedString,
-        span: Range<usize>,
-        visible: SharedString,
-        tail_suffix: &str,
-        palette: Palette,
-    ) -> Stateful<Div> {
-        let mut text = visible.to_string();
-        text.push_str(BUBBLE_TAIL_BREAK);
-        let tail_start = text.len();
-        text.push_str(tail_suffix);
-        self.selectable_text(
-            id,
-            body,
-            span,
-            text.into(),
-            Some(tail_start..tail_start + tail_suffix.len()),
-            palette,
-        )
-        .0
-    }
-
-    /// Возвращает текст и его фактическую разметку для выделения и фиксации позиции.
-    fn selectable_text(
-        &self,
-        id: Uuid,
-        body: &SharedString,
-        span: Range<usize>,
-        visible: SharedString,
-        tail_range: Option<Range<usize>>,
-        palette: Palette,
-    ) -> (Stateful<Div>, TextLayout) {
         let body = body.clone();
         let start = span.start;
         let end = span.end;
-        let displayed_body_end = tail_range.as_ref().map_or(visible.len(), |range| {
-            range.start.saturating_sub(BUBBLE_TAIL_BREAK.len())
-        });
         let range = self.source_range(id, &body, span);
-        let mut highlights = range
+        let highlights = range
             .map(|range| {
                 vec![(
                     range,
@@ -267,16 +226,7 @@ impl ReplyControls {
                 )]
             })
             .unwrap_or_default();
-        if let Some(tail_range) = tail_range {
-            highlights.push((
-                tail_range,
-                HighlightStyle {
-                    color: Some(palette.text.opacity(0.)),
-                    ..HighlightStyle::default()
-                },
-            ));
-        }
-        let styled = StyledText::new(visible.clone()).with_highlights(highlights);
+        let styled = StyledText::new(visible.clone()).with_highlights(highlights.iter().cloned());
         let layout = styled.layout().clone();
         let drag_layout = layout.clone();
         let mouse_layout = layout.clone();
@@ -286,15 +236,15 @@ impl ReplyControls {
         let controls = self.clone();
         let drag = self.clone();
         let drag_visible = visible.clone();
-        let element = text_role(palette, TextRole::Body)
+        let mouse_visible = visible.clone();
+        text_role(palette, TextRole::Body)
             .id(SharedString::from(format!(
                 "selectable-history-{id}-{start}"
             )))
             .debug_selector(move || format!("history-reply-body-{id}"))
             .cursor(gpui::CursorStyle::IBeam)
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
-                let index = start
-                    + source_byte_at(&mouse_layout, &visible, event.position, displayed_body_end);
+                let index = start + byte_at(&mouse_layout, &mouse_visible, event.position);
                 controls.start_selection(id, body.clone(), index, window);
                 cx.stop_propagation();
             })
@@ -317,18 +267,15 @@ impl ReplyControls {
             })
             .on_mouse_move(move |event, window, _| {
                 if event.dragging() {
-                    let index = start
-                        + source_byte_at(
-                            &drag_layout,
-                            &drag_visible,
-                            event.position,
-                            displayed_body_end,
-                        );
+                    let index = start + byte_at(&drag_layout, &drag_visible, event.position);
                     drag.extend_selection(id, start..=end, index, window);
                 }
             })
-            .child(styled);
-        (element, layout)
+            .child(if let Some(metadata) = metadata {
+                metadata.wrap(styled, visible, highlights)
+            } else {
+                styled.into_any_element()
+            })
     }
 
     /// Сохраняет выделение и передаёт правый клик в меню сообщения.
@@ -555,21 +502,6 @@ impl Conversation {
     }
 }
 
-/// Ограничивает позицию мыши последним байтом исходного текста перед хвостом.
-fn clamp_display_index(index: usize, body_end: usize) -> usize {
-    index.min(body_end)
-}
-
-/// Преобразует координату щелчка или drag в байт исходного текста до скрытого хвоста.
-fn source_byte_at(
-    layout: &TextLayout,
-    visible: &str,
-    position: Point<Pixels>,
-    body_end: usize,
-) -> usize {
-    clamp_display_index(byte_at(layout, visible, position), body_end)
-}
-
 /// Показывает доступную в истории цитату или честное пояснение при отсутствии источника.
 pub(super) fn history_quote(
     palette: Palette,
@@ -708,16 +640,6 @@ fn preview_block(
 mod tests {
     use super::*;
 
-    /// Клик и конец drag в невидимом хвосте остаются на конце исходного тела.
-    #[test]
-    fn selectable_tail_does_not_extend_the_source_range() {
-        let body_end = 12;
-        assert_eq!(clamp_display_index(5, body_end), 5);
-        assert_eq!(clamp_display_index(body_end, body_end), body_end);
-        assert_eq!(clamp_display_index(body_end + 1, body_end), body_end);
-        assert_eq!(clamp_display_index(body_end + 40, body_end), body_end);
-    }
-
     /// Переводит только служебные вставки, даже если автор набрал такую же русскую строку.
     #[test]
     fn reply_preview_translates_service_spans_only() {
@@ -783,14 +705,14 @@ mod tail_selection_gpui_tests {
     use super::*;
     use crate::gpui_client::ui::{Palette, TextRole, text_role};
 
-    /// Держит GPUI-разметку видимого тела с невидимым хвостом для проверки координат.
+    /// Держит разметку текста рядом с зарезервированным местом для времени.
     struct TailSelectionProbe {
         layout: Option<TextLayout>, // GPUI хранит фактическую геометрию после prepaint.
-        visible: SharedString,      // Тело, разделитель и скрытый хвост.
+        visible: SharedString,      // Видимый текст сообщения.
     }
 
     impl Render for TailSelectionProbe {
-        /// Показывает короткое тело и хвост, не создавая экран разговора.
+        /// Показывает короткое тело и место под время.
         fn render(
             &mut self,
             window: &mut gpui::Window,
@@ -802,7 +724,13 @@ mod tail_selection_gpui_tests {
             div().size_full().child(
                 text_role(palette, TextRole::Body)
                     .debug_selector(|| "tail-selection-probe".into())
-                    .child(text),
+                    .child(
+                        MessageMetadataSize {
+                            width: px(56.),
+                            height: px(16.),
+                        }
+                        .wrap(text, self.visible.clone(), Vec::new()),
+                    ),
             )
         }
     }
@@ -811,12 +739,7 @@ mod tail_selection_gpui_tests {
     #[gpui::test]
     fn click_and_drag_coordinates_on_tail_stay_inside_source_text(cx: &mut TestAppContext) {
         let body = "body";
-        let suffix = "MMMMMMMM";
-        let mut visible = body.to_owned();
-        visible.push_str(BUBBLE_TAIL_BREAK);
-        let tail_start = visible.len();
-        visible.push_str(suffix);
-        let visible: SharedString = visible.into();
+        let visible: SharedString = body.into();
         let (view, ui) = cx.add_window_view(|_, _| TailSelectionProbe {
             layout: None,
             visible: visible.clone(),
@@ -826,11 +749,11 @@ mod tail_selection_gpui_tests {
         ui.read(|app| {
             let layout = view.read(app).layout.as_ref().unwrap();
             let click_point = layout.position_for_index(body.len() - 1).unwrap();
-            let drag_point = layout
-                .position_for_index(tail_start + suffix.len() - 1)
-                .unwrap();
-            let click_index = source_byte_at(layout, &visible, click_point, body.len());
-            let drag_index = source_byte_at(layout, &visible, drag_point, body.len());
+            let mut drag_point = layout.position_for_index(body.len()).unwrap();
+            drag_point.x += px(20.);
+            assert_eq!(layout.len(), body.len());
+            let click_index = byte_at(layout, &visible, click_point);
+            let drag_index = byte_at(layout, &visible, drag_point);
             let selected = click_index.min(drag_index)..click_index.max(drag_index);
             assert_eq!(click_index, body.len() - 1);
             assert_eq!(drag_index, body.len());
