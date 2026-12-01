@@ -6,7 +6,11 @@ mod write;
 pub(super) use attachments_live::ReaderAttachmentStatus;
 pub(super) use write::ReaderActions;
 
-use super::{attachment::attachment_card_focused, inbox::MailDestination};
+use super::{
+    attachment::attachment_card_focused,
+    inbox::MailDestination,
+    toolbar::{action_bar, action_button, action_group, with_unread_dot},
+};
 use crate::gpui_client::{
     preferences::Language,
     ui::{
@@ -15,8 +19,8 @@ use crate::gpui_client::{
     },
 };
 use gpui::{
-    Context, Div, EventEmitter, FocusHandle, FontWeight, Render, ScrollHandle, Window, div,
-    prelude::*, px,
+    App, Context, Div, EventEmitter, FocusHandle, FontWeight, Render, ScrollHandle, Stateful,
+    Window, div, prelude::*, px,
 };
 
 /// Данные письма, передаваемые списком в экран чтения.
@@ -92,6 +96,14 @@ enum InvitationState {
     Accepted, // Участие подтверждено.
     Declined, // Приглашение отклонено.
     Failed,   // Отправку ответа можно повторить.
+}
+
+/// Действие над письмом, которое галерея выполняет на локальных данных.
+#[derive(Clone, Copy)]
+enum PreviewAction {
+    Read,                  // Переключить отметку прочтения.
+    Star,                  // Переключить избранное.
+    Move(MailDestination), // Переместить в указанную папку.
 }
 
 /// Независимый экран письма, который не обращается к сети.
@@ -247,23 +259,29 @@ impl MailReader {
         avatar.size = AvatarSize::Small;
         div()
             .flex()
-            .justify_between()
-            .gap(px(12.))
+            .flex_wrap()
+            .items_end()
+            .gap(px(10.))
             .child(
                 div()
+                    .flex_1()
+                    .min_w(px(96.))
+                    .max_w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .child(avatar.render(palette))
                     .child(
                         div()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
                             .child(
                                 label(palette, TextRole::Label, author.to_owned())
                                     .line_height(px(17.))
-                                    .font_weight(FontWeight::SEMIBOLD),
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .truncate(),
                             )
                             .when(
                                 !message.address.is_empty() && message.address != message.author,
@@ -271,15 +289,22 @@ impl MailReader {
                                     column.child(
                                         label(palette, TextRole::Body, message.address.clone())
                                             .line_height(px(16.))
-                                            .text_color(palette.text_secondary),
+                                            .text_color(palette.text_secondary)
+                                            .truncate()
+                                            .debug_selector(|| "reader-address".into()),
                                     )
                                 },
                             ),
                     ),
             )
             .child(
-                label(palette, TextRole::Label, message.time.clone())
-                    .text_color(palette.text_secondary),
+                label(palette, TextRole::Body, message.time.clone())
+                    .flex_none()
+                    .max_w_full()
+                    .ml_auto()
+                    .line_height(px(16.))
+                    .text_color(palette.text_secondary)
+                    .debug_selector(|| "reader-time".into()),
             )
     }
 
@@ -326,7 +351,7 @@ impl MailReader {
         focus_start: usize,
         cx: &mut Context<Self>,
     ) -> Div {
-        let mut actions = div().flex().flex_wrap().justify_end().gap(px(8.));
+        let mut actions = action_group().justify_end();
         for (index, (id, key, kind)) in [
             (ids[0], "mail.reader.reply", ComposeKind::Reply),
             (ids[1], "mail.reader.reply_all", ComposeKind::ReplyAll),
@@ -351,14 +376,172 @@ impl MailReader {
                             let _ = entity.update(app, |reader, cx| reader.compose(kind, cx));
                         },
                     )
+                    .flex_none()
                     .h(px(40.))
                     .px(px(16.))
-                    .border_1()
-                    .border_color(palette.border)
                     .debug_selector(move || id.into()),
             );
         }
         actions
+    }
+
+    /// Собирает панель чтения с навигацией и группой ответа по краям.
+    fn toolbar(
+        &self,
+        back: Stateful<Div>,
+        palette: Palette,
+        message: &ReaderMessage,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let left = action_group().child(back);
+        let (left, mut right) = if self.preview {
+            self.preview_actions(left, palette, message, cx)
+        } else {
+            self.live_actions(left, palette, message, cx)
+        };
+        for (id, key, icon, compose) in [
+            (
+                "reader-toolbar-reply",
+                "mail.reader.reply",
+                Icon::Reply,
+                Some((11, ComposeKind::Reply)),
+            ),
+            (
+                "reader-reactions",
+                "mail.reader.reactions",
+                Icon::MailSmile,
+                None,
+            ),
+            (
+                "reader-toolbar-forward",
+                "mail.reader.forward",
+                Icon::Forward,
+                Some((12, ComposeKind::Forward)),
+            ),
+        ] {
+            if compose.is_none() && !self.preview {
+                continue;
+            }
+            let reader = cx.weak_entity();
+            right = right.child(
+                action_button(
+                    id,
+                    palette,
+                    icon,
+                    self.language.tr(key),
+                    compose.map(|(focus, _)| &self.focus[focus]),
+                    compose.map(|(_, kind)| {
+                        move |_: &mut Window, app: &mut App| {
+                            let _ = reader.update(app, |reader, cx| reader.compose(kind, cx));
+                        }
+                    }),
+                )
+                .debug_selector(move || id.into()),
+            );
+        }
+        action_bar(left, right).debug_selector(|| "reader-toolbar".into())
+    }
+
+    /// Даёт галерее локальные действия над письмом с той же компоновкой.
+    fn preview_actions(
+        &self,
+        mut left: Div,
+        palette: Palette,
+        message: &ReaderMessage,
+        cx: &mut Context<Self>,
+    ) -> (Div, Div) {
+        let mut right = action_group();
+        for (focus, id, key, icon, action) in [
+            (
+                1,
+                "reader-archive",
+                "mail.reader.archive",
+                Icon::MailInventory,
+                PreviewAction::Move(MailDestination::Archive),
+            ),
+            (
+                2,
+                "reader-read",
+                if message.read {
+                    "mail.reader.unread"
+                } else {
+                    "mail.reader.read"
+                },
+                Icon::Envelope,
+                PreviewAction::Read,
+            ),
+            (
+                3,
+                "reader-spam",
+                "mail.reader.spam",
+                Icon::MailReport,
+                PreviewAction::Move(MailDestination::Spam),
+            ),
+            (
+                4,
+                "reader-delete",
+                "mail.reader.delete",
+                Icon::MailDelete,
+                PreviewAction::Move(MailDestination::Trash),
+            ),
+            (
+                5,
+                "reader-star",
+                if message.starred {
+                    "mail.reader.unstar"
+                } else {
+                    "mail.reader.star"
+                },
+                if message.starred {
+                    Icon::Star
+                } else {
+                    Icon::MailStar
+                },
+                PreviewAction::Star,
+            ),
+        ] {
+            let reader = cx.weak_entity();
+            let button = action_button(
+                id,
+                palette,
+                icon,
+                self.language.tr(key),
+                Some(&self.focus[focus]),
+                Some(move |_: &mut Window, app: &mut App| {
+                    let _ = reader.update(app, |reader, cx| {
+                        let Some(message) = &mut reader.message else {
+                            return;
+                        };
+                        match action {
+                            PreviewAction::Read => {
+                                message.read = !message.read;
+                                reader.emit_state(cx);
+                            }
+                            PreviewAction::Star => {
+                                message.starred = !message.starred;
+                                reader.emit_state(cx);
+                            }
+                            PreviewAction::Move(destination) => cx.emit(ReaderEvent::Move {
+                                id: message.id.clone(),
+                                destination,
+                            }),
+                        }
+                        cx.notify();
+                    });
+                }),
+            )
+            .debug_selector(move || id.into())
+            .when(
+                matches!(action, PreviewAction::Read) && message.read,
+                |button| with_unread_dot(button, palette, true),
+            );
+            if matches!(action, PreviewAction::Star) {
+                right = right.child(button);
+            } else {
+                left = left.child(button);
+            }
+        }
+        (left, right)
     }
 }
 
@@ -368,31 +551,32 @@ impl Render for MailReader {
         let palette = Palette::for_window(window, cx);
         let language = self.language;
         let entity = cx.entity().downgrade();
-        let back = Button::new("reader-back", language.tr("mail.reader.back")).render(
+        let back = action_button(
+            "reader-back",
             palette,
+            Icon::ChevronLeft,
+            language.tr("mail.reader.back"),
             Some(&self.focus[0]),
-            {
+            Some({
                 let entity = entity.clone();
-                move |_, app| {
+                move |_: &mut Window, app: &mut App| {
                     let _ = entity.update(app, |_, cx| cx.emit(ReaderEvent::Back));
                 }
-            },
-        );
+            }),
+        )
+        .debug_selector(|| "reader-back".into());
         let mut root = div()
             .id("mail-reader")
             .debug_selector(|| "mail-reader".into())
             .size_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
             .gap(px(20.))
             .text_color(palette.text);
         if self.load != ReaderLoad::Ready {
-            root = root.child(
-                div()
-                    .flex()
-                    .child(back.debug_selector(|| "reader-back".into())),
-            );
+            root = root.child(action_group().child(back));
             let key = if self.load == ReaderLoad::Loading {
                 "mail.reader.loading"
             } else {
@@ -417,167 +601,24 @@ impl Render for MailReader {
         let Some(message) = self.message.clone() else {
             return root;
         };
+        root = root.child(self.toolbar(back, palette, &message, cx));
+        let replies = self.reply_actions(
+            palette,
+            ["reader-reply", "reader-reply-all", "reader-forward"],
+            8,
+            cx,
+        );
         if !self.preview {
             return root
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(back.debug_selector(|| "reader-back".into()))
-                        .child(self.live_toolbar(palette, &message, cx)),
-                )
                 .children(self.live_move_menu(palette, cx))
                 .children(self.live_status(palette, cx))
                 .child(
                     self.message_content(palette, &message)
                         .child(Self::body(palette, &message.body))
-                        .children(self.live_attachment_cards(palette, cx)),
+                        .children(self.live_attachment_cards(palette, cx))
+                        .child(replies),
                 );
         }
-        let mut left_toolbar = div().flex().gap(px(8.));
-        let mut right_toolbar = div().flex().gap(px(8.));
-        for (index, (id, key, action)) in [
-            ("reader-archive", "mail.reader.archive", 3),
-            (
-                "reader-read",
-                if message.read {
-                    "mail.reader.unread"
-                } else {
-                    "mail.reader.read"
-                },
-                1,
-            ),
-            ("reader-spam", "mail.reader.spam", 4),
-            ("reader-delete", "mail.reader.delete", 5),
-            (
-                "reader-star",
-                if message.starred {
-                    "mail.reader.unstar"
-                } else {
-                    "mail.reader.star"
-                },
-                2,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let entity = entity.clone();
-            let mut button = Button::new(id, "");
-            button.icon = (action != 5).then_some(match action {
-                1 => Icon::Envelope,
-                2 => {
-                    if message.starred {
-                        Icon::Star
-                    } else {
-                        Icon::MailStar
-                    }
-                }
-                3 => Icon::MailInventory,
-                4 => Icon::MailReport,
-                _ => Icon::MailDelete,
-            });
-            let control = button
-                .render_with_icon_size(
-                    palette,
-                    Some(&self.focus[index + 1]),
-                    px(28.),
-                    move |_, app| {
-                        let _ = entity.update(app, |reader, cx| {
-                            if let Some(message) = &mut reader.message {
-                                if action == 1 {
-                                    message.read = !message.read;
-                                }
-                                if action == 2 {
-                                    message.starred = !message.starred;
-                                }
-                            }
-                            if action >= 3 {
-                                if let Some(message) = &reader.message {
-                                    let destination = match action {
-                                        3 => MailDestination::Archive,
-                                        4 => MailDestination::Spam,
-                                        _ => MailDestination::Trash,
-                                    };
-                                    cx.emit(ReaderEvent::Move {
-                                        id: message.id.clone(),
-                                        destination,
-                                    });
-                                }
-                            } else {
-                                reader.emit_state(cx);
-                            }
-                            cx.notify();
-                        });
-                    },
-                )
-                .size(px(40.))
-                .when(action == 5, |control| {
-                    control.child(Icon::MailDelete.element(px(28.), palette.danger))
-                })
-                .tooltip(move |_, app| tooltip(palette, language.tr(key).into(), app));
-            if action == 2 {
-                right_toolbar = right_toolbar.child(control);
-            } else {
-                left_toolbar = left_toolbar.child(control);
-            }
-        }
-        left_toolbar = left_toolbar.child(back.debug_selector(|| "reader-back".into()));
-        for (index, (id, key, icon, kind)) in [
-            (
-                "reader-toolbar-reply",
-                "mail.reader.reply",
-                Icon::Reply,
-                ComposeKind::Reply,
-            ),
-            (
-                "reader-toolbar-forward",
-                "mail.reader.forward",
-                Icon::Forward,
-                ComposeKind::Forward,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index == 1 {
-                let mut reactions = Button::new("reader-reactions", "");
-                reactions.icon = Some(Icon::MailSmile);
-                reactions.disabled = true;
-                right_toolbar = right_toolbar.child(
-                    reactions
-                        .render_with_icon_size(palette, None, px(28.), |_, _| {})
-                        .size(px(40.))
-                        .tooltip(move |_, app| {
-                            tooltip(palette, language.tr("mail.reader.reactions").into(), app)
-                        }),
-                );
-            }
-            let entity = entity.clone();
-            let mut button = Button::new(id, "");
-            button.icon = Some(icon);
-            right_toolbar = right_toolbar.child(
-                button
-                    .render_with_icon_size(
-                        palette,
-                        Some(&self.focus[index + 11]),
-                        px(28.),
-                        move |_, app| {
-                            let _ = entity.update(app, |reader, cx| reader.compose(kind, cx));
-                        },
-                    )
-                    .size(px(40.))
-                    .tooltip(move |_, app| tooltip(palette, language.tr(key).into(), app)),
-            );
-        }
-        root = root.child(
-            div()
-                .w_full()
-                .flex()
-                .justify_between()
-                .child(left_toolbar)
-                .child(right_toolbar),
-        );
         let mut content = self.message_content(palette, &message);
         let invitation_status = match self.invitation {
             InvitationState::Pending => "mail.reader.invitation",
@@ -638,7 +679,7 @@ impl Render for MailReader {
             self.invitation,
             InvitationState::Pending | InvitationState::Failed
         ) {
-            let mut actions = div().flex().gap(px(8.));
+            let mut actions = action_group();
             for (index, (id, key, accepted)) in [
                 ("invite-accept", "mail.reader.accept", true),
                 ("invite-decline", "mail.reader.decline", false),
@@ -682,6 +723,7 @@ impl Render for MailReader {
                                 .detach();
                             });
                         })
+                        .flex_none()
                         .h(px(40.))
                         .px(px(16.))
                         .border_1()
@@ -727,6 +769,7 @@ impl Render for MailReader {
                     .id("reader-file-wrap")
                     .debug_selector(|| "reader-file".into())
                     .w(px(240.))
+                    .max_w_full()
                     .child(attachment_card_focused(
                         "reader-file",
                         "workspace-review.pdf".into(),
@@ -772,6 +815,7 @@ impl Render for MailReader {
         let mut footer = div()
             .w_full()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(8.))
@@ -797,6 +841,7 @@ impl Render for MailReader {
                             cx.notify();
                         });
                     })
+                    .flex_none()
                     .when(message.id == "demo-2", |button| {
                         button
                             .h(px(28.))
@@ -807,12 +852,7 @@ impl Render for MailReader {
                     .debug_selector(|| "reader-thread".into()),
             );
         }
-        footer = footer.child(self.reply_actions(
-            palette,
-            ["reader-reply", "reader-reply-all", "reader-forward"],
-            8,
-            cx,
-        ));
+        footer = footer.child(replies.ml_auto());
         content = content.child(footer);
         if self.thread_open && message.id == "demo-1" {
             content = content.child(label(

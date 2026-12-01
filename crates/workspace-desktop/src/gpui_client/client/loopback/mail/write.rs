@@ -390,6 +390,93 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
     );
 }
 
+/// Проверяет размещение иконок массовых действий и выполнение команд через почтовый API.
+#[gpui::test]
+fn mail_bulk_toolbar_stays_in_bounds_and_runs_actions(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        mail: Some(super::Fixture {
+            writing: Some(Fixture::new(None)),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let fixture = server
+        .state
+        .mail
+        .as_ref()
+        .unwrap()
+        .writing
+        .as_ref()
+        .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, client, ui) = open_window(cx, &server, profile.path());
+
+    click(ui, "mail-bulk-toggle");
+    ui.run_until_parked();
+    click(ui, FIRST_ROW);
+    ui.run_until_parked();
+    for (width, height) in [(1920., 1080.), (1280., 860.), (700., 600.)] {
+        ui.simulate_resize(size(px(width), px(height)));
+        ui.run_until_parked();
+        let mut bounds = |id| {
+            ui.debug_bounds(id)
+                .unwrap_or_else(|| panic!("нет элемента {id}"))
+        };
+        let pane = bounds("mail-list");
+        let filters = bounds("mail-filters-group");
+        let toggle = bounds("mail-bulk-toggle");
+        let archive = bounds("mail-bulk-archive");
+        let read = bounds("mail-bulk-read");
+        let unstar = bounds("mail-bulk-unstar");
+        let row = bounds(FIRST_ROW);
+        assert_eq!(toggle.origin.y, filters.origin.y);
+        assert_eq!(
+            toggle.origin.x,
+            filters.origin.x + filters.size.width + px(8.)
+        );
+        assert_eq!(archive.origin.x, pane.origin.x);
+        assert_eq!(
+            archive.origin.y,
+            filters.origin.y + filters.size.height + px(12.)
+        );
+        assert_eq!(read.origin.x, archive.origin.x + px(48.));
+        assert_eq!(read.size, size(px(40.), px(40.)));
+        assert_eq!(
+            unstar.origin.x + unstar.size.width,
+            pane.origin.x + pane.size.width
+        );
+        assert!(unstar.origin.y + unstar.size.height <= row.origin.y);
+    }
+
+    click(ui, "mail-bulk-read");
+    until(
+        ui,
+        "массовая отметка подтверждена",
+        |ui| fixture.records.lock().unwrap().read && ui.debug_bounds("mail-bulk-toggle").is_some(),
+    );
+    assert_eq!(fixture.read_calls.load(Ordering::SeqCst), 1);
+    assert!(with_page(ui, &client, LiveMail::tested_reading).is_none());
+
+    click(ui, "mail-bulk-toggle");
+    ui.run_until_parked();
+    click(ui, "mail-bulk-all");
+    ui.run_until_parked();
+    click(ui, "mail-bulk-archive");
+    until(
+        ui,
+        "архив подтверждён и строка исчезла из входящих",
+        |ui| {
+            fixture.records.lock().unwrap().folder == ARCHIVE
+                && with_page(ui, &client, LiveMail::tested_list_ready)
+                && with_page(ui, &client, LiveMail::tested_row_ids).is_empty()
+        },
+    );
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
 /// Проверяет быстрый архив, серверное избранное, восстановление и явное удаление.
 #[gpui::test]
 fn mail_trash_restore_and_confirmed_delete_share_the_reader(cx: &mut TestAppContext) {

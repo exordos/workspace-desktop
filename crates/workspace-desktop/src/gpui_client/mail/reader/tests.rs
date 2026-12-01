@@ -1,4 +1,4 @@
-//! Проверяет действия над приглашением и вложением на демонстрационных данных.
+//! Проверяет геометрию чтения, приглашения и скачивание вложений.
 
 use super::*;
 use gpui::{Modifiers, TestAppContext, size};
@@ -15,6 +15,83 @@ fn message(id: &str) -> ReaderMessage {
         body: "Текст".into(),
         read: true,
         starred: false,
+    }
+}
+
+/// Держит действия и строку автора в границах панели при изменении ширины.
+#[gpui::test]
+fn live_toolbar_wraps_and_keeps_message_header_aligned(cx: &mut TestAppContext) {
+    let (_, ui) = cx.add_window_view(|_, cx| {
+        let mut reader = MailReader::live(Language::Ru, cx.focus_handle().tab_stop(true), cx);
+        let mut message = message("mail");
+        message.author = "Анна Александровна ".repeat(8);
+        message.address = format!("{}@example.com", "annalongaddress".repeat(10));
+        message.time = "13 авг. 2026 (12 дней назад)".into();
+        reader.show_loaded(message, cx);
+        let folder = uuid::Uuid::from_u128(1);
+        reader.set_actions(
+            true,
+            false,
+            ReaderActions {
+                folders: vec![(folder, "Архив".into())],
+                archive: Some(folder),
+                trash: Some(workspace_core::mail::MessageAction::Trash(folder)),
+                ..Default::default()
+            },
+            cx,
+        );
+        reader
+    });
+    let ids = [
+        "reader-back",
+        "reader-archive",
+        "reader-read",
+        "reader-trash",
+        "reader-move",
+        "reader-star",
+        "reader-toolbar-reply",
+        "reader-toolbar-forward",
+    ];
+    // Из ширины окна вычтены боковая панель почты и два отступа по 20 пикселей.
+    for (width, wraps) in [(1563., false), (923., false), (343., true), (244., true)] {
+        ui.simulate_resize(size(px(width), px(700.)));
+        ui.run_until_parked();
+        let bar = ui.debug_bounds("reader-toolbar").expect("панель действий");
+        let content = ui
+            .debug_bounds("mail-reader-content")
+            .expect("текст письма");
+        let buttons = ids.map(|id| ui.debug_bounds(id).unwrap_or_else(|| panic!("{id}")));
+        for (index, button) in buttons.iter().enumerate() {
+            assert_eq!(button.size, size(px(40.), px(40.)));
+            assert!(button.left() >= bar.left() && button.right() <= bar.right());
+            assert!(button.top() >= bar.top() && button.bottom() <= bar.bottom());
+            for next in &buttons[index + 1..] {
+                assert!(
+                    button.bottom() <= next.top() || button.right() <= next.left(),
+                    "{} перекрывает соседнее действие при ширине {width}",
+                    ids[index],
+                );
+            }
+        }
+        assert_eq!(buttons[0].left(), bar.left());
+        assert_eq!(buttons[1].left() - buttons[0].right(), px(8.));
+        assert_eq!(buttons[7].right(), bar.right());
+        assert_eq!(buttons[5].top() > buttons[0].top(), wraps);
+        assert!(bar.bottom() < content.top());
+
+        let address = ui
+            .debug_bounds("reader-address")
+            .expect("адрес отправителя");
+        let time = ui.debug_bounds("reader-time").expect("дата письма");
+        assert!(address.right() < time.left() || address.bottom() <= time.top());
+        if width >= 343. {
+            assert_eq!(address.bottom(), time.bottom());
+        }
+        assert!(time.right() <= content.right());
+        for id in ["reader-reply", "reader-reply-all", "reader-forward"] {
+            let reply = ui.debug_bounds(id).unwrap_or_else(|| panic!("{id}"));
+            assert!(reply.left() >= content.left() && reply.right() <= content.right());
+        }
     }
 }
 

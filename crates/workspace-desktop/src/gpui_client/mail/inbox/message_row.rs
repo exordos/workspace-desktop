@@ -1,4 +1,4 @@
-//! Рисует строку письма и передаёт её открытие владельцу списка.
+//! Рисует общую строку письма и передаёт её открытие владельцу списка.
 
 use super::*;
 
@@ -67,21 +67,89 @@ pub(in crate::gpui_client::mail) fn render_row(
     view: RowView<'_>,
     activate: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<Div> {
-    let id = view.id;
+    let id = gpui::SharedString::from(view.id);
     let mut row = Button::new(gpui::SharedString::from(format!("mail-message-{id}")), "");
     row.appearance = ButtonAppearance::Ghost;
     let mut avatar = Avatar::from_initials(view.sender.chars().take(1).collect::<String>());
     avatar.size = AvatarSize::Small;
+    let sender_id = id.clone();
+    let subject_id = id.clone();
+    let time_id = id.clone();
+    let weight = if view.unread {
+        gpui::FontWeight::SEMIBOLD
+    } else {
+        gpui::FontWeight::NORMAL
+    };
+    let sender = div()
+        .w(px(260.))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .debug_selector(move || format!("mail-row-sender-{sender_id}").into())
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(weight)
+                .child(view.sender.to_owned()),
+        )
+        .when(view.starred, |row| {
+            row.child(
+                div()
+                    .flex_none()
+                    .child(Icon::MailStar.element(px(28.), palette.icon)),
+            )
+        })
+        .when_some(view.thread_count, |row, count| {
+            row.child(
+                div()
+                    .flex_none()
+                    .min_w(px(25.))
+                    .h(px(25.))
+                    .px(px(5.))
+                    .rounded_full()
+                    .bg(palette.card_selected)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .child(count.to_string()),
+            )
+        });
+    let copy = div()
+        .flex_1()
+        .min_w(px(64.))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .child(
+            div()
+                .debug_selector(move || format!("mail-row-subject-{subject_id}").into())
+                .min_w_0()
+                .max_w(px(260.))
+                .truncate()
+                .font_weight(weight)
+                .child(view.subject.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(palette.text_secondary)
+                .child(view.preview.to_owned()),
+        );
     let content = div()
         .flex()
         .items_center()
         .gap(px(12.))
         .w_full()
         .min_w_0()
+        .text_size(px(14.))
+        .line_height(px(17.))
         .text_color(palette.text)
-        .when(view.unread, |row| {
-            row.font_weight(gpui::FontWeight::SEMIBOLD)
-        })
         .when_some(view.check, |r, checked| {
             r.child(Checkbox::square(
                 gpui::SharedString::from(format!("mail-check-{id}")),
@@ -100,80 +168,43 @@ pub(in crate::gpui_client::mail) fn render_row(
         .child(avatar.render(palette))
         .child(
             div()
-                .w(px(260.))
-                .min_w(px(150.))
-                .flex_shrink()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .gap(px(8.))
+                .child(sender)
+                .child(copy)
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .child(view.sender.to_owned()),
-                )
-                .when(view.starred, |row| {
-                    row.child(Icon::MailStar.element(px(28.), palette.icon))
-                })
-                .when_some(view.thread_count, |row, count| {
-                    row.child(
-                        div()
-                            .size(px(24.))
-                            .rounded_full()
-                            .bg(palette.card_selected)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(14.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(palette.text)
-                            .child(count.to_string()),
-                    )
-                }),
-        )
-        .child(
-            div()
-                .flex_shrink()
-                .min_w_0()
-                .max_w(px(260.))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .child(view.subject.to_owned()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_color(palette.text_secondary)
-                .child(view.preview.to_owned()),
-        )
-        .child(
-            div()
-                .flex_none()
-                .text_color(palette.text_secondary)
-                .child(view.time.to_owned()),
+                        .debug_selector(move || format!("mail-row-time-{time_id}").into())
+                        .flex_none()
+                        .max_w(px(72.))
+                        .truncate()
+                        .text_color(palette.text_muted)
+                        .child(view.time.to_owned()),
+                ),
         );
     // Клавиатура активирует рабочую строку после отпускания, до перехода фокуса на Back.
     row.render(palette, Some(view.focus), move |_, app| activate(app))
         .h(px(48.))
         .flex_none()
         .w_full()
+        .px(px(11.))
         .justify_start()
         .relative()
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .left_0()
-                .right_0()
-                .h(px(1.))
-                .bg(gpui::white().opacity(0.1)),
-        )
-        .when(view.check == Some(true), |b| b.bg(palette.card_selected))
+        .when(view.check != Some(true), |row| {
+            row.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(palette.text.opacity(0.1)),
+            )
+        })
+        .when(view.check == Some(true), |b| b.bg(palette.card))
         .debug_selector(move || format!("mail-row-{id}").into())
         .child(content)
 }

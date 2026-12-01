@@ -1,7 +1,7 @@
 //! Проверяет фильтр и выбор писем через реальные элементы списка.
 
 use super::*;
-use crate::gpui_client::ui::ThemeMode;
+use crate::gpui_client::{mail::MailPreview, ui::ThemeMode};
 use gpui::{Modifiers, Render, TestAppContext, size};
 
 /// Тестовое окно показывает тот же список, что и оболочка почты.
@@ -51,6 +51,21 @@ fn filters_and_selection_follow_clicks(cx: &mut TestAppContext) {
         assert!(inbox.unread_only);
         assert_eq!(inbox.visible(app).len(), 2);
     });
+    let search = ui.debug_bounds("mail-search").expect("поле поиска");
+    ui.simulate_click(search.center(), Modifiers::none());
+    ui.simulate_input("Анна");
+    ui.run_until_parked();
+    ui.read(|app| {
+        let inbox = view.read(app).inbox.read(app);
+        assert_eq!(inbox.visible(app)[0].request.id, "demo-1");
+        assert_eq!(inbox.visible(app).len(), 1);
+    });
+    let clear = ui
+        .debug_bounds("mail-clear-search")
+        .expect("очистка поиска");
+    ui.simulate_click(clear.center(), Modifiers::none());
+    ui.run_until_parked();
+    ui.read(|app| assert_eq!(view.read(app).inbox.read(app).visible(app).len(), 2));
     let mode = ui.debug_bounds("mail-select-mode").expect("кнопка выбора");
     ui.simulate_click(mode.center(), Modifiers::none());
     ui.run_until_parked();
@@ -83,28 +98,26 @@ fn filters_and_selection_follow_clicks(cx: &mut TestAppContext) {
     });
 }
 
-/// Геометрия почтового списка соответствует размерам макета при ширине 1920.
+/// Архив в режиме выбора совпадает с широким макетом, а на узком окне панели переносятся.
 #[gpui::test]
 fn inbox_geometry_matches_design(cx: &mut TestAppContext) {
-    let (_, ui) = cx.add_window_view(|_, cx| {
-        let inbox = cx.new(|cx| MailInbox::new(Language::Ru, cx));
-        let observer = cx.observe(&inbox, |_, _, cx| cx.notify());
-        TestInbox {
-            inbox,
-            opened: None,
-            open_count: 0,
-            _subscriptions: vec![observer],
-        }
-    });
+    let (_, ui) = cx.add_window_view(|_, cx| MailPreview::new(Language::Ru, cx));
     ui.simulate_resize(size(px(1920.), px(1080.)));
     ui.run_until_parked();
+    for selector in ["mail-folder-0-4", "mail-select-mode", "mail-row-archive-01"] {
+        let control = ui.debug_bounds(selector).expect(selector);
+        ui.simulate_click(control.center(), Modifiers::none());
+        ui.run_until_parked();
+    }
     let group = ui
         .debug_bounds("mail-filters-group")
         .expect("группа фильтров");
     let first = ui.debug_bounds("mail-filter-0").expect("первый фильтр");
     let second = ui.debug_bounds("mail-filter-1").expect("второй фильтр");
     let search = ui.debug_bounds("mail-search-box").expect("поиск");
-    let row = ui.debug_bounds("mail-row-demo-1").expect("строка письма");
+    let row = ui
+        .debug_bounds("mail-row-archive-01")
+        .expect("строка письма");
     assert_eq!(group.size, size(px(364.), px(40.)));
     assert!((first.size.width - px(181.5)).abs() <= px(0.5));
     assert!((second.size.width - px(181.5)).abs() <= px(0.5));
@@ -112,7 +125,72 @@ fn inbox_geometry_matches_design(cx: &mut TestAppContext) {
     assert_eq!(second.size.height, px(38.));
     assert!((second.origin.x - first.origin.x - first.size.width - px(1.)).abs() <= px(0.5));
     assert_eq!(search.size, size(px(364.), px(40.)));
+    assert_eq!(row.size.width, px(1563.));
     assert_eq!(row.size.height, px(48.));
+
+    for (width, height) in [(1920., 1080.), (1280., 860.), (900., 700.), (700., 600.)] {
+        ui.simulate_resize(size(px(width), px(height)));
+        ui.run_until_parked();
+        let heading = ui
+            .debug_bounds("mail-list-heading")
+            .expect("название папки");
+        let controls = ui
+            .debug_bounds("mail-list-controls")
+            .expect("панель фильтров");
+        let filters = ui
+            .debug_bounds("mail-filters-group")
+            .expect("группа фильтров");
+        let toggle = ui.debug_bounds("mail-select-mode").expect("режим выбора");
+        let search = ui.debug_bounds("mail-search-box").expect("поиск");
+        let tune = ui
+            .debug_bounds("mail-search-filters")
+            .expect("дополнительные фильтры");
+        let left = ui
+            .debug_bounds("mail-preview-bulk-0")
+            .expect("действие слева");
+        let right = ui
+            .debug_bounds("mail-preview-bulk-7")
+            .expect("действие справа");
+        let row = ui
+            .debug_bounds("mail-row-archive-01")
+            .expect("строка письма");
+        let sender = ui
+            .debug_bounds("mail-row-sender-archive-01")
+            .expect("отправитель");
+        let subject = ui
+            .debug_bounds("mail-row-subject-archive-01")
+            .expect("тема письма");
+        let time = ui
+            .debug_bounds("mail-row-time-archive-01")
+            .expect("время письма");
+
+        assert_eq!(heading.bottom(), controls.top());
+        assert_eq!(toggle.size, size(px(129.), px(40.)));
+        assert_eq!(toggle.left() - filters.right(), px(8.));
+        assert_eq!(search.right() + px(8.), tune.left());
+        assert_eq!(tune.right(), controls.right());
+        if width >= 1280. {
+            assert_eq!(search.top(), filters.top());
+            assert!(search.left() >= toggle.right() + px(8.));
+        } else {
+            assert_eq!(search.top(), filters.bottom() + px(8.));
+        }
+        assert_eq!(left.top(), controls.bottom() + px(12.));
+        assert_eq!(left.size, size(px(40.), px(40.)));
+        assert_eq!(right.size, left.size);
+        assert_eq!(left.left(), controls.left());
+        assert_eq!(right.right(), controls.right());
+        if width == 700. {
+            assert_eq!(right.top(), left.bottom() + px(8.));
+        } else {
+            assert_eq!(right.top(), left.top());
+        }
+        assert!(row.top() >= right.bottom() + px(4.));
+        assert!(subject.size.width > px(0.));
+        assert!(sender.right() < subject.left());
+        assert!(subject.right() < time.left());
+        assert_eq!(time.right() + px(12.), row.right());
+    }
 }
 /// Граница суток и переход года сравниваются по календарным датам.
 #[test]

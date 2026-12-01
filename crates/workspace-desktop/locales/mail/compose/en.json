@@ -40,6 +40,8 @@
   "mail.compose.code": "Code block",
   "mail.compose.insertUnavailable": "Action is not available yet",
   "mail.compose.recipientPlaceholder": "Participant name or username",
+  "mail.compose.recipientAddressPlaceholder": "Email address",
   "mail.compose.subjectPlaceholder": "Email subject",
+  "mail.compose.bodyPlaceholder": "Write a message…",
   "mail.compose.sendAll": "Send to all"
 }

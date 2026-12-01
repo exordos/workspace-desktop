@@ -263,7 +263,7 @@ fn paste(ui: &mut VisualTestContext, field: &'static str, text: &str) {
     ui.run_until_parked();
 }
 
-/// Сохраняет свой черновик, возвращается в него и подтверждает одну принятую отправку.
+/// Проверяет панели рабочего редактора, обычный текст и одну принятую отправку.
 #[gpui::test]
 fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
     let server = Server::serve(Received {
@@ -288,8 +288,31 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
     until(ui, "открыт рабочий редактор", |ui| {
         ui.debug_bounds("mail-compose-dialog").is_some()
     });
+    let inserts = ui
+        .debug_bounds("mail-compose-insert-row")
+        .expect("панель вставок в рабочем редакторе");
+    let attachment = ui
+        .debug_bounds("mail-compose-add-attachment")
+        .expect("скрепка в панели вставок");
+    let formats = ui
+        .debug_bounds("mail-compose-format-row")
+        .expect("панель форматирования в рабочем редакторе");
+    assert!(
+        attachment.top() >= inserts.top()
+            && attachment.bottom() <= inserts.bottom()
+            && inserts.bottom() <= formats.top(),
+        "Панель вставок {inserts:?}, скрепка {attachment:?}, форматирование {formats:?}",
+    );
     paste(ui, "mail-compose-recipient-box-0", "test@fixture.test");
     press_enter(ui);
+    paste(ui, "workspace-composer-editor", "**Body**");
+    ui.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    // Кнопка видна по макету, но пока не меняет обычный текст письма.
+    click(ui, "mail-compose-format-bold");
     click(ui, "mail-compose-expand-addresses");
     paste(ui, "mail-compose-recipient-box-1", "copy@fixture.test");
     press_enter(ui);
@@ -297,7 +320,6 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
     press_enter(ui);
     paste(ui, "mail-compose-recipient-box-2", "typing");
     paste(ui, "mail-compose-subject", "Topic");
-    paste(ui, "workspace-composer-editor", "Body");
     click(ui, "mail-compose-minimize");
     until(
         ui,
@@ -314,10 +336,18 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
                     .any(|draft| {
                         draft["subject"] == "Topic"
                             && draft["bcc_addresses"] == json!(["hidden@fixture.test", "typing"])
-                            && draft["payload"]["parts"][0]["content"] == "Body"
                     })
         },
     );
+    {
+        let records = fixture.records.lock().unwrap();
+        let draft = records.drafts.values().next().expect("сохранённый черновик");
+        assert_eq!(
+            draft["payload"]["parts"],
+            json!([{"kind": "text", "content": "**Body**"}]),
+            "Оформление из панели не должно менять обычный текст",
+        );
+    }
     click(ui, "mail-compose-minimize");
     until(
         ui,
@@ -486,6 +516,7 @@ fn mail_compose_replies_forward_and_deletes_saved_draft(cx: &mut TestAppContext)
             "ответ открыт в рабочем редакторе",
             |ui| compose_state(&client, ui) == Some((false, true, None)),
         );
+        click(ui, "mail-compose-options-part");
         click(ui, "mail-compose-save");
         until(
             ui,
@@ -518,6 +549,83 @@ fn mail_compose_replies_forward_and_deletes_saved_draft(cx: &mut TestAppContext)
         );
     }
     assert_eq!(fixture.records.lock().unwrap().deletes, 3);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// В компактном окне кнопка возврата сохраняет подпись, а ответ всем можно сохранить.
+#[gpui::test]
+fn mail_compose_keeps_actions_visible_in_compact_window(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        mail: Some(super::Fixture {
+            compose: Some(Fixture::default()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, client, ui) = open_window(cx, &server, profile.path());
+    click(ui, FIRST_ROW);
+    until(
+        ui,
+        "готово письмо для ответа всем",
+        |ui| ui.debug_bounds("reader-reply-all").is_some(),
+    );
+    let wide_back = ui
+        .debug_bounds("reader-back")
+        .expect("возврат в широком окне");
+    ui.simulate_resize(size(px(702.), px(631.)));
+    ui.run_until_parked();
+    let back = ui
+        .debug_bounds("reader-back")
+        .expect("возврат в компактном окне");
+    click(ui, "reader-reply-all");
+    until(
+        ui,
+        "открыт ответ всем с полями копии",
+        |ui| {
+            compose_state(&client, ui) == Some((false, true, None))
+                && ui.debug_bounds("mail-compose-recipient-box-2").is_some()
+        },
+    );
+    let page = ui
+        .debug_bounds("workspace-section-mail")
+        .expect("область почты");
+    let dialog = ui.debug_bounds("mail-compose-dialog").expect("ответ всем");
+    let options = ui
+        .debug_bounds("mail-compose-options-part")
+        .expect("меню действий с черновиком");
+    assert!(
+        back.size.width >= wide_back.size.width
+            && dialog.left() >= page.left()
+            && dialog.right() <= page.right()
+            && dialog.top() >= page.top()
+            && dialog.bottom() <= page.bottom()
+            && options.bottom() <= dialog.bottom(),
+        "Возврат {back:?} (в широком окне {wide_back:?}), область почты {page:?}, редактор {dialog:?}, меню {options:?}",
+    );
+    click(ui, "mail-compose-options-part");
+    click(ui, "mail-compose-save");
+    until(
+        ui,
+        "в компактном окне черновик сохранён",
+        |ui| compose_state(&client, ui) == Some((false, true, Some("mail.page.draftSaved"))),
+    );
+    click(ui, "mail-compose-close");
+    until(ui, "редактор закрыт", |ui| {
+        compose_state(&client, ui).is_none()
+    });
+    click(ui, "reader-back");
+    until(
+        ui,
+        "возврат открыл список писем",
+        |ui| {
+            ui.debug_bounds(FIRST_ROW).is_some()
+                && with_page(ui, &client, LiveMail::tested_reading).is_none()
+        },
+    );
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

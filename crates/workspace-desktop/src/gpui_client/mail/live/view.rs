@@ -15,7 +15,9 @@ use crate::{
 
 use super::super::{
     inbox::{
-        message_list::render_filters,
+        message_list::{
+            render_day_heading, render_filters, render_list_controls, render_list_header,
+        },
         message_row::{RowView, render_row},
         sidebar::{
             FolderView, MailboxView, folder_form, mailbox_groups, render_folder, render_mailbox,
@@ -24,6 +26,7 @@ use super::super::{
     },
     mail_layout, mail_main,
     reader::ReaderMessage,
+    toolbar,
 };
 use super::write::FolderForm;
 use super::*;
@@ -454,13 +457,22 @@ impl LiveMail {
         };
         div().size_full().child(
             root.child(
-                div()
-                    .pt(px(12.))
-                    .text_color(palette.text)
-                    .child(title.to_owned()),
+                render_list_header(
+                    palette,
+                    self.language,
+                    title.to_owned(),
+                    self.bulk_selected_count(),
+                )
+                .children(self.bulk_select_all(palette, cx)),
             )
-            .child(filters)
-            .child(self.bulk_toolbar(palette, cx))
+            .child(render_list_controls(
+                filters,
+                self.bulk_toggle(palette, cx),
+                None,
+            ))
+            .when_some(self.bulk_toolbar(palette, cx), |root, bar| {
+                root.child(div().flex_none().pt(px(12.)).child(bar))
+            })
             .child(list.child(footer)),
         )
     }
@@ -471,15 +483,17 @@ impl LiveMail {
             return div().size_full().child(self.reader.clone());
         }
         let view = cx.weak_entity();
-        let back = command(
+        let back = toolbar::action_button(
             "reader-back",
-            self.language.tr("mail.reader.back"),
-            &self.back_focus,
             palette,
-            move |_, app| {
+            Icon::ChevronLeft,
+            self.language.tr("mail.reader.back"),
+            Some(&self.back_focus),
+            Some(move |_: &mut Window, app: &mut App| {
                 let _ = view.update(app, |page, cx| page.close_reader(true, cx));
-            },
-        );
+            }),
+        )
+        .debug_selector(|| "reader-back".into());
         let status = match reading.load {
             Load::Loading => self.notice("mail-reader-loading", "mail.reader.loading", palette),
             Load::Failed(problem) => {
@@ -506,7 +520,7 @@ impl LiveMail {
                 .flex()
                 .flex_col()
                 .gap(px(20.))
-                .child(div().flex().child(back))
+                .child(toolbar::action_group().child(back))
                 .child(status),
         )
     }
@@ -566,14 +580,7 @@ impl LiveMail {
             })
             .to_string()
         };
-        div()
-            .flex_none()
-            .pt(px(12.))
-            .pb(px(4.))
-            .text_size(px(16.))
-            .line_height(px(20.))
-            .text_color(palette.text_secondary)
-            .child(title)
+        render_day_heading(palette, title)
     }
 
     /// Возвращает отправителя, когда сервер знает только его адрес.

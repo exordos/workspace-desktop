@@ -1,12 +1,14 @@
-//! Показывает настоящие вложения черновика с результатами выбора и загрузки.
+//! Хранит состояния загрузки и показывает вложения рабочей почты и галереи общими карточками.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, path::Path};
 
 use crate::gpui_client::mail::attachment::{attachment_card, attachment_size};
-use gpui::SharedString;
+use gpui::{Div, SharedString, Stateful};
 use workspace_core::mail::MailAttachment;
 
 use super::*;
+
+const DEMO_FILE_BYTES: u64 = 1_468_006;
 
 /// Ошибка отдельного выбранного файла, объясняющая причину рядом с редактором.
 #[derive(Clone, Copy)]
@@ -111,55 +113,60 @@ impl MailCompose {
         cx.notify();
     }
 
-    /// Рисует только серверные или уже загруженные файлы текущего черновика.
-    pub(super) fn live_attachments(
+    /// Собирает карточки текущего черновика и состояния выбора или передачи.
+    pub(super) fn compose_attachments(
         &self,
         palette: Palette,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut cards = div().flex().flex_col().gap(px(6.));
-        let mut rows = div().flex().flex_wrap().gap(px(8.));
+    ) -> Option<Div> {
+        let has_files = !self.attachment_urns().is_empty() || !self.attachments.is_empty();
+        if !has_files && !self.attachment_cards.uploading && self.attachment_cards.errors.is_empty()
+        {
+            return None;
+        }
+
         let language = self.language;
-        for urn in self.attachment_urns() {
-            let file = self.attachment_cards.files.get(urn);
-            let name = file.map_or_else(
-                || language.tr("mail.attachments.unnamed").into(),
-                |file| file.name.clone(),
-            );
-            let detail = file.map_or_else(
-                || {
-                    language
-                        .tr(if self.attachment_cards.checking {
-                            "mail.attachments.checking"
-                        } else {
-                            "mail.attachments.unavailable"
-                        })
-                        .into()
-                },
-                |file| attachment_size(file.size_bytes, language),
-            );
-            let editor = cx.entity().downgrade();
-            let id = urn.clone();
-            let selector = format!("mail-compose-live-attachment-{urn}");
-            rows = rows.child(
-                attachment_card(
-                    SharedString::from(selector.clone()),
-                    name,
-                    detail,
-                    language.tr("mail.compose.remove"),
-                    false,
-                    palette,
-                    move |_, app| {
-                        let _ = editor.update(app, |_, cx| {
-                            cx.emit(ComposeEvent::RemoveAttachment(id.clone()))
-                        });
-                    },
-                )
-                .debug_selector(move || selector.clone()),
+        let editor = cx.weak_entity();
+        let mut cards = div().flex().flex_col().flex_none().gap(px(6.));
+        if has_files {
+            cards = cards.child(
+                div()
+                    .id("mail-compose-files")
+                    .debug_selector(|| "mail-compose-files".into())
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .children(
+                        self.attachment_urns()
+                            .iter()
+                            .map(|urn| self.live_attachment_card(urn, palette, cx)),
+                    )
+                    .children(
+                        self.attachments
+                            .iter()
+                            .map(|attachment| self.demo_attachment_card(attachment, palette, cx)),
+                    ),
             );
         }
-        if !self.attachment_urns().is_empty() {
-            cards = cards.child(rows);
+        for attachment in self
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.failed)
+        {
+            let id = attachment.id;
+            let editor = editor.clone();
+            cards = cards.child(
+                Button::new(
+                    ("mail-compose-remove-file", id),
+                    language.tr("mail.compose.remove"),
+                )
+                .render(palette, None, move |_, app| {
+                    let _ = editor.update(app, |view, cx| {
+                        view.attachments.retain(|attachment| attachment.id != id);
+                        cx.notify();
+                    });
+                }),
+            );
         }
         if self.attachment_cards.uploading {
             cards = cards.child(label(
@@ -177,6 +184,113 @@ impl MailCompose {
             };
             cards = cards.child(label(palette, TextRole::Label, detail));
         }
-        cards
+        Some(cards)
+    }
+
+    /// Показывает сведения о подтверждённом файле и передаёт команду удаления по URN.
+    fn live_attachment_card(
+        &self,
+        urn: &str,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let language = self.language;
+        let file = self.attachment_cards.files.get(urn);
+        let name = file.map_or_else(
+            || language.tr("mail.attachments.unnamed").into(),
+            |file| file.name.clone(),
+        );
+        let detail = file.map_or_else(
+            || {
+                language
+                    .tr(if self.attachment_cards.checking {
+                        "mail.attachments.checking"
+                    } else {
+                        "mail.attachments.unavailable"
+                    })
+                    .into()
+            },
+            |file| file_details(&file.name, file.size_bytes, language),
+        );
+        let editor = cx.weak_entity();
+        let id = urn.to_owned();
+        let selector = format!("mail-compose-live-attachment-{urn}");
+        attachment_card(
+            SharedString::from(selector.clone()),
+            name,
+            detail,
+            language.tr("mail.compose.remove"),
+            !self.fields_editable(),
+            palette,
+            move |_, app| {
+                let _ = editor.update(app, |_, cx| {
+                    cx.emit(ComposeEvent::RemoveAttachment(id.clone()));
+                });
+            },
+        )
+        .max_w_full()
+        .debug_selector(move || selector.clone())
+    }
+
+    /// Рисует галерейный файл той же карточкой, включая пример повтора после ошибки.
+    fn demo_attachment_card(
+        &self,
+        attachment: &Attachment,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let editor = cx.weak_entity();
+        let id = attachment.id;
+        let failed = attachment.failed;
+        attachment_card(
+            ("mail-compose-file", id),
+            attachment.name.clone(),
+            if failed {
+                self.language.tr("mail.compose.fileFailed").into()
+            } else {
+                file_details(&attachment.name, DEMO_FILE_BYTES, self.language)
+            },
+            self.language.tr(if failed {
+                "mail.compose.retry"
+            } else {
+                "mail.compose.remove"
+            }),
+            false,
+            palette,
+            move |_, app| {
+                let _ = editor.update(app, |view, cx| {
+                    if failed {
+                        if let Some(attachment) = view
+                            .attachments
+                            .iter_mut()
+                            .find(|attachment| attachment.id == id)
+                        {
+                            attachment.failed = false;
+                        }
+                    } else {
+                        view.attachments.retain(|attachment| attachment.id != id);
+                    }
+                    cx.notify();
+                });
+            },
+        )
+        .max_w_full()
+    }
+}
+
+/// Ставит краткое расширение файла рядом с размером, как в макете карточки.
+fn file_details(name: &str, bytes: u64, language: Language) -> String {
+    let size = attachment_size(bytes, language);
+    let extension = Path::new(name)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .filter(|extension| {
+            !extension.is_empty()
+                && extension.len() <= 5
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        });
+    match extension {
+        Some(extension) => format!("{} · {size}", extension.to_ascii_uppercase()),
+        None => size,
     }
 }

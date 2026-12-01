@@ -5,6 +5,7 @@ mod compose;
 mod inbox;
 mod live;
 mod reader;
+mod toolbar;
 
 pub(super) use live::LiveMail;
 
