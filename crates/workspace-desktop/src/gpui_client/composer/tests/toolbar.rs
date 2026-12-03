@@ -210,8 +210,9 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     let send = ui.debug_bounds("conversation-send").unwrap();
     assert!(send.right() <= px(340.));
 
-    // После поля Tab проходит диктовку, отправку, переключатель, время и десять команд.
-    for _ in 0..14 {
+    // После поля Tab проходит только видимые кнопки и доходит до последней команды.
+    let dictation_tab = usize::from(ui.debug_bounds("composer-dictation-toggle").is_some());
+    for _ in 0..(13 + dictation_tab) {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
@@ -229,8 +230,8 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     assert!(requests.save.try_recv().is_err());
     assert_eq!(y(ui), initial_y);
 
-    // После команды фокус вернулся в поле, затем проходит диктовку, отправку и переключатель.
-    for _ in 0..3 {
+    // После команды фокус вернулся в поле. Дальше Tab доходит до переключателя.
+    for _ in 0..(2 + dictation_tab) {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
@@ -255,7 +256,8 @@ fn toolbar_keeps_focused_action_visible_after_resize(cx: &mut TestAppContext) {
     allow(&requests, Ok(TOPIC), ui);
     paste(ui, "Сообщение");
     click(ui, "composer-toolbar-toggle");
-    for _ in 0..14 {
+    let dictation_tab = usize::from(ui.debug_bounds("composer-dictation-toggle").is_some());
+    for _ in 0..(13 + dictation_tab) {
         ui.update(|window, _| window.focus_next());
         ui.run_until_parked();
     }
@@ -268,6 +270,12 @@ fn toolbar_keeps_focused_action_visible_after_resize(cx: &mut TestAppContext) {
     assert!(visible(ui));
     ui.simulate_resize(size(px(340.), px(530.)));
     ui.run_until_parked();
+    assert_eq!(
+        ui.debug_bounds("composer-toolbar").unwrap().right(),
+        ui.debug_bounds("conversation-composer-field")
+            .unwrap()
+            .right(),
+    );
     assert!(ui.update(|window, app| window.focused(app).as_ref() == Some(&focused)));
     assert!(visible(ui));
 }

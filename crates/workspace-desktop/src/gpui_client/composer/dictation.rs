@@ -1117,9 +1117,9 @@ impl Composer {
         self.dictation.modifier_gesture.cancel();
         self.dictation.pending_modifier_hold = None;
         self.dictation.hold_arm_generation = self.dictation.hold_arm_generation.wrapping_add(1);
-        let Some(shortcut) = shortcuts::matching(key, Preferences::read(cx)).filter(|shortcut| {
-            shortcut.id == DICTATION_SHORTCUT.id || shortcut.id == DICTATION_HOLD_SHORTCUT.id
-        }) else {
+        let Some(shortcut) = shortcuts::matching(key, Preferences::read(cx), true)
+            .filter(|shortcut| shortcut.is_dictation())
+        else {
             return false;
         };
         if shortcut.id == DICTATION_HOLD_SHORTCUT.id

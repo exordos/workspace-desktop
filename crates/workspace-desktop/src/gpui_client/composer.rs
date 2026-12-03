@@ -60,7 +60,7 @@ use super::{
 
 use self::editor::DictationEdited;
 use super::right_panel::RightPanel;
-use toolbar::{Toolbar, ToolbarExtras};
+use toolbar::{ICON_BUTTON_SIZE, Toolbar, ToolbarExtras};
 use toolbar_preferences::ToolbarPreferences;
 
 /// Загружает выбор панели для штатного приложения до построения редактора.
@@ -224,7 +224,7 @@ pub(super) struct Composer {
     dictation: dictation::DictationState, // Модель, запись и волновая дорожка композера.
     dictation_disclosure_focus: FocusHandle, // Клавиатурный доступ к раскрытию и сворачиванию записи.
     dictation_focus_scope: FocusHandle,      // Граница фокуса для горячих клавиш этого композера.
-    _dictation_keystrokes: Subscription, // Перехватывает назначенные горячие клавиши только в фокусе композера.
+    _dictation_keystrokes: Option<Subscription>, // Перехватывает назначенные клавиши, если диктовка доступна.
     dictation_focus_out: Option<Subscription>, // Останавливает удержание при уходе фокуса из композера.
     dictation_activation: Option<Subscription>, // Останавливает удержание при деактивации окна.
     _dictation_modal: Option<Subscription>, // Отменяет удержание при открытии модального диалога.
@@ -307,7 +307,8 @@ impl Composer {
             editor.set_reference_owner(address.route.owner.clone());
             editor
         });
-        let dictation_keystrokes = {
+        let dictation_enabled = super::dictation::ui_enabled(cx);
+        let dictation_keystrokes = dictation_enabled.then(|| {
             let target = cx.entity().downgrade();
             cx.intercept_keystrokes(move |event, window, app| {
                 if target
@@ -319,7 +320,7 @@ impl Composer {
                     app.stop_propagation();
                 }
             })
-        };
+        });
         let observer = cx.observe(&editor, |composer, _, cx| {
             composer.finish_after_composition(cx);
             composer.persist_draft(cx);
@@ -327,13 +328,16 @@ impl Composer {
             composer.validate_attachment_target(cx);
             cx.notify();
         });
-        let dictation_modal = right_panel.as_ref().map(|panel| {
-            cx.observe(panel, |composer, panel, cx| {
-                if panel.read(cx).has_modal() {
-                    composer.cancel_held_dictation(cx);
-                }
-            })
-        });
+        let dictation_modal = right_panel
+            .as_ref()
+            .filter(|_| dictation_enabled)
+            .map(|panel| {
+                cx.observe(panel, |composer, panel, cx| {
+                    if panel.read(cx).has_modal() {
+                        composer.cancel_held_dictation(cx);
+                    }
+                })
+            });
         let submit = cx.subscribe(&editor, |composer, _, _: &SubmitRequested, cx| {
             composer.submit(cx);
         });
@@ -963,7 +967,8 @@ impl EventEmitter<ComposerEvent> for Composer {}
 impl Render for Composer {
     /// Показывает поле, доступность отправки и причину, если сохранить текст не получилось.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.dictation_focus_out.is_none() {
+        let dictation_enabled = super::dictation::ui_enabled(cx);
+        if dictation_enabled && self.dictation_focus_out.is_none() {
             let scope = self.dictation_focus_scope.clone();
             self.dictation_focus_out =
                 Some(cx.on_focus_out(&scope, window, |composer, _, _, cx| {
@@ -1067,15 +1072,25 @@ impl Render for Composer {
         let target = cx.entity().downgrade();
         let edit_target = target.clone();
         let [file, time, fragment, dictation_focus] = self.toolbar.extra_focus();
-        let dictation_button = Some(self.dictation.button(
-            self.right_panel.clone(),
-            palette,
-            locale,
-            Some(dictation_focus),
-            cx,
-        ));
+        let dictation_button = dictation_enabled.then(|| {
+            self.dictation.button(
+                self.right_panel.clone(),
+                palette,
+                locale,
+                Some(dictation_focus),
+                cx,
+            )
+        });
         let media_button = (!compact_recording && self.draft_runtime.is_some())
             .then(|| self.media_button(palette, locale, cx));
+        // Панель форматирования заканчивается у поля, поэтому учитываем только видимые кнопки.
+        let actions_width = SEND_SIZE
+            + dictation_button
+                .as_ref()
+                .map_or(px(0.), |_| SEND_SIZE + ACTION_GAP)
+            + media_button
+                .as_ref()
+                .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP);
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
                 file: self.attachment_button(palette, locale, &file, false, cx),
@@ -1141,18 +1156,19 @@ impl Render for Composer {
         );
         // Сетка сначала задаёт общую ширину поля и пояснения. От неё зависит высота переносов.
         // Явная ширина нужна и при отдельной раскладке композера из кэша GPUI.
-        let root = div()
-            .track_focus(&self.dictation_focus_scope)
-            .on_modifiers_changed(cx.listener(
-                |composer, event: &gpui::ModifiersChangedEvent, window, cx| {
-                    composer.dictation_modifiers_changed(event.modifiers, window, cx);
-                },
-            ))
-            .capture_key_up(
-                cx.listener(|composer, event: &gpui::KeyUpEvent, window, cx| {
-                    composer.dictation_key_released(&event.keystroke, window, cx);
-                }),
-            );
+        let root = div().when(dictation_enabled, |root| {
+            root.track_focus(&self.dictation_focus_scope)
+                .on_modifiers_changed(cx.listener(
+                    |composer, event: &gpui::ModifiersChangedEvent, window, cx| {
+                        composer.dictation_modifiers_changed(event.modifiers, window, cx);
+                    },
+                ))
+                .capture_key_up(
+                    cx.listener(|composer, event: &gpui::KeyUpEvent, window, cx| {
+                        composer.dictation_key_released(&event.keystroke, window, cx);
+                    }),
+                )
+        });
         root.id("conversation-composer-drop-zone")
             .grid()
             .grid_cols(1)
@@ -1263,7 +1279,7 @@ impl Render for Composer {
                     .w_full()
                     .min_w_0()
                     .pl(COMPOSER_INSET)
-                    .pr(COMPOSER_INSET + FIELD_ACTION_GAP + ACTION_GAP + SEND_SIZE + SEND_SIZE)
+                    .pr(COMPOSER_INSET + FIELD_ACTION_GAP + actions_width)
                     .child(row)
             }))
             .children(

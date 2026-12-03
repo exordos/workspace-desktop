@@ -92,7 +92,9 @@ fn run_in(
         bind_keys(app);
         mail::register_fonts(app);
         preferences::Preferences::install(&profile, app);
-        dictation::install(&profile, app);
+        if dictation::ui_enabled(app) {
+            dictation::install(&profile, app);
+        }
         #[cfg(target_os = "macos")]
         bind_native_theme(app);
         composer::install_toolbar_preferences(&profile, app);

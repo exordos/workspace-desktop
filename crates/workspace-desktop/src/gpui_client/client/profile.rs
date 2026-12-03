@@ -26,8 +26,8 @@ mod status;
 use about::About;
 pub(super) use about::Licenses;
 use appearance::Appearance;
-use general::General;
 pub(super) use general::Hotkeys;
+use general::{General, SettingsPage};
 use personal::Personal;
 use status::Status;
 
@@ -39,7 +39,14 @@ pub(super) fn open_hotkey_dialog(
     window: &mut Window,
     app: &mut gpui::App,
 ) {
-    General::open_dialog(host.downgrade(), session, opener, window, app);
+    General::open_dialog(
+        host.downgrade(),
+        session,
+        opener,
+        SettingsPage::General,
+        window,
+        app,
+    );
 }
 
 /// Действие корневого меню и подписи для панели.
@@ -55,13 +62,13 @@ struct Row {
 /// Определяет поверхность, которая открывается из строки меню.
 #[derive(Clone, Copy)]
 enum Action {
-    Personal,   // Отдельная страница личной информации внутри сайдбара.
-    Status,     // Диалог изменения статуса.
-    General,    // Страница общих настроек.
-    Appearance, // Страница внешнего вида.
-    About,      // Версия, проверка обновлений и лицензии.
-    ClearCache, // Подтверждение сброса кэша и настроек.
-    Logout,     // Подтверждение выхода из текущей организации.
+    Personal,               // Отдельная страница личной информации внутри сайдбара.
+    Status,                 // Диалог изменения статуса.
+    Settings(SettingsPage), // Общие настройки или настройки диктовки.
+    Appearance,             // Страница внешнего вида.
+    About,                  // Версия, проверка обновлений и лицензии.
+    ClearCache,             // Подтверждение сброса кэша и настроек.
+    Logout,                 // Подтверждение выхода из текущей организации.
 }
 
 const ROOT_ID: &str = "profile-root";
@@ -85,7 +92,14 @@ const GENERAL: Row = Row {
     title: "settings.settings",
     subtitle: Some("desktop.profile.generalSubtitle"),
     icon: Icon::Settings,
-    action: Action::General,
+    action: Action::Settings(SettingsPage::General),
+};
+const DICTATION: Row = Row {
+    id: "profile-dictation",
+    title: "desktop.dictation.title",
+    subtitle: None,
+    icon: Icon::Microphone,
+    action: Action::Settings(SettingsPage::Dictation),
 };
 const APPEARANCE: Row = Row {
     id: "profile-appearance",
@@ -123,7 +137,7 @@ pub(super) struct Profile {
     sidebar: WeakEntity<Sidebar>, // Каталог для настроек панели папок и открытия избранного.
     runtime: RuntimeClient,       // Операции над выбранным входом.
     opener: FocusHandle,          // Кнопка аккаунта вне сайдбара.
-    row_focus: [FocusHandle; 7],  // Фокусы строк, к которым можно вернуться.
+    row_focus: [FocusHandle; 8],  // Фокусы строк, к которым можно вернуться.
     account_label: String,        // Подпись текущего входа.
     client: WeakEntity<Client>,   // Рабочее окно для перехода к лицензиям.
     public_profile: Option<UserProfile>, // Статус и имя из подтверждённого ответа.
@@ -304,11 +318,11 @@ impl Profile {
         let _ = self.host.update(cx, |host, cx| {
             let key = Self::key(row.id, &session);
             match row.action {
-                Action::General => host.open(
+                Action::Settings(page) => host.open(
                     key,
                     title,
                     opener,
-                    |cx| cx.new(|cx| General::new(weak, session, runtime, cx)),
+                    |cx| cx.new(|cx| General::new(weak, session, page, cx)),
                     window,
                     cx,
                 ),
@@ -629,7 +643,10 @@ impl Render for Profile {
                             .flex()
                             .flex_col()
                             .child(self.row(GENERAL, 2, false, palette, cx))
-                            .child(self.row(APPEARANCE, 3, true, palette, cx)),
+                            .child(self.row(APPEARANCE, 3, true, palette, cx))
+                            .when(crate::gpui_client::dictation::ui_enabled(cx), |rows| {
+                                rows.child(self.row(DICTATION, 7, true, palette, cx))
+                            }),
                     ))
                     .child(group(
                         language.tr("settings.appVersion"),
