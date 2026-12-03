@@ -19,7 +19,7 @@ use super::{
     theme::{ellipsized_label, label_width},
     unread_badge,
 };
-use crate::gpui_client::contracts::AccountSession;
+use crate::gpui_client::{contracts::AccountSession, platform_window::header::WindowHeader};
 
 const HEIGHT: f32 = 77.;
 const SECTION_SIZE: f32 = 48.;
@@ -731,14 +731,28 @@ impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window, cx);
         let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+        let header = WindowHeader::for_window(window, cx, palette);
+        let (leading, trailing, frame_inset) = header
+            .as_ref()
+            .map(|header| (header.leading, header.trailing, header.frame_inset))
+            .unwrap_or_default();
+        let width = f32::from(viewport.width - frame_inset);
         let sections: &[TopBarSection] = if self.mail_preview {
             &TopBarSection::ALL[..3]
         } else {
             &TopBarSection::ALL
         };
         let count = sections.len() as f32;
-        let available = (width - 2. * TRIGGER_SIZE).max(0.);
+        // Резервируем край под оконные кнопки, удерживая разделы в центре.
+        let side_min = (f32::from(leading) + TRIGGER_SIZE).max(
+            f32::from(trailing)
+                + if header.is_some() {
+                    SECTION_SIZE
+                } else {
+                    TRIGGER_SIZE
+                },
+        );
+        let available = (width - 2. * side_min).max(0.);
         let section_gap =
             (if self.mail_preview { 20. } else { SECTION_GAP }).min(available / (count * 2.));
         let gaps = (count - 1.) * section_gap;
@@ -750,14 +764,16 @@ impl Render for TopBar {
             section_size * count
         };
         let side = (width - (sections_width + gaps)) / 2.;
-        let quick = quick_count(self.accounts.len(), side);
+        let account_space = side - f32::from(leading);
+        let quick = quick_count(self.accounts.len(), account_space);
         let hidden = self.accounts.len() - quick;
         let quick_width = quick as f32 * (QUICK_SIZE + GAP);
-        let overflow = hidden > 0 && side - quick_width >= TRIGGER_SIZE + GAP + OVERFLOW_SIZE;
+        let overflow =
+            hidden > 0 && account_space - quick_width >= TRIGGER_SIZE + GAP + OVERFLOW_SIZE;
         let trigger_offset = quick_width + if overflow { OVERFLOW_SIZE + GAP } else { 0. };
         // Сначала оставляем место кнопкам аккаунтов, затем внешнему отступу.
-        let inset = (side - trigger_offset - TRIGGER_SIZE).clamp(0., START_INSET);
-        let trigger_x = inset + trigger_offset;
+        let inset = (account_space - trigger_offset - TRIGGER_SIZE).clamp(0., START_INSET);
+        let trigger_x = leading + px(inset + trigger_offset);
 
         let target = cx.entity().downgrade();
         let mut trigger = Button::new("workspace-account-menu-trigger", "");
@@ -767,6 +783,7 @@ impl Render for TopBar {
         div()
             .id("workspace-top-bar")
             .debug_selector(|| "workspace-top-bar".to_owned())
+            .relative()
             .w_full()
             .h(px(HEIGHT))
             .flex_none()
@@ -777,7 +794,7 @@ impl Render for TopBar {
             .child(
                 div()
                     .w(px(side))
-                    .pl(px(inset))
+                    .pl(leading + px(inset))
                     .flex_none()
                     .flex()
                     .items_center()
@@ -838,14 +855,38 @@ impl Render for TopBar {
                         self.section_button(section, size, palette, cx)
                     })),
             )
-            .children(
-                self.accounts
-                    .iter()
-                    .find(|account| account.selected)
-                    .map(|account| self.active_identity(account, px(side), palette, window, cx)),
+            .child(
+                div()
+                    .w(px(side))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .children(self.accounts.iter().find(|account| account.selected).map(
+                        |account| {
+                            self.active_identity(
+                                account,
+                                (px(side) - trailing).max(px(0.)),
+                                palette,
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .children(header.and_then(|header| header.controls)),
             )
+            .when(leading > px(0.) || trailing > px(0.), |bar| {
+                bar.child(
+                    WindowHeader::drag_area()
+                        .absolute()
+                        .top_0()
+                        .left(leading)
+                        .right(trailing)
+                        .h(px(14.)),
+                )
+            })
             .when(self.highlight.is_some(), |bar| {
-                let origin = point(px(trigger_x), px((HEIGHT + TRIGGER_SIZE) / 2. + 6.));
+                let origin = point(trigger_x, px((HEIGHT + TRIGGER_SIZE) / 2. + 6.));
                 menu_navigation(bar, &self.menu_focus, cx, Self::menu_input).children(menu_layer(
                     viewport,
                     origin,
