@@ -915,28 +915,29 @@ impl Conversation {
         }
 
         let save = sending.source.save.clone();
-        let editor = sender.downgrade();
+        let draft = submission.draft.clone();
+        let address = submission.address.clone();
         let attempt = submission.attempt;
         let submission = submission.clone();
         cx.spawn(async move |conversation, cx| {
             // Рабочая запись остаётся привязана к старому адресу и при закрытии разговора.
-            let reply = save(submission).await;
-            let _ = conversation.update(cx, |view, cx| {
-                let Some(outcome) = reply.for_current(Some(&view.address)) else {
-                    return;
-                };
-                let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
-                if view
-                    .sending
-                    .as_ref()
-                    .is_some_and(|sending| sending.view.downgrade() == editor)
-                {
-                    let _ = editor.update(cx, |editor, cx| editor.finish(attempt, outcome, cx));
-                }
-                if saved {
-                    view.refresh_outbox(cx);
-                }
-            });
+            let Some(outcome) = save(submission).await.for_current(Some(&address)) else {
+                return;
+            };
+            let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
+            // Держим исходный композер до результата. При отказе он может сохранить ввод
+            // даже после перехода. Повторное открытие читает черновик после этого шага.
+            let _ = sender.update(cx, |editor, cx| editor.finish(attempt, outcome, cx));
+            if let Some(draft) = draft {
+                draft.finish(saved);
+            }
+            if saved {
+                let _ = conversation.update(cx, |view, cx| {
+                    if view.address == address {
+                        view.refresh_outbox(cx);
+                    }
+                });
+            }
         })
         .detach();
     }

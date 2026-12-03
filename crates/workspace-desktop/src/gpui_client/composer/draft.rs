@@ -490,7 +490,7 @@ impl DraftBuffer {
 mod queue_tests;
 
 /// Неизменная локальная версия, которую передаём очереди отправки.
-pub(super) struct DraftSend {
+pub(in crate::gpui_client) struct DraftSend {
     buffer: Arc<DraftBuffer>,         // Рабочий буфер исходной темы.
     key: Key,                         // Тема и поколение исходного поля.
     pub(super) access: DraftAccess,   // Подтверждённая область для атомарной записи.
@@ -505,7 +505,7 @@ impl DraftSend {
     }
 
     /// Перед завершением снимает отправленную версию из буфера. Новая версия остаётся доступной.
-    pub(super) fn finish(&self, saved: bool) {
+    pub(in crate::gpui_client) fn finish(&self, saved: bool) {
         let mut slots = self.buffer.slots.lock().unwrap();
         if let Some(slot) = slots.get_mut(&self.key)
             && slot.send == Some(self.op_id)
@@ -666,7 +666,15 @@ impl Composer {
         }
     }
 
-    /// Восстанавливает ввод только если с начала чтения его не редактировали.
+    /// Не записывает очистку поля поверх отправляемой версии черновика.
+    pub(super) fn mark_draft_cleared_for_send(&mut self, cx: &Context<Self>) {
+        let stamp = self.draft_stamp(cx);
+        if let Some(session) = &mut self.draft_session {
+            session.stamp = Some(stamp);
+        }
+    }
+
+    /// Закрепляет отправляемую версию черновика до освобождения поля.
     pub(super) fn hydrate_draft(
         &mut self,
         access: DraftAccess,
@@ -881,6 +889,9 @@ impl Composer {
 
     /// Убирает ввод и подтверждение сохранения при явном отзыве доступа.
     pub(in crate::gpui_client) fn revoke_draft(&mut self, cx: &mut Context<Self>) {
+        if let Some(writing) = &mut self.writing {
+            writing.draft = None;
+        }
         self.clear_early_draft();
         self.draft_session = None;
         self.local_draft_id = None;

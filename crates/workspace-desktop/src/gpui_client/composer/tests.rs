@@ -876,7 +876,7 @@ fn composer_text_menu_dismisses_outside_and_disables_during_save(cx: &mut TestAp
     assert!(ui.debug_bounds("composer-text-menu").is_some());
     click(ui, "composer-text-cut");
     confirm_text_menu(ui);
-    assert_eq!(draft(&view, ui), "Черновик");
+    assert!(draft(&view, ui).is_empty());
     assert!(text_menu_open(&view, ui));
 
     let exposed = ui.debug_bounds("conversation-send").unwrap().center();
@@ -1153,28 +1153,32 @@ fn editor_growth_preserves_reading_anchor_and_tail(cx: &mut TestAppContext) {
     assert_eq!(anchor_y(ui), before);
 }
 
-/// Новая версия того же ввода и другой открытый разговор переживают поздний итог сохранения.
+/// Поле очищается до записи очереди, а поздний ответ сохраняет новый ввод и черновик другого аккаунта.
 #[gpui::test]
-fn late_results_keep_changed_text_and_the_next_account_draft(cx: &mut TestAppContext) {
+fn send_clears_immediately_and_late_results_keep_the_next_draft(cx: &mut TestAppContext) {
     let (view, ui, requests) = start(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     paste(ui, "Первый черновик");
     click(ui, "conversation-send");
     let first = next(&requests.save, "старый черновик");
-    paste(ui, "Изменено");
-    paste(ui, "Первый черновик");
-    saved(first, Some(MESSAGE), ui);
-    assert_eq!(
-        draft(&view, ui),
-        "Первый черновик",
-        "Совпадения строки мало: версия уже другая"
+    assert_eq!(first.input.markdown, "Первый черновик");
+    assert!(
+        draft(&view, ui).is_empty(),
+        "Запись очереди ещё не завершена"
     );
+    ui.simulate_keystrokes("n e x t");
+    assert_eq!(draft(&view, ui), "next");
+    saved(first, Some(MESSAGE), ui);
+    assert_eq!(draft(&view, ui), "next");
     publish(&requests, Load::Read(7), vec![], vec![], ui);
 
     click(ui, "conversation-send");
     let late = next(&requests.save, "отправка из A");
+    assert_eq!(late.input.markdown, "next");
     assert_eq!(late.input.address.route.owner.account_id.0, "test-a");
+    ui.simulate_keystrokes("n e w");
+    let first_composer = ui.read(|app| view.read(app).tested_composer().unwrap().downgrade());
     let mut second_requests = None;
     let second = ui.update(|window, app| {
         window.replace_root(app, |_, cx| {
@@ -1195,12 +1199,51 @@ fn late_results_keep_changed_text_and_the_next_account_draft(cx: &mut TestAppCon
     );
     allow(&second_requests, Ok(TOPIC), ui);
     paste(ui, "Черновик B");
-    saved(late, Some(MESSAGE), ui);
+    let old_composer = ui.read(|_| {
+        first_composer
+            .upgrade()
+            .expect("отправка держит композер A")
+    });
+    saved(late, None, ui);
     assert_eq!(draft(&second, ui), "Черновик B");
+    assert_eq!(
+        ui.read(|app| old_composer.read(app).draft(app).to_owned()),
+        "next\n\nnew"
+    );
     assert!(
         second_requests.save.try_recv().is_err(),
         "Ответ A не записывает ничего в B"
     );
+}
+
+/// Отказ записи ждёт подтверждения IME и возвращает прежний текст перед новым вводом.
+#[gpui::test]
+fn failed_send_restores_the_original_without_interrupting_the_next_ime(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+    paste(ui, "Первое");
+    ui.simulate_keystrokes("enter");
+    let pending = next(&requests.save, "отправка через Enter");
+    assert!(draft(&view, ui).is_empty());
+
+    let editor = ui.read(|app| view.read(app).tested_composer().unwrap().read(app).editor());
+    ui.update(|window, app| {
+        editor.update(app, |field, cx| {
+            field.replace_and_mark_text_in_range(None, "仮", Some(0..1), window, cx);
+        });
+    });
+    saved(pending, None, ui);
+    assert_eq!(draft(&view, ui), "仮");
+
+    ui.update(|window, app| {
+        editor.update(app, |field, cx| {
+            field.replace_text_in_range(None, "確定", window, cx);
+        });
+    });
+    ui.run_until_parked();
+    assert_eq!(draft(&view, ui), "Первое\n\n確定");
+    assert!(ui.debug_bounds("conversation-send-explanation").is_some());
 }
 
 /// Передаёт событие от core маршруту, который сейчас открыт в окне.

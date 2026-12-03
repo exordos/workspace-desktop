@@ -721,12 +721,14 @@ impl Composer {
             self.attachment_upload.slots = sending.slots;
             return;
         }
-        let files = sending
-            .slots
-            .iter()
-            .filter_map(Slot::link)
-            .collect::<Vec<_>>();
-        self.remove_inline_files(&files, cx);
+        if !accepted {
+            let files = sending
+                .slots
+                .iter()
+                .filter_map(Slot::link)
+                .collect::<Vec<_>>();
+            self.remove_inline_files(&files, cx);
+        }
         discard_slots(sending.slots, self.draft_runtime.as_ref(), cx);
     }
 

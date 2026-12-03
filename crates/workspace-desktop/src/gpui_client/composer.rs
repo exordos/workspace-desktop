@@ -111,6 +111,20 @@ pub(super) struct Attempt {
     preserve_draft: bool,    // Отдельное сообщение со стикером оставляет черновик как есть.
 }
 
+/// Отправляемый ввод, который можно вернуть, пока очередь не приняла сообщение.
+struct SendingDraft {
+    text: zeroize::Zeroizing<String>, // Текст поля до очистки, включая ссылки редактора.
+    replies: Replies,                 // Вкладки со снимками и доступом к источникам цитат.
+    fragment_new_key: bool,           // Выбор поколения ключа для этой отправки.
+}
+
+/// Одна запись в очередь или правка, которую композер ещё ждёт.
+struct Writing {
+    attempt: Attempt,                    // Снимок нажатия и разрешения темы.
+    draft: Option<SendingDraft>, // Только новая отправка освобождает поле под следующий ввод.
+    deferred: Option<QueueWriteOutcome>, // Ошибка ждёт, пока завершится системный ввод.
+}
+
 /// Снимок одного намерения отправить текст.
 #[derive(Clone)]
 pub(super) struct Submission {
@@ -124,7 +138,7 @@ pub(super) struct Submission {
     pub fragment_edit: Option<std::sync::Arc<FragmentEdit>>, // Разрешение на правку смешанного Markdown.
     pub quote_sources: Vec<QuoteSource>,                     // Исходники структурированных ответов.
     pub protected_sources: Vec<HistoryMessage>, // Версии защищённых оригиналов для отправки.
-    draft: Option<std::sync::Arc<DraftSend>>, // Локальная версия, которую получит исходящая очередь.
+    pub draft: Option<std::sync::Arc<DraftSend>>, // Локальная версия, которую получит исходящая очередь.
 }
 
 /// Намерение, которое редактор передаёт экрану разговора.
@@ -234,7 +248,7 @@ pub(super) struct Composer {
     sticker_popup: Option<StickerPopup>, // Открытый каталог стикеров и фокус его кнопки.
     sticker_focus: FocusHandle, // Постоянный фокус кнопки каталога.
     attachment_upload: AttachmentState, // Карточки, передачи и права на очистку вложений.
-    writing: Option<Attempt>, // Текущая запись; None позволяет начать следующую.
+    writing: Option<Writing>, // Текущая запись; None позволяет начать следующую.
     write_failure: Option<(u64, u64, WriteFailure)>, // Версии ввода и вкладок при отказе записи.
     _editor_observer: Subscription, // Обновляет доступность кнопки после редактирования.
     #[cfg(all(test, feature = "gpui-test"))]
@@ -307,6 +321,7 @@ impl Composer {
             })
         };
         let observer = cx.observe(&editor, |composer, _, cx| {
+            composer.finish_after_composition(cx);
             composer.persist_draft(cx);
             composer.load_mention_directory(cx);
             composer.validate_attachment_target(cx);
@@ -791,18 +806,33 @@ impl Composer {
         self.start_submission(submission, cx);
     }
 
-    /// Запускает запись очереди и удерживает вложения только для отправки черновика.
+    /// Освобождает поле новой отправки сразу, удерживая прежний ввод до записи очереди.
     fn start_submission(&mut self, submission: Submission, cx: &mut Context<Self>) {
         let attempt = submission.attempt;
-        self.writing = Some(attempt);
         if !attempt.preserve_draft {
             self.begin_attachment_submission(attempt.op_id, cx);
         }
+        let draft = (!attempt.preserve_draft && submission.edit.is_none()).then(|| {
+            let draft = SendingDraft {
+                text: zeroize::Zeroizing::new(self.editor.read(cx).text().to_owned()),
+                replies: self.replies.take_for_send(),
+                fragment_new_key: std::mem::take(&mut self.fragment_new_key),
+            };
+            self.editor.update(cx, Editor::clear);
+            self.mark_draft_cleared_for_send(cx);
+            draft
+        });
+        let cleared = draft.is_some();
+        self.writing = Some(Writing {
+            attempt,
+            draft,
+            deferred: None,
+        });
         self.editor
             .update(cx, |editor, cx| editor.set_text_menu_busy(true, cx));
         self.write_failure = None;
         log::debug!(
-            "gpui_send op_id={} event=submit stream_id={} topic_id={} generation={} revision={} preserve_draft={}",
+            "gpui_send op_id={} event=submit stream_id={} topic_id={} generation={} revision={} preserve_draft={} cleared={cleared}",
             attempt.op_id,
             self.address.route.scope.stream_id,
             submission.topic,
@@ -817,7 +847,10 @@ impl Composer {
     /// Проверяет, что отложенное действие редактора ещё может поставить текст в очередь.
     pub fn accepts(&self, submission: &Submission) -> bool {
         self.address == submission.address
-            && self.writing == Some(submission.attempt)
+            && self
+                .writing
+                .as_ref()
+                .is_some_and(|writing| writing.attempt == submission.attempt)
             && matches!(
                 self.destination,
                 Destination::Ready { topic, check_id, encrypted }
@@ -825,19 +858,47 @@ impl Composer {
             )
     }
 
-    /// Завершает запись, сохраняя черновик и причину, если проверка цели не прошла.
+    /// Завершает отложенный возврат текста после подтверждения системной композиции.
+    fn finish_after_composition(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.read(cx).composing()
+            && let Some(writing) = &self.writing
+            && let Some(outcome) = writing.deferred
+        {
+            self.finish(writing.attempt, outcome, cx);
+        }
+    }
+
+    /// Завершает запись. Успех оставляет новый ввод, а отказ возвращает исходный снимок.
     pub fn finish(&mut self, attempt: Attempt, outcome: QueueWriteOutcome, cx: &mut Context<Self>) {
-        if self.writing != Some(attempt) {
+        let Some(writing) = &mut self.writing else {
+            return;
+        };
+        if writing.attempt != attempt {
             return;
         }
-        self.writing = None;
+        let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
+        if !saved && writing.draft.is_some() && self.editor.read(cx).composing() {
+            writing.deferred = Some(outcome);
+            return;
+        }
+        let writing = self.writing.take().expect("запись проверена");
         self.editor
             .update(cx, |editor, cx| editor.set_text_menu_busy(false, cx));
         let editor = self.editor.read(cx);
         let same_version = editor.version() == attempt.version
             && self.replies.revision == attempt.replies_version
             && !editor.composing();
-        let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
+        let restored = !saved && writing.draft.is_some();
+        if let Some(draft) = writing.draft.filter(|_| !saved) {
+            self.fragment_new_key |= draft.fragment_new_key;
+            if self
+                .replies
+                .restore_after_failed_send(draft.replies, &draft.text)
+            {
+                self.editor
+                    .update(cx, |editor, cx| editor.prepend_failed_send(&draft.text, cx));
+            }
+        }
         if !attempt.preserve_draft {
             self.finish_attachment_submission(
                 attempt.op_id,
@@ -850,6 +911,7 @@ impl Composer {
                 cx,
             );
         }
+        let stamp = self.draft_stamp(cx);
         match outcome {
             QueueWriteOutcome::Edited => self.cancel_protected_edit(None, cx),
             QueueWriteOutcome::StaleEdit => self.cancel_protected_edit(None, cx),
@@ -857,24 +919,13 @@ impl Composer {
                 self.write_failure =
                     Some((attempt.version, attempt.replies_version, WriteFailure::Edit));
             }
-            QueueWriteOutcome::Saved(_) if same_version && !attempt.preserve_draft => {
-                self.fragment_new_key = false;
-                self.replies.clear();
-                self.editor.update(cx, Editor::clear);
+            QueueWriteOutcome::WriteFailed
+                if restored || same_version || attempt.preserve_draft =>
+            {
+                self.write_failure = Some((stamp.0, stamp.1, WriteFailure::Queue));
             }
-            QueueWriteOutcome::WriteFailed if same_version || attempt.preserve_draft => {
-                self.write_failure = Some((
-                    self.editor.read(cx).version(),
-                    self.replies.revision,
-                    WriteFailure::Queue,
-                ));
-            }
-            QueueWriteOutcome::QuoteUnavailable(error) if same_version => {
-                self.write_failure = Some((
-                    attempt.version,
-                    attempt.replies_version,
-                    WriteFailure::Quote(error),
-                ));
+            QueueWriteOutcome::QuoteUnavailable(error) if restored || same_version => {
+                self.write_failure = Some((stamp.0, stamp.1, WriteFailure::Quote(error)));
             }
             QueueWriteOutcome::DestinationUnavailable(error)
                 if matches!(
@@ -889,10 +940,12 @@ impl Composer {
             }
             _ => {}
         }
+        if restored {
+            self.persist_draft(cx);
+        }
         log::debug!(
-            "gpui_send op_id={} event=draft_finished saved={saved} cleared={}",
+            "gpui_send op_id={} event=draft_finished saved={saved} restored={restored}",
             attempt.op_id,
-            saved && same_version && !attempt.preserve_draft,
         );
         cx.notify();
     }
@@ -987,7 +1040,10 @@ impl Render for Composer {
         } else {
             FieldAppearance::Normal
         };
-        let saving = self.writing.is_some();
+        let saving = self
+            .writing
+            .as_ref()
+            .is_some_and(|writing| writing.draft.is_none());
         let mut send = Button::new("conversation-send", "");
         send.appearance = ButtonAppearance::Primary;
         send.disabled = !self.can_send(cx);

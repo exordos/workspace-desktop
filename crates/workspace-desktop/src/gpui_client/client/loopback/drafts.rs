@@ -185,6 +185,7 @@ fn attach(client: &Entity<Client>, events: RuntimeEvents, ui: &mut VisualTestCon
 fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
     cx: &mut TestAppContext,
 ) {
+    const NEXT: &str = "Новый ответ";
     cx.update(bind_keys);
     let server = Server::serve(Received {
         topic: Some(TopicAcceptance::default()),
@@ -202,7 +203,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
     let topic = TOPIC.parse().unwrap();
     ready_text(&client, ui, topic, "", "личка открылась с чистым полем");
 
-    for (newer, expected) in [(None, ""), (Some(" новый"), "Отвечаю 🦊 новый")] {
+    for next in ["", NEXT] {
         reply(ui, FIRST_REPLY);
         enter(ui, "Отвечаю 🦊");
         let release = fixture.hold();
@@ -212,8 +213,9 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
             "сервер принял проверку цитаты до очереди",
             |_| fixture.checking.load(Ordering::SeqCst),
         );
-        if let Some(newer) = newer {
-            enter(ui, newer);
+        ready_text(&client, ui, topic, "", "поле пустое до записи очереди");
+        if !next.is_empty() {
+            enter(ui, next);
         }
         switch_topic(ui);
         ready_text(
@@ -230,7 +232,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
             &client,
             ui,
             topic,
-            expected,
+            next,
             "личка показала актуальную версию после очереди",
         );
     }
@@ -245,9 +247,10 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
             .lock()
             .unwrap()
             .iter()
-            .all(|text| !text.contains(" новый") && text.contains("Отвечаю 🦊"))
+            .all(|text| !text.contains(NEXT) && text.contains("Отвечаю 🦊"))
     );
 
+    reply(ui, FIRST_REPLY);
     add(ui, SECOND_ROW);
     enter(ui, "Второй ответ\nすし");
     click(ui, "composer-reply-tab-0");
@@ -255,7 +258,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
         &client,
         ui,
         topic,
-        "Отвечаю 🦊 новый",
+        NEXT,
         "выбран первый ответ перед переходом",
     );
     switch_topic(ui);
@@ -264,7 +267,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
         &client,
         ui,
         topic,
-        "Отвечаю 🦊 новый",
+        NEXT,
         "первый ответ восстановился при возврате",
     );
     let from = ui.debug_bounds("composer-reply-tab-0").unwrap().center();
@@ -283,7 +286,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
         &client,
         ui,
         topic,
-        "Отвечаю 🦊 новый",
+        NEXT,
         "перестановка и переход оставили первый ответ активным",
     );
     click(ui, "composer-reply-tab-0");
@@ -312,20 +315,14 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
         "после перезапуска выбрана та же вкладка",
     );
     click(ui, "composer-reply-remove-0");
-    ready_text(
-        &client,
-        ui,
-        topic,
-        "Отвечаю 🦊 новый",
-        "удалена только вторая вкладка",
-    );
+    ready_text(&client, ui, topic, NEXT, "удалена только вторая вкладка");
     switch_topic(ui);
     click(ui, CHAT_ROW);
     ready_text(
         &client,
         ui,
         topic,
-        "Отвечаю 🦊 новый",
+        NEXT,
         "после возврата удалённый ответ не восстановился",
     );
     click(ui, "composer-reply-clear");
@@ -335,7 +332,7 @@ fn reply_draft_survives_navigation_and_restart_without_reviving_queued_input(
         &client,
         ui,
         topic,
-        "Отвечаю 🦊 новый",
+        NEXT,
         "общая отмена сохранила ранее набранный ответ",
     );
     assert_eq!(

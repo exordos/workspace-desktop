@@ -196,6 +196,25 @@ impl Editor {
         self.replace(0..self.text.len(), "", cx);
     }
 
+    /// Возвращает отправленный текст перед новым вводом и удерживает каретку в новом тексте.
+    pub(super) fn prepend_failed_send(&mut self, markdown: &str, cx: &mut Context<Self>) {
+        if markdown.is_empty() {
+            return;
+        }
+        if self.text.is_empty() {
+            self.show_reply(markdown, cx);
+            return;
+        }
+        let (anchor, caret) = (self.anchor, self.caret);
+        let previous_len = self.text.len();
+        let mut prefix = zeroize::Zeroizing::new(markdown.to_owned());
+        prefix.push_str("\n\n");
+        self.replace_markup(0..0, &prefix, cx);
+        let inserted = self.text.len() - previous_len;
+        self.anchor = anchor + inserted;
+        self.caret = caret + inserted;
+    }
+
     /// Показывает снимок выбранной вкладки ответа.
     pub(in crate::gpui_client) fn show_reply(&mut self, text: &str, cx: &mut Context<Self>) {
         self.replace_markup(0..self.text.len(), text, cx);

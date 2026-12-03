@@ -197,7 +197,6 @@ impl SendSource {
                 let activation = activation.clone();
                 Box::pin(async move {
                     let op_id = submission.attempt.op_id;
-                    let draft = submission.draft.clone();
                     let editing = submission.edit.is_some();
                     let reply = worker
                         .conversation(submission.address, move |services, address| async move {
@@ -333,9 +332,6 @@ impl SendSource {
                     } else {
                         QueueWriteOutcome::WriteFailed
                     });
-                    if let Some(draft) = draft {
-                        draft.finish(matches!(outcome, QueueWriteOutcome::Saved(_)));
-                    }
                     let public_id = match outcome {
                         QueueWriteOutcome::Saved(id) => Some(id),
                         _ => None,
