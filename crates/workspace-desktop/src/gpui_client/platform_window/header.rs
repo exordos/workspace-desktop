@@ -1,22 +1,9 @@
 //! Подключает оформление ОС к верхней панели главного окна и отдельным экранам.
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(test, feature = "gpui-test")
-))]
-use gpui::Visibility;
 use gpui::{App, Div, Pixels, Window, div, prelude::*, px};
 
 use super::{WINDOW_TITLE, WindowPlatform};
 use crate::gpui_client::ui::{Palette, TextRole, label};
-
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(test, feature = "gpui-test")
-))]
-const CONTROL_HOVER_GROUP: &str = "window-controls-hover-area";
 
 #[cfg(all(test, feature = "gpui-test"))]
 #[path = "header/tests.rs"]
@@ -61,8 +48,8 @@ impl WindowHeader {
 
     /// Подключает оформление только к рабочему окну вне полноэкранного режима.
     pub(in crate::gpui_client) fn for_window(
-        window: &Window,
-        app: &App,
+        window: &mut Window,
+        app: &mut App,
         palette: Palette,
     ) -> Option<Self> {
         let (leading, trailing) = Self::control_insets(window, app);
@@ -91,7 +78,7 @@ impl WindowHeader {
                 leading,
                 trailing,
                 frame_inset: px(0.),
-                controls: Some(Self::hover_controls(controls, trailing)),
+                controls: Some(Self::hover_controls(controls, trailing, window, app)),
             })
         }
 
@@ -102,7 +89,7 @@ impl WindowHeader {
                 leading,
                 trailing,
                 frame_inset: super::wayland_frame::horizontal_inset(window),
-                controls: Some(Self::hover_controls(controls, trailing)),
+                controls: Some(Self::hover_controls(controls, trailing, window, app)),
             })
         }
     }
@@ -113,29 +100,32 @@ impl WindowHeader {
         target_os = "windows",
         all(test, feature = "gpui-test")
     ))]
-    fn hover_controls(mut controls: Div, width: Pixels) -> Div {
-        controls = controls.group_hover(CONTROL_HOVER_GROUP, |mut style| {
-            style.visibility = Some(Visibility::Visible);
-            style
-        });
-        controls.style().visibility = Some(Visibility::Hidden);
-        div()
-            .debug_selector(|| "window-control-hover-region".into())
-            .group(CONTROL_HOVER_GROUP)
-            .w(width)
-            .h_full()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_end()
-            // Скрытая кнопка сохраняет раскладку, но её действие и область Windows не рисуются.
-            .child(controls)
+    fn hover_controls(controls: Div, width: Pixels, window: &mut Window, app: &mut App) -> Div {
+        let hovered = window.use_keyed_state("window-control-hover", app, |_, _| false);
+        let show = *hovered.read(app);
+        div().w(width).h_full().flex_none().child(
+            div()
+                .id("window-control-hover-region")
+                .debug_selector(|| "window-control-hover-region".into())
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .on_hover(move |inside, _, app| {
+                    hovered.update(app, |show, cx| {
+                        *show = *inside;
+                        cx.notify();
+                    });
+                })
+                // Создаём системные области Windows только вместе с видимыми кнопками.
+                .when(show, |region| region.child(controls)),
+        )
     }
 
     /// Показывает заголовок и оконные кнопки на экранах без панели разделов.
     pub(in crate::gpui_client) fn standalone(
-        window: &Window,
-        app: &App,
+        window: &mut Window,
+        app: &mut App,
         palette: Palette,
     ) -> Option<Div> {
         let header = Self::for_window(window, app, palette)?;

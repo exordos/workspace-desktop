@@ -165,149 +165,156 @@ impl TrafficLightHoverMonitor {
     /// Привязывает область к реальным кнопкам окна и возвращает владение всеми подписками.
     fn install(window: &NativeWindow) -> Option<Self> {
         let main_thread = MainThreadMarker::new()?;
-        unsafe {
-            // Значения NSWindowCloseButton, NSWindowMiniaturizeButton и NSWindowZoomButton.
-            let buttons: [Retained<NSObject>; 3] = [0usize, 1, 2]
+        // Значения NSWindowCloseButton, NSWindowMiniaturizeButton и NSWindowZoomButton.
+        let buttons: [Retained<NSObject>; 3] = unsafe {
+            [0usize, 1, 2]
                 .map(|button| -> Option<Retained<NSObject>> {
                     msg_send_id![&*window.window, standardWindowButton: button]
                 })
                 .into_iter()
                 .collect::<Option<Vec<_>>>()?
                 .try_into()
-                .ok()?;
-            let tracking_view: Option<Retained<NSObject>> = msg_send_id![&*buttons[0], superview];
-            let tracking_view = tracking_view?;
+                .ok()?
+        };
+        let tracking_view: Option<Retained<NSObject>> =
+            unsafe { msg_send_id![&*buttons[0], superview] };
+        let tracking_view = tracking_view?;
 
-            // Конвертация берёт реальные границы кнопок даже при разных супервью.
-            let rects: [NSRect; 3] = buttons.clone().map(|button| {
-                let bounds: NSRect = msg_send![&*button, bounds];
-                msg_send![&*button, convertRect: bounds toView: &*tracking_view]
-            });
-            let left = rects
-                .iter()
-                .map(|rect| rect.origin.x)
-                .fold(f64::INFINITY, f64::min)
-                - 10.0;
-            let bottom = rects
-                .iter()
-                .map(|rect| rect.origin.y)
-                .fold(f64::INFINITY, f64::min)
-                - 4.0;
-            let right = rects
-                .iter()
-                .map(|rect| rect.origin.x + rect.size.width)
-                .fold(f64::NEG_INFINITY, f64::max)
-                + 10.0;
-            let top = rects
-                .iter()
-                .map(|rect| rect.origin.y + rect.size.height)
-                .fold(f64::NEG_INFINITY, f64::max)
-                + 4.0;
-            let tracking_rect = NSRect::new(
-                NSPoint::new(left, bottom),
-                NSSize::new(right - left, top - bottom),
-            );
+        // Конвертация берёт реальные границы кнопок даже при разных супервью.
+        let rects: [NSRect; 3] = buttons.clone().map(|button| unsafe {
+            let bounds: NSRect = msg_send![&*button, bounds];
+            msg_send![&*button, convertRect: bounds toView: &*tracking_view]
+        });
+        let left = rects
+            .iter()
+            .map(|rect| rect.origin.x)
+            .fold(f64::INFINITY, f64::min)
+            - 10.0;
+        let bottom = rects
+            .iter()
+            .map(|rect| rect.origin.y)
+            .fold(f64::INFINITY, f64::min)
+            - 4.0;
+        let right = rects
+            .iter()
+            .map(|rect| rect.origin.x + rect.size.width)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + 10.0;
+        let top = rects
+            .iter()
+            .map(|rect| rect.origin.y + rect.size.height)
+            .fold(f64::NEG_INFINITY, f64::max)
+            + 4.0;
+        let tracking_rect = NSRect::new(
+            NSPoint::new(left, bottom),
+            NSSize::new(right - left, top - bottom),
+        );
 
-            // NSTrackingArea is dynamically sent because this crate does not enable its wrapper feature.
-            let allocated: Allocated<NSObject> = msg_send_id![class!(NSTrackingArea), alloc];
-            let tracking_area: Retained<NSObject> = msg_send_id![
+        // NSTrackingArea is dynamically sent because this crate does not enable its wrapper feature.
+        let allocated: Allocated<NSObject> = unsafe { msg_send_id![class!(NSTrackingArea), alloc] };
+        let tracking_area: Retained<NSObject> = unsafe {
+            msg_send_id![
                 allocated,
                 initWithRect: tracking_rect
                 options: 0x81usize
                 owner: &*tracking_view
                 userInfo: std::ptr::null::<NSObject>()
-            ];
+            ]
+        };
 
-            let is_fullscreen = Rc::new(Cell::new(window_is_fullscreen(&window.window)));
-            let original_alpha = buttons.clone().map(|button| {
-                let alpha: CGFloat = msg_send![&*button, alphaValue];
-                alpha
+        let is_fullscreen = Rc::new(Cell::new(window_is_fullscreen(&window.window)));
+        let original_alpha: [CGFloat; 3] = buttons
+            .clone()
+            .map(|button| unsafe { msg_send![&*button, alphaValue] });
+        let is_hovered = Rc::new(Cell::new(false));
+
+        let event_buttons = buttons.clone();
+        let event_hovered = is_hovered.clone();
+        let event_fullscreen = is_fullscreen.clone();
+        let event_tracking_area = tracking_area.clone();
+        let window_number: isize = unsafe { msg_send![&*window.window, windowNumber] };
+        let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
+            let event_ref = unsafe { event.as_ref() };
+            let event_window = unsafe { event_ref.windowNumber() };
+            let event_area: Option<Retained<NSObject>> =
+                unsafe { msg_send_id![event_ref, trackingArea] };
+            let belongs_to_buttons = event_area.is_some_and(|event_area| {
+                let same_area: Bool =
+                    unsafe { msg_send![&*event_area, isEqual: &*event_tracking_area] };
+                same_area.as_bool()
             });
-            let is_hovered = Rc::new(Cell::new(false));
-
-            let event_buttons = buttons.clone();
-            let event_hovered = is_hovered.clone();
-            let event_fullscreen = is_fullscreen.clone();
-            let event_tracking_area = tracking_area.clone();
-            let window_number: isize = msg_send![&*window.window, windowNumber];
-            let callback = RcBlock::new(move |event: NonNull<NSEvent>| {
-                let event_ref = unsafe { event.as_ref() };
-                let event_window = unsafe { event_ref.windowNumber() };
-                let event_area: Option<Retained<NSObject>> =
-                    unsafe { msg_send_id![event_ref, trackingArea] };
-                let belongs_to_buttons = event_area.is_some_and(|event_area| {
-                    let same_area: Bool =
-                        unsafe { msg_send![&*event_area, isEqual: &*event_tracking_area] };
-                    same_area.as_bool()
-                });
-                if event_window == window_number && belongs_to_buttons {
-                    let entered = unsafe { event_ref.r#type() } == unsafe { NSMouseEntered };
-                    let exited = unsafe { event_ref.r#type() } == unsafe { NSMouseExited };
-                    if entered || exited {
-                        if event_hovered.replace(entered) != entered {
-                            if !event_fullscreen.get() {
-                                log::debug!(
-                                    "event=workspace_window_controls_hover visible={entered}"
-                                );
-                                set_button_alpha(&event_buttons, if entered { 1.0 } else { 0.0 });
-                            }
+            if event_window == window_number && belongs_to_buttons {
+                let event_type = unsafe { event_ref.r#type() };
+                let entered = event_type == NSMouseEntered;
+                let exited = event_type == NSMouseExited;
+                if entered || exited {
+                    if event_hovered.replace(entered) != entered {
+                        if !event_fullscreen.get() {
+                            log::debug!("event=workspace_window_controls_hover visible={entered}");
+                            set_button_alpha(&event_buttons, if entered { 1.0 } else { 0.0 });
                         }
                     }
                 }
-                event.as_ptr()
-            });
-            let event_monitor = NSEvent::addLocalMonitorForEventsMatchingMask_handler(
+            }
+            event.as_ptr()
+        });
+        let event_monitor = unsafe {
+            NSEvent::addLocalMonitorForEventsMatchingMask_handler(
                 NSMouseEnteredMask | NSMouseExitedMask,
                 &callback,
-            )?;
+            )?
+        };
 
-            // Сначала регистрируем монитор, чтобы при его отказе не оставить скрытые кнопки.
-            let _: () = msg_send![&*tracking_view, addTrackingArea: &*tracking_area];
-            if !is_fullscreen.get() {
-                set_button_alpha(&buttons, 0.0);
-            }
+        // Сначала регистрируем монитор, чтобы при его отказе не оставить скрытые кнопки.
+        let _: () = unsafe { msg_send![&*tracking_view, addTrackingArea: &*tracking_area] };
+        if !is_fullscreen.get() {
+            set_button_alpha(&buttons, 0.0);
+        }
 
-            let center = NSNotificationCenter::defaultCenter();
-            let enter_buttons = buttons.clone();
-            let enter_fullscreen = is_fullscreen.clone();
-            let enter_hovered = is_hovered.clone();
-            let enter_callback = RcBlock::new(move |_: NonNull<NSNotification>| {
-                enter_fullscreen.set(true);
-                enter_hovered.set(false);
-                set_button_alpha(&enter_buttons, 1.0);
-            });
-            let enter_observer = center.addObserverForName_object_queue_usingBlock(
-                Some(unsafe { NSWindowDidEnterFullScreenNotification }),
+        let center = unsafe { NSNotificationCenter::defaultCenter() };
+        let enter_buttons = buttons.clone();
+        let enter_fullscreen = is_fullscreen.clone();
+        let enter_hovered = is_hovered.clone();
+        let enter_callback = RcBlock::new(move |_: NonNull<NSNotification>| {
+            enter_fullscreen.set(true);
+            enter_hovered.set(false);
+            set_button_alpha(&enter_buttons, 1.0);
+        });
+        let enter_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowDidEnterFullScreenNotification),
                 Some(&*window.window),
                 None,
                 &enter_callback,
-            );
+            )
+        };
 
-            let exit_buttons = buttons.clone();
-            let exit_hovered = is_hovered.clone();
-            let exit_fullscreen = is_fullscreen.clone();
-            let exit_callback = RcBlock::new(move |_: NonNull<NSNotification>| {
-                exit_fullscreen.set(false);
-                set_button_alpha(&exit_buttons, if exit_hovered.get() { 1.0 } else { 0.0 });
-            });
-            let exit_observer = center.addObserverForName_object_queue_usingBlock(
-                Some(unsafe { NSWindowDidExitFullScreenNotification }),
+        let exit_buttons = buttons.clone();
+        let exit_hovered = is_hovered.clone();
+        let exit_fullscreen = is_fullscreen.clone();
+        let exit_callback = RcBlock::new(move |_: NonNull<NSNotification>| {
+            exit_fullscreen.set(false);
+            set_button_alpha(&exit_buttons, if exit_hovered.get() { 1.0 } else { 0.0 });
+        });
+        let exit_observer = unsafe {
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowDidExitFullScreenNotification),
                 Some(&*window.window),
                 None,
                 &exit_callback,
-            );
+            )
+        };
 
-            Some(Self {
-                buttons,
-                original_alpha,
-                tracking_view,
-                tracking_area,
-                event_monitor,
-                center,
-                fullscreen_observers: [enter_observer, exit_observer],
-                _main_thread: main_thread,
-            })
-        }
+        Some(Self {
+            buttons,
+            original_alpha,
+            tracking_view,
+            tracking_area,
+            event_monitor,
+            center,
+            fullscreen_observers: [enter_observer, exit_observer],
+            _main_thread: main_thread,
+        })
     }
 }
 

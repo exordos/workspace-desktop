@@ -112,7 +112,7 @@ pub struct WindowPlatform {
     _traffic_light_hover: Option<macos::TrafficLightHoverMonitor>, // Следит за наведением на нативные кнопки.
     _bounds: Entity<SizeObserver>, // Подписка на размеры главного окна.
     size_writer: Option<SizeWriter>, // Ждёт последнюю запись при выходе.
-    _closed: Subscription,   // Обычное закрытие окна тоже завершает фон.
+    _closed: Subscription,         // Обычное закрытие окна тоже завершает фон.
     #[cfg(target_os = "macos")]
     _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.

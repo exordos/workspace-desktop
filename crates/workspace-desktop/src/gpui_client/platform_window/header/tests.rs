@@ -11,7 +11,7 @@ struct HoverControls {
 
 impl Render for HoverControls {
     /// Показывает одну кнопку в той же постоянной правой зоне, что и оконные контролы.
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = cx.entity().downgrade();
         let control = div()
             .id("hover-test-control")
@@ -29,7 +29,12 @@ impl Render for HoverControls {
             .h(px(60.))
             .flex()
             .justify_end()
-            .child(WindowHeader::hover_controls(div().child(control), px(48.)))
+            .child(WindowHeader::hover_controls(
+                div().child(control),
+                px(48.),
+                window,
+                cx,
+            ))
     }
 }
 
@@ -38,15 +43,12 @@ impl Render for HoverControls {
 fn hidden_window_controls_show_and_receive_click_on_hover(cx: &mut TestAppContext) {
     let (root, ui) = cx.add_window_view(|_, _| HoverControls { clicks: 0 });
     ui.run_until_parked();
-    let control = ui
-        .debug_bounds("hover-test-control")
-        .expect("скрытый слот должен сохранять раскладку");
-    ui.simulate_click(control.center(), Modifiers::none());
-    ui.read(|app| assert_eq!(root.read(app).clicks, 0, "скрытая кнопка недоступна"));
+    assert!(ui.debug_bounds("hover-test-control").is_none());
 
     let hover_region = ui
         .debug_bounds("window-control-hover-region")
         .expect("постоянная область наведения должна оставаться видимой");
+    assert_eq!(hover_region.size.width, px(48.));
     ui.simulate_mouse_move(hover_region.center(), None, Modifiers::none());
     ui.run_until_parked();
 
@@ -56,8 +58,7 @@ fn hidden_window_controls_show_and_receive_click_on_hover(cx: &mut TestAppContex
     ui.simulate_click(control.center(), Modifiers::none());
     ui.read(|app| assert_eq!(root.read(app).clicks, 1));
 
-    ui.simulate_mouse_move(point(px(0.), px(0.)), None, Modifiers::none());
+    ui.simulate_mouse_move(point(px(100.), px(30.)), None, Modifiers::none());
     ui.run_until_parked();
-    ui.simulate_click(control.center(), Modifiers::none());
-    ui.read(|app| assert_eq!(root.read(app).clicks, 1, "кнопка скрывается после ухода"));
+    assert!(ui.debug_bounds("hover-test-control").is_none());
 }
