@@ -145,7 +145,7 @@ fn item(
     let title = page.title(settings.language);
     let selector = page.id();
     let (expanded_icon, compact_icon, color) = match page {
-        ActivityPage::Inbox => (Icon::ActivityInbox, Icon::ActivityInboxCompact, 0x8d6dff),
+        ActivityPage::Inbox => (Icon::Envelope, Icon::Envelope, 0x8d6dff),
         ActivityPage::Favorites => (Icon::HomeFilled, Icon::Home, 0x4b98e6),
         ActivityPage::Marked => (Icon::ActivityMarked, Icon::ActivityMarkedCompact, 0xf04c4c),
         ActivityPage::Mentions => (Icon::ActivityMentions, Icon::ActivityMentions, 0xffd633),

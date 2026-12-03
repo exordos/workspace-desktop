@@ -1,4 +1,4 @@
-//! Рисует иконки GPUI из ресурсов, которые уже входят в Workspace Desktop.
+//! Рисует встроенные иконки GPUI и подбирает ширину обводки для контурных SVG.
 
 use std::borrow::Cow;
 
@@ -11,7 +11,8 @@ pub const SEARCH_ICON_SIZE: Pixels = px(18.);
 
 /// Путь к многоцветному логотипу, доступному через ресурсы GPUI.
 pub(super) const ORGANIZATION_LOGO: &str = "organization-fallback.svg";
-const STATUS_EMOJI_CATEGORIES: &str = "icons/status-emoji-categories.svg";
+const WEIGHTED_ICON_PREFIX: &str = "icon-weights/";
+const REGULAR_STROKE: &str = " stroke-width=\"1.5\"";
 const BACKGROUNDS: [(&str, &[u8]); 3] = [
     (
         "chat-backgrounds/mountains.svg",
@@ -25,6 +26,46 @@ const BACKGROUNDS: [(&str, &[u8]); 3] = [
         "chat-backgrounds/forest.svg",
         include_bytes!("../../../assets/chat-backgrounds/forest.svg"),
     ),
+];
+
+/// Ширина обводки контурной иконки в сетке 24 × 24. При отрисовке она масштабируется вместе со слотом.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum IconWeight {
+    Light, // Обводка 1,25 единицы.
+    #[default]
+    Regular, // Общая обводка 1,5 единицы.
+    Bold,  // Обводка 2 единицы.
+}
+
+impl IconWeight {
+    /// Возвращает ширину обводки в единицах viewBox.
+    pub const fn width(self) -> f32 {
+        match self {
+            Self::Light => 1.25,
+            Self::Regular => 1.5,
+            Self::Bold => 2.,
+        }
+    }
+
+    /// Даёт стабильный сегмент пути для кеша растеризованных SVG в GPUI.
+    const fn asset_key(self) -> &'static str {
+        match self {
+            Self::Light => "light",
+            Self::Regular => "regular",
+            Self::Bold => "bold",
+        }
+    }
+}
+
+/// Контурные SVG с общей корневой обводкой в итоговой системе координат.
+const WEIGHTED_ICONS: [Icon; 7] = [
+    Icon::MailFile,
+    Icon::MailListChecks,
+    Icon::MailSend,
+    Icon::MessageTime,
+    Icon::StatusEmojiActivities,
+    Icon::StatusEmojiObjects,
+    Icon::StatusEmojiSymbols,
 ];
 
 // Одно имя ресурса используется и при отрисовке, и при поиске в AssetSource.
@@ -44,9 +85,20 @@ macro_rules! workspace_icons {
                 }
             }
 
-            /// Рисует иконку в квадратном слоте указанного размера.
+            /// Рисует иконку стандартной толщины в квадратном слоте указанного размера.
             pub fn element(self, size: Pixels, color: Hsla) -> Svg {
-                svg().path(self.path()).size(size).flex_none().text_color(color)
+                self.element_with_weight(size, color, IconWeight::Regular)
+            }
+        }
+
+        impl WorkspaceAssets {
+            /// Возвращает байты исходного встроенного SVG по каноническому пути.
+            fn svg(path: &str) -> Option<&'static [u8]> {
+                match path {
+                    $(p if p == Icon::$variant.path() => Some(include_bytes!(concat!("../../../assets/icons/", $filename))),)+
+                    ORGANIZATION_LOGO => Some(include_bytes!("../../../assets/organization-fallback.svg")),
+                    _ => BACKGROUNDS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| *bytes),
+                }
             }
         }
 
@@ -57,19 +109,16 @@ macro_rules! workspace_icons {
                     return Ok(super::super::emoji_data::find(glyph)
                         .map(|emoji| Cow::Borrowed(emoji.png())));
                 }
-                let found: Option<&'static [u8]> = match path {
-                    $(p if p == Icon::$variant.path() => Some(include_bytes!(concat!("../../../assets/icons/", $filename))),)+
-                    ORGANIZATION_LOGO => Some(include_bytes!("../../../assets/organization-fallback.svg")),
-                    STATUS_EMOJI_CATEGORIES => Some(include_bytes!("../../../assets/icons/status-emoji-categories.svg")),
-                    _ => BACKGROUNDS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| *bytes),
-                };
-                Ok(found.map(Cow::Borrowed))
+                if let Some(variant) = path.strip_prefix(WEIGHTED_ICON_PREFIX) {
+                    return Ok(svg_with_weight(variant).map(Cow::Owned));
+                }
+                Ok(Self::svg(path).map(Cow::Borrowed))
             }
 
             /// Перечисляет встроенные SVG под запрошенным путём.
             fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
                 let prefix = path.trim_end_matches('/');
-                let paths = [ORGANIZATION_LOGO, STATUS_EMOJI_CATEGORIES, $(Icon::$variant.path()),+];
+                let paths = [ORGANIZATION_LOGO, $(Icon::$variant.path()),+];
                 Ok(paths.into_iter().chain(BACKGROUNDS.iter().map(|(name, _)| *name)).filter(|file| {
                     prefix.is_empty() || *file == prefix || file.strip_prefix(prefix).is_some_and(|suffix| suffix.starts_with('/'))
                 }).map(Into::into).collect())
@@ -82,6 +131,52 @@ macro_rules! workspace_icons {
 #[derive(Default)]
 pub struct WorkspaceAssets;
 
+impl Icon {
+    /// Проверяет, поддерживает ли исходный SVG замену ширины обводки.
+    pub fn supports_custom_weight(self) -> bool {
+        WEIGHTED_ICONS.contains(&self)
+    }
+
+    /// Возвращает путь выбранной толщины для GPUI. Для залитых иконок берёт исходный SVG.
+    pub fn path_with_weight(self, weight: IconWeight) -> SharedString {
+        if weight == IconWeight::Regular || !self.supports_custom_weight() {
+            return self.path().into();
+        }
+        format!(
+            "{WEIGHTED_ICON_PREFIX}{}/{}",
+            weight.asset_key(),
+            self.path()
+        )
+        .into()
+    }
+
+    /// Рисует иконку в заданном слоте с выбранной толщиной, если SVG поддерживает её замену.
+    pub fn element_with_weight(self, size: Pixels, color: Hsla, weight: IconWeight) -> Svg {
+        svg()
+            .path(self.path_with_weight(weight))
+            .size(size)
+            .flex_none()
+            .text_color(color)
+    }
+}
+
+/// Подставляет ширину в корневой атрибут SVG. GPUI кеширует каждый вариант по своему пути.
+fn svg_with_weight(variant: &str) -> Option<Vec<u8>> {
+    let (key, path) = variant.split_once('/')?;
+    let weight = [IconWeight::Light, IconWeight::Bold]
+        .into_iter()
+        .find(|weight| weight.asset_key() == key)?;
+    if !WEIGHTED_ICONS.iter().any(|icon| icon.path() == path) {
+        return None;
+    }
+    let svg = std::str::from_utf8(WorkspaceAssets::svg(path)?).ok()?;
+    let attribute = format!(" stroke-width=\"{}\"", weight.width());
+    Some(svg.replacen(REGULAR_STROKE, &attribute, 1).into_bytes())
+}
+
+#[cfg(test)]
+mod tests;
+
 workspace_icons! {
     Command => ("command.svg", "Горячие клавиши."),
     ChatBubble => ("chat_bubble.svg", "Действие при клике по чату."),
@@ -92,7 +187,6 @@ workspace_icons! {
     Account => ("account_circle.svg", "Аккаунт или пользователь без фотографии."),
     Add => ("add.svg", "Создание элемента."),
     At => ("at.svg", "Уведомления об упоминаниях."),
-    AlternateEmail => ("alternate_email.svg", "Идентификатор пользователя."),
     Attach => ("attach.svg", "Выбор файла."),
     AttachmentRetry => ("attachment-retry.svg", "Повторная загрузка вложения."),
     AttachmentUploadError => ("attachment-upload-error.svg", "Ошибка загрузки вложения."),
@@ -103,7 +197,7 @@ workspace_icons! {
     Calendar => ("calendar.svg", "Календарь или дата в профиле."),
     CalendarNext => ("calendar-next.svg", "Переход между месяцами календаря."),
     Celebration => ("celebration.svg", "День рождения."),
-    Chat => ("chat_bubble_outline.svg", "Мессенджер или личный разговор."),
+    Chat => ("chat_bubble.svg", "Мессенджер или личный разговор."),
     ChatLock => ("chat_lock.svg", "Защищённый канал в шапке разговора."),
     Channels => ("channels.svg", "Системная папка каналов."),
     ChevronDown => ("chevron-down.svg", "Раскрытый раздел."),
@@ -120,7 +214,7 @@ workspace_icons! {
     Error => ("error.svg", "Ошибка действия."),
     Warning => ("warning.svg", "Предупреждение в служебном событии."),
     EncryptedSpoiler => ("encrypted_spoiler.svg", "Защищённый фрагмент сообщения."),
-    Envelope => ("mail.svg", "Раздел почты."),
+    Envelope => ("mail.svg", "Почта, входящие и адрес электронной почты."),
     Folder => ("folder.svg", "Папка разговоров."),
     FolderOpen => ("folder_open.svg", "Выбранная папка."),
     Folders => ("folders.svg", "Все чаты."),
@@ -136,22 +230,19 @@ workspace_icons! {
     Handshake => ("handshake.svg", "Руководитель."),
     Home => ("home.svg", "Переход к избранному."),
     HomeFilled => ("home_filled.svg", "Цветная карточка избранного."),
-    ActivityInbox => ("mail_activity.svg", "Цветная карточка входящих."),
-    ActivityInboxCompact => ("mail_activity_compact.svg", "Компактный переход во входящие."),
     ActivityMarked => ("marker.svg", "Цветная карточка отмеченных сообщений."),
     ActivityMarkedCompact => ("marker_outline.svg", "Компактный переход к отмеченным сообщениям."),
-    ActivityMentions => ("alternate_email.svg", "Переход к упоминаниям."),
+    ActivityMentions => ("at.svg", "Переход к упоминаниям."),
     ActivityDrafts => ("drafts.svg", "Цветная карточка черновиков."),
     ActivityDraftsCompact => ("drafts_compact.svg", "Компактный переход к черновикам."),
     Image => ("image.svg", "Выбрать фото из галереи."),
-    GalleryPhoto => ("gallery-photo.svg", "Фотографии из истории разговора."),
+    GalleryPhoto => ("image.svg", "Фотографии из истории разговора."),
     GalleryVideo => ("videos.svg", "Видео из истории разговора."),
     GalleryFile => ("gallery-file.svg", "Файлы из истории разговора."),
     GalleryLink => ("gallery-link.svg", "Веб-ссылки из истории разговора."),
     Info => ("info.svg", "Дополнительные сведения."),
     Links => ("links.svg", "Ссылка на профиль."),
-    Logout => ("logout_compact.svg", "Выход из аккаунта."),
-    Mail => ("mail_outline.svg", "Адрес электронной почты."),
+    Logout => ("logout.svg", "Выход из аккаунта."),
     MailInventory => ("mail-inventory.svg", "Архив почты."),
     MailReport => ("mail-report.svg", "Спам почты."),
     MailSend => ("mail-send.svg", "Отправленные письма."),
@@ -168,8 +259,6 @@ workspace_icons! {
     MailComposeArrowDown => ("mail-compose-arrow-down.svg", "Инструмент письма."),
     MailComposeColor => ("mail-compose-color.svg", "Инструмент письма."),
     MailComposeAlignCenter => ("mail-compose-align-center.svg", "Инструмент письма."),
-    MailComposeAttach => ("mail-compose-attach.svg", "Инструмент письма."),
-    MailComposeClose => ("mail-compose-close.svg", "Инструмент письма."),
     MailComposeBold => ("mail-compose-bold.svg", "Инструмент письма."),
     MailComposeItalic => ("mail-compose-italic.svg", "Инструмент письма."),
     MailComposeNumbered => ("mail-compose-numbered.svg", "Инструмент письма."),
@@ -210,6 +299,15 @@ workspace_icons! {
     InstantMix => ("instant_mix.svg", "Настройки защищённого чата."),
     Smile => ("smile.svg", "Эмодзи."),
     StatusSmile => ("sentiment_satisfied.svg", "Статус пользователя."),
+    StatusEmojiSmileys => ("status-emoji-smileys.svg", "Смайлики и люди в выборе статуса."),
+    StatusEmojiAnimals => ("status-emoji-animals.svg", "Животные и природа в выборе статуса."),
+    StatusEmojiFood => ("status-emoji-food.svg", "Еда и напитки в выборе статуса."),
+    StatusEmojiTravel => ("status-emoji-travel.svg", "Путешествия и места в выборе статуса."),
+    StatusEmojiActivities => ("status-emoji-activities.svg", "Занятия в выборе статуса."),
+    StatusEmojiObjects => ("status-emoji-objects.svg", "Предметы в выборе статуса."),
+    StatusEmojiSymbols => ("status-emoji-symbols.svg", "Символы в выборе статуса."),
+    StatusEmojiFlags => ("status-emoji-flags.svg", "Флаги в выборе статуса."),
+    StatusEmojiRecent => ("status-emoji-recent.svg", "Недавние эмодзи в выборе статуса."),
     Stylus => ("border_color.svg", "Изменение профиля."),
     Topic => ("lists.svg", "Тема канала."),
     TopicFollow => ("topic_follow.svg", "Следить за темой."),
@@ -217,19 +315,17 @@ workspace_icons! {
     DayTheme => ("wb_sunny.svg", "Светлый режим оформления."),
     FolderLayout => ("folder_copy.svg", "Расположение папок."),
     StreamOrder => ("list_arrow.svg", "Порядок каналов и тем."),
-    Background => ("images.svg", "Фон чата."),
+    Background => ("image.svg", "Фон чата."),
     BackgroundAdd => ("plus.svg", "Добавление пользовательского фона."),
     ComposerToolbar => ("composer-bottom-panel-open.svg", "Скрытие инструментов форматирования."),
     ComposerToolbarExpand => ("composer-bottom-panel-close.svg", "Показ инструментов форматирования."),
-    ComposerAttach => ("composer-attach.svg", "Прикрепление файла к сообщению."),
-    ComposerAttachCompact => ("composer-attach-compact.svg", "Вложение у свёрнутого поля сообщения."),
     ComposerTime => ("composer-schedule.svg", "Вставка времени в сообщение."),
     ComposerLink => ("composer-add-link.svg", "Вставка ссылки."),
     ComposerBold => ("composer-format-bold.svg", "Жирный текст."),
     ComposerItalic => ("composer-format-italic.svg", "Курсив."),
     ComposerStrike => ("composer-strikethrough.svg", "Зачёркнутый текст."),
     ComposerNumberedList => ("composer-list-numbered.svg", "Нумерованный список."),
-    ComposerBulletedList => ("composer-list-bulleted.svg", "Маркированный список."),
+    ComposerBulletedList => ("lists.svg", "Маркированный список."),
     ComposerQuote => ("composer-chat-dashed.svg", "Цитата Markdown."),
     ComposerCodeBlock => ("composer-frame-source.svg", "Блок кода."),
     ComposerInlineCode => ("composer-inline-code.svg", "Код в строке."),

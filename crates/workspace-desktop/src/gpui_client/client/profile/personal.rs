@@ -604,7 +604,7 @@ impl Personal {
             ))
             .child(detail(
                 language.tr("common.email"),
-                Icon::Mail,
+                Icon::Envelope,
                 email,
                 true,
                 palette,

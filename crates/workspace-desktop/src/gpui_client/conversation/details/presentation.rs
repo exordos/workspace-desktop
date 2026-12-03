@@ -154,7 +154,7 @@ pub(super) fn peer_card(
         fields: vec![
             field(
                 language.tr("info.userId"),
-                Icon::AlternateEmail,
+                Icon::At,
                 Some(user_id.to_string()),
             ),
             field(

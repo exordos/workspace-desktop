@@ -1,0 +1,20 @@
+{
+  "icon_gallery": {
+    "title": "Галерея иконок",
+    "help": "Слева — слот 24 px, справа — увеличенный viewBox. Кнопка копирует номер и имя файла.",
+    "count": "Иконок на экране: %{visible} из %{total}",
+    "only_duplicates": "Только точные дубли",
+    "show_all": "Показать все",
+    "no_duplicates": "Точных дублей нет",
+    "duplicate": "Точный дубль %{ids}",
+    "copy": "Копировать",
+    "copied": "Скопировано",
+    "weight": "Толщина",
+    "hide_weight": "Скрыть шкалу",
+    "reset_weight": "Сбросить",
+    "filled_width": "Заливка · stroke-width —",
+    "unknown_width": "stroke-width —",
+    "silhouette_delta": "≈ %{delta} px при 24 px",
+    "missing_view_box": "Нет корректного viewBox"
+  }
+}
