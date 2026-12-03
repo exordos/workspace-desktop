@@ -190,11 +190,11 @@ impl TrafficLightHoverMonitor {
             .map(|rect| rect.origin.x)
             .fold(f64::INFINITY, f64::min)
             - 10.0;
+        // По вертикали ограничиваем наведение самими кнопками, чтобы оно не задевало организации.
         let bottom = rects
             .iter()
             .map(|rect| rect.origin.y)
-            .fold(f64::INFINITY, f64::min)
-            - 4.0;
+            .fold(f64::INFINITY, f64::min);
         let right = rects
             .iter()
             .map(|rect| rect.origin.x + rect.size.width)
@@ -203,14 +203,13 @@ impl TrafficLightHoverMonitor {
         let top = rects
             .iter()
             .map(|rect| rect.origin.y + rect.size.height)
-            .fold(f64::NEG_INFINITY, f64::max)
-            + 4.0;
+            .fold(f64::NEG_INFINITY, f64::max);
         let tracking_rect = NSRect::new(
             NSPoint::new(left, bottom),
             NSSize::new(right - left, top - bottom),
         );
 
-        // NSTrackingArea is dynamically sent because this crate does not enable its wrapper feature.
+        // Обращаемся к NSTrackingArea напрямую, поскольку её обёртка не подключена.
         let allocated: Allocated<NSObject> = unsafe { msg_send_id![class!(NSTrackingArea), alloc] };
         let tracking_area: Retained<NSObject> = unsafe {
             msg_send_id![

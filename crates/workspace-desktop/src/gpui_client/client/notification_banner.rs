@@ -182,6 +182,7 @@ impl NotificationBanner {
         permission: NotificationPermission,
         requesting: bool,
         palette: Palette,
+        (leading, trailing): (Pixels, Pixels),
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.mode != BannerMode::Collapsed;
@@ -228,9 +229,10 @@ impl NotificationBanner {
         let view = cx.entity().downgrade();
 
         div()
-            .debug_selector(|| "notification-permission-content".into())
             .absolute()
             .top(px(STRIP_HEIGHT))
+            .left_0()
+            .right_0()
             .h(px(CONTENT_HEIGHT))
             .px_4()
             .py_2()
@@ -245,7 +247,12 @@ impl NotificationBanner {
                 div()
                     .flex()
                     .flex_col()
-                    .child(label(palette, TextRole::Heading, language.tr(title)))
+                    .pl(leading)
+                    .pr(trailing)
+                    .child(
+                        label(palette, TextRole::Heading, language.tr(title))
+                            .debug_selector(|| "notification-permission-title".into()),
+                    )
                     .child(
                         label(palette, TextRole::Body, language.tr(description))
                             .text_color(palette.text_secondary),
@@ -310,7 +317,7 @@ impl NotificationBanner {
             }));
         }
         let palette = Palette::for_window(window, cx);
-        let (leading, trailing) = (self.actions.control_insets)(window, cx);
+        let control_insets = (self.actions.control_insets)(window, cx);
         let strip_view = cx.entity().downgrade();
         let strip = div()
             .id("notification-permission-strip")
@@ -318,7 +325,6 @@ impl NotificationBanner {
             .h(px(STRIP_HEIGHT))
             .w_full()
             .bg(palette.accent)
-            .occlude()
             .when(self.mode != BannerMode::Pinned, |strip| {
                 strip
                     .track_focus(&self.strip.clone().tab_stop(true))
@@ -358,6 +364,7 @@ impl NotificationBanner {
             .right_0()
             .h(px(STRIP_HEIGHT + CONTENT_HEIGHT * progress))
             .overflow_hidden()
+            .occlude()
             .track_focus(&self.group)
             .on_hover(cx.listener(|banner, hovered, window, cx| banner.hover(*hovered, window, cx)))
             .on_key_down(cx.listener(|banner, event: &KeyDownEvent, window, cx| {
@@ -368,10 +375,7 @@ impl NotificationBanner {
             }))
             .children(
                 (progress > 0. || self.mode != BannerMode::Collapsed).then(|| {
-                    self.content(permission, requesting, palette, cx)
-                        .left(leading)
-                        .right(trailing)
-                        .occlude()
+                    self.content(permission, requesting, palette, control_insets, cx)
                         .opacity(progress)
                 }),
             )

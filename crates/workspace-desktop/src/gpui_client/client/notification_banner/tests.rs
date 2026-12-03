@@ -81,13 +81,21 @@ fn notification_banner_finishes_in_progress_slide_when_animations_are_disabled(
     assert!(ui.update(|window, app| banner.read(app).primary.is_focused(window)));
 }
 
-/// Проверяет отступы содержимого и полную ширину полоски в обоих состояниях.
+/// Проверяет исходные размеры планки и то, что отступ от кнопок окна сдвигает только текст.
 #[gpui::test]
-fn notification_banner_leaves_window_controls_accessible(cx: &mut TestAppContext) {
+fn notification_banner_keeps_full_size_and_offsets_only_text(cx: &mut TestAppContext) {
     cx.update(|app| Preferences::set_animations_enabled(app, false).unwrap());
-    let macos: fn(&Window, &App) -> (Pixels, Pixels) = |_, _| (px(76.), px(0.));
-    let windows: fn(&Window, &App) -> (Pixels, Pixels) = |_, _| (px(0.), px(138.));
-    for (control_insets, left, right) in [(macos, px(76.), px(700.)), (windows, px(0.), px(562.))] {
+    let control_insets: [fn(&Window, &App) -> (Pixels, Pixels); 3] = [
+        |_, _| (px(0.), px(0.)),
+        |_, _| (px(76.), px(0.)),
+        |_, _| (px(0.), px(138.)),
+    ];
+    let mut baseline_later = None;
+    for (control_insets, leading, trailing) in [
+        (control_insets[0], px(0.), px(0.)),
+        (control_insets[1], px(76.), px(0.)),
+        (control_insets[2], px(0.), px(138.)),
+    ] {
         let (_, ui) = cx.add_window_view(|_, cx| {
             let return_focus = cx.focus_handle();
             NotificationBanner::new(
@@ -104,15 +112,24 @@ fn notification_banner_leaves_window_controls_accessible(cx: &mut TestAppContext
         ui.simulate_resize(size(px(700.), px(600.)));
         ui.run_until_parked();
 
-        let content = ui.debug_bounds("notification-permission-content").unwrap();
-        assert_eq!((content.left(), content.right()), (left, right));
-        let strip = ui.debug_bounds("notification-permission-strip").unwrap();
-        assert_eq!((strip.left(), strip.right()), (px(0.), px(700.)));
+        let banner = ui.debug_bounds("notification-permission-banner").unwrap();
+        assert_eq!((banner.left(), banner.right()), (px(0.), px(700.)));
+        assert_eq!(banner.size.height, px(STRIP_HEIGHT + CONTENT_HEIGHT));
+        let text = ui.debug_bounds("notification-permission-title").unwrap();
+        assert_eq!(
+            (text.left(), text.right()),
+            (px(16.) + leading, px(684.) - trailing)
+        );
         let later = ui.debug_bounds("notification-permission-later").unwrap();
+        assert_eq!(later, *baseline_later.get_or_insert(later));
+
         ui.simulate_click(later.center(), Modifiers::none());
         ui.run_until_parked();
         let strip = ui.debug_bounds("notification-permission-strip").unwrap();
         assert_eq!((strip.left(), strip.right()), (px(0.), px(700.)));
         assert_eq!(height(ui), px(STRIP_HEIGHT));
+        ui.simulate_click(gpui::point(px(4.), strip.center().y), Modifiers::none());
+        ui.run_until_parked();
+        assert_eq!(height(ui), px(STRIP_HEIGHT + CONTENT_HEIGHT));
     }
 }

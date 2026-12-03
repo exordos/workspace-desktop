@@ -49,6 +49,9 @@ fn hidden_window_controls_show_and_receive_click_on_hover(cx: &mut TestAppContex
         .debug_bounds("window-control-hover-region")
         .expect("постоянная область наведения должна оставаться видимой");
     assert_eq!(hover_region.size.width, px(48.));
+    ui.simulate_mouse_move(point(px(100.), px(30.)), None, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("hover-test-control").is_none());
     ui.simulate_mouse_move(hover_region.center(), None, Modifiers::none());
     ui.run_until_parked();
 
@@ -60,5 +63,7 @@ fn hidden_window_controls_show_and_receive_click_on_hover(cx: &mut TestAppContex
 
     ui.simulate_mouse_move(point(px(100.), px(30.)), None, Modifiers::none());
     ui.run_until_parked();
-    assert!(ui.debug_bounds("hover-test-control").is_none());
+    // GPUI 0.2.2 оставляет прежние отладочные границы после удаления элемента.
+    ui.simulate_click(control.center(), Modifiers::none());
+    ui.read(|app| assert_eq!(root.read(app).clicks, 1, "скрытая кнопка не получает клик"));
 }
