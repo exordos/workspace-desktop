@@ -466,6 +466,12 @@ impl Viewport {
             .any(|row| row.encrypted.is_some() || row.body.has_fragments)
     }
 
+    /// Считает виртуальные строки с тем же публичным UUID после подтверждения отправки.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_count_rows(&self, id: Uuid) -> usize {
+        self.rows.iter().filter(|row| row.id == id).count()
+    }
+
     /// Проверяет, читает ли пользователь хвост, к которому можно прикрепить новые строки.
     pub(super) fn at_tail(&self) -> bool {
         let logical = self.list.logical_scroll_top();

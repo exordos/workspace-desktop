@@ -125,10 +125,10 @@ pub enum StickerImportStatus {
     Duplicate, // Байты уже были в каталоге.
 }
 
-/// Скачанные байты изображения с форматом из проверенной карточки.
+/// Байты изображения из авторизованного ответа или локальной копии.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StickerMediaBytes {
-    pub format: StickerMediaFormat, // MIME-тип берётся из контракта карточки.
+    pub format: StickerMediaFormat, // Формат из карточки сервера или заголовка локального файла.
     pub bytes: Vec<u8>,             // Содержимое медиа.
 }
 
@@ -145,6 +145,16 @@ pub enum StickerError {
     InvalidInput, // Запрос или значения полей выходят за пределы контракта.
     #[error("sticker archive exceeds 40 MiB")]
     ArchiveTooLarge, // Архив превышает 40 МиБ.
+}
+
+impl StickerError {
+    /// Отличает подтверждённый отказ сервера от сбоя, после которого можно оставить копию.
+    fn revokes_cached_media(&self) -> bool {
+        matches!(
+            self,
+            Self::Unavailable | Self::Source(SourceError::Unauthorized)
+        )
+    }
 }
 
 /// Клиент каталога, использующий общий HTTPS transport Messenger.
@@ -184,7 +194,9 @@ impl Stickers {
         let result = sticker_rest::get(&self.rest, &session.context, &token, id).await;
         self.ensure_active(session)?;
         match result {
-            Err(StickerError::Unavailable) => self.reject_media(session, fence.as_ref())?,
+            Err(ref error) if error.revokes_cached_media() => {
+                self.reject_media(session, fence.as_ref())?
+            }
             Ok(_) => self.check_media(fence.as_ref())?,
             Err(_) => {}
         }

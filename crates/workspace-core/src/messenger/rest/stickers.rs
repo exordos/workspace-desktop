@@ -4,7 +4,7 @@
 use futures::StreamExt;
 use reqwest::{
     StatusCode,
-    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE, IF_NONE_MATCH},
+    header::{ACCEPT, CONTENT_LENGTH, CONTENT_TYPE},
 };
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
@@ -138,25 +138,24 @@ pub(in crate::messenger) async fn get(
     Ok(card)
 }
 
-/// Скачивает байты или возвращает None, если сервер подтвердил локальную копию.
+/// Скачивает оригинал с подтверждённым форматом после промаха локального кэша.
 pub(in crate::messenger) async fn download(
     rest: &RestClient,
     owner: &OwnerContext,
     token: &str,
     id: Uuid,
     format: StickerMediaFormat,
-    validator: Option<&str>,
-) -> Result<Option<Vec<u8>>, StickerError> {
+) -> Result<Vec<u8>, StickerError> {
     let mut url = workspace_origin(owner)?;
     url.set_path(&format!("{ROOT}{id}/actions/download"));
-    let mut request = rest.read.get(url).header(ACCEPT, "*/*").bearer_auth(token);
-    if let Some(validator) = validator {
-        request = request.header(IF_NONE_MATCH, validator);
-    }
-    let response = request.send().await.map_err(request_error)?;
-    if response.status() == StatusCode::NOT_MODIFIED && validator.is_some() {
-        return Ok(None);
-    }
+    let response = rest
+        .read
+        .get(url)
+        .header(ACCEPT, "*/*")
+        .bearer_auth(token)
+        .send()
+        .await
+        .map_err(request_error)?;
     check_media_status(response.status())?;
     if response
         .headers()
@@ -190,7 +189,7 @@ pub(in crate::messenger) async fn download(
         }
         bytes.extend_from_slice(&chunk);
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Различает подтверждённую недоступность карточки и временную ошибку сервера.
