@@ -51,8 +51,12 @@ macro_rules! workspace_icons {
         }
 
         impl AssetSource for WorkspaceAssets {
-            /// Возвращает сохранённый в бинарнике SVG.
+            /// Возвращает встроенную иконку, фон или изображение эмодзи.
             fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+                if let Some(glyph) = path.strip_prefix("emoji/") {
+                    return Ok(super::super::emoji_data::find(glyph)
+                        .map(|emoji| Cow::Borrowed(emoji.png())));
+                }
                 let found: Option<&'static [u8]> = match path {
                     $(p if p == Icon::$variant.path() => Some(include_bytes!(concat!("../../../assets/icons/", $filename))),)+
                     ORGANIZATION_LOGO => Some(include_bytes!("../../../assets/organization-fallback.svg")),

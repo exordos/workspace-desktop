@@ -298,7 +298,7 @@ fn reply_selection_serializes_immutable_payload_and_preserves_new_tabs(cx: &mut 
         ui,
     );
     allow(&requests, Ok(TOPIC), ui);
-    paste(ui, "Ответ А");
+    paste(ui, "Ответ А :smile:");
     choose(ui, MESSAGE, "history-reply-replace");
 
     ui.debug_bounds("history-reply-body-00000000-0000-0000-0000-0000000007d3")
@@ -324,12 +324,12 @@ fn reply_selection_serializes_immutable_payload_and_preserves_new_tabs(cx: &mut 
     ui.run_until_parked();
     assert!(ui.debug_bounds("composer-reply-tab-1").is_some());
     assert!(draft(&view, ui).is_empty());
-    paste(ui, "Ответ Б");
+    paste(ui, "Ответ Б :heart:");
 
     click(ui, "conversation-send");
     let first = next(&requests.save, "запись двух ответов");
     let expected = format!(
-        "[Участник](urn:quote:{MESSAGE})\n\nОтвет А\n\n[Вы](urn:quote:{SECOND}?text=ab)\n\nОтвет Б"
+        "[Участник](urn:quote:{MESSAGE})\n\nОтвет А 😄\n\n[Вы](urn:quote:{SECOND}?text=ab)\n\nОтвет Б ❤️"
     );
     assert_eq!(first.input.markdown, expected);
     assert_eq!(first.input.quote_sources.len(), 2);
@@ -344,7 +344,7 @@ fn reply_selection_serializes_immutable_payload_and_preserves_new_tabs(cx: &mut 
             .is_ok()
     );
     ui.run_until_parked();
-    assert_eq!(draft(&view, ui), "Ответ Б");
+    assert_eq!(draft(&view, ui), "Ответ Б :heart:");
     assert!(ui.debug_bounds("conversation-send-explanation").is_some());
 
     click(ui, "conversation-send");

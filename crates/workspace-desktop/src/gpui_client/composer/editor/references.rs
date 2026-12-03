@@ -1,4 +1,4 @@
-//! Показывает подсказки для @ и # и хранит UUID выбранных ссылок рядом с читаемым текстом поля.
+//! Показывает подсказки для @, # и шорткодов эмодзи. Хранит UUID выбранных ссылок рядом с текстом поля.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,8 +7,8 @@ use std::{
 };
 
 use gpui::{
-    Context, Corner, Div, ElementId, Pixels, Point, Stateful, Window, anchored, deferred, div,
-    point, prelude::*, px,
+    AnyElement, Context, Corner, Div, ElementId, Pixels, Point, Stateful, Window, anchored,
+    deferred, div, point, prelude::*, px,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -16,6 +16,7 @@ use workspace_core::{
     directory::UserProfile,
     messenger::{
         catalog::Chat,
+        emoji_shortcodes,
         encryption::fragments::protected_draft_spans,
         references::{
             WorkspaceReferenceTarget, build_workspace_reference_markdown, media_references,
@@ -52,17 +53,39 @@ struct TemporaryFile {
 /// Текущая команда поиска в точке ввода.
 struct Query<'a> {
     range: Range<usize>, // Знак и поисковая строка, которые заменятся при выборе.
-    people: bool,        // Истина означает @; иначе поиск по чатам и темам.
+    kind: QueryKind,     // Каталог, из которого берутся варианты по знаку у курсора.
     text: &'a str,       // Часть после знака.
+}
+
+/// Вид подсказки, которую запросил пользователь.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueryKind {
+    People, // @ ищет людей.
+    Chats,  // # ищет чаты и темы.
+    Emoji,  // : ищет имя эмодзи.
 }
 
 /// Один доступный человеку результат из каталога, с точной целью для отправки.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Suggestion {
-    target: WorkspaceReferenceTarget, // Цель и вид канонической ссылки.
-    name: String,                     // Подпись ссылки и основная строка в списке.
-    detail: Option<String>,           // Почта помогает различить одинаковые имена.
-    outside: bool, // Полный список участников подтверждает отсутствие автора ссылки.
+    target: SuggestionTarget, // Действие при выборе строки.
+    name: String,             // Подпись ссылки и основная строка в списке.
+    detail: Option<String>,   // Почта помогает различить одинаковые имена.
+    outside: bool,            // Полный список участников подтверждает отсутствие автора ссылки.
+}
+
+/// Ссылка или обычный текст, который вставляется при выборе подсказки.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SuggestionTarget {
+    Reference(WorkspaceReferenceTarget), // Ссылка с UUID или адресом цели.
+    Emoji(&'static str),                 // Полная Unicode-последовательность эмодзи.
+}
+
+/// Одно меню подсказок с положением, подходящим для текущего вида поиска.
+#[derive(Default)]
+pub(super) struct ReferenceMenu {
+    pub(super) above_field: Option<Div>, // Ссылки открываются над полем.
+    pub(super) at_caret: Option<AnyElement>, // Эмодзи открываются у курсора текущего кадра.
 }
 
 /// Привязка редактора к тем же справочникам, которыми пользуется открытый аккаунт.
@@ -286,10 +309,10 @@ impl References {
             .into_iter()
             .take(MAX_SUGGESTIONS)
             .map(|(outside, _, _, id, profile)| Suggestion {
-                target: WorkspaceReferenceTarget::User {
+                target: SuggestionTarget::Reference(WorkspaceReferenceTarget::User {
                     user_id: id,
                     silent: false,
-                },
+                }),
                 name: profile.display_name.clone(),
                 detail: profile.email.clone(),
                 outside,
@@ -307,7 +330,7 @@ impl References {
             .iter()
             .filter(|chat| chat.name.to_lowercase().contains(&text))
             .map(|chat| Suggestion {
-                target: WorkspaceReferenceTarget::Stream(chat.id),
+                target: SuggestionTarget::Reference(WorkspaceReferenceTarget::Stream(chat.id)),
                 name: chat.name.clone(),
                 detail: None,
                 outside: false,
@@ -319,10 +342,10 @@ impl References {
                     .to_lowercase()
                     .contains(&text)
                     .then_some(Suggestion {
-                        target: WorkspaceReferenceTarget::Topic {
+                        target: SuggestionTarget::Reference(WorkspaceReferenceTarget::Topic {
                             topic_id: topic.id,
                             stream_id: None,
-                        },
+                        }),
                         name,
                         detail: None,
                         outside: false,
@@ -378,8 +401,15 @@ fn pasted_target(
     }
 }
 
-/// Ищет @ или # у курсора на границе слова, сохраняя позиции UTF-8.
+/// Ищет @, # или шорткод у курсора на границе слова, сохраняя позиции UTF-8.
 fn query_at(text: &str, caret: usize) -> Option<Query<'_>> {
+    if let Some((range, text)) = emoji_shortcodes::query_at(text, caret) {
+        return Some(Query {
+            range,
+            kind: QueryKind::Emoji,
+            text,
+        });
+    }
     let before = text.get(..caret)?;
     let start = before.rfind(['@', '#'])?;
     let trigger = before.as_bytes()[start];
@@ -401,7 +431,11 @@ fn query_at(text: &str, caret: usize) -> Option<Query<'_>> {
     }
     Some(Query {
         range: start..caret,
-        people: trigger == b'@',
+        kind: if trigger == b'@' {
+            QueryKind::People
+        } else {
+            QueryKind::Chats
+        },
         text,
     })
 }
@@ -466,7 +500,8 @@ impl Editor {
 
     /// Проверяет, нужен ли текущему запросу @ справочник людей.
     pub(in crate::gpui_client::composer) fn is_mention_query(&self) -> bool {
-        self.reference_query().is_some_and(|query| query.people)
+        self.reference_query()
+            .is_some_and(|query| query.kind == QueryKind::People)
     }
 
     /// Возвращает язык текущего аккаунта для даты и подписей.
@@ -736,8 +771,7 @@ impl Editor {
 
     /// Исключает выделение, IME и уже вставленные ссылки из поиска по знаку у курсора.
     fn reference_query(&self) -> Option<Query<'_>> {
-        if !self.references.suggestions_enabled
-            || self.references.owner.is_none()
+        if !self.send_on_enter
             || !self.selection().is_empty()
             || !self.can_format()
             || self.references.dismissed_at == Some((self.version, self.caret))
@@ -745,6 +779,11 @@ impl Editor {
             return None;
         }
         let query = query_at(&self.text, self.caret)?;
+        if query.kind != QueryKind::Emoji
+            && (!self.references.suggestions_enabled || self.references.owner.is_none())
+        {
+            return None;
+        }
         if self.references.touches_span(&query.range) {
             return None;
         }
@@ -760,13 +799,19 @@ impl Editor {
 
     /// Возвращает кандидатов для последнего запроса в их порядке показа.
     fn reference_suggestions(&self) -> Vec<Suggestion> {
-        self.reference_query().map_or_else(Vec::new, |query| {
-            if query.people {
-                self.references.mentioned_people(query.text)
-            } else {
-                self.references.conversations(query.text)
-            }
-        })
+        self.reference_query()
+            .map_or_else(Vec::new, |query| match query.kind {
+                QueryKind::People => self.references.mentioned_people(query.text),
+                QueryKind::Chats => self.references.conversations(query.text),
+                QueryKind::Emoji => emoji_shortcodes::suggestions(query.text, MAX_SUGGESTIONS)
+                    .map(|entry| Suggestion {
+                        target: SuggestionTarget::Emoji(entry.glyph),
+                        name: format!("{}  :{}:", entry.glyph, entry.name),
+                        detail: None,
+                        outside: false,
+                    })
+                    .collect(),
+            })
     }
 
     /// Удерживает Tab только при открытом выборе подсказок.
@@ -792,7 +837,7 @@ impl Editor {
 
     /// Закрывает список до очередного изменения текста или перемещения курсора.
     pub(super) fn dismiss_references(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.reference_query().is_none() {
+        if !self.has_reference_suggestions() {
             return false;
         }
         self.references.dismissed_at = Some((self.version, self.caret));
@@ -808,7 +853,12 @@ impl Editor {
         else {
             return false;
         };
-        if silent && !matches!(item.target, WorkspaceReferenceTarget::User { .. }) {
+        if silent
+            && !matches!(
+                item.target,
+                SuggestionTarget::Reference(WorkspaceReferenceTarget::User { .. })
+            )
+        {
             return false;
         }
         self.pick_reference(item, silent, cx)
@@ -827,47 +877,71 @@ impl Editor {
         if !self.reference_suggestions().contains(choice) {
             return false;
         }
-        let mut target = choice.target.clone();
+        let range = query.range;
+        let mut target = match &choice.target {
+            SuggestionTarget::Emoji(glyph) => {
+                return self
+                    .with_current_input(|editor| editor.replace(range, glyph, cx))
+                    .is_some();
+            }
+            SuggestionTarget::Reference(target) => target.clone(),
+        };
         if let WorkspaceReferenceTarget::User { silent: quiet, .. } = &mut target {
             *quiet = silent;
         }
         let Some(markdown) = build_workspace_reference_markdown(&choice.name, &target) else {
             return false;
         };
-        self.replace_markup(query.range, &format!("{markdown} "), cx);
+        self.replace_markup(range, &format!("{markdown} "), cx);
         true
     }
 
-    /// Рисует подсказки над полем и оставляет каретку в тексте между открытиями.
-    pub(super) fn render_reference_menu(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+    /// Готовит подсказки над полем или у курсора, оставляя фокус в редакторе.
+    pub(super) fn render_reference_menu(
+        &self,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> ReferenceMenu {
         if !self.focus.is_focused(window) {
-            return None;
+            return ReferenceMenu::default();
         }
         let suggestions = self.reference_suggestions();
         if suggestions.is_empty() {
-            return None;
+            return ReferenceMenu::default();
         }
         let palette = Palette::for_window(window, cx);
         let language = self.reference_language(cx);
         let active = self.references.active.min(suggestions.len() - 1);
+        let at_caret = matches!(suggestions[0].target, SuggestionTarget::Emoji(_));
+        let menu_id = if at_caret {
+            "composer-emoji-suggestions"
+        } else {
+            "composer-reference-suggestions"
+        };
         let mut surface = popup::menu_surface(
-            "composer-reference-suggestions",
+            menu_id,
             palette,
             window.viewport_size(),
-            px(440.),
+            if at_caret { px(220.) } else { px(440.) },
             px(315.),
         )
-        .debug_selector(|| "composer-reference-suggestions".into());
+        .debug_selector(move || menu_id.into());
         for (index, choice) in suggestions.into_iter().enumerate() {
             let input = cx.entity().downgrade();
             let normal = choice.clone();
             let main = reference_option(
-                ("composer-reference", index),
+                (menu_id, index),
                 choice.name.clone(),
                 index == active,
                 palette,
             )
-            .debug_selector(move || format!("composer-reference-{index}"))
+            .debug_selector(move || {
+                if at_caret {
+                    format!("composer-emoji-suggestion-{index}")
+                } else {
+                    format!("composer-reference-{index}")
+                }
+            })
             .on_click(move |_, window, app| {
                 let _ = input.update(app, |editor, cx| {
                     editor.pick_reference(&normal, false, cx);
@@ -886,7 +960,11 @@ impl Editor {
             } else {
                 choice.detail.clone()
             };
-            let quiet = matches!(choice.target, WorkspaceReferenceTarget::User { .. }).then(|| {
+            let quiet = matches!(
+                choice.target,
+                SuggestionTarget::Reference(WorkspaceReferenceTarget::User { .. })
+            )
+            .then(|| {
                 let input = cx.entity().downgrade();
                 reference_option(
                     ("composer-mention-quiet", index),
@@ -915,19 +993,28 @@ impl Editor {
                     ),
             );
         }
-        // Нулевая рамка ставит опору в начало поля в текущем кадре, когда его ширина и высота уже известны.
-        Some(
-            div().absolute().top_0().left_0().size(px(0.)).child(
-                deferred(
-                    anchored()
-                        .anchor(Corner::BottomLeft)
-                        .offset(point(px(0.), -px(8.)))
-                        .snap_to_window_with_margin(px(4.))
-                        .child(surface),
-                )
-                .with_priority(2),
+        if at_caret {
+            return ReferenceMenu {
+                above_field: None,
+                at_caret: Some(surface.into_any_element()),
+            };
+        }
+        // Нулевая рамка ставит опору у верхней границы измеренного поля.
+        ReferenceMenu {
+            above_field: Some(
+                div().absolute().top_0().left_0().size(px(0.)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Corner::BottomLeft)
+                            .offset(point(px(0.), -px(8.)))
+                            .snap_to_window_with_margin(px(4.))
+                            .child(surface),
+                    )
+                    .with_priority(2),
+                ),
             ),
-        )
+            at_caret: None,
+        }
     }
 }
 
@@ -1053,6 +1140,64 @@ mod tests {
                 format!("[Лена](urn:user:{person}) [Лена](urn:user:{person} \"silent\") ")
             );
         });
+    }
+
+    /// Показывает :smile: у текущего курсора и вставляет один знак мышью и Enter.
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn composer_picks_emoji_shortcodes_at_the_caret(cx: &mut gpui::TestAppContext) {
+        use gpui::{Focusable, Modifiers, size};
+
+        cx.update(Editor::bind_keys);
+        let (input, ui) = cx.add_window_view(|_, cx| Editor::for_composer(cx));
+        ui.simulate_resize(size(px(650.), px(530.)));
+        ui.update(|window, app| input.read(app).focus_handle(app).focus(window));
+        ui.simulate_input("Привет :smi");
+        ui.run_until_parked();
+
+        let menu = ui
+            .debug_bounds("composer-emoji-suggestions")
+            .expect("список эмодзи");
+        ui.read(|app| {
+            let editor = input.read(app);
+            assert_eq!(editor.reference_suggestions()[0].name, "😄  :smile:");
+            let caret = editor
+                .layout
+                .as_ref()
+                .unwrap()
+                .position(editor.caret)
+                .unwrap();
+            assert!(
+                (menu.left() - caret.x).abs() <= px(1.),
+                "{menu:?}, {caret:?}"
+            );
+        });
+        ui.simulate_keystrokes("enter");
+        ui.run_until_parked();
+        ui.read(|app| {
+            let editor = input.read(app);
+            assert_eq!(editor.text(), "Привет 😄");
+            assert!(editor.reference_suggestions().is_empty());
+        });
+
+        ui.simulate_input(" :smi");
+        ui.run_until_parked();
+        let first = ui
+            .debug_bounds("composer-emoji-suggestion-0")
+            .expect("😄 :smile:");
+        ui.simulate_click(first.center(), Modifiers::none());
+        ui.run_until_parked();
+        ui.update(|window, app| {
+            let editor = input.read(app);
+            assert_eq!(editor.text(), "Привет 😄 😄");
+            assert!(editor.focus.is_focused(window));
+        });
+
+        ui.simulate_keystrokes("secondary-a");
+        ui.simulate_input("`:smi`");
+        ui.simulate_keystrokes("left");
+        ui.run_until_parked();
+        ui.read(|app| assert!(input.read(app).reference_suggestions().is_empty()));
     }
 
     /// Привязывает подсказки людей и чатов к верхнему краю поля уже в первом новом кадре.
@@ -1237,7 +1382,7 @@ mod tests {
         );
         let suggestions = state.conversations("тем");
         assert!(
-            matches!(suggestions.as_slice(), [topic_choice] if topic_choice.target == WorkspaceReferenceTarget::Topic { topic_id: topic, stream_id: None })
+            matches!(suggestions.as_slice(), [topic_choice] if topic_choice.target == SuggestionTarget::Reference(WorkspaceReferenceTarget::Topic { topic_id: topic, stream_id: None }))
         );
     }
 }

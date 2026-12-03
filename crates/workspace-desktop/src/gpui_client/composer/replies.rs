@@ -13,6 +13,7 @@ use gpui::{Context, Div, FocusHandle, Pixels, ScrollHandle, Window, div, prelude
 use uuid::Uuid;
 use workspace_core::{
     messenger::{
+        emoji_shortcodes,
         encryption::ProtectedMessage,
         quote::{self, ProtectedReplyText},
     },
@@ -123,8 +124,17 @@ impl Replies {
 
     /// Возвращает обычный ввод или снимок отдельных цитат вместе с ответами.
     pub(super) fn markdown<'a>(&self, current: &'a str) -> Cow<'a, str> {
+        self.assemble_markdown(current, |text| Cow::Borrowed(text))
+    }
+
+    /// Применяет подготовку к каждому ответу, сохраняя исходные цитаты.
+    fn assemble_markdown<'a>(
+        &self,
+        current: &'a str,
+        prepare_answer: impl for<'text> Fn(&'text str) -> Cow<'text, str>,
+    ) -> Cow<'a, str> {
         if self.tabs.is_empty() {
-            return Cow::Borrowed(current);
+            return prepare_answer(current);
         }
         let mut markdown = String::new();
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -144,7 +154,7 @@ impl Replies {
             };
             if !answer.trim().is_empty() {
                 markdown.push_str("\n\n");
-                markdown.push_str(answer.trim());
+                markdown.push_str(prepare_answer(answer).trim());
             }
         }
         Cow::Owned(markdown)
@@ -340,6 +350,18 @@ impl Replies {
         self.active = 0;
         self.plain.clear();
         self.revision = self.revision.wrapping_add(1);
+    }
+}
+
+impl Composer {
+    /// Раскрывает шорткоды новых ответов, оставляя прежнее содержимое при правке сообщения.
+    pub(super) fn submission_markdown<'a>(&self, current: &'a str) -> Cow<'a, str> {
+        if self.edit.is_some() {
+            self.replies.markdown(current)
+        } else {
+            self.replies
+                .assemble_markdown(current, emoji_shortcodes::expand_markdown)
+        }
     }
 }
 

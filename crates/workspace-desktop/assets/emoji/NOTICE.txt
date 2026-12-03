@@ -1,0 +1,15 @@
+Workspace Desktop emoji picker
+
+Unicode Emoji data, version 18.0, © Unicode, Inc.
+https://www.unicode.org/Public/18.0.0/emoji/emoji-test.txt
+Localized annotations from Unicode CLDR JSON, version 49.0.0, © Unicode, Inc.
+https://github.com/unicode-org/cldr-json/tree/49.0.0
+The Unicode license for the data and annotations is in LICENSE-Unicode.txt.
+The data was combined and reorganized for browsing, name search and skin tone selection.
+
+Noto Emoji 2D graphics from Google, release v2026-09-24-unicode18_0.
+https://github.com/googlefonts/noto-emoji/tree/v2026-09-24-unicode18_0
+The graphics were rasterized from the source SVG to 64 × 64 PNG and bundled in images.bin.
+The Apache 2.0 license for the Noto graphics is in LICENSE-Noto.txt.
+The waved regional flags come from third_party/region-flags/waved-svg.
+See LICENSE-Flags.txt for the copyright status and original sources.

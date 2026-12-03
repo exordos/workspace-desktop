@@ -381,10 +381,11 @@ struct Received {
     read_boundary: Option<read_boundary::Fixture>, // Серверная граница чтения и отложенные счётчики.
     reactions: Option<reactions::Fixture>,         // Реакция в истории и её серверные команды.
     sent: Mutex<Vec<(Uuid, &'static str)>>, // Публичный UUID и тема принятого POST в порядке поступления.
-    ready: AtomicUsize,                     // Сколько подключений подтвердили готовность через WSS.
-    targets: AtomicUsize,                   // Сколько проверок доступа к стриму вернул HTTPS.
-    direct_topic_changed: AtomicBool,       // Стрим лички объявляет другую тему по умолчанию.
-    direct_topics: bool,                    // Каталог возвращает общую и дополнительную темы лички.
+    direct_body: Option<&'static str>, // Ожидаемый текст личного POST; без него используется MARKER.
+    ready: AtomicUsize,                // Сколько подключений подтвердили готовность через WSS.
+    targets: AtomicUsize,              // Сколько проверок доступа к стриму вернул HTTPS.
+    direct_topic_changed: AtomicBool,  // Стрим лички объявляет другую тему по умолчанию.
+    direct_topics: bool,               // Каталог возвращает общую и дополнительную темы лички.
     direct_encrypted: AtomicBool, // После открытия редактора обычный текст может стать недоступен.
     direct_unavailable: AtomicBool, // Проверка стрима лички временно отвечает 503.
     delayed: Option<DelayedHistory>, // Сценарий позднего ответа, если тест его включил.
@@ -789,11 +790,13 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             Some(NEXT_DIRECT_TOPIC) => NEXT_DIRECT_TOPIC,
             _ => panic!("Отправка в неожиданную тему лички"),
         };
-        assert_eq!(post["payload"]["content"], MARKER);
+        let expected_body = state.direct_body.unwrap_or(MARKER);
+        assert_eq!(post["payload"]["content"], expected_body);
         let canonical = post["uuid"].as_str().unwrap();
         let id = Uuid::new_v5(&Uuid::parse_str(topic).unwrap(), canonical.as_bytes());
         let mut sent = state.sent.lock().unwrap();
-        let row = direct_message(id, topic, sent.len());
+        let mut row = direct_message(id, topic, sent.len());
+        row["payload"]["content"] = json!(expected_body);
         sent.push((id, topic));
         return json_response(StatusCode::CREATED, row);
     }
@@ -1500,7 +1503,7 @@ fn folder_creation_reaches_https_and_returns_through_the_core_snapshot(cx: &mut 
     assert_eq!(folder["title"], "Папка проверки");
 }
 
-/// Открывает дополнительную тему личной переписки и отправляет сообщение в неё.
+/// Отправляет сообщение с раскрытым шорткодом в точную тему личной переписки.
 #[gpui::test]
 fn direct_topic_click_and_submission_preserve_exact_topic(cx: &mut TestAppContext) {
     const EXPAND: &str = "catalog-stream-expand-10000000-0000-4000-8000-000000000005";
@@ -1510,6 +1513,7 @@ fn direct_topic_click_and_submission_preserve_exact_topic(cx: &mut TestAppContex
     cx.update(bind_keys);
     let server = Server::serve(Received {
         direct_topics: true,
+        direct_body: Some("Привет 😄"),
         ..Received::default()
     });
     let profile = tempfile::tempdir().unwrap();
@@ -1554,7 +1558,9 @@ fn direct_topic_click_and_submission_preserve_exact_topic(cx: &mut TestAppContex
         },
     );
     click(ui, "workspace-composer-editor");
-    ui.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string(MARKER.to_owned())));
+    ui.update(|_, app| {
+        app.write_to_clipboard(ClipboardItem::new_string("Привет :smile:".into()));
+    });
     ui.simulate_keystrokes("secondary-v");
     ui.run_until_parked();
     click(ui, "conversation-send");

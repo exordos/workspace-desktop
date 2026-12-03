@@ -8,10 +8,12 @@ const ID: &str = "10000000-0000-4000-8000-000000000910";
 const CATALOG: &str = "/api/workspace/v1/messenger/stickers/";
 const IMPORT: &str = "/api/workspace/v1/messenger/stickers/actions/import_archive/invoke";
 const IAM: &str = "/api/core/v1/iam/clients/default/actions/introspect";
+const STICKER_TAB: &str = "composer-stickers-tab";
 const TILE: &str = "sticker-select-10000000-0000-4000-8000-000000000910";
 const FAVORITE: &str = "sticker-favorite-10000000-0000-4000-8000-000000000910";
 const EDIT: &str = "sticker-admin-10000000-0000-4000-8000-000000000910";
 const DELETE: &str = "sticker-delete-10000000-0000-4000-8000-000000000910";
+const STICKER_MESSAGE: &str = "history-sticker-message";
 const IMAGE: &str = "history-sticker-image-10000000-0000-4000-8000-000000000910";
 const UNAVAILABLE: &str = "history-sticker-unavailable-10000000-0000-4000-8000-000000000910";
 const ARCHIVE: &[u8] =
@@ -20,10 +22,12 @@ const ARCHIVE: &[u8] =
 /// Возвращает карточку и фиксирует фактические доставки медиа и сообщения.
 #[derive(Default)]
 pub(super) struct Fixture {
-    posted: Mutex<Option<Value>>, // Успешная запись стикера появляется в истории.
-    downloads: AtomicUsize,       // Сколько авторизованных ответов с PNG запросил клиент.
-    favorite: AtomicBool,         // Персональная запись избранного на сервере.
-    deleted: AtomicBool,          // Удалённая карточка пропадает из каталога, но не из сообщения.
+    history: Mutex<Option<Value>>, // Единственное серверное сообщение со стикером.
+    received_post: AtomicBool,     // Сервер принял тело отправки до выдачи квитанции.
+    held_post: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает первую квитанцию.
+    downloads: AtomicUsize,        // Сколько авторизованных ответов с PNG запросил клиент.
+    favorite: AtomicBool,          // Персональная запись избранного на сервере.
+    deleted: AtomicBool,           // Удалённая карточка пропадает из каталога, но не из сообщения.
 }
 
 impl Fixture {
@@ -35,7 +39,7 @@ impl Fixture {
             || (path == MESSAGES
                 && (request.method() == Method::POST
                     || (query_value(request, "stream_uuid") == Some(STREAM)
-                        && self.posted.lock().unwrap().is_some())))
+                        && self.history.lock().unwrap().is_some())))
     }
 
     /// Проверяет тему и возвращает карточку, кадры или принятую строку разговора.
@@ -125,12 +129,17 @@ impl Fixture {
                 let id = Uuid::new_v5(&Uuid::parse_str(TOPIC).unwrap(), canonical.as_bytes());
                 let mut row = direct_message(id, TOPIC, 1);
                 row["payload"] = post["payload"].clone();
-                *self.posted.lock().unwrap() = Some(row.clone());
+                let held = self.held_post.lock().unwrap().take();
+                self.received_post.store(true, Ordering::SeqCst);
+                if let Some(release) = held {
+                    let _ = release.await;
+                }
+                *self.history.lock().unwrap() = Some(row.clone());
                 json_response(StatusCode::CREATED, row)
             }
             (&Method::GET, MESSAGES) => {
-                let posted = self.posted.lock().unwrap();
-                json_response(StatusCode::OK, json!([posted.as_ref().unwrap()]))
+                let history = self.history.lock().unwrap();
+                json_response(StatusCode::OK, json!([history.as_ref().unwrap()]))
             }
             _ => json_response(StatusCode::NOT_FOUND, Value::Null),
         }
@@ -184,12 +193,16 @@ fn sticker_admin_sends_multipart_and_updates_only_changed_fields() {
     });
 }
 
-/// Выбирает стикер мышью, дожидается сетевой записи и сохраняет текст в редакторе.
+/// Проверяет стикер до и после квитанции, сохранение черновика и удаление из каталога.
 #[gpui::test]
 fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestAppContext) {
     cx.update(bind_keys);
+    let (release, gate) = oneshot::channel();
     let server = Server::serve(Received {
-        stickers: Some(Fixture::default()),
+        stickers: Some(Fixture {
+            held_post: Mutex::new(Some(gate)),
+            ..Fixture::default()
+        }),
         ..Received::default()
     });
     let fixture = server.state.stickers.as_ref().unwrap();
@@ -222,6 +235,12 @@ fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestA
     click(ui, "composer-stickers");
     until(
         ui,
+        "вкладка стикеров общей панели",
+        |ui| ui.debug_bounds(STICKER_TAB).is_some(),
+    );
+    click(ui, STICKER_TAB);
+    until(
+        ui,
         "карточка и авторизованное превью",
         |ui| ui.debug_bounds(TILE).is_some() && fixture.downloads.load(Ordering::SeqCst) != 0,
     );
@@ -234,17 +253,48 @@ fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestA
     click(ui, TILE);
     until(
         ui,
-        "отправленный стикер появился в истории",
-        |ui| fixture.posted.lock().unwrap().is_some() && ui.debug_bounds(IMAGE).is_some(),
+        "стикер появился в истории до подтверждения отправки",
+        |ui| fixture.received_post.load(Ordering::SeqCst) && ui.debug_bounds(IMAGE).is_some(),
     );
+    assert!(fixture.history.lock().unwrap().is_none());
+    assert_sticker_layout(ui);
     ui.read(|app| {
         let view = client.read(app).conversation.as_ref().unwrap().read(app);
         let composer = view.tested_composer().unwrap().read(app);
         assert!(!composer.tested_sticker_picker_open());
         assert_eq!(composer.draft(app), MARKER);
     });
+    release.send(()).unwrap();
+    until(
+        ui,
+        "история приняла серверное сообщение",
+        |ui| {
+            let id = fixture
+                .history
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|message| Uuid::parse_str(message["uuid"].as_str().unwrap()).unwrap());
+            id.is_some_and(|id| {
+                ui.read(|app| {
+                    client
+                        .read(app)
+                        .conversation
+                        .as_ref()
+                        .is_some_and(|view| view.read(app).can_reveal_message(id))
+                })
+            }) && ui.debug_bounds(IMAGE).is_some()
+        },
+    );
+    assert_sticker_layout(ui);
 
     click(ui, "composer-stickers");
+    until(
+        ui,
+        "вкладка стикеров при повторном открытии",
+        |ui| ui.debug_bounds(STICKER_TAB).is_some(),
+    );
+    click(ui, STICKER_TAB);
     until(ui, "IAM разрешил управление", |ui| {
         ui.debug_bounds("sticker-manage").is_some()
             && ui.debug_bounds(TILE).is_some()
@@ -279,6 +329,60 @@ fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestA
         "удалённый стикер заменился заглушкой в истории",
         |ui| fixture.deleted.load(Ordering::SeqCst) && ui.debug_bounds(UNAVAILABLE).is_some(),
     );
+    assert_eq!(
+        ui.debug_bounds(UNAVAILABLE),
+        ui.debug_bounds(STICKER_MESSAGE)
+    );
+    assert_sticker_layout(ui);
+}
+
+/// Открывает свежий профиль с готовым входящим стикером на сервере.
+#[gpui::test]
+fn loaded_sticker_history_has_image_and_time_without_bubble(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let mut row = direct_message(Uuid::from_u128(911), TOPIC, 1);
+    row["author_uuid"] = json!(PEER);
+    row["payload"]["content"] = json!(format!("![sticker](urn:sticker:{ID})"));
+    let server = Server::serve(Received {
+        stickers: Some(Fixture {
+            history: Mutex::new(Some(row)),
+            ..Fixture::default()
+        }),
+        ..Received::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) = cx.add_window_view(|_, cx| Client::new(Options::default(), runtime, cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1440.), px(900.)));
+    until(
+        ui,
+        "личка с входящим стикером в каталоге",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "загруженное изображение входящего стикера",
+        |ui| ui.debug_bounds(IMAGE).is_some(),
+    );
+    assert_sticker_layout(ui);
+}
+
+/// Проверяет ограниченный размер области и положение времени без фона обычного сообщения.
+fn assert_sticker_layout(ui: &mut VisualTestContext) {
+    let sticker = ui.debug_bounds(STICKER_MESSAGE).expect("область стикера");
+    let time = ui
+        .debug_bounds("history-media-time")
+        .expect("плашка времени");
+    assert!(sticker.size.width <= px(160.) && sticker.size.height <= px(160.));
+    assert!(time.left() >= sticker.left() && time.top() >= sticker.top());
+    assert!(time.right() < sticker.right() && time.bottom() < sticker.bottom());
+    assert!(ui.debug_bounds("message-bubble-surface").is_none());
 }
 
 /// Читает настоящий каталог и проверяет медиа и право управления тестовых входов.

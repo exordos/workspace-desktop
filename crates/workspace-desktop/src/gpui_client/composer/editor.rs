@@ -30,12 +30,12 @@ use references::{ReferenceSpan, References};
 use text_menu::TextMenu;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context, CursorStyle,
-    Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Style, TextAlign,
-    TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardEntry, ClipboardItem, ContentMask, Context,
+    CursorStyle, Element, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, InspectorElementId, KeyBinding, KeyDownEvent,
+    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollWheelEvent, Style,
+    TextAlign, TextRun, TextStyle, UTF16Selection, UnderlineStyle, Window, WrappedLine, div, fill,
+    point, prelude::*, px, relative, rgb, rgba, size,
 };
 
 /// Действия клавиатуры внутри редактора. Печатные символы передаёт система ввода macOS.
@@ -189,6 +189,14 @@ impl Editor {
     /// Не даёт отправить ещё не подтверждённую системную композицию.
     pub(super) fn composing(&self) -> bool {
         self.marked.is_some()
+    }
+
+    /// Вставляет выбранный эмодзи на место выделения после завершения системного ввода.
+    pub(super) fn insert_picker_emoji(&mut self, glyph: &str, cx: &mut Context<Self>) -> bool {
+        self.can_format()
+            && self
+                .with_current_input(|editor| editor.replace(editor.selection(), glyph, cx))
+                .is_some()
     }
 
     /// Очищает сохранённый текст, сохраняя фокус текущего редактора.
@@ -794,6 +802,7 @@ impl Render for Editor {
         } else {
             0x51545c
         };
+        let menu = self.render_reference_menu(window, cx);
         div()
             .id("workspace-composer-editor")
             .debug_selector(|| "workspace-composer-editor".into())
@@ -886,8 +895,8 @@ impl Render for Editor {
             .child(
                 div()
                     .relative()
-                    .child(self.render_surface(cx))
-                    .children(self.render_reference_menu(window, cx)),
+                    .child(self.render_surface(menu.at_caret, cx))
+                    .children(menu.above_field),
             )
             .children(self.render_text_menu(window, cx))
     }
@@ -941,9 +950,14 @@ impl Editor {
 impl Editor {
     /// Рисует редактор и кратко подсвечивает только последнее изменение диктовки.
     #[cfg(target_os = "macos")]
-    fn render_surface(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_surface(
+        &self,
+        emoji_menu: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let surface = EditorSurface {
             editor: cx.entity(),
+            emoji_menu,
             effect: self.dictation_text_effect(),
             progress: 0.,
         };
@@ -968,9 +982,14 @@ impl Editor {
 
     /// Рисует поверхность редактора.
     #[cfg(not(target_os = "macos"))]
-    fn render_surface(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn render_surface(
+        &self,
+        emoji_menu: Option<AnyElement>,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         EditorSurface {
             editor: cx.entity(),
+            emoji_menu,
         }
     }
 }
@@ -1036,6 +1055,7 @@ impl TextLayout {
 /// Поверхность текста. В фазе отрисовки регистрирует системный обработчик.
 struct EditorSurface {
     editor: Entity<Editor>, // Редактор, которому принадлежат текст и фокус.
+    emoji_menu: Option<AnyElement>, // Подсказки, которым нужны координаты курсора текущего кадра.
     #[cfg(target_os = "macos")]
     effect: Option<dictation::TextEffect>, // Диапазон последнего изменившегося снимка.
     #[cfg(target_os = "macos")]
@@ -1352,6 +1372,28 @@ impl Element for EditorSurface {
         } else {
             previous.clamp(px(0.), layout.max_scroll)
         };
+        if let Some(mut menu) = self.emoji_menu.take()
+            && let Some(caret) = layout.position(editor.caret)
+            && (bounds.top()..bounds.bottom()).contains(&caret.y)
+        {
+            // Сначала проверяем место над строкой. Для верхней строки используем место под ней.
+            let size = menu.layout_as_root(AvailableSpace::min_size(), window, cx);
+            let margin = px(4.);
+            let viewport = window.viewport_size();
+            let top = caret.y - size.height - margin;
+            let bottom = caret.y + layout.line_height + margin;
+            let y = if top >= margin { top } else { bottom };
+            window.defer_draw(
+                menu,
+                point(
+                    caret
+                        .x
+                        .clamp(margin, (viewport.width - size.width - margin).max(margin)),
+                    y.clamp(margin, (viewport.height - size.height - margin).max(margin)),
+                ),
+                2,
+            );
+        }
         layout
     }
 
