@@ -120,8 +120,8 @@ struct Row {
 /// Подпись рядом с отметкой доставки.
 #[derive(Clone, Eq, PartialEq)]
 enum RowTime {
-    Sent(Option<String>),  // Местное время принятого сообщения, если оно известно.
-    Pending(&'static str), // Ключ пояснения для локального сообщения.
+    Sent(Option<String>), // Местное время принятого сообщения, если оно известно.
+    Pending(Option<&'static str>), // Пояснение сбоя или неопределённого исхода, если оно есть.
 }
 
 impl RowTime {
@@ -129,7 +129,7 @@ impl RowTime {
     fn caption(&self, language: Language) -> Option<SharedString> {
         match self {
             Self::Sent(time) => time.clone().map(Into::into),
-            Self::Pending(key) => Some(language.tr(key).into()),
+            Self::Pending(key) => key.map(|key| language.tr(key).into()),
         }
     }
 }
@@ -4340,25 +4340,43 @@ fn prepare_row_body(
     (body, media)
 }
 
-/// Определяет подпись очереди, чтобы ожидание и неизвестный исход различались.
-fn delivery_caption_key(status: DeliveryStatus) -> &'static str {
+/// Даёт пояснение к сбою или неизвестному исходу. При отправке хватает значка часов.
+fn delivery_caption_key(status: DeliveryStatus) -> Option<&'static str> {
     match status {
-        DeliveryStatus::Waiting => "desktop.messenger.history.deliveryQueued",
-        DeliveryStatus::Sending => "message.sending",
-        DeliveryStatus::Unknown => "desktop.messenger.history.deliveryUnknown",
+        DeliveryStatus::Waiting | DeliveryStatus::Sending => None,
+        DeliveryStatus::Unknown => Some("desktop.messenger.history.deliveryUnknown"),
         DeliveryStatus::Blocked(SendBlock::AccessLost) => {
-            "desktop.messenger.history.deliveryNoAccess"
+            Some("desktop.messenger.history.deliveryNoAccess")
         }
         DeliveryStatus::Blocked(SendBlock::EncryptionUnavailable) => {
-            "desktop.messenger.history.deliveryPlaintextUnavailable"
+            Some("desktop.messenger.history.deliveryPlaintextUnavailable")
         }
-        DeliveryStatus::Rejected(_) => "desktop.messenger.history.deliveryRejected",
+        DeliveryStatus::Rejected(_) => Some("desktop.messenger.history.deliveryRejected"),
     }
 }
 
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    /// Очередь и отправка отображают значок без подписи, а сбои сохраняют пояснение.
+    #[test]
+    fn pending_delivery_has_no_caption() {
+        for status in [DeliveryStatus::Waiting, DeliveryStatus::Sending] {
+            assert!(
+                RowTime::Pending(delivery_caption_key(status))
+                    .caption(Language::Ru)
+                    .is_none()
+            );
+        }
+        for status in [DeliveryStatus::Unknown, DeliveryStatus::Rejected(Some(400))] {
+            assert!(
+                RowTime::Pending(delivery_caption_key(status))
+                    .caption(Language::Ru)
+                    .is_some()
+            );
+        }
+    }
 
     /// Выделяемые участки останавливаются на обеих сторонах каждого secret fragment.
     #[test]
