@@ -175,7 +175,8 @@ impl TrafficLightHoverMonitor {
                 .collect::<Option<Vec<_>>>()?
                 .try_into()
                 .ok()?;
-            let tracking_view: Retained<NSObject> = msg_send_id![&*buttons[0], superview]?;
+            let tracking_view: Option<Retained<NSObject>> = msg_send_id![&*buttons[0], superview];
+            let tracking_view = tracking_view?;
 
             // Конвертация берёт реальные границы кнопок даже при разных супервью.
             let rects: [NSRect; 3] = buttons.clone().map(|button| {
