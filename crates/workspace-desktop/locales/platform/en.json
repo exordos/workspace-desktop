@@ -1,4 +1,8 @@
 {
   "desktop.menu.showWindow": "Show window",
-  "desktop.menu.quit": "Quit"
+  "desktop.menu.quit": "Quit",
+  "desktop.window.minimize": "Minimize",
+  "desktop.window.maximize": "Maximize",
+  "desktop.window.restore": "Restore",
+  "desktop.window.close": "Close"
 }

@@ -1,9 +1,14 @@
 //! Связывает главное окно GPUI с треем, уведомлениями и остановкой фоновой работы.
 //! Здесь находятся настройки окна и обработчики системных действий.
 
+pub(super) mod header;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
+#[cfg(target_os = "linux")]
+mod wayland_frame;
 mod window_size;
+#[cfg(target_os = "windows")]
+mod windows_frame;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +73,9 @@ type NativeWindow = std::convert::Infallible;
 
 actions!(workspace_window, [Quit]);
 
+/// Заголовок главного окна в системном списке окон и на экране входа.
+pub(super) const WINDOW_TITLE: &str = "Workspace Desktop";
+
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Держит адаптеры одного рабочего окна до штатного выхода приложения.
@@ -104,9 +112,15 @@ impl WindowPlatform {
             )),
             window_bounds: Some(WindowBounds::centered(window_size::load(profile), app)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Workspace Desktop".into()),
-                ..Default::default()
+                title: Some(WINDOW_TITLE.into()),
+                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+                #[cfg(target_os = "macos")]
+                traffic_light_position: Some(gpui::point(px(12.), px(10.))),
+                #[cfg(not(target_os = "macos"))]
+                traffic_light_position: None,
             }),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
             ..Default::default()
         }
     }
@@ -231,6 +245,8 @@ impl WindowPlatform {
             _menu_task: menu_task,
             _click_task: click_task,
         });
+        // Первая отрисовка могла пройти до подключения оконной панели.
+        window.update(app, |_, window, _| window.refresh())?;
         app.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         app.on_action(|_: &Quit, app| Self::request_quit(app));
         #[cfg(target_os = "macos")]

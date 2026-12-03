@@ -15,7 +15,7 @@ mod updates;
 use std::collections::HashMap;
 
 use gpui::{
-    AnyView, Context, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
+    AnyView, Context, Div, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
     prelude::*, px,
 };
 use workspace_core::{
@@ -48,7 +48,7 @@ use super::{
     },
     mail::LiveMail,
     next_control,
-    platform_window::WindowPlatform,
+    platform_window::{WindowPlatform, header::WindowHeader},
     previous_control,
     right_panel::{Back, CloseAll, RightPanel},
     runtime::{RuntimeClient, StartupError},
@@ -1262,6 +1262,19 @@ impl Render for Client {
         self.open_requested_encrypted_channel(window, cx);
         self.sync_conversation_read_visibility(window, cx);
         let palette = Palette::for_window(window, cx);
+        let content = self.render_content(palette, window, cx);
+        WindowHeader::frame(content, window, cx)
+    }
+}
+
+impl Client {
+    /// Раскладывает экран внутри окна и подключает панель к экранам без разделов.
+    fn render_content(
+        &mut self,
+        palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let locale = super::preferences::Preferences::read(cx).language;
         let root = div()
             .size_full()
@@ -1294,6 +1307,7 @@ impl Render for Client {
             }));
         if let Some(sign_in) = &self.sign_in {
             return root
+                .children(WindowHeader::standalone(window, cx, palette))
                 .children(updates::UpdateCheck::notice(
                     &self.updates,
                     palette,
@@ -1304,7 +1318,9 @@ impl Render for Client {
         }
 
         if let Some(licenses) = &self.licenses {
-            return root.child(div().flex().flex_1().min_h_0().child(licenses.clone()));
+            return root
+                .children(WindowHeader::standalone(window, cx, palette))
+                .child(div().flex().flex_1().min_h_0().child(licenses.clone()));
         }
 
         let route_error = self.shell.route_error();
