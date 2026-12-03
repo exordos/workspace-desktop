@@ -23,6 +23,14 @@
       <Directory Id="LocalAppDataFolder">
         <Directory Id="LocalPrograms" Name="Programs">
           <Directory Id="INSTALLFOLDER" Name="Workspace Desktop">
+            <?ifdef OpenBlasDll ?>
+              <Component Id="OpenBlasRuntime" Guid="13D1FEF8-C48E-4BC2-B787-300EF32B43AB" Win64="yes">
+                <File Id="OpenBlasDll" Source="$(var.OpenBlasDll)" Name="libopenblas.dll" />
+                <File Id="OpenBlasLicense" Source="$(var.OpenBlasLicense)" Name="OpenBLAS-LICENSE.txt" />
+                <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                               Name="OpenBlasRuntime" Type="integer" Value="1" KeyPath="yes" />
+              </Component>
+            <?endif?>
             <Component Id="DesktopClient" Guid="03EA48E7-05FE-47E0-AB65-4F490EAB5199" Win64="yes">
               <File Id="DesktopExe" Source="$(var.Executable)" Name="workspace-desktop.exe">
                 <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
@@ -60,6 +68,9 @@
     </Directory>
     <Feature Id="Desktop" Level="1">
       <ComponentRef Id="DesktopClient" />
+      <?ifdef OpenBlasDll ?>
+        <ComponentRef Id="OpenBlasRuntime" />
+      <?endif?>
       <ComponentRef Id="EmojiLicenses" />
       <?if $(var.Prerelease) = no ?>
         <ComponentRef Id="StableChannel" />

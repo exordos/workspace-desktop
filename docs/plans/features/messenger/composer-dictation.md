@@ -69,6 +69,50 @@
 - Проверить приёмку захвата на каждой поддерживаемой платформе; системное разрешение микрофона и сборка `whisper.cpp` платформозависимы.
 - Проверить качество на русской речи, английских технических словах, фоновых шумах и длинной записи, включая финальный снимок после остановки.
 
+## Диагностика распознавания на Windows
+
+Журнал связывает по `session` готовность модели, первый аудиоблок, начало и длительность первого и финального проходов. `whisper_cpu` показывает, какие инструкции использует CPU-движок Whisper. `first_text_snapshot` отмечает первый непустой снимок во время записи. В журнал попадают длительность аудио, число сегментов и признак наличия текста.
+
+Чтобы собрать журнал установленного приложения без консоли, запусти его через `Start-Process -FilePath $exe -RedirectStandardError $log`, где `$exe` содержит путь к `workspace-desktop.exe`, а `$log` — путь для журнала.
+
+Чтобы проверить движок отдельно от микрофона, запусти тест с профилем, где уже лежит проверенный `models/whisper/ggml-small-q5_1.bin`. В PowerShell можно подготовить запись голосом Microsoft Irina из русскоязычного пакета Windows.
+
+```powershell
+$wavPath = Join-Path $env:TEMP 'workspace-dictation-test.wav'
+$env:WORKSPACE_DICTATION_TEST_PCM = Join-Path $env:TEMP 'workspace-dictation-test.pcm'
+$voice = New-Object -ComObject SAPI.SpVoice
+$irina = $voice.GetVoices() | Where-Object { $_.GetDescription() -like '*Irina*' } |
+    Select-Object -First 1
+if (-not $irina) { throw 'Голос Microsoft Irina отсутствует' }
+$voice.Voice = $irina
+$stream = New-Object -ComObject SAPI.SpFileStream
+$stream.Format.Type = 18 # Моно PCM, 16 кГц, 16 бит.
+$stream.Open($wavPath, 3, $false)
+$voice.AudioOutputStream = $stream
+$null = $voice.Speak('Привет, это проверка голосового ввода. Проверяем распознавание русского текста на компьютере.')
+$stream.Close()
+$wav = [IO.File]::ReadAllBytes($wavPath)
+if ([Text.Encoding]::ASCII.GetString($wav, 38, 4) -ne 'data') { throw 'Неожиданный заголовок WAV' }
+[IO.File]::WriteAllBytes($env:WORKSPACE_DICTATION_TEST_PCM, $wav[46..($wav.Length - 1)])
+$env:WORKSPACE_DICTATION_TEST_PROFILE = 'C:\path\to\test-profile'
+cargo test -p workspace-desktop --lib whisper_transcribes_russian_pcm -- --ignored --nocapture
+```
+
+Тест печатает время обработки первых 1,2 секунды и полной записи и проверяет текст обоих снимков. Windows CI собирает GGML для базового x64 с `SOURCE_DATE_EPOCH`, `GGML_NATIVE=OFF` и оптимизацией MSVC `/O2`. Поля `whisper_cpu` относятся к этому ядру GGML. Для матричных вычислений OpenBLAS отдельно выбирает быстрые инструкции на компьютере пользователя. В MSI библиотека и её лицензия лежат рядом с клиентом. Whisper на Windows подбирает размер контекста по длительности аудио с запасом для конца фразы.
+
+Для проверки настроек Windows-релиза распакуй архив OpenBLAS из шага CI, укажи его каталог в `OPENBLAS_PATH` и подготовь звуковой файл и профиль как выше. Для запуска теста добавь каталог `bin` в `PATH`.
+
+```powershell
+$env:SOURCE_DATE_EPOCH = (git log -1 '--format=%ct')
+$env:GGML_NATIVE = 'OFF'
+$env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /Brepro'
+$env:CMAKE_CXX_FLAGS_RELEASE = $env:CMAKE_C_FLAGS_RELEASE
+$env:BLAS_INCLUDE_DIRS = "$($env:OPENBLAS_PATH.Replace('\', '/'))/include"
+$env:CMAKE_LIBRARY_PATH = "$($env:OPENBLAS_PATH.Replace('\', '/'))/lib"
+$env:Path = "$(Join-Path $env:OPENBLAS_PATH 'bin');$env:Path"
+cargo test -p workspace-desktop --release --target x86_64-pc-windows-msvc --target-dir target/dictation-release --features whisper-rs/openblas --lib whisper_transcribes_russian_pcm -- --ignored --nocapture
+```
+
 ## Экспериментальная UI-версия
 
 - В отдельной ветке `feat/local-composer-dictation` поле сообщения сохраняет постоянную тёмную поверхность `#1b1b1d` при обеих темах; внешняя оболочка использует палитру окна.
