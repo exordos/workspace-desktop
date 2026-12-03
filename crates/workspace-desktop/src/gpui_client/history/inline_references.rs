@@ -611,6 +611,7 @@ pub(super) fn measure_styled_text(
         style.refine(refinement);
     }
     let mut runs = Vec::new();
+    let mut valid_highlights = Vec::new();
     let mut offset = 0;
     for (range, highlight) in highlights {
         if range.start < offset
@@ -625,6 +626,7 @@ pub(super) fn measure_styled_text(
         }
         runs.push(style.clone().highlight(highlight).to_run(range.len()));
         offset = range.end;
+        valid_highlights.push((range, highlight));
     }
     if offset < text.len() {
         runs.push(style.to_run(text.len() - offset));
@@ -644,7 +646,9 @@ pub(super) fn measure_styled_text(
         let last_line = lines.last().map_or(px(0.), |line| line.width().ceil());
         width.max(metadata.trailing_width(last_line))
     });
-    (StyledText::new(text).with_runs(runs), width)
+    // GPUI применит те же диапазоны уже при раскладке. Так и текст, и резерв
+    // времени получат общий унаследованный стиль, даже если он изменился после render.
+    (StyledText::new(text).with_highlights(valid_highlights), width)
 }
 
 /// Рисует подложки и часы под глифами после того, как GPUI разложил текст по строкам.

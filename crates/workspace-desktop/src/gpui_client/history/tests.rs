@@ -1245,6 +1245,81 @@ fn service_history_summary_matches_the_exact_answer(cx: &mut TestAppContext) {
     }
 }
 
+/// Удерживает все строки многоабзацного сообщения и время внутри одного пузыря.
+#[gpui::test]
+fn long_formatted_message_and_metadata_stay_inside_bubble(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let (view, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        1..2,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    page.messages[0].body = MessageBody::Markdown(
+        concat!(
+        "Есть подтверждённый SMTP-релей, но готового полного провайдера IMAP+SMTP на проверенных стендах я не нашла.\n\n",
+        "На Orion работает `mailaas` (Exim), адрес `10.20.0.26`, порты **25/465/587**. Проверила открытые порты и SMTP-приветствие. **IMAP 143/993 там нет**, поэтому входящие, папки и синхронизацию на нём не проверить. Авторизацию и доставку писем не проверяла.\n\n",
+        "Для нашего Mail-коннектора есть ещё ограничение: текущий код принимает только публичные адреса провайдера, так что этот внутренний релей напрямую не подойдёт.\n\n",
+        "Для полного теста я бы взяла отдельный тестовый ящик Mail.ru: `imap.mail.ru:993` и `smtp.mail.ru:465`, оба с SSL/TLS, плюс отдельный пароль для внешнего приложения. [Официальная инструкция](https://help.mail.ru/mail/login/mailer/).  &#x20;",
+        )
+        .into(),
+    );
+    let id = page.messages[0].id;
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+
+    // Проверяем переход между широким и узким окном и обратную раскладку той же строки.
+    for width in [2200., 760., 400., 2200.] {
+        ui.simulate_resize(size(px(width), px(1600.)));
+        ui.run_until_parked();
+        let bubble = ui
+            .debug_bounds("message-bubble-surface")
+            .expect("пузырь виден");
+        let body = ui.debug_bounds("message-body").expect("тело сообщения видно");
+        let metadata = ui.debug_bounds("message-meta").expect("время видно");
+        ui.read(|app| {
+            let layout = view
+                .read(app)
+                .viewport
+                .tested_text_layout(id)
+                .expect("раскладка текста видна");
+            let shown = layout.text();
+            assert!(
+                shown.contains("Официальная инструкция"),
+                "последний абзац отсутствует: {shown:?}"
+            );
+            let (last, character) = shown
+                .char_indices()
+                .filter(|(_, c)| !c.is_whitespace())
+                .last()
+                .expect("сообщение не пустое");
+            let last_position = layout
+                .position_for_index(last)
+                .expect("последний символ размещён");
+            let last_end = layout
+                .position_for_index(last + character.len_utf8())
+                .expect("конец последнего символа размещён");
+            let last_bottom = last_position.y + layout.line_height();
+            assert!(
+                last_bottom <= body.bottom() + px(1.),
+                "ширина {width}: последняя строка за телом: {last_position:?}, {body:?}"
+            );
+            assert!(
+                last_bottom <= bubble.bottom() + px(1.),
+                "ширина {width}: последняя строка за пузырём: {last_position:?}, {bubble:?}"
+            );
+            assert!(
+                metadata.bottom() <= bubble.bottom() && metadata.top() >= bubble.top(),
+                "ширина {width}: время за пузырём: {metadata:?}, {bubble:?}"
+            );
+            assert!(
+                metadata.top() >= last_bottom - px(1.) || metadata.left() >= last_end.x - px(1.),
+                "ширина {width}: время перекрывает текст: {metadata:?}, {last_end:?}"
+            );
+        });
+    }
+}
+
 /// Проверяет автоматические и заданные автором переносы в видимой истории.
 #[gpui::test]
 fn history_wraps_text_only_when_needed(cx: &mut TestAppContext) {
