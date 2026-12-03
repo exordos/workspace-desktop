@@ -194,6 +194,14 @@ pub(in crate::gpui_client) const FIXED: [Shortcut; 5] = [
 ];
 
 impl Shortcut {
+    /// Показывает, относится ли назначение к запуску или остановке диктовки.
+    pub fn is_dictation(self) -> bool {
+        matches!(
+            self.id,
+            "composer.dictationToggle" | "composer.dictationHold"
+        )
+    }
+
     /// Возвращает название действия в выбранной локали.
     pub fn title(self, language: Language) -> &'static str {
         language.tr(self.title)
@@ -361,6 +369,7 @@ pub(in crate::gpui_client) fn validate(
     shortcut: Shortcut,
     binding: &str,
     settings: &PreferenceValues,
+    dictation_enabled: bool,
 ) -> Result<(), BindingError> {
     if let Some(side) = parse_modifier_side(binding) {
         #[cfg(not(target_os = "macos"))]
@@ -384,11 +393,7 @@ pub(in crate::gpui_client) fn validate(
     }
     if binding.starts_with("modifiers:") {
         let gesture = parse_modifier_binding(binding).ok_or(BindingError::Invalid)?;
-        let is_dictation = matches!(
-            shortcut.id,
-            "composer.dictationToggle" | "composer.dictationHold"
-        );
-        if !is_dictation {
+        if !shortcut.is_dictation() {
             return Err(BindingError::Invalid);
         }
         if !safe_modifier_gesture(gesture) {
@@ -438,7 +443,7 @@ pub(in crate::gpui_client) fn validate(
     {
         return Err(BindingError::Reserved);
     }
-    if SHORTCUT_GROUPS.into_iter().flatten().any(|other| {
+    if available_shortcuts(dictation_enabled).any(|other| {
         other.id != shortcut.id
             && other
                 .binding(settings)
@@ -466,15 +471,17 @@ pub(in crate::gpui_client) fn binding_from_key(key: &Keystroke) -> String {
 pub(in crate::gpui_client) fn matching(
     key: &Keystroke,
     settings: &PreferenceValues,
+    dictation_enabled: bool,
 ) -> Option<Shortcut> {
     if !settings.hotkeys_enabled {
         return None;
     }
-    let plain_hold_matches = DICTATION_HOLD_SHORTCUT
-        .binding(settings)
-        .filter(|binding| parse_modifier_side(binding).is_none())
-        .and_then(|binding| Keystroke::parse(binding).ok())
-        .is_some_and(|assigned| assigned.key == key.key && assigned.modifiers == key.modifiers);
+    let plain_hold_matches = dictation_enabled
+        && DICTATION_HOLD_SHORTCUT
+            .binding(settings)
+            .filter(|binding| parse_modifier_side(binding).is_none())
+            .and_then(|binding| Keystroke::parse(binding).ok())
+            .is_some_and(|assigned| assigned.key == key.key && assigned.modifiers == key.modifiers);
     if !plain_hold_matches
         && (!key.modifiers.control
             && !key.modifiers.alt
@@ -483,18 +490,22 @@ pub(in crate::gpui_client) fn matching(
     {
         return None;
     }
+    available_shortcuts(dictation_enabled).find(|shortcut| {
+        shortcut.binding(settings).is_some_and(|current| {
+            !current.starts_with("modifiers:")
+                && Keystroke::parse(current)
+                    .is_ok_and(|parsed| parsed.key == key.key && parsed.modifiers == key.modifiers)
+        })
+    })
+}
+
+/// Перечисляет команды, доступные на текущей платформе.
+fn available_shortcuts(dictation_enabled: bool) -> impl Iterator<Item = Shortcut> {
     SHORTCUT_GROUPS
         .into_iter()
         .flatten()
         .copied()
-        .find(|shortcut| {
-            shortcut.binding(settings).is_some_and(|current| {
-                !current.starts_with("modifiers:")
-                    && Keystroke::parse(current).is_ok_and(|parsed| {
-                        parsed.key == key.key && parsed.modifiers == key.modifiers
-                    })
-            })
-        })
+        .filter(move |shortcut| dictation_enabled || !shortcut.is_dictation())
 }
 
 /// Показывает сочетание в короткой записи текущей платформы.
@@ -663,24 +674,47 @@ mod tests {
         let search = SHORTCUT_GROUPS[0][7];
         let mut settings = PreferenceValues::default();
         assert_eq!(
-            validate(search, "tab", &settings),
+            validate(search, "tab", &settings, true),
             Err(BindingError::Reserved)
         );
         assert_eq!(
-            validate(search, "secondary-b", &settings),
+            validate(search, "secondary-b", &settings, true),
             Err(BindingError::Conflict)
         );
-        assert_eq!(validate(search, "ctrl-shift-j", &settings), Ok(()));
+        assert_eq!(validate(search, "ctrl-shift-j", &settings, true), Ok(()));
         settings.hotkeys.insert(search.id.into(), None);
-        assert!(matching(&Keystroke::parse("secondary-k").unwrap(), &settings).is_none());
+        assert!(matching(&Keystroke::parse("secondary-k").unwrap(), &settings, true).is_none());
         settings
             .hotkeys
             .insert(search.id.into(), Some("alt-j".into()));
         assert_eq!(
-            matching(&Keystroke::parse("alt-j").unwrap(), &settings)
+            matching(&Keystroke::parse("alt-j").unwrap(), &settings, true)
                 .unwrap()
                 .id,
             search.id
+        );
+    }
+
+    /// Сохранённая клавиша скрытой диктовки не мешает остальным назначениям.
+    #[test]
+    fn hidden_dictation_shortcuts_do_not_reserve_or_match_keys() {
+        let search = SHORTCUT_GROUPS[0][7];
+        let mut settings = PreferenceValues::default();
+        let binding = "alt-j";
+        let key = Keystroke::parse(binding).unwrap();
+        settings
+            .hotkeys
+            .insert(DICTATION_HOLD_SHORTCUT.id.into(), Some(binding.into()));
+
+        assert!(matching(&key, &settings, false).is_none());
+        assert_eq!(validate(search, binding, &settings, false), Ok(()));
+        assert_eq!(
+            matching(&key, &settings, true).unwrap().id,
+            DICTATION_HOLD_SHORTCUT.id
+        );
+        assert_eq!(
+            validate(search, binding, &settings, true),
+            Err(BindingError::Conflict)
         );
     }
 
@@ -689,20 +723,25 @@ mod tests {
     fn hold_shortcut_accepts_plain_keys_and_sided_command() {
         let hold = DICTATION_HOLD_SHORTCUT;
         let mut settings = PreferenceValues::default();
-        assert_eq!(validate(hold, "space", &settings), Ok(()));
-        assert_eq!(validate(hold, "a", &settings), Ok(()));
-        assert_eq!(validate(hold, "7", &settings), Ok(()));
+        assert_eq!(validate(hold, "space", &settings, true), Ok(()));
+        assert_eq!(validate(hold, "a", &settings, true), Ok(()));
+        assert_eq!(validate(hold, "7", &settings, true), Ok(()));
         assert_eq!(
-            validate(hold, "tab", &settings),
+            validate(hold, "tab", &settings, true),
             Err(BindingError::Reserved)
         );
         assert_eq!(
-            validate(hold, "secondary-b", &settings),
+            validate(hold, "secondary-b", &settings, true),
             Err(BindingError::Conflict)
         );
         #[cfg(target_os = "macos")]
         assert_eq!(
-            validate(DICTATION_SHORTCUT, "modifier:right-command", &settings),
+            validate(
+                DICTATION_SHORTCUT,
+                "modifier:right-command",
+                &settings,
+                true
+            ),
             Err(BindingError::Invalid)
         );
         #[cfg(target_os = "macos")]
@@ -720,13 +759,13 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             assert_eq!(hold.binding(&settings), Some("ctrl-shift-space"));
-            assert_eq!(validate(hold, "ctrl-shift-space", &settings), Ok(()));
+            assert_eq!(validate(hold, "ctrl-shift-space", &settings, true), Ok(()));
         }
         settings.hotkeys.insert(hold.id.into(), None);
         assert_eq!(hold.binding(&settings), None);
         settings.hotkeys.insert(hold.id.into(), Some("й".into()));
         assert_eq!(hold.binding(&settings), Some("й"));
-        assert_eq!(validate(hold, "й", &settings), Ok(()));
+        assert_eq!(validate(hold, "й", &settings, true), Ok(()));
     }
 
     /// Разрешает вложенные жесты, но запрещает точный дубль и Control+Option VoiceOver.
@@ -736,16 +775,20 @@ mod tests {
         let settings = PreferenceValues::default();
         let alt = modifier_binding(modifiers(false, true, false, false));
         let alt_shift = modifier_binding(modifiers(false, true, true, false));
-        assert_eq!(validate(DICTATION_HOLD_SHORTCUT, &alt, &settings), Ok(()));
         assert_eq!(
-            validate(DICTATION_HOLD_SHORTCUT, &alt_shift, &settings),
+            validate(DICTATION_HOLD_SHORTCUT, &alt, &settings, true),
+            Ok(())
+        );
+        assert_eq!(
+            validate(DICTATION_HOLD_SHORTCUT, &alt_shift, &settings, true),
             Err(BindingError::Conflict)
         );
         assert_eq!(
             validate(
                 DICTATION_HOLD_SHORTCUT,
                 &modifier_binding(modifiers(true, true, false, false)),
-                &settings
+                &settings,
+                true,
             ),
             Err(BindingError::Reserved)
         );
@@ -770,7 +813,8 @@ mod tests {
                     key: "alt".into(),
                     key_char: None,
                 },
-                &changed
+                &changed,
+                true,
             )
             .is_none()
         );

@@ -406,7 +406,11 @@ impl Client {
         if self.sign_in.is_some() || self.status().is_some() || self.shell.selected().is_none() {
             return;
         }
-        let Some(shortcut) = matching(&event.keystroke, Preferences::read(cx)) else {
+        let Some(shortcut) = matching(
+            &event.keystroke,
+            Preferences::read(cx),
+            crate::gpui_client::dictation::ui_enabled(cx),
+        ) else {
             return;
         };
         if self.right_panel.read(cx).has_modal() {

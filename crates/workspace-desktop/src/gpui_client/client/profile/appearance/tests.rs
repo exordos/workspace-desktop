@@ -19,7 +19,6 @@ use crate::gpui_client::{
     runtime::RuntimeClient,
 };
 
-#[cfg(target_os = "macos")]
 use crate::gpui_client::dictation;
 
 use super::*;
@@ -54,7 +53,6 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
     cx.update(|app| {
         bind_keys(app);
         Preferences::install(directory.path(), app);
-        #[cfg(target_os = "macos")]
         dictation::install(directory.path(), app);
     });
     let (runtime, _events) = RuntimeClient::start_in(directory.path().into()).unwrap();
@@ -98,15 +96,41 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
         ui.run_until_parked();
     };
     click(ui, "workspace-profile-trigger");
+    assert_eq!(
+        ui.debug_bounds("profile-dictation").is_some(),
+        cfg!(target_os = "macos"),
+    );
     click(ui, "profile-settings");
-    let settings = ui.debug_bounds("profile-settings-page").unwrap();
-    ui.simulate_event(gpui::ScrollWheelEvent {
-        position: settings.center(),
-        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(1200.))),
-        ..Default::default()
+    assert!(ui.debug_bounds("profile-settings-page").is_some());
+    assert!(ui.debug_bounds("profile-dictation-button-hold").is_none());
+    assert!(ui.debug_bounds("profile-dictation-memory-saver").is_none());
+    assert!(ui.debug_bounds("profile-dictation-cache").is_none());
+    #[cfg(not(target_os = "macos"))]
+    {
+        click(ui, "profile-hotkeys");
+        assert!(ui.debug_bounds("profile-hotkeys-dialog").is_some());
+        assert!(
+            ui.debug_bounds("profile-hotkey-composer.dictationToggle")
+                .is_none()
+        );
+        assert!(
+            ui.debug_bounds("profile-hotkey-composer.dictationHold")
+                .is_none()
+        );
+        click(ui, "profile-hotkeys-close");
+    }
+    ui.update(|_, app| {
+        app.set_global(dictation::EnableDictationUi);
     });
-    ui.run_until_parked();
-    #[cfg(target_os = "macos")]
+    click(ui, "profile-back");
+    click(ui, "profile-dictation");
+    assert!(ui.debug_bounds("profile-dictation-page").is_some());
+    assert!(ui.read(|app| {
+        client.read(app).right_panel.read(app).is_active(&PanelKey {
+            scope: Scope::Account(session.clone()),
+            id: "profile-dictation".into(),
+        })
+    }));
     {
         assert!(ui.debug_bounds("profile-dictation-cache").is_some());
         assert!(ui.debug_bounds("profile-dictation-model-status").is_some());
@@ -139,6 +163,16 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
         click(ui, hold);
         assert!(!ui.read(|app| Preferences::read(app).dictation_button_hold_to_record));
     }
+    click(ui, "profile-dictation-hotkeys");
+    assert!(
+        ui.debug_bounds("profile-hotkey-composer.dictationToggle")
+            .is_some()
+    );
+    assert!(
+        ui.debug_bounds("profile-hotkey-composer.dictationHold")
+            .is_some()
+    );
+    click(ui, "profile-hotkeys-close");
     click(ui, "profile-back");
     click(ui, "profile-appearance");
     let animations = "right-panel-appearance-animations";
@@ -239,7 +273,6 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
             ..owner.clone()
         };
         assert!(!Preferences::read_for(app, &other_project).show_full_quote_text);
-        #[cfg(target_os = "macos")]
         assert!(!Preferences::dictation_memory_saver(app));
         let appearance = &Preferences::read(app).appearance;
         assert_eq!(appearance.theme, ThemeChoice::Dark);

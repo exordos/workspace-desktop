@@ -109,12 +109,15 @@
     "conversation": {
       "select": "Select a conversation"
     },
+    "dictation": {
+      "title": "Dictation"
+    },
     "general": {
       "saveFailed": "Could not save settings",
       "separateCallWindow": "Open calls in a separate window",
       "dictationMemorySaver": "Memory saver",
       "dictationButtonHold": "Hold the microphone button to record",
-      "dictationButtonHoldHint": "Hold the microphone button in the composer while you speak. Keyboard shortcuts are configured separately.",
+      "dictationButtonHoldHint": "Hold the microphone button in the composer while you speak.",
       "dictationMemorySaverHint": "When enabled, unload the speech model after 5 minutes without dictation.",
       "dictationMemoryExplanation": "Keeping the model loaded uses RAM. Unloading frees memory, but the next dictation may take longer to start.",
       "dictationUnloadNow": "Unload model now",

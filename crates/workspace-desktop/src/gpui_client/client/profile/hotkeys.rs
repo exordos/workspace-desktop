@@ -10,6 +10,7 @@ use workspace_core::context::OwnerContext;
 
 use crate::gpui_client::preferences::shortcuts::{DICTATION_HOLD_SHORTCUT, DICTATION_SHORTCUT};
 use crate::gpui_client::{
+    dictation,
     preferences::{
         Language, Preferences,
         shortcuts::{
@@ -43,6 +44,7 @@ struct Recording {
 pub(in crate::gpui_client::client) struct Hotkeys {
     host: WeakEntity<RightPanel>, // Слой окна, который закрывает диалог.
     owner: OwnerContext,          // Владелец назначений в открытом диалоге.
+    dictation_only: bool,         // Показывает только сочетания со страницы диктовки.
     search: Entity<TextInput>,    // Ввод для фильтра по названию действия.
     scroll: ScrollHandle,         // Положение списка при редактировании.
     focus: HashMap<&'static str, FocusHandle>, // Фокус кнопок этого окна.
@@ -62,6 +64,7 @@ impl Hotkeys {
     pub(super) fn new(
         host: WeakEntity<RightPanel>,
         owner: OwnerContext,
+        dictation_only: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let language = Preferences::read(cx).language;
@@ -84,6 +87,7 @@ impl Hotkeys {
         Self {
             host,
             owner,
+            dictation_only,
             search,
             scroll: ScrollHandle::new(),
             focus: HashMap::new(),
@@ -255,7 +259,13 @@ impl Hotkeys {
         if recording.candidate.as_deref() == Some(&candidate) {
             return;
         }
-        recording.error = validate(recording.shortcut, &candidate, Preferences::read(cx)).err();
+        recording.error = validate(
+            recording.shortcut,
+            &candidate,
+            Preferences::read(cx),
+            dictation::ui_enabled(cx),
+        )
+        .err();
         recording.candidate = Some(candidate);
         self.storage_error = false;
         cx.notify();
@@ -307,7 +317,13 @@ impl Hotkeys {
                 modifier_binding(gesture)
             }
         };
-        recording.error = validate(recording.shortcut, &candidate, Preferences::read(cx)).err();
+        recording.error = validate(
+            recording.shortcut,
+            &candidate,
+            Preferences::read(cx),
+            dictation::ui_enabled(cx),
+        )
+        .err();
         recording.candidate = Some(candidate);
         self.storage_error = false;
         cx.notify();
@@ -358,12 +374,18 @@ impl Hotkeys {
             return;
         };
         let shortcut = recording.shortcut;
+        let dictation_enabled = dictation::ui_enabled(cx);
         let value = match action {
             Edit::Save => {
                 let Some(candidate) = recording.candidate.clone() else {
                     return;
                 };
-                if let Err(error) = validate(shortcut, &candidate, Preferences::read(cx)) {
+                if let Err(error) = validate(
+                    shortcut,
+                    &candidate,
+                    Preferences::read(cx),
+                    dictation_enabled,
+                ) {
                     recording.error = Some(error);
                     cx.notify();
                     return;
@@ -373,7 +395,8 @@ impl Hotkeys {
             Edit::Disable => Some(None),
             Edit::Reset => {
                 if let Some(binding) = shortcut.binding
-                    && let Err(error) = validate(shortcut, binding, Preferences::read(cx))
+                    && let Err(error) =
+                        validate(shortcut, binding, Preferences::read(cx), dictation_enabled)
                 {
                     recording.error = Some(error);
                     cx.notify();
@@ -485,9 +508,11 @@ impl Hotkeys {
         palette: Palette,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
+        let dictation_enabled = dictation::ui_enabled(cx);
         let rows: Vec<_> = shortcuts
             .iter()
             .copied()
+            .filter(|shortcut| dictation_enabled || !shortcut.is_dictation())
             .filter(|shortcut| shortcut.title(language).to_lowercase().contains(query))
             .map(|shortcut| {
                 self.shortcut_row(
@@ -580,8 +605,15 @@ impl Hotkeys {
             .child(
                 button
                     .render(palette, interactive.then_some(&reset), move |_, app| {
+                        let dictation_enabled = dictation::ui_enabled(app);
                         let _ = on_reset.update(app, |view, cx| {
-                            view.change(cx, |settings| settings.hotkeys.clear());
+                            view.change(cx, |settings| {
+                                settings.hotkeys.retain(|id, _| {
+                                    !dictation_enabled
+                                        && (id == DICTATION_SHORTCUT.id
+                                            || id == DICTATION_HOLD_SHORTCUT.id)
+                                });
+                            });
                         });
                     })
                     .debug_selector(|| "profile-hotkeys-reset-all".into())
@@ -782,22 +814,29 @@ impl Render for Hotkeys {
         let language = Preferences::read(cx).language;
         let t = |key| language.tr(key);
         let query = self.search.read(cx).text().trim().to_lowercase();
+        let dictation_shortcuts = [DICTATION_SHORTCUT, DICTATION_HOLD_SHORTCUT];
         let groups = [
             (t("hotkeys.navigation"), SHORTCUT_GROUPS[0]),
             (t("hotkeys.interface"), SHORTCUT_GROUPS[1]),
             (t("hotkeys.composer"), SHORTCUT_GROUPS[2]),
             (t("hotkeys.fixedTitle"), FIXED.as_slice()),
         ];
+        let dictation_group = [(t("desktop.dictation.title"), dictation_shortcuts.as_slice())];
+        let groups = if self.dictation_only {
+            dictation_group.as_slice()
+        } else {
+            groups.as_slice()
+        };
         let mut sections: Vec<_> = groups
-            .into_iter()
-            .filter_map(|(title, shortcuts)| {
+            .iter()
+            .filter_map(|&(title, shortcuts)| {
                 self.section(title, shortcuts, &query, language, palette, cx)
             })
             .collect();
         let mut grid = div().w_full().flex_none().flex().flex_col().gap(px(16.));
         if sections.is_empty() {
             grid = grid.child(t("hotkeys.empty"));
-        } else if viewport.width >= px(768.) {
+        } else if viewport.width >= px(768.) && !self.dictation_only {
             let mut rows = sections.drain(..);
             while let Some(left) = rows.next() {
                 let right = rows.next().unwrap_or_else(div);
@@ -825,6 +864,7 @@ impl Render for Hotkeys {
                 .top(px(7.))
                 .child(Icon::Search.element(px(18.), palette.text_muted)),
         );
+        let controls = (!self.dictation_only).then(|| self.controls(language, palette, cx));
         let dialog = div()
             .id("profile-hotkeys-dialog")
             .debug_selector(|| "profile-hotkeys-dialog".into())
@@ -879,7 +919,7 @@ impl Render for Hotkeys {
                             .child(t("hotkeys.localDescription")),
                     )
                     .child(search)
-                    .child(self.controls(language, palette, cx))
+                    .children(controls)
                     .when(self.storage_error && self.recording.is_none(), |body| {
                         body.child(
                             div()

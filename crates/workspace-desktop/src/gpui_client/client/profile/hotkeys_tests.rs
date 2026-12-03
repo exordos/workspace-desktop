@@ -20,6 +20,7 @@ fn start<'a>(
     owner: OwnerContext,
 ) -> (Entity<Hotkeys>, &'a mut VisualTestContext) {
     cx.update(|app| {
+        app.set_global(dictation::EnableDictationUi);
         Preferences::install(profile, app);
         Preferences::select(app, Some(&owner));
         Preferences::update(app, |settings| settings.language = Language::En).unwrap();
@@ -27,7 +28,7 @@ fn start<'a>(
     let (view, ui) = cx.add_window_view(|_, cx| {
         let fallback = cx.focus_handle();
         let host = cx.new(|cx| RightPanel::new(fallback, cx));
-        Hotkeys::new(host.downgrade(), owner.clone(), cx)
+        Hotkeys::new(host.downgrade(), owner.clone(), false, cx)
     });
     ui.simulate_resize(size(px(900.), px(760.)));
     ui.run_until_parked();
