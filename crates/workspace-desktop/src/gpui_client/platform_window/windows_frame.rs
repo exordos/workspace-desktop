@@ -1,9 +1,19 @@
 //! Рисует кнопки управления окном в правой части шапки Windows.
 //! Их hit-test области GPUI передаёт оконной системе, сохраняя системные действия и Snap Layouts.
 
-use gpui::{Div, SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px};
+use gpui::{
+    ClickEvent, Div, SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
+};
 
-use crate::gpui_client::{Language, ui::Palette};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, WM_SYSCOMMAND,
+};
+
+use crate::gpui_client::{
+    Language,
+    ui::{Palette, activate_click},
+};
 
 /// Ширина трёх стандартных кнопок окна Windows: по 46 пикселей на каждую.
 pub(in crate::gpui_client) const CONTROL_WIDTH: f32 = 138.;
@@ -12,17 +22,13 @@ const BUTTON_WIDTH: f32 = 46.;
 const BUTTON_HEIGHT: f32 = 32.;
 
 /// Рисует кнопки сворачивания, разворачивания и закрытия в системном порядке Windows.
-/// Нативная область GPUI обрабатывает действия, поэтому здесь нет второго обработчика клика.
+/// Мышь обрабатывает нативная область GPUI, Enter и пробел передают ОС ту же команду.
 pub(in crate::gpui_client) fn controls(
     palette: Palette,
     language: Language,
-    window: &Window,
+    maximized: bool,
+    visible: bool,
 ) -> Div {
-    if window.is_fullscreen() {
-        return div().w(px(0.));
-    }
-
-    let maximized = window.is_maximized();
     div()
         .flex_none()
         .w(px(CONTROL_WIDTH))
@@ -34,14 +40,11 @@ pub(in crate::gpui_client) fn controls(
             WindowControlArea::Min,
             language.tr("desktop.window.minimize"),
             palette,
+            visible,
             ControlGlyph::Minimize,
         ))
         .child(control_button(
-            if maximized {
-                "windows-window-restore"
-            } else {
-                "windows-window-maximize"
-            },
+            "windows-window-maximize",
             WindowControlArea::Max,
             language.tr(if maximized {
                 "desktop.window.restore"
@@ -49,6 +52,7 @@ pub(in crate::gpui_client) fn controls(
                 "desktop.window.maximize"
             }),
             palette,
+            visible,
             if maximized {
                 ControlGlyph::Restore
             } else {
@@ -60,6 +64,7 @@ pub(in crate::gpui_client) fn controls(
             WindowControlArea::Close,
             language.tr("desktop.window.close"),
             palette,
+            visible,
             ControlGlyph::Close,
         ))
 }
@@ -70,18 +75,21 @@ fn control_button(
     area: WindowControlArea,
     label: &'static str,
     palette: Palette,
+    visible: bool,
     glyph: ControlGlyph,
 ) -> Stateful<Div> {
     let close = area == WindowControlArea::Close;
-    div()
+    let button = div()
         .id(id)
-        .window_control_area(area)
+        .when(visible, |button| button.window_control_area(area))
         .flex_none()
         .w(px(BUTTON_WIDTH))
         .h(px(BUTTON_HEIGHT))
         .flex()
         .items_center()
         .justify_center()
+        .border_1()
+        .border_color(gpui::transparent_black())
         .text_color(palette.text)
         .hover(move |style| {
             if close {
@@ -92,10 +100,35 @@ fn control_button(
                 style.bg(palette.card_hover)
             }
         })
-        .tooltip(move |_, app| {
-            crate::gpui_client::ui::popup::tooltip(palette, SharedString::from(label), app)
+        .when(visible, |button| {
+            button.tooltip(move |_, app| {
+                crate::gpui_client::ui::popup::tooltip(palette, SharedString::from(label), app)
+            })
         })
-        .child(glyph.render(palette.text))
+        .child(glyph.render(palette.text));
+    activate_click(button, None, palette, move |event, window, _| {
+        if matches!(event, ClickEvent::Keyboard(_)) {
+            send_window_command(window, area);
+        }
+    })
+}
+
+/// Передаёт клавиатурное действие системному обработчику, включая восстановление размера.
+fn send_window_command(window: &Window, area: WindowControlArea) {
+    let command = match area {
+        WindowControlArea::Min => SC_MINIMIZE,
+        WindowControlArea::Max if window.is_maximized() => SC_RESTORE,
+        WindowControlArea::Max => SC_MAXIMIZE,
+        WindowControlArea::Close => SC_CLOSE,
+        WindowControlArea::Drag => return,
+    };
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    if let RawWindowHandle::Win32(handle) = handle.as_raw() {
+        // HWND принадлежит текущему окну. Сообщение обработается после события клавиатуры.
+        unsafe { PostMessageW(handle.hwnd.get() as _, WM_SYSCOMMAND, command as usize, 0) };
+    }
 }
 
 /// Видимый символ стандартного действия окна.

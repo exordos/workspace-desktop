@@ -17,6 +17,17 @@ pub(in crate::gpui_client) struct WindowHeader {
     pub controls: Option<Div>, // Кнопки Windows или Linux, нарисованные GPUI.
 }
 
+/// Хранит указатель и область фокуса группы оконных кнопок.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(test, feature = "gpui-test")
+))]
+struct WindowControlFocus {
+    hovered: bool,            // Указатель находится над правой зоной.
+    group: gpui::FocusHandle, // Содержит фокус любой из оконных кнопок.
+}
+
 impl WindowHeader {
     /// Возвращает место, которое нужно оставить под кнопки окна слева и справа.
     pub(in crate::gpui_client) fn control_insets(window: &Window, app: &App) -> (Pixels, Pixels) {
@@ -73,36 +84,51 @@ impl WindowHeader {
 
         #[cfg(target_os = "windows")]
         {
-            let controls = super::windows_frame::controls(palette, language, window);
+            let maximized = window.is_maximized();
             Some(Self {
                 leading,
                 trailing,
                 frame_inset: px(0.),
-                controls: Some(Self::hover_controls(controls, trailing, window, app)),
+                controls: Some(Self::hover_controls(trailing, window, app, |visible| {
+                    super::windows_frame::controls(palette, language, maximized, visible)
+                })),
             })
         }
 
         #[cfg(target_os = "linux")]
         {
-            let controls = super::wayland_frame::controls(palette, language, window)?;
+            let supported = window.window_controls();
+            let maximized = window.is_maximized();
             Some(Self {
                 leading,
                 trailing,
                 frame_inset: super::wayland_frame::horizontal_inset(window),
-                controls: Some(Self::hover_controls(controls, trailing, window, app)),
+                controls: Some(Self::hover_controls(trailing, window, app, |visible| {
+                    super::wayland_frame::controls(palette, language, supported, maximized, visible)
+                })),
             })
         }
     }
 
-    /// Показывает кнопки при наведении на постоянную область у правого края панели.
+    /// Показывает оконные кнопки, пока над группой указатель или внутри неё фокус.
     #[cfg(any(
         target_os = "linux",
         target_os = "windows",
         all(test, feature = "gpui-test")
     ))]
-    fn hover_controls(controls: Div, width: Pixels, window: &mut Window, app: &mut App) -> Div {
-        let hovered = window.use_keyed_state("window-control-hover", app, |_, _| false);
-        let show = *hovered.read(app);
+    fn hover_controls(
+        width: Pixels,
+        window: &mut Window,
+        app: &mut App,
+        controls: impl FnOnce(bool) -> Div,
+    ) -> Div {
+        let state =
+            window.use_keyed_state("window-control-hover", app, |_, cx| WindowControlFocus {
+                hovered: false,
+                group: cx.focus_handle().tab_stop(false),
+            });
+        let focus = state.read(app).group.clone();
+        let show = state.read(app).hovered || focus.contains_focused(window, app);
         div().w(width).h_full().flex_none().child(
             div()
                 .id("window-control-hover-region")
@@ -111,14 +137,18 @@ impl WindowHeader {
                 .flex()
                 .items_center()
                 .justify_end()
+                .track_focus(&focus)
                 .on_hover(move |inside, _, app| {
-                    hovered.update(app, |show, cx| {
-                        *show = *inside;
+                    state.update(app, |state, cx| {
+                        state.hovered = *inside;
                         cx.notify();
                     });
                 })
-                // Создаём системные области Windows только вместе с видимыми кнопками.
-                .when(show, |region| region.child(controls)),
+                // Прозрачные кнопки остаются в обходе Tab. Клик в скрытой зоне не переносит фокус.
+                .when(!show, |region| {
+                    region.capture_any_mouse_down(|_, window, _| window.prevent_default())
+                })
+                .child(controls(show).when(!show, |controls| controls.opacity(0.))),
         )
     }
 

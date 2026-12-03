@@ -2,13 +2,13 @@
 //! Контролы используют системные действия GPUI, а пустая область шапки начинает перенос окна.
 
 use gpui::{
-    CursorStyle, Decorations, Div, MouseButton, Pixels, ResizeEdge, Tiling, Window, div,
-    prelude::*, px, rgb,
+    CursorStyle, Decorations, Div, MouseButton, Pixels, ResizeEdge, Tiling, Window, WindowControls,
+    div, prelude::*, px, rgb,
 };
 
 use super::super::{
     i18n::Language,
-    ui::{Icon, Palette, popup::tooltip},
+    ui::{Icon, Palette, activate_click, popup::tooltip},
 };
 
 /// Ширина трёх кнопок окна с промежутками, зарезервированная верхней панелью.
@@ -143,17 +143,14 @@ pub(in crate::gpui_client) fn decorate(root: Div, palette: Palette, window: &Win
     root
 }
 
-/// Возвращает системные кнопки только при фактически включённой клиентской рамке.
+/// Рисует кнопки, которые поддерживает оконная система для клиентской рамки.
 pub(in crate::gpui_client) fn controls(
     palette: Palette,
     language: Language,
-    window: &Window,
-) -> Option<Div> {
-    if !matches!(window.window_decorations(), Decorations::Client { .. }) || window.is_fullscreen()
-    {
-        return None;
-    }
-    let supported = window.window_controls();
+    supported: WindowControls,
+    maximized: bool,
+    visible: bool,
+) -> Div {
     let mut row = div()
         .w(px(CONTROL_WIDTH))
         .h(px(CONTROL_SIZE))
@@ -166,34 +163,46 @@ pub(in crate::gpui_client) fn controls(
     if supported.minimize {
         let label = language.tr("desktop.window.minimize");
         row = row.child(
-            control_button("window-minimize", label, palette, false, |window, _| {
-                window.minimize_window();
-            })
+            control_button(
+                "window-minimize",
+                label,
+                palette,
+                false,
+                visible,
+                |window, _| {
+                    window.minimize_window();
+                },
+            )
             .child(minimize_glyph(palette)),
         );
     }
     if supported.maximize {
-        let maximized = window.is_maximized();
         let label = language.tr(if maximized {
             "desktop.window.restore"
         } else {
             "desktop.window.maximize"
         });
         row = row.child(
-            control_button("window-maximize", label, palette, false, |window, _| {
-                window.zoom_window();
-            })
+            control_button(
+                "window-maximize",
+                label,
+                palette,
+                false,
+                visible,
+                |window, _| {
+                    window.zoom_window();
+                },
+            )
             .child(maximize_glyph(palette, maximized)),
         );
     }
     let close = language.tr("desktop.window.close");
-    row = row.child(
-        control_button("window-close", close, palette, true, |_, app| {
+    row.child(
+        control_button("window-close", close, palette, true, visible, |_, app| {
             app.defer(super::WindowPlatform::request_quit);
         })
         .child(Icon::Close.element(px(14.), palette.icon)),
-    );
-    Some(row)
+    )
 }
 
 /// Создаёт незаполненную область шапки, которую можно перетаскивать или открыть системное меню.
@@ -211,9 +220,10 @@ fn control_button(
     label: &'static str,
     palette: Palette,
     danger: bool,
+    visible: bool,
     action: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
-    div()
+    let button = div()
         .id(id)
         .size(px(CONTROL_SIZE))
         .flex_none()
@@ -221,10 +231,9 @@ fn control_button(
         .items_center()
         .justify_center()
         .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
         .text_color(palette.icon)
-        .cursor_pointer()
-        .focusable()
-        .tab_stop(true)
         .hover(move |style| {
             style
                 .bg(if danger {
@@ -238,8 +247,14 @@ fn control_button(
                     palette.icon_hover
                 })
         })
-        .tooltip(move |_, app| tooltip(palette, label.into(), app))
-        .on_click(move |_, window, app| action(window, app))
+        .when(visible, |button| {
+            button.tooltip(move |_, app| tooltip(palette, label.into(), app))
+        });
+    activate_click(button, None, palette, move |event, window, app| {
+        if visible || matches!(event, gpui::ClickEvent::Keyboard(_)) {
+            action(window, app);
+        }
+    })
 }
 
 /// Рисует квадрат развёртывания или два смещённых квадрата восстановления.
