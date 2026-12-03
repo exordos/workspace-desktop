@@ -81,7 +81,7 @@ fn notification_banner_finishes_in_progress_slide_when_animations_are_disabled(
     assert!(ui.update(|window, app| banner.read(app).primary.is_focused(window)));
 }
 
-/// Проверяет, что планка и свёрнутая полоска оставляют место под кнопки с любой стороны.
+/// Проверяет отступы содержимого и полную ширину полоски в обоих состояниях.
 #[gpui::test]
 fn notification_banner_leaves_window_controls_accessible(cx: &mut TestAppContext) {
     cx.update(|app| Preferences::set_animations_enabled(app, false).unwrap());
@@ -104,13 +104,15 @@ fn notification_banner_leaves_window_controls_accessible(cx: &mut TestAppContext
         ui.simulate_resize(size(px(700.), px(600.)));
         ui.run_until_parked();
 
-        let banner = ui.debug_bounds("notification-permission-banner").unwrap();
-        assert_eq!((banner.left(), banner.right()), (left, right));
+        let content = ui.debug_bounds("notification-permission-content").unwrap();
+        assert_eq!((content.left(), content.right()), (left, right));
+        let strip = ui.debug_bounds("notification-permission-strip").unwrap();
+        assert_eq!((strip.left(), strip.right()), (px(0.), px(700.)));
         let later = ui.debug_bounds("notification-permission-later").unwrap();
         ui.simulate_click(later.center(), Modifiers::none());
         ui.run_until_parked();
         let strip = ui.debug_bounds("notification-permission-strip").unwrap();
-        assert_eq!((strip.left(), strip.right()), (left, right));
+        assert_eq!((strip.left(), strip.right()), (px(0.), px(700.)));
         assert_eq!(height(ui), px(STRIP_HEIGHT));
     }
 }

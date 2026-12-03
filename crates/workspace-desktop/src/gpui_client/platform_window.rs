@@ -108,6 +108,8 @@ pub struct WindowPlatform {
     tray: Option<Tray>, // Меню Workspace живёт вместе с оконным циклом.
     #[cfg(target_os = "macos")]
     _wake: WakeObserver, // Передаёт пробуждение macOS фоновой работе.
+    #[cfg(target_os = "macos")]
+    _traffic_light_hover: Option<macos::TrafficLightHoverMonitor>, // Следит за наведением на нативные кнопки.
     _bounds: Entity<SizeObserver>, // Подписка на размеры главного окна.
     size_writer: Option<SizeWriter>, // Ждёт последнюю запись при выходе.
     _closed: Subscription,   // Обычное закрытие окна тоже завершает фон.
@@ -160,6 +162,10 @@ impl WindowPlatform {
         let native = window.update(app, |_, window, _| {
             macos::NativeWindow::find(&window.window_title(), main_thread)
         })?;
+        #[cfg(target_os = "macos")]
+        let traffic_light_hover = native
+            .as_ref()
+            .and_then(NativeWindow::observe_traffic_light_hover);
         #[cfg(not(target_os = "macos"))]
         let native: Option<NativeWindow> = None;
         log::debug!(
@@ -254,6 +260,8 @@ impl WindowPlatform {
             tray,
             #[cfg(target_os = "macos")]
             _wake: wake,
+            #[cfg(target_os = "macos")]
+            _traffic_light_hover: traffic_light_hover,
             _bounds: bounds,
             size_writer: Some(size_writer),
             _closed: closed,

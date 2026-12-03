@@ -1,9 +1,26 @@
 //! Подключает оформление ОС к верхней панели главного окна и отдельным экранам.
 
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(test, feature = "gpui-test")
+))]
+use gpui::Visibility;
 use gpui::{App, Div, Pixels, Window, div, prelude::*, px};
 
 use super::{WINDOW_TITLE, WindowPlatform};
 use crate::gpui_client::ui::{Palette, TextRole, label};
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "windows",
+    all(test, feature = "gpui-test")
+))]
+const CONTROL_HOVER_GROUP: &str = "window-controls-hover-area";
+
+#[cfg(all(test, feature = "gpui-test"))]
+#[path = "header/tests.rs"]
+mod tests;
 
 /// Место для оконных кнопок и нарисованные приложением кнопки, если они нужны.
 pub(in crate::gpui_client) struct WindowHeader {
@@ -69,11 +86,12 @@ impl WindowHeader {
 
         #[cfg(target_os = "windows")]
         {
+            let controls = super::windows_frame::controls(palette, language, window);
             Some(Self {
                 leading,
                 trailing,
                 frame_inset: px(0.),
-                controls: Some(super::windows_frame::controls(palette, language, window)),
+                controls: Some(Self::hover_controls(controls, trailing)),
             })
         }
 
@@ -84,9 +102,34 @@ impl WindowHeader {
                 leading,
                 trailing,
                 frame_inset: super::wayland_frame::horizontal_inset(window),
-                controls: Some(controls),
+                controls: Some(Self::hover_controls(controls, trailing)),
             })
         }
+    }
+
+    /// Показывает кнопки при наведении на постоянную область у правого края панели.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "windows",
+        all(test, feature = "gpui-test")
+    ))]
+    fn hover_controls(mut controls: Div, width: Pixels) -> Div {
+        controls = controls.group_hover(CONTROL_HOVER_GROUP, |mut style| {
+            style.visibility = Some(Visibility::Visible);
+            style
+        });
+        controls.style().visibility = Some(Visibility::Hidden);
+        div()
+            .debug_selector(|| "window-control-hover-region".into())
+            .group(CONTROL_HOVER_GROUP)
+            .w(width)
+            .h_full()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_end()
+            // Скрытая кнопка сохраняет раскладку, но её действие и область Windows не рисуются.
+            .child(controls)
     }
 
     /// Показывает заголовок и оконные кнопки на экранах без панели разделов.
