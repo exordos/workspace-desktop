@@ -10,9 +10,12 @@ fi
 # Для обычного профиля подписываем отдельную копию клиента.
 cargo build --target-dir "$target_dir" -p workspace-desktop --bin workspace-desktop
 binary="$target_dir/debug/workspace-desktop"
+if [ ! -f "$target_dir/debug/libonnxruntime.dylib" ]; then
+    python3 scripts/prepare-dictation-runtime.py "$target_dir/debug"
+fi
 
 # Оба режима cargo dev берут модель из одного каталога вне профиля и каталога сборки.
-dev_dictation_models="$HOME/Library/Application Support/Workspace Desktop Dev/models/whisper"
+dev_dictation_models="$HOME/Library/Application Support/Workspace Desktop Dev/models/gigaam"
 
 if [ "${1-}" = --test-profile ]; then
     if [ -z "${WORKSPACE_TEST_URL-}${WORKSPACE_TEST_LOGIN_A-}${WORKSPACE_TEST_PASSWORD_A-}" ]; then
@@ -71,6 +74,7 @@ if [ "$identity" = - ]; then
 fi
 run_dir="$target_dir/dev-run"
 mkdir -p "$run_dir"
+ln -sf "$(cd -- "$target_dir/debug" && pwd)/libonnxruntime.dylib" "$run_dir/libonnxruntime.dylib"
 staging=$(mktemp -d "$run_dir/.sign.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 trap 'exit 130' INT

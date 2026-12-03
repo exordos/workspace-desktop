@@ -31,6 +31,8 @@ for size in 16 32 48 64 128 256 512; do
 done
 install -m 644 "$project_dir/third_party/xattr-0.2.3/"LICENSE-* "$package_dir/licenses/xattr/"
 install -m 644 "${emoji_licenses[@]}" "$package_dir/licenses/emoji/"
+python3 "$project_dir/scripts/prepare-dictation-runtime.py" "$package_dir"
+mv "$package_dir"/ONNXRuntime-* "$package_dir/licenses/"
 cat > "$package_dir/README.txt" <<'EOF'
 Workspace Desktop for Linux x86_64
 
@@ -66,6 +68,7 @@ if [[ "$header" != *'Advanced Micro Devices X86-64'* ]]; then
     echo 'Expected an x86-64 ELF binary.' >&2
     exit 1
 fi
+"$binary" --check-dictation-runtime
 help=$("$binary" --help)
 [[ "$help" == 'Usage: workspace-desktop '* ]]
 

@@ -54,6 +54,11 @@ pub struct Options {
     pub labels: HashMap<AccountId, String>, // Временные подписи для окна и системных баннеров.
 }
 
+/// Проверяет доставку ONNX Runtime без запуска окна и загрузки модели.
+pub fn check_dictation_runtime() -> io::Result<()> {
+    dictation::check_runtime()
+}
+
 /// Открывает обычное окно с существующим профилем Workspace.
 pub fn run(options: Options) -> io::Result<()> {
     let profile = state_directory().map_err(|_| io::Error::other(StartupError::Profile))?;

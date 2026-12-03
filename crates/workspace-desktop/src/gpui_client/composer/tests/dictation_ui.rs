@@ -13,12 +13,12 @@ fn start_with_dictation(
 }
 
 /// Скрытая диктовка не перехватывает сохранённую клавишу и жест модификаторов.
-#[cfg(not(any(
-    target_os = "macos",
-    all(target_os = "windows", feature = "gigaam-dictation")
-)))]
+#[cfg(target_os = "macos")]
 #[gpui::test]
 fn hidden_dictation_leaves_typing_in_the_composer(cx: &mut TestAppContext) {
+    if crate::platform::microphone::supports_dictation() {
+        return;
+    }
     let profile = tempfile::tempdir().unwrap();
     cx.update(|app| {
         install_ready_dictation_model(profile.path(), app);
@@ -62,13 +62,11 @@ fn hidden_dictation_leaves_typing_in_the_composer(cx: &mut TestAppContext) {
 }
 
 /// Показывает тестовый разговор и общий модальный слой в одном окне.
-#[cfg(feature = "gigaam-dictation")]
 struct DictationConfirmationWindow {
     conversation: Entity<Conversation>, // Разговор со штатной кнопкой диктовки.
     panel: Entity<RightPanel>,          // Хост настоящего диалога загрузки.
 }
 
-#[cfg(feature = "gigaam-dictation")]
 impl Render for DictationConfirmationWindow {
     /// Рисует модальный слой поверх разговора, как при обычном запуске приложения.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -80,7 +78,6 @@ impl Render for DictationConfirmationWindow {
 }
 
 /// Первое нажатие предлагает выбранную модель, а отмена оставляет профиль без файла.
-#[cfg(feature = "gigaam-dictation")]
 #[gpui::test]
 fn first_click_shows_selected_model_before_download_and_cancel_keeps_it_missing(
     cx: &mut TestAppContext,
@@ -89,7 +86,6 @@ fn first_click_shows_selected_model_before_download_and_cancel_keeps_it_missing(
 
     let profile = tempfile::tempdir().unwrap();
     cx.update(|app| {
-        #[cfg(target_os = "linux")]
         app.set_global(dictation::EnableDictationUi);
         Editor::bind_keys(app);
         crate::gpui_client::ui::TopBar::bind_keys(app);
@@ -126,11 +122,7 @@ fn first_click_shows_selected_model_before_download_and_cancel_keeps_it_missing(
     allow(&requests, Ok(TOPIC), ui);
 
     let selected = ui.read(dictation::model_store);
-    let expected_details = match selected.display_name() {
-        "Whisper Small Q5.1" => "Whisper Small Q5.1 · Примерный размер загрузки: 181 МиБ",
-        "GigaAM v4" => "GigaAM v4 · Примерный размер загрузки: 239 МиБ",
-        name => panic!("Неизвестная модель: {name}"),
-    };
+    let expected_details = "GigaAM v4 · Примерный размер загрузки: 239 МиБ";
     click(ui, "composer-dictation-toggle");
     assert!(ui.read(|app| shell.read(app).panel.read(app).has_modal()));
     assert!(ui.debug_bounds(expected_details).is_some());

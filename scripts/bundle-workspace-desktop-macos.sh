@@ -25,10 +25,16 @@ done
 app=$(dirname -- "$executable")'/Workspace Desktop.app'
 resources="$app/Contents/Resources"
 emoji_licenses="$resources/licenses/emoji"
+runtime="$app/Contents/Frameworks"
 mkdir -p "$app/Contents/MacOS" "$emoji_licenses"
 cp "$executable" "$app/Contents/MacOS/workspace-desktop"
 cp "$plist" "$app/Contents/Info.plist"
 cp "$desktop_dir/assets/emoji/"*.txt "$emoji_licenses/"
 cp "$icon" "$dark_icon" "$resources/"
+arch=$(lipo -archs "$executable")
+python3 "$project_dir/scripts/prepare-dictation-runtime.py" "$runtime" --macos-arch "$arch"
+mv "$runtime"/ONNXRuntime-* "$resources/licenses/"
+codesign --force --sign - "$runtime/libonnxruntime.dylib" >&2
 codesign --force --sign - "$app" >&2
+"$app/Contents/MacOS/workspace-desktop" --check-dictation-runtime
 printf '%s\n' "$app"

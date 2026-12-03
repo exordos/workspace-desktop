@@ -65,9 +65,12 @@ for arch in x86_64 arm64; do
   info="$app/Contents/Info.plist"
   plutil -replace CFBundleShortVersionString -string "$release_version" "$info"
   plutil -replace CFBundleVersion -string "$release_version" "$info"
+  # Библиотека должна получить ту же подпись разработчика, что и клиент с Hardened Runtime.
+  codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp \
+    "$app/Contents/Frameworks/libonnxruntime.dylib"
   codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp \
     --entitlements "$entitlements" "$app"
-  codesign --verify --strict "$app"
+  codesign --verify --deep --strict "$app"
   ditto -c -k --keepParent "$app" "$signing_dir/$archive"
   notarize "$signing_dir/$archive"
   xcrun stapler staple "$app"

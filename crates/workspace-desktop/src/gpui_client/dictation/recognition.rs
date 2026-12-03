@@ -13,24 +13,15 @@ use std::{
 
 use futures::channel::mpsc::UnboundedSender;
 use uuid::Uuid;
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
-#[cfg(feature = "gigaam-dictation")]
 use super::gigaam::{GigaAmModel, GigaAmStream};
-use super::model::ModelKind;
 use super::{
     LocalModelStore,
     audio::{AudioRing, AudioWindow, SAMPLE_RATE},
 };
 use crate::platform::microphone::{AudioBlock, MicrophoneError, MicrophoneSession};
 
-const ROLLING_WINDOW_SECONDS: usize = 10;
-const BUFFER_SECONDS: usize = 60;
-const FIRST_SNAPSHOT_MILLISECONDS: usize = 1_200;
-const STABLE_DELAY_SECONDS: usize = 2;
-const INFERENCE_INTERVAL: Duration = Duration::from_millis(900);
-const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(80);
-#[cfg(feature = "gigaam-dictation")]
+const STOP_POLL_INTERVAL: Duration = Duration::from_millis(80);
 const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STOP_CAPTURE_GRACE: Duration = Duration::from_millis(300);
 
@@ -39,7 +30,7 @@ const STOP_CAPTURE_GRACE: Duration = Duration::from_millis(300);
 pub struct TranscriptSnapshot {
     pub session_id: Uuid, // Идентификатор записи, к которой относится текст.
     pub revision: u64,    // Номер версии внутри записи, всегда растёт.
-    pub text: String,     // Полный распознанный текст, включая слова из прошлых окон.
+    pub text: String,     // Полный распознанный текст записи.
     pub is_final: bool,   // Истина у последнего снимка после остановки.
 }
 
@@ -119,18 +110,10 @@ pub(in crate::gpui_client) enum ModelCacheStatus {
     Unloading, // Ссылка кэша снята, native-контекст освобождается вне UI-потока.
 }
 
-/// Загруженные веса и вычислительный контекст выбранной модели.
-#[derive(Clone)]
-enum LoadedModel {
-    Whisper(Arc<WhisperContext>), // Контекст для повторного распознавания аудиоокон.
-    #[cfg(feature = "gigaam-dictation")]
-    GigaAm(Arc<GigaAmModel>), // Готовые ONNX-графы для нескольких записей.
-}
-
 /// Хранит контекст и правила его жизни между записями.
 struct ModelCacheState {
     store: Option<LocalModelStore>, // Путь модели для последующего пользовательского запуска.
-    context: Option<LoadedModel>,   // Сильная ссылка кэша, отдельно от ссылок активных записей.
+    context: Option<Arc<GigaAmModel>>, // Сильная ссылка кэша, отдельно от ссылок активных записей.
     status: ModelCacheStatus,       // Последнее состояние, которое видит экран настроек.
     memory_saver: bool,             // Истина включает выгрузку после пяти минут простоя.
     active_sessions: usize,         // Число записей, которые ещё используют контекст.
@@ -436,7 +419,7 @@ fn unload_cached_model(cache: &Arc<ModelCache>, manual: bool) {
 }
 
 /// Уничтожает native-контекст в отдельном потоке и сообщает окончание выгрузки.
-fn drop_context_async(cache: &Arc<ModelCache>, context: LoadedModel, generation: u64) {
+fn drop_context_async(cache: &Arc<ModelCache>, context: Arc<GigaAmModel>, generation: u64) {
     let cache = Arc::clone(cache);
     let _ = thread::Builder::new()
         .name("workspace-dictation-model-unload".to_owned())
@@ -475,7 +458,7 @@ fn load_verified_context(
     store: &LocalModelStore,
     session_id: Uuid,
     session_started: Instant,
-) -> Result<LoadedModel, RecognitionError> {
+) -> Result<Arc<GigaAmModel>, RecognitionError> {
     log::info!(
         "dictation session={session_id} state=model_verification_started elapsed_ms={}",
         session_started.elapsed().as_millis()
@@ -491,38 +474,23 @@ fn load_verified_context(
     );
 
     let load_started = Instant::now();
-    let kind = store.kind();
-    let context = match kind {
-        ModelKind::Whisper => {
-            // Собственный журнал Whisper может вывести слова из диктовки и путь к модели.
-            // Записываем только технические события из этого модуля.
-            whisper_rs::install_logging_hooks();
-            let path = verified_path.to_string_lossy();
-            let context =
-                WhisperContext::new_with_params(&*path, WhisperContextParameters::default())
-                    .map_err(|_| RecognitionError::ModelLoad)?;
-            LoadedModel::Whisper(Arc::new(context))
-        }
-        #[cfg(feature = "gigaam-dictation")]
-        ModelKind::GigaAm => {
-            let model =
-                GigaAmModel::load(&verified_path).map_err(|_| RecognitionError::ModelLoad)?;
-            LoadedModel::GigaAm(Arc::new(model))
-        }
-    };
+    let context = GigaAmModel::load(&verified_path).map_err(|error| {
+        log::warn!("dictation session={session_id} state=gigaam_load_failed error={error}");
+        RecognitionError::ModelLoad
+    })?;
     log::info!(
-        "dictation session={session_id} state=model_loaded model={kind:?} elapsed_ms={} load_ms={}",
+        "dictation session={session_id} state=model_loaded model=GigaAm elapsed_ms={} load_ms={}",
         session_started.elapsed().as_millis(),
         load_started.elapsed().as_millis()
     );
-    Ok(context)
+    Ok(Arc::new(context))
 }
 
 /// Публикует результат загрузки, отбрасывая его после ручной выгрузки.
 fn finish_model_load(
     cache: &Arc<ModelCache>,
     generation: u64,
-    loaded: Result<LoadedModel, RecognitionError>,
+    loaded: Result<Arc<GigaAmModel>, RecognitionError>,
     user_session: bool,
 ) {
     let (discard, status, error) = {
@@ -571,7 +539,7 @@ fn load_model_context(
     store: &LocalModelStore,
     session_id: Uuid,
     session_started: Instant,
-) -> Result<(LoadedModel, ModelContextLease), RecognitionError> {
+) -> Result<(Arc<GigaAmModel>, ModelContextLease), RecognitionError> {
     let cache = Arc::clone(model_cache());
     loop {
         let mut state = cache
@@ -958,14 +926,15 @@ impl CaptureHandle for UiFakeCaptureHandle {
 struct UiFakeTranscriber;
 
 #[cfg(all(test, feature = "gpui-test"))]
-impl Transcriber for UiFakeTranscriber {
-    /// Имитирует успешный проход без Whisper или реального аудиоустройства.
-    fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-        Ok(vec![TimedSegment {
-            start: 0,
-            end: samples.len() as u64,
-            text: "Тестовая запись".to_owned(),
-        }])
+impl StreamingTranscriber for UiFakeTranscriber {
+    /// Имитирует текст во время записи.
+    fn push(&mut self, _samples: &[f32]) -> Result<&str, RecognitionError> {
+        Ok("Тестовая запись")
+    }
+
+    /// Возвращает полный текст после остановки.
+    fn finish(&mut self) -> Result<&str, RecognitionError> {
+        Ok("Тестовая запись")
     }
 }
 
@@ -1088,7 +1057,7 @@ fn run_session(
         events,
         cancelled,
         capture,
-        transcriber.decoder(session_id),
+        CaptureDecoder::new(session_id, transcriber.as_mut()),
         session_started,
         capture_enabled,
         buffer,
@@ -1178,7 +1147,7 @@ fn run_recognition_loop(
     events: UnboundedSender<RecognitionEvent>,
     cancelled: Arc<AtomicBool>,
     capture_factory: &dyn CaptureFactory,
-    transcriber: &mut dyn Transcriber,
+    transcriber: &mut dyn StreamingTranscriber,
     session_started: Instant,
     capture_enabled: Arc<AtomicBool>,
     buffer: Arc<Mutex<CaptureBuffer>>,
@@ -1212,7 +1181,7 @@ fn run_recognition_loop(
         events,
         cancelled,
         capture,
-        CaptureDecoder::windowed(session_id, transcriber),
+        CaptureDecoder::new(session_id, transcriber),
         session_started,
         capture_enabled,
         buffer,
@@ -1233,10 +1202,8 @@ fn run_capture_loop(
     capture_enabled: Arc<AtomicBool>,
     buffer: Arc<Mutex<CaptureBuffer>>,
 ) {
-    let (poll_interval, inference_interval) = decoder.intervals();
     let mut first_inference = true;
     let mut has_emitted_text = false;
-    let mut last_inference = Instant::now();
     let mut processed_until = 0_u64; // Последняя позиция аудио, переданная модели независимо от текста.
     let mut stop = false;
     let mut stop_requested_at = None;
@@ -1248,7 +1215,7 @@ fn run_capture_loop(
             log::debug!("dictation session={session_id} state=receiver_closed");
             break;
         }
-        match commands.recv_timeout(poll_interval) {
+        match commands.recv_timeout(STREAMING_POLL_INTERVAL) {
             Ok(SessionCommand::Stop(requested_at)) => {
                 stop = true;
                 stop_requested_at = Some(requested_at);
@@ -1286,15 +1253,7 @@ fn run_capture_loop(
         if stop {
             break;
         }
-        if !first_inference && last_inference.elapsed() < inference_interval {
-            continue;
-        }
-        let pass = if first_inference {
-            DecodePass::First
-        } else {
-            DecodePass::Continue
-        };
-        let window = match decoder.audio_for_pass(&buffer, pass, processed_until) {
+        let window = match audio_for_pass(&buffer, false, processed_until) {
             Ok(Some(window)) => window,
             Ok(None) => continue,
             Err(start_sample) => {
@@ -1309,7 +1268,7 @@ fn run_capture_loop(
                 break;
             }
         };
-        last_inference = Instant::now();
+        let inference_started = Instant::now();
         let level = if first_inference {
             log::Level::Info
         } else {
@@ -1328,12 +1287,12 @@ fn run_capture_loop(
             continue;
         }
         match result {
-            Ok(DecodedAudio { snapshot, segments }) => {
+            Ok(snapshot) => {
                 log::log!(
                     level,
-                    "dictation session={session_id} state=rolling_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={segments} has_text={}",
+                    "dictation session={session_id} state=streaming_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} has_text={}",
                     session_started.elapsed().as_millis(),
-                    last_inference.elapsed().as_millis(),
+                    inference_started.elapsed().as_millis(),
                     snapshot
                         .as_ref()
                         .is_some_and(|snapshot| !snapshot.text.is_empty())
@@ -1355,9 +1314,9 @@ fn run_capture_loop(
             }
             Err(error) => {
                 log::warn!(
-                    "dictation session={session_id} state=rolling_inference_failed elapsed_ms={} inference_ms={}",
+                    "dictation session={session_id} state=streaming_inference_failed elapsed_ms={} inference_ms={}",
                     session_started.elapsed().as_millis(),
-                    last_inference.elapsed().as_millis()
+                    inference_started.elapsed().as_millis()
                 );
                 send_event(&events, RecognitionEvent::Failed(error));
                 failed = true;
@@ -1390,7 +1349,7 @@ fn run_capture_loop(
         ) {
             failed = true;
         } else {
-            match decoder.audio_for_pass(&buffer, DecodePass::Final, processed_until) {
+            match audio_for_pass(&buffer, true, processed_until) {
                 Ok(Some(window)) => {
                     let inference_started = Instant::now();
                     let audio_ms = window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
@@ -1403,10 +1362,10 @@ fn run_capture_loop(
                         cancelled_session = true;
                     } else {
                         match result {
-                            Ok(DecodedAudio { snapshot, segments }) => {
+                            Ok(snapshot) => {
                                 if let Some(snapshot) = snapshot {
                                     log::info!(
-                                        "dictation session={session_id} state=final_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={segments} has_text={}",
+                                        "dictation session={session_id} state=final_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} has_text={}",
                                         session_started.elapsed().as_millis(),
                                         inference_started.elapsed().as_millis(),
                                         !snapshot.text.is_empty(),
@@ -1471,7 +1430,7 @@ fn wait_for_stop_grace(
         match commands.recv_timeout(
             deadline
                 .saturating_duration_since(Instant::now())
-                .min(WORKER_POLL_INTERVAL),
+                .min(STOP_POLL_INTERVAL),
         ) {
             Ok(SessionCommand::Cancel) | Err(RecvTimeoutError::Disconnected) => return false,
             Ok(SessionCommand::Stop(_)) | Err(RecvTimeoutError::Timeout) => {}
@@ -1522,22 +1481,7 @@ fn send_event(events: &UnboundedSender<RecognitionEvent>, event: RecognitionEven
     events.unbounded_send(event).is_ok()
 }
 
-/// Один сегмент Whisper с временными границами относительно текущего аудиоокна.
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct TimedSegment {
-    start: u64,   // Начало сегмента в образцах от начала текущего окна.
-    end: u64,     // Конец сегмента в образцах от начала текущего окна.
-    text: String, // Текст сегмента модели.
-}
-
-/// Выполняет распознавание и превращает результат Whisper в безопасные временные сегменты.
-trait Transcriber {
-    /// Распознаёт один монофонический фрагмент с частотой 16 кГц.
-    fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError>;
-}
-
 /// Модель использует только новые образцы и возвращает полный текст записи.
-#[cfg(feature = "gigaam-dictation")]
 trait StreamingTranscriber {
     /// Добавляет очередной блок моноаудио с частотой 16 кГц.
     fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError>;
@@ -1547,13 +1491,11 @@ trait StreamingTranscriber {
 }
 
 /// Удерживает модель в кэше, пока запись использует потоковый контекст.
-#[cfg(feature = "gigaam-dictation")]
 struct GigaAmTranscriber {
     stream: GigaAmStream,      // Состояние кодировщика и декодера для одной записи.
     _lease: ModelContextLease, // Не даёт выгрузить активную модель.
 }
 
-#[cfg(feature = "gigaam-dictation")]
 impl StreamingTranscriber for GigaAmTranscriber {
     /// Передаёт потоковому движку только новые образцы.
     fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
@@ -1570,189 +1512,76 @@ impl StreamingTranscriber for GigaAmTranscriber {
     }
 }
 
-/// Держит выбранный при запуске распознаватель до завершения записи.
-enum SessionTranscriber {
-    Windowed(Box<dyn Transcriber>), // Whisper обрабатывает перекрывающиеся окна.
-    #[cfg(feature = "gigaam-dictation")]
-    Streaming(Box<dyn StreamingTranscriber>), // GigaAM обрабатывает каждый фрагмент один раз.
+/// Читает звук с позиции, на которой остановился предыдущий проход.
+fn audio_for_pass(
+    buffer: &Mutex<CaptureBuffer>,
+    is_final: bool,
+    processed_until: u64,
+) -> Result<Option<AudioWindow>, u64> {
+    let buffer = buffer.lock().unwrap_or_else(|error| error.into_inner());
+    let window = match &buffer.ring {
+        Some(ring) => ring.snapshot_since(processed_until)?,
+        None => AudioWindow {
+            start_sample: processed_until,
+            samples: Vec::new(),
+        },
+    };
+    Ok((is_final || !window.samples.is_empty()).then_some(window))
 }
 
-impl SessionTranscriber {
-    /// Добавляет к модели состояние, нужное для публикации снимков текущей записи.
-    fn decoder(&mut self, session_id: Uuid) -> CaptureDecoder<'_> {
-        match self {
-            Self::Windowed(transcriber) => {
-                CaptureDecoder::windowed(session_id, transcriber.as_mut())
-            }
-            #[cfg(feature = "gigaam-dictation")]
-            Self::Streaming(transcriber) => CaptureDecoder::Streaming {
-                transcriber: transcriber.as_mut(),
-                session_id,
-                revision: 0,
-                last_text: String::new(),
-            },
-        }
-    }
-}
-
-/// Выбирает аудио для первого, повторного или последнего прохода.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DecodePass {
-    First,    // Первый проход может прочитать звук, записанный при загрузке модели.
-    Continue, // Регулярный проход до остановки.
-    Final,    // Последний проход после вычитывания очереди микрофона.
-}
-
-/// Хранит стратегию чтения звука и подготовки снимков для выбранной модели.
-enum CaptureDecoder<'a> {
-    Windowed {
-        transcriber: &'a mut dyn Transcriber, // Модель для одного полного окна.
-        assembler: TranscriptAssembler, // Склеивает окна и исправляет последнее предположение.
-    },
-    #[cfg(feature = "gigaam-dictation")]
-    Streaming {
-        transcriber: &'a mut dyn StreamingTranscriber, // Результат с учётом всего принятого звука.
-        session_id: Uuid,                              // Запись, которой принадлежат снимки.
-        revision: u64,                                 // Номер последнего опубликованного снимка.
-        last_text: String,                             // Предыдущий текст для пропуска повторов.
-    },
-}
-
-/// Результат прохода для композера и диагностического журнала.
-struct DecodedAudio {
-    snapshot: Option<TranscriptSnapshot>, // None, если потоковый текст пока не изменился.
-    segments: usize,                      // Число сегментов окна Whisper, ноль для GigaAM.
+/// Собирает возрастающие версии текста одной записи.
+struct CaptureDecoder<'a> {
+    transcriber: &'a mut dyn StreamingTranscriber, // Состояние потокового движка.
+    session_id: Uuid,                              // Запись, которой принадлежат снимки.
+    revision: u64,                                 // Номер последнего опубликованного снимка.
+    last_text: String,                             // Последний текст для подавления повторов.
 }
 
 impl<'a> CaptureDecoder<'a> {
-    /// Готовит распознаватель перекрывающихся окон.
-    fn windowed(session_id: Uuid, transcriber: &'a mut dyn Transcriber) -> Self {
-        Self::Windowed {
+    /// Начинает запись без ранее опубликованного текста.
+    fn new(session_id: Uuid, transcriber: &'a mut dyn StreamingTranscriber) -> Self {
+        Self {
             transcriber,
-            assembler: TranscriptAssembler::new(session_id),
+            session_id,
+            revision: 0,
+            last_text: String::new(),
         }
     }
 
-    /// Возвращает период проверки команд и паузу между вызовами модели.
-    fn intervals(&self) -> (Duration, Duration) {
-        match self {
-            Self::Windowed { .. } => (WORKER_POLL_INTERVAL, INFERENCE_INTERVAL),
-            #[cfg(feature = "gigaam-dictation")]
-            Self::Streaming { .. } => (STREAMING_POLL_INTERVAL, Duration::ZERO),
-        }
-    }
-
-    /// Копирует нужный фрагмент и освобождает буфер до распознавания. Ошибка содержит
-    /// индекс первого сохранившегося образца, если часть звука уже потеряна.
-    fn audio_for_pass(
-        &self,
-        buffer: &Mutex<CaptureBuffer>,
-        pass: DecodePass,
-        processed_until: u64,
-    ) -> Result<Option<AudioWindow>, u64> {
-        let buffer = buffer.lock().unwrap_or_else(|error| error.into_inner());
-        let Some(ring) = &buffer.ring else {
-            return Ok((pass == DecodePass::Final).then(|| AudioWindow {
-                start_sample: 0,
-                samples: Vec::new(),
-            }));
-        };
-        match self {
-            Self::Windowed { .. } => {
-                let seconds = if pass == DecodePass::Continue {
-                    ROLLING_WINDOW_SECONDS
-                } else {
-                    BUFFER_SECONDS
-                };
-                let window = ring.snapshot(seconds * SAMPLE_RATE as usize);
-                let minimum = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1_000;
-                if pass != DecodePass::Final && window.samples.len() < minimum {
-                    return Ok(None);
-                }
-                if window.start_sample > processed_until {
-                    return Err(window.start_sample);
-                }
-                Ok(Some(window))
-            }
-            #[cfg(feature = "gigaam-dictation")]
-            Self::Streaming { .. } => {
-                let window = ring.snapshot_since(processed_until)?;
-                Ok((pass == DecodePass::Final || !window.samples.is_empty()).then_some(window))
-            }
-        }
-    }
-
-    /// Распознаёт звук и собирает новый снимок до его отправки рабочим потоком.
+    /// Передаёт новые образцы и публикует только изменившийся или финальный текст.
     fn decode(
         &mut self,
         window: &AudioWindow,
         is_final: bool,
         cancelled: &AtomicBool,
-    ) -> Result<DecodedAudio, RecognitionError> {
-        // Отмена могла прийти сразу после чтения буфера.
+    ) -> Result<Option<TranscriptSnapshot>, RecognitionError> {
         if cancelled.load(Ordering::Acquire) {
-            return Ok(DecodedAudio {
-                snapshot: None,
-                segments: 0,
-            });
+            return Ok(None);
         }
-        let decoded = match self {
-            Self::Windowed {
-                transcriber,
-                assembler,
-            } => {
-                let segments = if window.samples.is_empty() {
-                    Vec::new()
-                } else {
-                    transcriber.transcribe(&window.samples)?
-                };
-                DecodedAudio {
-                    snapshot: Some(assembler.update(window, &segments, is_final)),
-                    segments: segments.len(),
-                }
+        let text = if is_final {
+            if !window.samples.is_empty() {
+                self.transcriber.push(&window.samples)?;
             }
-            #[cfg(feature = "gigaam-dictation")]
-            Self::Streaming {
-                transcriber,
-                session_id,
-                revision,
-                last_text,
-            } => {
-                let text = if is_final {
-                    if !window.samples.is_empty() {
-                        transcriber.push(&window.samples)?;
-                    }
-                    // Stop сохраняет звук из очереди, а Cancel отбрасывает его результат.
-                    if cancelled.load(Ordering::Acquire) {
-                        return Ok(DecodedAudio {
-                            snapshot: None,
-                            segments: 0,
-                        });
-                    }
-                    transcriber.finish()?
-                } else {
-                    transcriber.push(&window.samples)?
-                };
-                let snapshot = if is_final || text != last_text.as_str() {
-                    *revision = revision.saturating_add(1);
-                    last_text.clear();
-                    last_text.push_str(text);
-                    Some(TranscriptSnapshot {
-                        session_id: *session_id,
-                        revision: *revision,
-                        text: text.to_owned(),
-                        is_final,
-                    })
-                } else {
-                    None
-                };
-                DecodedAudio {
-                    snapshot,
-                    segments: 0,
-                }
+            // Отмена во время последней порции отменяет и финальную выдачу текста.
+            if cancelled.load(Ordering::Acquire) {
+                return Ok(None);
             }
+            self.transcriber.finish()?
+        } else {
+            self.transcriber.push(&window.samples)?
         };
-        Ok(decoded)
+        if !is_final && text == self.last_text {
+            return Ok(None);
+        }
+        self.revision = self.revision.saturating_add(1);
+        self.last_text.clear();
+        self.last_text.push_str(text);
+        Ok(Some(TranscriptSnapshot {
+            session_id: self.session_id,
+            revision: self.revision,
+            text: text.to_owned(),
+            is_final,
+        }))
     }
 }
 
@@ -1764,7 +1593,7 @@ trait ModelLoader {
         store: &LocalModelStore,
         session_id: Uuid,
         session_started: Instant,
-    ) -> Result<SessionTranscriber, RecognitionError>;
+    ) -> Result<Box<dyn StreamingTranscriber>, RecognitionError>;
 }
 
 /// Использует проверенный контекст, который переиспользуется между записями.
@@ -1777,32 +1606,13 @@ impl ModelLoader for CachedModelLoader {
         store: &LocalModelStore,
         session_id: Uuid,
         session_started: Instant,
-    ) -> Result<SessionTranscriber, RecognitionError> {
+    ) -> Result<Box<dyn StreamingTranscriber>, RecognitionError> {
         let (context, lease) = load_model_context(store, session_id, session_started)?;
-        match context {
-            LoadedModel::Whisper(context) => {
-                let cpu = whisper_rs::SystemInfo::default();
-                log::info!(
-                    "dictation session={session_id} state=whisper_cpu avx={} avx2={} fma={} f16c={}",
-                    cpu.avx,
-                    cpu.avx2,
-                    cpu.fma,
-                    cpu.f16c,
-                );
-                Ok(SessionTranscriber::Windowed(Box::new(WhisperTranscriber {
-                    context,
-                    _lease: lease,
-                })))
-            }
-            #[cfg(feature = "gigaam-dictation")]
-            LoadedModel::GigaAm(context) => {
-                let stream = context.start().map_err(|_| RecognitionError::ModelLoad)?;
-                Ok(SessionTranscriber::Streaming(Box::new(GigaAmTranscriber {
-                    stream,
-                    _lease: lease,
-                })))
-            }
-        }
+        let stream = context.start().map_err(|_| RecognitionError::ModelLoad)?;
+        Ok(Box::new(GigaAmTranscriber {
+            stream,
+            _lease: lease,
+        }))
     }
 }
 
@@ -1894,264 +1704,12 @@ impl Drop for SystemCapture {
     }
 }
 
-/// Загруженная локальная модель Whisper с независимым состоянием для повторных проходов.
-struct WhisperTranscriber {
-    context: Arc<WhisperContext>, // Разделяет уже загруженные веса между последовательными записями.
-    _lease: ModelContextLease,    // Не даёт таймеру выгрузить активный контекст.
-}
-
-/// На Windows подбирает контекст под длину окна, оставляя модели запас после последнего звука.
-#[cfg(target_os = "windows")]
-fn windows_audio_context(samples: usize, model_limit: i32) -> i32 {
-    // Одна позиция энкодера покрывает 20 мс. Дополняем окно минимум 1,28 с тишины.
-    const SAMPLES_PER_POSITION: usize = SAMPLE_RATE as usize / 50;
-    const PADDING_POSITIONS: usize = 64;
-    let positions = samples.div_ceil(SAMPLES_PER_POSITION) + PADDING_POSITIONS;
-    positions
-        .next_multiple_of(PADDING_POSITIONS)
-        .min(model_limit as usize) as i32
-}
-
-impl Transcriber for WhisperTranscriber {
-    /// Запускает русский режим Whisper и извлекает текст с временными метками.
-    fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-        let mut state = self
-            .context
-            .create_state()
-            .map_err(|_| RecognitionError::ModelLoad)?;
-        let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
-        params.set_language(Some("ru"));
-        params.set_n_threads(4);
-        params.set_no_context(true);
-        params.set_suppress_blank(true);
-        params.set_print_progress(false);
-        #[cfg(target_os = "windows")]
-        params.set_audio_ctx(windows_audio_context(
-            samples.len(),
-            self.context.n_audio_ctx(),
-        ));
-        state
-            .full(params, samples)
-            .map_err(|_| RecognitionError::Transcription)?;
-
-        let count = state.full_n_segments();
-        let mut segments = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let segment = state
-                .get_segment(index)
-                .ok_or(RecognitionError::Transcription)?;
-            let text = segment
-                .to_str()
-                .map_err(|_| RecognitionError::Transcription)?
-                .to_owned();
-            let start = segment.start_timestamp().max(0) as u64 * SAMPLE_RATE as u64 / 100;
-            let end = segment.end_timestamp().max(0) as u64 * SAMPLE_RATE as u64 / 100;
-            segments.push(TimedSegment { start, end, text });
-        }
-        Ok(segments)
-    }
-}
-
-/// Сохраняет подтверждённый текст и заменяемый хвост последнего окна.
-struct TranscriptAssembler {
-    session_id: Uuid,     // Сессия для всех создаваемых ею снимков.
-    revision: u64,        // Следующий номер полного снимка.
-    committed_until: u64, // Абсолютная позиция аудио, уже перенесённая в постоянный текст.
-    committed: String,    // Слова, уже вышедшие из скользящего окна.
-}
-
-impl TranscriptAssembler {
-    /// Начинает пустую запись с нулевой позиции звука.
-    fn new(session_id: Uuid) -> Self {
-        Self {
-            session_id,
-            revision: 0,
-            committed_until: 0,
-            committed: String::new(),
-        }
-    }
-
-    /// Обновляет старую часть и строит полный текст с потенциально меняющимся хвостом.
-    fn update(
-        &mut self,
-        window: &AudioWindow,
-        segments: &[TimedSegment],
-        final_pass: bool,
-    ) -> TranscriptSnapshot {
-        let window_end = window
-            .start_sample
-            .saturating_add(window.samples.len() as u64);
-        let stable_cutoff = if final_pass {
-            window_end
-        } else {
-            window_end.saturating_sub(STABLE_DELAY_SECONDS as u64 * SAMPLE_RATE as u64)
-        };
-        let mut pending = String::new();
-        for segment in segments {
-            let absolute_start = window.start_sample.saturating_add(segment.start);
-            let absolute_end = window
-                .start_sample
-                .saturating_add(segment.end.max(segment.start));
-            if absolute_end <= self.committed_until {
-                continue;
-            }
-            // Новое окно может объединить сохранённую фразу с её ещё не видимой частью.
-            let text = if absolute_start < self.committed_until {
-                trim_committed_overlap(&self.committed, &segment.text)
-            } else {
-                segment.text.trim().to_owned()
-            };
-            if text.is_empty() {
-                self.committed_until = self.committed_until.max(absolute_end.min(stable_cutoff));
-                continue;
-            }
-            if absolute_end <= stable_cutoff {
-                append_segment(&mut self.committed, &text);
-                self.committed_until = self.committed_until.max(absolute_end);
-            } else {
-                append_segment(&mut pending, &text);
-            }
-        }
-        self.revision = self.revision.saturating_add(1);
-        let mut text = self.committed.clone();
-        append_segment(&mut text, &pending);
-        TranscriptSnapshot {
-            session_id: self.session_id,
-            revision: self.revision,
-            text,
-            is_final: final_pass,
-        }
-    }
-}
-
-/// Склеивает фразу модели с пробелом, не теряя пунктуацию внутри неё.
-fn append_segment(target: &mut String, segment: &str) {
-    let segment = segment.trim();
-    if segment.is_empty() {
-        return;
-    }
-    if !target.is_empty() {
-        target.push(' ');
-    }
-    target.push_str(segment);
-}
-
-/// Убирает уже сохранённые слова в начале сегмента, пересекающего границу аудиоокон.
-fn trim_committed_overlap(committed: &str, segment: &str) -> String {
-    let committed_words: Vec<_> = committed
-        .split_whitespace()
-        .map(|word| (word, normalized_word(word)))
-        .filter(|(_, normalized)| !normalized.is_empty())
-        .collect();
-    let segment_words: Vec<_> = segment
-        .split_whitespace()
-        .map(|word| (word, normalized_word(word)))
-        .filter(|(_, normalized)| !normalized.is_empty())
-        .collect();
-    let maximum = committed_words.len().min(segment_words.len());
-    let overlap = (1..=maximum)
-        .rev()
-        .find(|length| {
-            committed_words[committed_words.len() - length..]
-                .iter()
-                .map(|(_, word)| word)
-                .eq(segment_words[..*length].iter().map(|(_, word)| word))
-        })
-        .unwrap_or(0);
-    segment_words[overlap..]
-        .iter()
-        .map(|(word, _)| *word)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Сравнивает слова без регистра и внешней пунктуации.
-fn normalized_word(word: &str) -> String {
-    word.chars()
-        .filter(|character| character.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use futures::StreamExt;
 
-    /// Короткие окна получают запас после речи, полные используют весь контекст модели.
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn windows_context_covers_short_windows_and_respects_model_limit() {
-        let rate = SAMPLE_RATE as usize;
-        assert_eq!(windows_audio_context(rate * 12 / 10, 1500), 128);
-        assert_eq!(windows_audio_context(rate * 12 / 10 + 1281, 1500), 192);
-        assert_eq!(windows_audio_context(rate * 10, 1500), 576);
-        assert_eq!(windows_audio_context(rate * 30, 1500), 1500);
-        assert_eq!(windows_audio_context(rate * 60, 1500), 1500);
-    }
-
-    /// Проверяет настоящее распознавание короткого и полного фрагмента русской речи.
-    #[test]
-    #[ignore = "нужны WORKSPACE_DICTATION_TEST_PROFILE и WORKSPACE_DICTATION_TEST_PCM"]
-    fn whisper_transcribes_russian_pcm() {
-        let profile = std::env::var_os("WORKSPACE_DICTATION_TEST_PROFILE")
-            .expect("укажите каталог профиля с проверенной моделью Whisper");
-        let pcm_path = std::env::var_os("WORKSPACE_DICTATION_TEST_PCM")
-            .expect("укажите тестовое моно PCM s16le с частотой 16 кГц");
-        let pcm = std::fs::read(pcm_path).expect("не удалось прочитать тестовое PCM");
-        let mut frames = pcm.chunks_exact(2);
-        let samples: Vec<_> = frames
-            .by_ref()
-            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.)
-            .collect();
-        let first_window_len = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1000;
-        assert!(
-            frames.remainder().is_empty() && samples.len() > first_window_len,
-            "тестовое PCM должно содержать больше 1,2 секунды целых 16-битных образцов"
-        );
-
-        let store = LocalModelStore::new(profile);
-        let session_id = Uuid::new_v4();
-        let mut transcriber = match CachedModelLoader
-            .load(&store, session_id, Instant::now())
-            .expect("Whisper должен загрузить модель из профиля")
-        {
-            SessionTranscriber::Windowed(transcriber) => transcriber,
-            #[cfg(feature = "gigaam-dictation")]
-            SessionTranscriber::Streaming(_) => {
-                panic!("тестовый профиль должен использовать Whisper")
-            }
-        };
-        eprintln!("Whisper CPU: {:?}", whisper_rs::SystemInfo::default());
-        let mut assembler = TranscriptAssembler::new(session_id);
-        for (samples, final_pass, expected) in [
-            (&samples[..first_window_len], false, "привет"),
-            (&samples[..], true, "русского текста"),
-        ] {
-            let window = AudioWindow {
-                start_sample: 0,
-                samples: samples.to_vec(),
-            };
-            let started = Instant::now();
-            let segments = transcriber
-                .transcribe(&window.samples)
-                .expect("Whisper должен обработать тестовую речь");
-            let snapshot = assembler.update(&window, &segments, final_pass);
-            eprintln!(
-                "final={final_pass} audio_ms={} inference_ms={} segments={}",
-                samples.len() * 1000 / SAMPLE_RATE as usize,
-                started.elapsed().as_millis(),
-                segments.len(),
-            );
-            assert!(
-                snapshot.text.to_lowercase().contains(expected),
-                "в снимке должно быть «{expected}»"
-            );
-        }
-    }
-
     /// Пропускает настоящую GigaAM через рабочий цикл с воспроизводимым аудиозахватом.
-    #[cfg(feature = "gigaam-dictation")]
     #[test]
     #[ignore = "нужны WORKSPACE_GIGAAM_TEST_PROFILE, WORKSPACE_DICTATION_TEST_PCM и ONNX Runtime"]
     fn gigaam_worker_transcribes_russian_pcm() {
@@ -2181,7 +1739,7 @@ mod tests {
         let worker_cancelled = cancelled.clone();
         let worker = thread::spawn(move || {
             run_session(
-                LocalModelStore::for_kind(profile, ModelKind::GigaAm),
+                LocalModelStore::new(profile),
                 session_id,
                 commands_rx,
                 events_tx,
@@ -2236,14 +1794,12 @@ mod tests {
     }
 
     /// Повторяет промежуточный текст и отдаёт новый текст только при завершении.
-    #[cfg(feature = "gigaam-dictation")]
     #[derive(Default)]
     struct RecordingStream {
         received: Vec<f32>, // Все принятые образцы для проверки порядка и отсутствия повторов.
         finished: usize,    // Число вызовов завершения потока.
     }
 
-    #[cfg(feature = "gigaam-dictation")]
     impl StreamingTranscriber for RecordingStream {
         /// Сохраняет входной блок и имитирует стабильный промежуточный текст.
         fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
@@ -2259,26 +1815,17 @@ mod tests {
     }
 
     /// Поток читает новые образцы один раз, пропускает повторы текста и завершает пустой хвост.
-    #[cfg(feature = "gigaam-dictation")]
     #[test]
     fn streaming_reads_only_new_audio_and_flushes_without_new_samples() {
         let session_id = Uuid::new_v4();
         let mut model = RecordingStream::default();
-        let mut decoder = CaptureDecoder::Streaming {
-            transcriber: &mut model,
-            session_id,
-            revision: 0,
-            last_text: String::new(),
-        };
+        let mut decoder = CaptureDecoder::new(session_id, &mut model);
         let buffer = Mutex::new(CaptureBuffer {
             accepting: true,
             ring: Some(AudioRing::new(SAMPLE_RATE)),
         });
         let cancelled = AtomicBool::new(false);
-        for (samples, pass, cursor, revision) in [
-            ([1., 2.], DecodePass::First, 0, Some(1)),
-            ([3., 4.], DecodePass::Continue, 2, None),
-        ] {
+        for (samples, cursor, revision) in [([1., 2.], 0, Some(1)), ([3., 4.], 2, None)] {
             buffer
                 .lock()
                 .unwrap()
@@ -2286,27 +1833,16 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .push_mono(&samples);
-            let window = decoder
-                .audio_for_pass(&buffer, pass, cursor)
-                .unwrap()
-                .unwrap();
+            let window = audio_for_pass(&buffer, false, cursor).unwrap().unwrap();
             let update = decoder.decode(&window, false, &cancelled).unwrap();
-            assert_eq!(update.snapshot.map(|snapshot| snapshot.revision), revision);
+            assert_eq!(update.map(|snapshot| snapshot.revision), revision);
         }
-        assert!(
-            decoder
-                .audio_for_pass(&buffer, DecodePass::Continue, 4)
-                .unwrap()
-                .is_none()
-        );
-        let final_window = decoder
-            .audio_for_pass(&buffer, DecodePass::Final, 4)
-            .unwrap()
-            .unwrap();
+        assert!(audio_for_pass(&buffer, false, 4).unwrap().is_none());
+        let final_window = audio_for_pass(&buffer, true, 4).unwrap().unwrap();
         assert!(final_window.samples.is_empty());
         let update = decoder.decode(&final_window, true, &cancelled).unwrap();
         assert_eq!(
-            update.snapshot,
+            update,
             Some(TranscriptSnapshot {
                 session_id,
                 revision: 2,
@@ -2384,82 +1920,80 @@ mod tests {
         }
     }
 
-    /// Приостанавливает первый decode и сообщает число переданных ему samples.
+    /// Приостанавливает первый проход и сообщает размер переданного блока.
     struct BlockingTranscriber {
-        entered: Option<mpsc::Sender<usize>>,
-        release: Receiver<()>,
-        calls: usize,
+        entered: Option<mpsc::Sender<usize>>, // Канал уведомления о первом проходе.
+        release: Receiver<()>,                // Разрешение теста продолжать обработку.
     }
 
-    impl Transcriber for BlockingTranscriber {
-        /// Ждёт разрешения теста на первом проходе, затем возвращает фиксированный сегмент.
-        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-            self.calls += 1;
+    impl StreamingTranscriber for BlockingTranscriber {
+        /// На первом блоке ждёт разрешения теста и затем выдаёт текст.
+        fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
             if let Some(entered) = self.entered.take() {
                 let _ = entered.send(samples.len());
                 self.release
                     .recv_timeout(Duration::from_secs(3))
                     .expect("тест должен отпустить decode");
             }
-            Ok(vec![TimedSegment {
-                start: 0,
-                end: samples.len() as u64,
-                text: "Записанный текст".to_owned(),
-            }])
+            Ok("Записанный текст")
+        }
+
+        /// Возвращает финальный текст.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            Ok("Записанный текст")
         }
     }
 
-    /// Возвращает фиксированный сегмент, не загружая файл модели.
+    /// Возвращает фиксированный текст без загрузки модели.
     struct FakeTranscriber;
 
-    impl Transcriber for FakeTranscriber {
-        /// Имитирует стабильный результат модели для каждого прохода.
-        fn transcribe(&mut self, _samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-            Ok(vec![TimedSegment {
-                start: 0,
-                end: SAMPLE_RATE as u64,
-                text: "Проверка работает".to_owned(),
-            }])
+    impl StreamingTranscriber for FakeTranscriber {
+        /// Имитирует текст во время записи.
+        fn push(&mut self, _samples: &[f32]) -> Result<&str, RecognitionError> {
+            Ok("Проверка работает")
+        }
+
+        /// Возвращает текст при остановке.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            Ok("Проверка работает")
         }
     }
 
-    /// Запоминает размер последнего аудио, чтобы проверить финальный cutoff.
-    struct CountingTranscriber(Arc<std::sync::atomic::AtomicUsize>);
+    /// Считает принятые образцы для проверки, что хвост не потерялся и не продублировался.
+    struct CountingTranscriber(Arc<std::sync::atomic::AtomicUsize>); // Общее число образцов.
 
-    impl Transcriber for CountingTranscriber {
-        /// Запоминает объём каждого прохода и возвращает короткий тестовый текст.
-        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-            self.0.store(samples.len(), Ordering::Release);
-            Ok(vec![TimedSegment {
-                start: 0,
-                end: samples.len() as u64,
-                text: "Хвост сохранён".to_owned(),
-            }])
+    impl StreamingTranscriber for CountingTranscriber {
+        /// Добавляет размер нового блока к общему объёму.
+        fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
+            self.0.fetch_add(samples.len(), Ordering::Release);
+            Ok("Хвост сохранён")
+        }
+
+        /// Возвращает финальный снимок.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            Ok("Хвост сохранён")
         }
     }
 
-    /// Блокирует финальный проход, чтобы отмену можно было послать точно во время decode.
+    /// Останавливает финализацию, пока тест проверяет отмену.
     struct BlockingFinalTranscriber {
-        final_entered: Sender<()>,
-        final_release: Receiver<()>,
-        calls: usize,
+        final_entered: Sender<()>,   // Сообщает о запуске финализации.
+        final_release: Receiver<()>, // Разрешает завершить финализацию.
     }
 
-    impl Transcriber for BlockingFinalTranscriber {
-        /// Задерживает второй проход и после него возвращает фиксированный сегмент.
-        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-            self.calls += 1;
-            if self.calls == 2 {
-                let _ = self.final_entered.send(());
-                self.final_release
-                    .recv_timeout(Duration::from_secs(3))
-                    .expect("тест должен отпустить финальный decode");
-            }
-            Ok(vec![TimedSegment {
-                start: 0,
-                end: samples.len() as u64,
-                text: "Финальный текст".to_owned(),
-            }])
+    impl StreamingTranscriber for BlockingFinalTranscriber {
+        /// Позволяет дождаться промежуточного результата.
+        fn push(&mut self, _samples: &[f32]) -> Result<&str, RecognitionError> {
+            Ok("Промежуточный текст")
+        }
+
+        /// Имитирует задержку при выдаче последнего текста.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            let _ = self.final_entered.send(());
+            self.final_release
+                .recv_timeout(Duration::from_secs(3))
+                .expect("тест должен отпустить финальный decode");
+            Ok("Финальный текст")
         }
     }
 
@@ -2477,146 +2011,32 @@ mod tests {
             _store: &LocalModelStore,
             _session_id: Uuid,
             _session_started: Instant,
-        ) -> Result<SessionTranscriber, RecognitionError> {
+        ) -> Result<Box<dyn StreamingTranscriber>, RecognitionError> {
             let _ = self.entered.send(());
             let _ = self.release.recv();
-            Ok(SessionTranscriber::Windowed(Box::new(
-                RecordingTranscriber {
-                    samples_seen: self.samples_seen.clone(),
-                },
-            )))
+            Ok(Box::new(RecordingTranscriber {
+                samples_seen: self.samples_seen.clone(),
+            }))
         }
     }
 
-    /// Запоминает длительность окна, не сохраняя его звук или распознанный текст.
+    /// Считает образцы без загрузки модели.
     struct RecordingTranscriber {
-        samples_seen: Arc<std::sync::atomic::AtomicUsize>, // Число образцов последнего вызова.
+        samples_seen: Arc<std::sync::atomic::AtomicUsize>, // Общее число образцов.
     }
 
-    impl Transcriber for RecordingTranscriber {
-        /// Возвращает пустой текст и записывает только число переданных образцов.
-        fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
-            self.samples_seen.store(samples.len(), Ordering::Release);
-            Ok(Vec::new())
+    impl StreamingTranscriber for RecordingTranscriber {
+        /// Считает новую порцию и не добавляет текст.
+        fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
+            self.samples_seen
+                .fetch_add(samples.len(), Ordering::Release);
+            Ok("")
         }
-    }
 
-    /// Подтверждённые слова сохраняются, а незакрытый хвост можно исправить.
-    #[test]
-    fn assembler_keeps_full_transcript_and_revises_rolling_tail() {
-        let session = Uuid::new_v4();
-        let mut assembler = TranscriptAssembler::new(session);
-        let samples = vec![0.; 8 * SAMPLE_RATE as usize];
-        let window = AudioWindow {
-            start_sample: 0,
-            samples,
-        };
-
-        let first = assembler.update(
-            &window,
-            &[
-                TimedSegment {
-                    start: 0,
-                    end: SAMPLE_RATE as u64,
-                    text: "Привет".to_owned(),
-                },
-                TimedSegment {
-                    start: 2 * SAMPLE_RATE as u64,
-                    end: 3 * SAMPLE_RATE as u64,
-                    text: "мир".to_owned(),
-                },
-                TimedSegment {
-                    start: 6 * SAMPLE_RATE as u64,
-                    end: 7 * SAMPLE_RATE as u64,
-                    text: "сегодня".to_owned(),
-                },
-            ],
-            false,
-        );
-        assert_eq!(first.text, "Привет мир сегодня");
-
-        let second = assembler.update(
-            &window,
-            &[
-                TimedSegment {
-                    start: 0,
-                    end: SAMPLE_RATE as u64,
-                    text: "Привет".to_owned(),
-                },
-                TimedSegment {
-                    start: 2 * SAMPLE_RATE as u64,
-                    end: 3 * SAMPLE_RATE as u64,
-                    text: "мир".to_owned(),
-                },
-                TimedSegment {
-                    start: 6 * SAMPLE_RATE as u64,
-                    end: 7 * SAMPLE_RATE as u64,
-                    text: "вчера".to_owned(),
-                },
-            ],
-            false,
-        );
-        assert_eq!(second.text, "Привет мир вчера");
-        assert!(second.revision > first.revision);
-    }
-
-    /// Финальный проход отмечает снимок как окончательный и переносит весь хвост.
-    #[test]
-    fn final_snapshot_commits_last_segment() {
-        let mut assembler = TranscriptAssembler::new(Uuid::new_v4());
-        let window = AudioWindow {
-            start_sample: 0,
-            samples: vec![0.; SAMPLE_RATE as usize * 3],
-        };
-        let snapshot = assembler.update(
-            &window,
-            &[TimedSegment {
-                start: 0,
-                end: SAMPLE_RATE as u64,
-                text: "Готово.".to_owned(),
-            }],
-            true,
-        );
-        assert!(snapshot.is_final);
-        assert_eq!(snapshot.text, "Готово.");
-    }
-
-    /// Сегмент, пересекающий границу сохранённого текста, сохраняет новые слова.
-    #[test]
-    fn assembler_keeps_suffix_when_segment_crosses_commit_boundary() {
-        let mut assembler = TranscriptAssembler::new(Uuid::new_v4());
-        let window = AudioWindow {
-            start_sample: 0,
-            samples: vec![0.; SAMPLE_RATE as usize * 10],
-        };
-        let first = assembler.update(
-            &window,
-            &[
-                TimedSegment {
-                    start: 0,
-                    end: SAMPLE_RATE as u64 * 5,
-                    text: "Привет мир".to_owned(),
-                },
-                TimedSegment {
-                    start: SAMPLE_RATE as u64 * 5,
-                    end: SAMPLE_RATE as u64 * 6,
-                    text: "старые".to_owned(),
-                },
-            ],
-            false,
-        );
-        assert_eq!(first.text, "Привет мир старые");
-
-        let revised = assembler.update(
-            &window,
-            &[TimedSegment {
-                start: SAMPLE_RATE as u64 * 5,
-                end: SAMPLE_RATE as u64 * 7,
-                text: "старые новые".to_owned(),
-            }],
-            false,
-        );
-        assert_eq!(revised.text, "Привет мир старые новые");
+        /// Завершает запись с пустым текстом.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            Ok("")
+        }
     }
 
     /// Рабочий цикл финализирует текст и закрывается с fake-захватом и fake-моделью.
@@ -2809,7 +2229,6 @@ mod tests {
             let mut transcriber = BlockingFinalTranscriber {
                 final_entered,
                 final_release: final_release_rx,
-                calls: 0,
             };
             run_recognition_loop(
                 session_id,
@@ -2847,9 +2266,9 @@ mod tests {
         ));
     }
 
-    /// Первый снимок не ждёт двух секунд звука и не ждёт полного интервала повтора.
+    /// Передаёт первый короткий блок модели, пока запись ещё идёт.
     #[test]
-    fn first_snapshot_uses_short_audio_threshold() {
+    fn first_snapshot_can_arrive_after_short_audio_block() {
         let session_id = Uuid::new_v4();
         let (commands, command_rx) = mpsc::channel();
         let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
@@ -2858,7 +2277,7 @@ mod tests {
         let buffer = Arc::new(Mutex::new(CaptureBuffer::new()));
         let capture = FakeCaptureFactory {
             blocks: vec![AudioBlock {
-                samples: vec![0.1; SAMPLE_RATE as usize * 13 / 10],
+                samples: vec![0.1; SAMPLE_RATE as usize / 5],
                 rms_level: 0.1,
             }],
         };
@@ -3151,7 +2570,6 @@ mod tests {
             let mut transcriber = BlockingTranscriber {
                 entered: Some(entered_tx),
                 release: release_rx,
-                calls: 0,
             };
             run_recognition_loop(
                 session_id,
@@ -3200,7 +2618,8 @@ mod tests {
                 .ring
                 .as_ref()
                 .unwrap()
-                .snapshot(usize::MAX)
+                .snapshot_since(0)
+                .unwrap()
                 .samples
                 .len(),
             SAMPLE_RATE as usize * 4,
@@ -3244,7 +2663,6 @@ mod tests {
             let mut transcriber = BlockingTranscriber {
                 entered: Some(entered_tx),
                 release: release_rx,
-                calls: 0,
             };
             run_recognition_loop(
                 session_id,
