@@ -599,16 +599,7 @@ impl MessageBubble {
             self.author_label(palette)
                 .map(|author| author.px(px(12.)).pt(px(8.)).pb_1()),
         )
-        .child(media.relative().children(media_metadata.map(|time| {
-            time.absolute()
-                .right_2()
-                .bottom_2()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .bg(rgba(0x000000a6))
-                .debug_selector(|| "history-media-time".into())
-        })))
+        .child(media.relative().children(media_metadata.map(media_time)))
         .children(caption.map(|caption| {
             let has_tail = matches!(caption, BubbleContent::InlineTail(_));
             let caption = match caption {
@@ -641,6 +632,42 @@ impl MessageBubble {
         .children(overlay)
         .debug_selector(|| "history-media-bubble".into());
         self.align(bubble)
+    }
+
+    /// Показывает самостоятельное медиа с плашкой времени и действиями поверх.
+    pub(in crate::gpui_client) fn render_standalone_media(
+        &self,
+        id: ElementId,
+        palette: Palette,
+        media: AnyElement,
+        width: Pixels,
+        accessory: Option<AnyElement>,
+        overlay: Option<AnyElement>,
+    ) -> Div {
+        let failure_caption = match self.delivery {
+            Some(DeliveryMark::Failed | DeliveryMark::Unknown) => self.time.clone(),
+            _ => None,
+        };
+        let time = self.metadata(palette, true).map(|time| {
+            media_time(time)
+                .max_w(relative(0.9))
+                .id("media-time")
+                .when_some(failure_caption, |time, caption| {
+                    time.tooltip(move |_, cx| super::popup::tooltip(palette, caption.clone(), cx))
+                })
+        });
+        self.align(
+            div()
+                .id(id)
+                .relative()
+                .w(width)
+                .max_w(relative(0.88))
+                .min_w_0()
+                .child(div().relative().child(media).children(time))
+                .children(accessory)
+                .children(overlay)
+                .debug_selector(|| "history-sticker-message".into()),
+        )
     }
 
     /// Готовит одинаковый текстовый элемент для обычного и раскрытого пузыря.
@@ -705,6 +732,7 @@ impl MessageBubble {
                     label(palette, TextRole::Caption, time)
                         .text_color(color)
                         .whitespace_nowrap()
+                        .when(on_media, |label| label.min_w_0().truncate())
                 }))
                 .children(status)
                 .debug_selector(|| "message-meta".into())
@@ -764,7 +792,7 @@ impl MessageBubble {
         })
     }
 
-    /// Переносит подпись автора над пузырём входящего защищённого сообщения.
+    /// Выносит имя автора над защищённым сообщением или самостоятельным медиа.
     pub(in crate::gpui_client) fn take_author_header(&mut self, palette: Palette) -> Option<Div> {
         let author = self.author.take()?;
         Some(
@@ -784,6 +812,19 @@ impl MessageBubble {
             .when(self.own, |row| row.justify_end())
             .child(bubble)
     }
+}
+
+/// Кладёт время и статус в правый нижний угол медиа на читаемую подложку.
+fn media_time(metadata: Div) -> Div {
+    metadata
+        .absolute()
+        .right_2()
+        .bottom_2()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(rgba(0x000000a6))
+        .debug_selector(|| "history-media-time".into())
 }
 
 /// Рисует имя автора одной компактной строкой.

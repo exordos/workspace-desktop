@@ -609,6 +609,9 @@ pub(super) struct Cards {
 }
 
 impl Cards {
+    /// Ширина области стикера с учётом места для времени и действий.
+    pub(super) const STICKER_SIDE: Pixels = stickers::DISPLAY_SIDE;
+
     /// Показывает миниатюру целой открытой цитаты через кэш и допуск текущей истории.
     pub(super) fn render_quote_thumbnail(
         &self,
@@ -670,21 +673,16 @@ impl Cards {
                 app,
             );
         }
-        div()
-            .id(gpui::ElementId::Uuid(id))
-            .debug_selector(move || format!("history-sticker-unavailable-{id}"))
-            .size(px(160.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(12.))
-            .bg(palette.card)
-            .child(label(
-                palette,
-                TextRole::Caption,
-                language.tr("desktop.messenger.stickers.unavailable"),
-            ))
-            .into_any_element()
+        Self::unavailable_sticker(id, language, palette)
+    }
+
+    /// Показывает статус стикера в истории без доступа к каталогу.
+    pub(super) fn unavailable_sticker(
+        id: Uuid,
+        language: Language,
+        palette: Palette,
+    ) -> AnyElement {
+        stickers::unavailable(id, language, palette)
     }
 
     /// Проверяет, что ссылка может стать кадром в пузыре.

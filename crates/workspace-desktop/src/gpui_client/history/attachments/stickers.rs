@@ -4,8 +4,8 @@
 use std::{cell::RefCell, collections::VecDeque, io::Cursor, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Context, Entity, ImageSource, IntoElement, Render, RenderImage, Task,
-    WeakEntity, Window, canvas, div, img, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, ImageSource, IntoElement, Pixels, Render, RenderImage,
+    Task, WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
 use image::{AnimationDecoder, Frame, ImageDecoder, ImageReader, Limits, RgbaImage};
 use uuid::Uuid;
@@ -25,6 +25,8 @@ use crate::gpui_client::{
 const MAX_STICKERS: usize = 8;
 const MAX_ENCODED_BYTES: usize = 10 * 1024 * 1024;
 const MAX_FRAME_SIDE: u32 = 160;
+/// Сторона области стикера в истории в логических пикселях.
+pub(super) const DISPLAY_SIDE: Pixels = px(MAX_FRAME_SIDE as f32);
 const MAX_SOURCE_SIDE: u32 = 4096;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ANIMATION_BYTES: usize = 4 * 1024 * 1024;
@@ -60,7 +62,7 @@ struct Thumbnail {
 }
 
 impl Render for Thumbnail {
-    /// Показывает стикер либо одну из локализованных заглушек в стабильной рамке.
+    /// Показывает стикер или локализованный статус в области постоянной высоты.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
             .guard
@@ -75,22 +77,13 @@ impl Render for Thumbnail {
         let element_id = gpui::ElementId::Uuid(self.key.id);
         let debug_id = self.key.id;
         let failed = self.failed;
-        let mut content = div()
-            .id(element_id)
-            .debug_selector(move || {
-                if failed {
-                    format!("history-sticker-unavailable-{debug_id}")
-                } else {
-                    format!("history-sticker-{debug_id}")
-                }
-            })
-            .size(px(160.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .rounded(px(12.))
-            .bg(palette.card);
+        let mut content = sticker_space().id(element_id).debug_selector(move || {
+            if failed {
+                format!("history-sticker-unavailable-{debug_id}")
+            } else {
+                format!("history-sticker-{debug_id}")
+            }
+        });
         if let Some(image) = &self.image {
             let language = self.language;
             let alt = self.alt.clone();
@@ -98,6 +91,8 @@ impl Render for Thumbnail {
             content = content
                 .child(
                     img(ImageSource::Render(image.clone()))
+                        // По идентификатору GPUI запоминает текущий кадр GIF или WebP.
+                        .id("history-sticker-image")
                         .max_w_full()
                         .max_h_full()
                         .object_fit(gpui::ObjectFit::Contain)
@@ -115,18 +110,7 @@ impl Render for Thumbnail {
                     )
                 });
         } else {
-            let text = if self.failed {
-                "desktop.messenger.stickers.unavailable"
-            } else {
-                "desktop.messenger.stickers.loading"
-            };
-            content = content
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .child(Icon::Image.element(px(28.), palette.text_secondary))
-                .child(label(palette, TextRole::Caption, self.language.tr(text)));
+            content = content.child(placeholder_status(self.language, palette, self.failed));
             if self.failed {
                 let mut retry = Button::new(
                     gpui::ElementId::NamedInteger(
@@ -204,13 +188,13 @@ impl Thumbnails {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 _ => false,
             };
-            if matching_guard {
+            if matching_guard && entry.read(app).animated == animated {
                 entries.push_back((key, entry.clone()));
                 return entry.into_any_element();
             }
             entry.update(app, Thumbnail::retire);
         }
-        let frame = placeholder(palette);
+        let frame = sticker_space().child(Icon::Image.element(px(28.), palette.text_secondary));
         frame
             .child(
                 canvas(
@@ -389,17 +373,44 @@ impl Thumbnail {
     }
 }
 
-/// Показывает стабильную заглушку до входа строки в видимую область.
-fn placeholder(palette: Palette) -> gpui::Div {
+/// Сохраняет место в ленте при загрузке, оставляя фон стикера прозрачным.
+fn sticker_space() -> Div {
     div()
-        .size(px(160.))
+        .relative()
+        .size(DISPLAY_SIDE)
+        .max_w_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .rounded(px(12.))
-        .bg(palette.card)
+        .gap_2()
+}
+
+/// Показывает статус загрузки или недоступности рядом со значком.
+fn placeholder_status(language: Language, palette: Palette, failed: bool) -> Div {
+    let text = if failed {
+        "desktop.messenger.stickers.unavailable"
+    } else {
+        "desktop.messenger.stickers.loading"
+    };
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .text_center()
         .child(Icon::Image.element(px(28.), palette.text_secondary))
+        .child(label(palette, TextRole::Caption, language.tr(text)))
+}
+
+/// Показывает стикер без доступа к загрузке в той же области истории.
+pub(super) fn unavailable(id: Uuid, language: Language, palette: Palette) -> AnyElement {
+    sticker_space()
+        .id(gpui::ElementId::Uuid(id))
+        .debug_selector(move || format!("history-sticker-unavailable-{id}"))
+        .child(placeholder_status(language, palette, true))
+        .into_any_element()
 }
 
 /// Ограничивает декодирование и приводит неподдерживаемые форматы к закрытой ошибке.
@@ -486,7 +497,7 @@ fn render_frames<'a>(
     Ok(RenderImage::new(rendered))
 }
 
-/// Уменьшает изображение до рамки стикера, сохраняя исходные пропорции.
+/// Ограничивает длинную сторону стикера, сохраняя исходные пропорции.
 fn resize_frame(image: RgbaImage) -> RgbaImage {
     if image.width().max(image.height()) <= MAX_FRAME_SIDE {
         return image;
