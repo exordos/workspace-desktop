@@ -75,7 +75,7 @@ git push origin refs/tags/v0.1.0
 
 CI подписывает обе `.app` сертификатом Developer ID Application с Hardened Runtime и защищённой меткой времени, отправляет ZIP на нотариализацию Apple и прикрепляет полученный билет к `.app`. Из финальных ZIP CI проверяет архитектуру, подпись, билет и допуск Gatekeeper. Отсутствие любого секрета или ошибка любой из проверок останавливает публикацию. [Нотариализация ZIP](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
-После успешных проверок GitHub публикует выпуск `Workspace Desktop v…` с описанием и четырьмя пакетами в Assets. Пакеты остаются доступны после истечения срока хранения артефактов Actions. [Последний стабильный выпуск](https://github.com/exordos/workspace-desktop/releases/latest)
+GitHub публикует для Intel и Apple Silicon подписанные DMG и ZIP. Для установки откройте DMG и перетащите Workspace Desktop в Applications. CI отдельно нотариализирует образ и проверяет его подпись, билет Apple и содержимое после монтирования. В выпуск также входят архив для Linux и MSI для Windows. [Последний стабильный выпуск](https://github.com/exordos/workspace-desktop/releases/latest)
 
 ### Получение обновлений в клиенте
 

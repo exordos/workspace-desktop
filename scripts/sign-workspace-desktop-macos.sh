@@ -24,7 +24,15 @@ entitlements="$(dirname "$0")/../crates/workspace-desktop/macos/Release.entitlem
 umask 077
 signing_dir=$(mktemp -d "$RUNNER_TEMP/workspace-signing.XXXXXX")
 keychain="$signing_dir/signing.keychain-db"
-trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$signing_dir"' EXIT
+mount_dir=
+cleanup() {
+  if [[ -n "$mount_dir" ]]; then
+    hdiutil detach "$mount_dir" -force >/dev/null 2>&1 || true
+  fi
+  security delete-keychain "$keychain" 2>/dev/null || true
+  rm -rf "$signing_dir"
+}
+trap cleanup EXIT
 keychain_password=$(openssl rand -hex 32)
 printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 -D > "$signing_dir/certificate.p12"
 printf '%s' "$APPLE_API_PRIVATE_KEY_P8_BASE64" | base64 -D > "$signing_dir/AuthKey.p8"
@@ -42,6 +50,13 @@ if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
   exit 1
 fi
 
+notarize() {
+  xcrun notarytool submit "$1" --wait --output-format json \
+    --key "$signing_dir/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+    | tee "$signing_dir/notary.json"
+  jq -e '.status == "Accepted"' "$signing_dir/notary.json" > /dev/null
+}
+
 mkdir "$output"
 for arch in x86_64 arm64; do
   archive="workspace-desktop-macos-$arch.zip"
@@ -54,10 +69,7 @@ for arch in x86_64 arm64; do
     --entitlements "$entitlements" "$app"
   codesign --verify --strict "$app"
   ditto -c -k --keepParent "$app" "$signing_dir/$archive"
-  xcrun notarytool submit "$signing_dir/$archive" --wait --output-format json \
-    --key "$signing_dir/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
-    | tee "$signing_dir/$arch-notary.json"
-  jq -e '.status == "Accepted"' "$signing_dir/$arch-notary.json" > /dev/null
+  notarize "$signing_dir/$archive"
   xcrun stapler staple "$app"
 
   ditto -c -k --keepParent "$app" "$output/$archive"
@@ -79,4 +91,31 @@ for arch in x86_64 arm64; do
   grep -q '^Timestamp=' <<< "$signature"
   xcrun stapler validate "$verified_app"
   spctl --assess --type execute --verbose=4 "$verified_app"
+
+  image_source="$signing_dir/image-$arch"
+  mkdir "$image_source"
+  ditto "$verified_app" "$image_source/Workspace Desktop.app"
+  ln -s /Applications "$image_source/Applications"
+
+  image="$output/workspace-desktop-macos-$arch.dmg"
+  hdiutil create -srcfolder "$image_source" -volname 'Workspace Desktop' -format UDZO -o "$image"
+  bundle_id=$(plutil -extract CFBundleIdentifier raw "$info")
+  codesign --keychain "$keychain" --sign "$identity" --timestamp \
+    --identifier "$bundle_id.dmg.$arch" "$image"
+  notarize "$image"
+  xcrun stapler staple "$image"
+  xcrun stapler validate "$image"
+  codesign --verify --strict "$image"
+  spctl --assess --type open --context context:primary-signature --verbose=4 "$image"
+
+  mount_dir="$signing_dir/mounted-$arch"
+  mkdir "$mount_dir"
+  hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$image"
+  test "$(readlink "$mount_dir/Applications")" = /Applications
+  mounted_app="$mount_dir/Workspace Desktop.app"
+  codesign --verify --deep --strict "$mounted_app"
+  xcrun stapler validate "$mounted_app"
+  cmp "$executable" "$mounted_app/Contents/MacOS/workspace-desktop"
+  hdiutil detach "$mount_dir"
+  mount_dir=
 done
