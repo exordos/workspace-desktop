@@ -100,9 +100,12 @@ fn run_in(
         composer::install_toolbar_preferences(&profile, app);
         let window_options = WindowPlatform::window_options(&profile, app);
         let window = app.open_window(window_options, |window, app| {
-            // Wayland и X11 по этому имени находят значок и ярлык из Linux-пакета.
             #[cfg(target_os = "linux")]
-            window.set_app_id("com.exordos.workspace-desktop");
+            {
+                // Wayland и X11 находят значок и ярлык по имени приложения.
+                window.set_app_id("com.exordos.workspace-desktop");
+                window.set_window_title(platform_window::WINDOW_TITLE);
+            }
             platform_window::install_app_icon(window, app);
             refresh_on_appearance(window);
             app.new(|cx| Client::new(options, runtime.clone(), cx))

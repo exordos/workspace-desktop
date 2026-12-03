@@ -1,4 +1,8 @@
 {
   "desktop.menu.showWindow": "Показать окно",
-  "desktop.menu.quit": "Выход"
+  "desktop.menu.quit": "Выход",
+  "desktop.window.minimize": "Свернуть",
+  "desktop.window.maximize": "Развернуть",
+  "desktop.window.restore": "Восстановить",
+  "desktop.window.close": "Закрыть"
 }

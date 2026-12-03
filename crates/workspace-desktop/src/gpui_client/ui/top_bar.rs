@@ -19,9 +19,8 @@ use super::{
     theme::{ellipsized_label, label_width},
     unread_badge,
 };
-use crate::gpui_client::contracts::AccountSession;
+use crate::gpui_client::{contracts::AccountSession, platform_window::header::WindowHeader};
 
-const HEIGHT: f32 = 77.;
 const SECTION_SIZE: f32 = 48.;
 const SECTION_GAP: f32 = 12.;
 const SECTION_ICON_SIZE: f32 = 32.;
@@ -133,6 +132,9 @@ impl EventEmitter<TopBarSelection> for TopBar {}
 impl EventEmitter<TopBarAction> for TopBar {}
 
 impl TopBar {
+    /// Общая высота панели разделов и компактного баннера уведомлений в логических пикселях.
+    pub(in crate::gpui_client) const HEIGHT: f32 = 77.;
+
     /// Создаёт закрытое меню и независимые точки фокуса.
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -485,7 +487,7 @@ impl TopBar {
         viewport: gpui::Size<gpui::Pixels>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let height = px(320.).min((viewport.height - px(HEIGHT + 4.)).max(px(32.)));
+        let height = px(320.).min((viewport.height - px(Self::HEIGHT + 4.)).max(px(32.)));
         menu_surface(
             "workspace-account-menu",
             palette,
@@ -731,14 +733,27 @@ impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window, cx);
         let viewport = window.viewport_size();
-        let width = f32::from(viewport.width);
+        let header = WindowHeader::for_window(window, cx, palette);
+        let (leading, trailing, frame_inset) = header
+            .as_ref()
+            .map(|header| (header.leading, header.trailing, header.frame_inset))
+            .unwrap_or_default();
+        // На macOS ряд организаций проходит под нативными кнопками окна.
+        let account_drop = if leading > px(0.) { px(8.) } else { px(0.) };
+        let width = f32::from(viewport.width - frame_inset);
         let sections: &[TopBarSection] = if self.mail_preview {
             &TopBarSection::ALL[..3]
         } else {
             &TopBarSection::ALL
         };
         let count = sections.len() as f32;
-        let available = (width - 2. * TRIGGER_SIZE).max(0.);
+        // Резервируем край под оконные кнопки, удерживая разделы в центре.
+        let side_min = if trailing > px(0.) {
+            f32::from(trailing) + SECTION_SIZE
+        } else {
+            TRIGGER_SIZE
+        };
+        let available = (width - 2. * side_min).max(0.);
         let section_gap =
             (if self.mail_preview { 20. } else { SECTION_GAP }).min(available / (count * 2.));
         let gaps = (count - 1.) * section_gap;
@@ -757,7 +772,7 @@ impl Render for TopBar {
         let trigger_offset = quick_width + if overflow { OVERFLOW_SIZE + GAP } else { 0. };
         // Сначала оставляем место кнопкам аккаунтов, затем внешнему отступу.
         let inset = (side - trigger_offset - TRIGGER_SIZE).clamp(0., START_INSET);
-        let trigger_x = inset + trigger_offset;
+        let trigger_x = px(inset + trigger_offset);
 
         let target = cx.entity().downgrade();
         let mut trigger = Button::new("workspace-account-menu-trigger", "");
@@ -767,8 +782,9 @@ impl Render for TopBar {
         div()
             .id("workspace-top-bar")
             .debug_selector(|| "workspace-top-bar".to_owned())
+            .relative()
             .w_full()
-            .h(px(HEIGHT))
+            .h(px(Self::HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -778,6 +794,7 @@ impl Render for TopBar {
                 div()
                     .w(px(side))
                     .pl(px(inset))
+                    .pt(account_drop * 2.)
                     .flex_none()
                     .flex()
                     .items_center()
@@ -838,14 +855,41 @@ impl Render for TopBar {
                         self.section_button(section, size, palette, cx)
                     })),
             )
-            .children(
-                self.accounts
-                    .iter()
-                    .find(|account| account.selected)
-                    .map(|account| self.active_identity(account, px(side), palette, window, cx)),
+            .child(
+                div()
+                    .w(px(side))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .children(self.accounts.iter().find(|account| account.selected).map(
+                        |account| {
+                            self.active_identity(
+                                account,
+                                (px(side) - trailing).max(px(0.)),
+                                palette,
+                                window,
+                                cx,
+                            )
+                        },
+                    ))
+                    .children(header.and_then(|header| header.controls)),
             )
+            .when(leading > px(0.) || trailing > px(0.), |bar| {
+                bar.child(
+                    WindowHeader::drag_area()
+                        .absolute()
+                        .top_0()
+                        .left(leading)
+                        .right(trailing)
+                        .h(px(14.)),
+                )
+            })
             .when(self.highlight.is_some(), |bar| {
-                let origin = point(px(trigger_x), px((HEIGHT + TRIGGER_SIZE) / 2. + 6.));
+                let origin = point(
+                    trigger_x,
+                    px((Self::HEIGHT + TRIGGER_SIZE) / 2. + 6.) + account_drop,
+                );
                 menu_navigation(bar, &self.menu_focus, cx, Self::menu_input).children(menu_layer(
                     viewport,
                     origin,

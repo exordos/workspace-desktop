@@ -12,7 +12,7 @@ use tokio::sync::watch;
 use super::NativeWindow;
 
 const FILE_NAME: &str = "window-size.json";
-const DEFAULT_SIZE: [f32; 2] = [MIN_WIDTH, MIN_HEIGHT];
+const DEFAULT_SIZE: [f32; 2] = [1000., MIN_HEIGHT];
 pub(super) const MIN_WIDTH: f32 = 700.;
 pub(super) const MIN_HEIGHT: f32 = 600.;
 
@@ -178,11 +178,12 @@ mod tests {
     #[test]
     fn restores_existing_profile_size_and_rejects_invalid_data() {
         let profile = tempfile::tempdir().unwrap();
+        assert_eq!(load(profile.path()), size(px(1000.), px(600.)));
         let path = profile.path().join(FILE_NAME);
         std::fs::write(&path, b"[880.5,490]").unwrap();
         assert_eq!(load(profile.path()), size(px(880.5), px(600.0)));
         std::fs::write(&path, b"[800,0]").unwrap();
-        assert_eq!(load(profile.path()), size(px(700.0), px(600.0)));
+        assert_eq!(load(profile.path()), size(px(1000.), px(600.)));
     }
 
     /// Сохраняет новый размер даже при закрытии до первой фоновой записи.

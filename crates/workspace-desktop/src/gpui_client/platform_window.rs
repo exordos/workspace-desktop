@@ -1,13 +1,18 @@
 //! Связывает главное окно GPUI со значком приложения, треем, уведомлениями и остановкой фоновой работы.
 //! Здесь находятся настройки окна и обработчики системных действий.
 
+pub(super) mod header;
 #[cfg(target_os = "linux")]
 mod linux_icon;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
 #[cfg(target_os = "macos")]
 mod macos_icon;
+#[cfg(target_os = "linux")]
+mod wayland_frame;
 mod window_size;
+#[cfg(target_os = "windows")]
+mod windows_frame;
 #[cfg(target_os = "windows")]
 mod windows_icon;
 
@@ -84,6 +89,9 @@ type NativeWindow = std::convert::Infallible;
 
 actions!(workspace_window, [Quit]);
 
+/// Заголовок главного окна в системном списке окон и на экране входа.
+pub(super) const WINDOW_TITLE: &str = "Workspace Desktop";
+
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
 /// Держит адаптеры одного рабочего окна до штатного выхода приложения.
@@ -100,9 +108,11 @@ pub struct WindowPlatform {
     tray: Option<Tray>, // Меню Workspace живёт вместе с оконным циклом.
     #[cfg(target_os = "macos")]
     _wake: WakeObserver, // Передаёт пробуждение macOS фоновой работе.
+    #[cfg(target_os = "macos")]
+    _traffic_light_hover: Option<macos::TrafficLightHoverMonitor>, // Следит за наведением на нативные кнопки.
     _bounds: Entity<SizeObserver>, // Подписка на размеры главного окна.
     size_writer: Option<SizeWriter>, // Ждёт последнюю запись при выходе.
-    _closed: Subscription,   // Обычное закрытие окна тоже завершает фон.
+    _closed: Subscription,         // Обычное закрытие окна тоже завершает фон.
     #[cfg(target_os = "macos")]
     _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.
@@ -120,9 +130,15 @@ impl WindowPlatform {
             )),
             window_bounds: Some(WindowBounds::centered(window_size::load(profile), app)),
             titlebar: Some(TitlebarOptions {
-                title: Some("Workspace Desktop".into()),
-                ..Default::default()
+                title: Some(WINDOW_TITLE.into()),
+                appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
+                #[cfg(target_os = "macos")]
+                traffic_light_position: Some(gpui::point(px(12.), px(10.))),
+                #[cfg(not(target_os = "macos"))]
+                traffic_light_position: None,
             }),
+            #[cfg(target_os = "linux")]
+            window_decorations: Some(gpui::WindowDecorations::Client),
             ..Default::default()
         }
     }
@@ -146,6 +162,10 @@ impl WindowPlatform {
         let native = window.update(app, |_, window, _| {
             macos::NativeWindow::find(&window.window_title(), main_thread)
         })?;
+        #[cfg(target_os = "macos")]
+        let traffic_light_hover = native
+            .as_ref()
+            .and_then(NativeWindow::observe_traffic_light_hover);
         #[cfg(not(target_os = "macos"))]
         let native: Option<NativeWindow> = None;
         log::debug!(
@@ -240,6 +260,8 @@ impl WindowPlatform {
             tray,
             #[cfg(target_os = "macos")]
             _wake: wake,
+            #[cfg(target_os = "macos")]
+            _traffic_light_hover: traffic_light_hover,
             _bounds: bounds,
             size_writer: Some(size_writer),
             _closed: closed,
@@ -247,6 +269,8 @@ impl WindowPlatform {
             _menu_task: menu_task,
             _click_task: click_task,
         });
+        // Первая отрисовка могла пройти до подключения оконной панели.
+        window.update(app, |_, window, _| window.refresh())?;
         app.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         app.on_action(|_: &Quit, app| Self::request_quit(app));
         #[cfg(target_os = "macos")]

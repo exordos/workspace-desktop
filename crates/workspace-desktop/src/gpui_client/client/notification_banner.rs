@@ -4,22 +4,25 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Window, div,
-    prelude::*, px,
+    App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, Pixels, Render, Subscription,
+    Window, div, prelude::*, px,
 };
 
 use crate::{
     gpui_client::{
         preferences::Preferences,
         ui::{
-            Button, ButtonAppearance, Palette, TextRole, animation::Motion, label, popup::tooltip,
+            Button, ButtonAppearance, Palette, TextRole, TopBar, animation::Motion, label,
+            popup::tooltip,
         },
     },
     platform::notifications::NotificationPermission,
 };
 
 const STRIP_HEIGHT: f32 = 8.;
-const CONTENT_HEIGHT: f32 = 94.;
+const COMPACT_CONTENT_HEIGHT: f32 = TopBar::HEIGHT - STRIP_HEIGHT;
+const STACKED_CONTENT_HEIGHT: f32 = 94.;
+const COMPACT_MIN_WIDTH: f32 = 820.;
 const SLIDE_TIME: Duration = Duration::from_millis(150);
 
 #[cfg(all(test, feature = "gpui-test"))]
@@ -31,6 +34,7 @@ pub(super) struct NotificationBannerActions {
     pub status: fn(&App) -> (Option<NotificationPermission>, bool), // Статус и ожидание ответа ОС.
     pub request: fn(&mut App),                                      // Попросить разрешение macOS.
     pub open_settings: fn(&App) -> bool, // Открыть настройки или сообщить о сбое запуска.
+    pub control_insets: fn(&Window, &App) -> (Pixels, Pixels), // Место под кнопки окна слева и справа.
 }
 
 /// Режим показа планки в течение запуска приложения.
@@ -181,6 +185,8 @@ impl NotificationBanner {
         permission: NotificationPermission,
         requesting: bool,
         palette: Palette,
+        (leading, trailing): (Pixels, Pixels),
+        compact: bool,
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.mode != BannerMode::Collapsed;
@@ -231,13 +237,13 @@ impl NotificationBanner {
             .top(px(STRIP_HEIGHT))
             .left_0()
             .right_0()
-            .h(px(CONTENT_HEIGHT))
+            .h(px(content_height(compact)))
             .px_4()
-            .py_2()
             .flex()
-            .flex_col()
-            .justify_center()
-            .gap_2()
+            .when(compact, |content| content.items_center().gap_4().py(px(2.)))
+            .when(!compact, |content| {
+                content.flex_col().justify_center().gap_2().py_2()
+            })
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.border)
@@ -245,16 +251,24 @@ impl NotificationBanner {
                 div()
                     .flex()
                     .flex_col()
-                    .child(label(palette, TextRole::Heading, language.tr(title)))
+                    .when(compact, |text| text.flex_1().min_w_0())
+                    .pl(leading)
+                    .pr(trailing)
+                    .child(
+                        label(palette, TextRole::Heading, language.tr(title))
+                            .debug_selector(|| "notification-permission-title".into()),
+                    )
                     .child(
                         label(palette, TextRole::Body, language.tr(description))
-                            .text_color(palette.text_secondary),
+                            .text_color(palette.text_secondary)
+                            .debug_selector(|| "notification-permission-description".into()),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .justify_end()
+                    .flex_none()
                     .gap_2()
                     .child(
                         primary
@@ -310,6 +324,10 @@ impl NotificationBanner {
             }));
         }
         let palette = Palette::for_window(window, cx);
+        let control_insets = (self.actions.control_insets)(window, cx);
+        // Когда тексту тесно рядом с кнопками, переносим действия в отдельный ряд.
+        let compact = window.viewport_size().width - control_insets.0 - control_insets.1
+            >= px(COMPACT_MIN_WIDTH);
         let strip_view = cx.entity().downgrade();
         let strip = div()
             .id("notification-permission-strip")
@@ -354,7 +372,7 @@ impl NotificationBanner {
             .top_0()
             .left_0()
             .right_0()
-            .h(px(STRIP_HEIGHT + CONTENT_HEIGHT * progress))
+            .h(px(STRIP_HEIGHT + content_height(compact) * progress))
             .overflow_hidden()
             .occlude()
             .track_focus(&self.group)
@@ -367,11 +385,20 @@ impl NotificationBanner {
             }))
             .children(
                 (progress > 0. || self.mode != BannerMode::Collapsed).then(|| {
-                    self.content(permission, requesting, palette, cx)
+                    self.content(permission, requesting, palette, control_insets, compact, cx)
                         .opacity(progress)
                 }),
             )
             .child(strip)
+    }
+}
+
+/// Возвращает высоту раскрытой части для выбранной раскладки, без синей полоски.
+fn content_height(compact: bool) -> f32 {
+    if compact {
+        COMPACT_CONTENT_HEIGHT
+    } else {
+        STACKED_CONTENT_HEIGHT
     }
 }
 
