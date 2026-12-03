@@ -426,9 +426,7 @@ impl StickerPicker {
         self.loading = false;
         self.loading_more = false;
         self.can_manage = false;
-        if let Some(cache) = Cache::write(cx, &self.scope) {
-            cache.clear();
-        }
+        Cache::clear_scope(cx, &self.scope);
     }
 
     /// Готовит оригиналы видимых плиток. Готовому кадру не нужны новые запросы.
@@ -475,10 +473,8 @@ impl StickerPicker {
                     }
                     match result {
                         Ok(Ok(Some(preview))) => {
-                            if let Some(cache) = Cache::write(cx, &picker.scope) {
-                                cache.store_preview(id, preview);
-                                cx.notify();
-                            }
+                            Cache::remember(cx, &picker.scope, id, preview);
+                            cx.notify();
                         }
                         Ok(Err(StickerError::Unavailable)) => {
                             picker.remove_card(id, cx);
@@ -1357,9 +1353,7 @@ pub(in crate::gpui_client) fn remember_sticker_preview(
     preview: Preview,
     app: &mut App,
 ) {
-    if let Some(cache) = Cache::write(app, &cache_scope(runtime, address)) {
-        cache.store_preview(id, preview);
-    }
+    Cache::remember(app, &cache_scope(runtime, address), id, preview);
 }
 
 /// Убирает подтверждённо недоступный стикер, даже если его пикер уже закрыт.

@@ -1,9 +1,12 @@
 //! Сохраняет страницы каталога и декодированные превью между открытиями пикера.
 //! Данные принадлежат только одному рабочему профилю и поколению входа.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::Arc,
+};
 
-use gpui::{App, Global};
+use gpui::{App, Global, RenderImage};
 use uuid::Uuid;
 use workspace_core::messenger::stickers::{StickerPage, WorkspaceSticker};
 
@@ -55,8 +58,9 @@ impl Cache {
     pub(super) fn select(app: &mut App, scope: &Scope) {
         let cache = app.default_global::<Self>();
         if cache.scope.as_ref() != Some(scope) {
-            cache.clear();
+            let removed = cache.clear();
             cache.scope = Some(scope.clone());
+            Self::release(app, removed);
         }
     }
 
@@ -87,7 +91,8 @@ impl Cache {
         let cache = app.default_global::<Self>();
         cache.revoked.entry(scope.clone()).or_default().insert(id);
         if cache.scope.as_ref() == Some(scope) {
-            cache.remove(id);
+            let removed = cache.remove(id);
+            Self::release(app, removed.into_iter().collect());
         }
         true
     }
@@ -133,23 +138,33 @@ impl Cache {
             .map(|(_, image)| image)
     }
 
-    /// Сохраняет готовый кадр и ограничивает число декодированных копий в окне.
-    pub(super) fn store_preview(&mut self, id: Uuid, mut image: Preview) {
+    /// Сохраняет кадр в кэше текущего входа и освобождает вытесненные текстуры.
+    pub(super) fn remember(app: &mut App, scope: &Scope, id: Uuid, image: Preview) {
+        if let Some(cache) = Self::write(app, scope) {
+            let removed = cache.store_preview(id, image);
+            Self::release(app, removed);
+        }
+    }
+
+    /// Сохраняет готовый кадр и возвращает образы, которых больше нет в кэше.
+    fn store_preview(&mut self, id: Uuid, mut image: Preview) -> Vec<Arc<RenderImage>> {
         if self
             .scope
             .as_ref()
             .and_then(|scope| self.revoked.get(scope))
             .is_some_and(|ids| ids.contains(&id))
         {
-            return;
+            return Vec::new();
         }
+        let mut removed = Vec::new();
         if let Some(index) = self.previews.iter().position(|(key, _)| *key == id)
             && let Some((_, existing)) = self.previews.remove(index)
-            && !image.motion_decoded
-            && existing.motion_decoded
-            && image.digest == existing.digest
         {
-            image = existing;
+            if !image.motion_decoded && existing.motion_decoded && image.digest == existing.digest {
+                image = existing;
+            } else if !Arc::ptr_eq(&image.image, &existing.image) {
+                removed.push(existing.image);
+            }
         }
         let mut bytes = self
             .previews
@@ -157,21 +172,26 @@ impl Cache {
             .map(|(_, image)| image.bytes)
             .sum::<usize>();
         while self.previews.len() >= MAX_PREVIEWS || bytes + image.bytes > MAX_PREVIEW_BYTES {
-            let Some((_, removed)) = self.previews.pop_front() else {
-                return;
+            let Some((_, evicted)) = self.previews.pop_front() else {
+                return removed;
             };
-            bytes -= removed.bytes;
+            bytes -= evicted.bytes;
+            removed.push(evicted.image);
         }
         self.previews.push_back((id, image));
+        removed
     }
 
     /// Выкидывает недоступную карточку из всех сохранённых страниц и освобождает её кадр.
-    fn remove(&mut self, id: Uuid) {
-        self.previews.retain(|(key, _)| *key != id);
+    fn remove(&mut self, id: Uuid) -> Option<Arc<RenderImage>> {
         for (_, catalog) in &mut self.queries {
             catalog.first.items.retain(|card| card.id != id);
             catalog.items.retain(|card| card.id != id);
         }
+        let index = self.previews.iter().position(|(key, _)| *key == id)?;
+        self.previews
+            .remove(index)
+            .map(|(_, preview)| preview.image)
     }
 
     /// Обновляет отметку известной карточки и убирает снятое избранное из его фильтра.
@@ -197,10 +217,41 @@ impl Cache {
         self.queries.clear();
     }
 
-    /// Сбрасывает просмотренные данные после подтверждённой потери доступа к каталогу.
-    pub(super) fn clear(&mut self) {
+    /// Сбрасывает просмотренные данные этого входа и освобождает текстуры.
+    pub(super) fn clear_scope(app: &mut App, scope: &Scope) {
+        if let Some(cache) = Self::write(app, scope) {
+            let removed = cache.clear();
+            Self::release(app, removed);
+        }
+    }
+
+    /// Сбрасывает просмотренные данные и передаёт вызывающему кадры для очистки.
+    fn clear(&mut self) -> Vec<Arc<RenderImage>> {
         self.queries.clear();
-        self.previews.clear();
         self.can_manage = None;
+        self.previews
+            .drain(..)
+            .map(|(_, preview)| preview.image)
+            .collect()
+    }
+
+    /// Убирает текстуры после кадра, если тот же образ за это время не вернулся в кэш.
+    fn release(app: &mut App, removed: Vec<Arc<RenderImage>>) {
+        if removed.is_empty() {
+            return;
+        }
+        app.defer(move |app| {
+            for image in removed {
+                let kept = app.try_global::<Self>().is_some_and(|cache| {
+                    cache
+                        .previews
+                        .iter()
+                        .any(|(_, preview)| Arc::ptr_eq(&image, &preview.image))
+                });
+                if !kept {
+                    app.drop_image(image, None);
+                }
+            }
+        });
     }
 }
