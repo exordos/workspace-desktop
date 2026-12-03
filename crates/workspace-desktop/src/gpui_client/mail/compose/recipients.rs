@@ -51,7 +51,7 @@ impl MailCompose {
                         .min_w_0()
                         .truncate(),
                 )
-                .child(Icon::MailComposeClose.element(px(24.), palette.icon)),
+                .child(Icon::Close.element(px(24.), palette.icon)),
             );
         }
         row = row.child(
