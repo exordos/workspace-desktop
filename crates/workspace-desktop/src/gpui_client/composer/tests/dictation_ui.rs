@@ -13,13 +13,15 @@ fn start_with_dictation(
 }
 
 /// Скрытая диктовка не перехватывает сохранённую клавишу и жест модификаторов.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "windows", feature = "gigaam-dictation")
+)))]
 #[gpui::test]
 fn hidden_dictation_leaves_typing_in_the_composer(cx: &mut TestAppContext) {
     let profile = tempfile::tempdir().unwrap();
-    install_ready_dictation_model(&profile);
     cx.update(|app| {
-        crate::gpui_client::dictation::install(profile.path(), app);
+        install_ready_dictation_model(profile.path(), app);
         Preferences::install(profile.path(), app);
         Preferences::update(app, |settings| {
             settings
@@ -57,6 +59,88 @@ fn hidden_dictation_leaves_typing_in_the_composer(cx: &mut TestAppContext) {
         ui.read(|app| composer.read(app).editor().read(app).text().to_owned()),
         "Черновикa"
     );
+}
+
+/// Показывает тестовый разговор и общий модальный слой в одном окне.
+#[cfg(feature = "gigaam-dictation")]
+struct DictationConfirmationWindow {
+    conversation: Entity<Conversation>, // Разговор со штатной кнопкой диктовки.
+    panel: Entity<RightPanel>,          // Хост настоящего диалога загрузки.
+}
+
+#[cfg(feature = "gigaam-dictation")]
+impl Render for DictationConfirmationWindow {
+    /// Рисует модальный слой поверх разговора, как при обычном запуске приложения.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .child(self.conversation.clone())
+            .children(RightPanel::modal_frame(&self.panel, window, cx))
+    }
+}
+
+/// Первое нажатие предлагает выбранную модель, а отмена оставляет профиль без файла.
+#[cfg(feature = "gigaam-dictation")]
+#[gpui::test]
+fn first_click_shows_selected_model_before_download_and_cancel_keeps_it_missing(
+    cx: &mut TestAppContext,
+) {
+    use crate::gpui_client::dictation::{self, ModelStatus};
+
+    let profile = tempfile::tempdir().unwrap();
+    cx.update(|app| {
+        #[cfg(target_os = "linux")]
+        app.set_global(dictation::EnableDictationUi);
+        Editor::bind_keys(app);
+        crate::gpui_client::ui::TopBar::bind_keys(app);
+        RightPanel::bind_keys(app);
+        dictation::install(profile.path(), app);
+    });
+    let mut requests = None;
+    let (shell, ui) = cx.add_window_view(|_, cx| {
+        let fallback = cx.focus_handle();
+        let panel = cx.new(|cx| RightPanel::new(fallback, cx));
+        let conversation = cx.new(|cx| {
+            let (view, channels) = conversation_with_panel("test-a", 5, Some(panel.clone()), cx);
+            requests = Some(channels);
+            view
+        });
+        let address = conversation.read(cx).address.clone();
+        let account = AccountSession {
+            owner: address.route.owner.clone(),
+            generation: address.generation,
+        };
+        panel.update(cx, |panel, cx| {
+            panel.set_context(Some(&account), Some(&address), cx);
+        });
+        cx.observe(&panel, |_, _, cx| cx.notify()).detach();
+        DictationConfirmationWindow {
+            conversation,
+            panel,
+        }
+    });
+    let requests = requests.unwrap();
+    ui.simulate_resize(size(px(650.), px(530.)));
+    ui.run_until_parked();
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+
+    let selected = ui.read(dictation::model_store);
+    let expected_details = match selected.display_name() {
+        "Whisper Small Q5.1" => "Whisper Small Q5.1 · Примерный размер загрузки: 181 МиБ",
+        "GigaAM v4" => "GigaAM v4 · Примерный размер загрузки: 239 МиБ",
+        name => panic!("Неизвестная модель: {name}"),
+    };
+    click(ui, "composer-dictation-toggle");
+    assert!(ui.read(|app| shell.read(app).panel.read(app).has_modal()));
+    assert!(ui.debug_bounds(expected_details).is_some());
+    assert!(ui.debug_bounds("dictation-model-download").is_some());
+    assert!(!profile.path().join("models").exists());
+
+    click(ui, "dictation-model-cancel");
+    assert!(!ui.read(|app| shell.read(app).panel.read(app).has_modal()));
+    assert_eq!(selected.status(), ModelStatus::Missing);
+    assert!(!profile.path().join("models").exists());
 }
 
 /// Показывает проценты загрузки от нуля до завершения и блокирует повторное действие.
@@ -159,16 +243,7 @@ fn model_download_without_total_uses_static_progress_when_animations_are_disable
 #[gpui::test]
 fn live_dictation_expands_without_restarting_and_next_session_is_compact(cx: &mut TestAppContext) {
     let profile = tempfile::tempdir().unwrap();
-    let model_path = profile.path().join("models/whisper/ggml-small-q5_1.bin");
-    std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&model_path)
-        .unwrap()
-        .set_len(190_085_487)
-        .unwrap();
-    cx.update(|app| crate::gpui_client::dictation::install(profile.path(), app));
+    cx.update(|app| install_ready_dictation_model(profile.path(), app));
 
     let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
@@ -360,9 +435,8 @@ fn dictation_toggle_gesture_waits_for_release_and_respects_disabled_hotkeys(
     cx: &mut TestAppContext,
 ) {
     let profile = tempfile::tempdir().unwrap();
-    install_ready_dictation_model(&profile);
     cx.update(|app| {
-        crate::gpui_client::dictation::install(profile.path(), app);
+        install_ready_dictation_model(profile.path(), app);
         Preferences::install(profile.path(), app);
         Preferences::update(app, |settings| settings.hotkeys_enabled = false).unwrap();
     });
@@ -437,9 +511,8 @@ fn dictation_toggle_gesture_waits_for_release_and_respects_disabled_hotkeys(
 fn hold_mode_releases_outside_and_custom_key_hold_is_independent(cx: &mut TestAppContext) {
     let clock = cx.executor().clone();
     let profile = tempfile::tempdir().unwrap();
-    install_ready_dictation_model(&profile);
     cx.update(|app| {
-        crate::gpui_client::dictation::install(profile.path(), app);
+        install_ready_dictation_model(profile.path(), app);
         Preferences::install(profile.path(), app);
         Preferences::update(app, |settings| {
             settings
@@ -586,9 +659,8 @@ fn dictation_hold_printable_key_preserves_taps_and_cancels_on_next_character(
 ) {
     let clock = cx.executor().clone();
     let profile = tempfile::tempdir().unwrap();
-    install_ready_dictation_model(&profile);
     cx.update(|app| {
-        crate::gpui_client::dictation::install(profile.path(), app);
+        install_ready_dictation_model(profile.path(), app);
         Preferences::install(profile.path(), app);
         Preferences::update(app, |settings| {
             settings
@@ -696,9 +768,8 @@ fn dictation_default_left_command_keeps_standard_shortcuts_and_ignores_right(
 
     let clock = cx.executor().clone();
     let profile = tempfile::tempdir().unwrap();
-    install_ready_dictation_model(&profile);
     cx.update(|app| {
-        crate::gpui_client::dictation::install(profile.path(), app);
+        install_ready_dictation_model(profile.path(), app);
         Preferences::install(profile.path(), app);
     });
     let (view, ui, requests) = start_with_dictation(cx);
@@ -787,19 +858,6 @@ fn wait_for(
         ui.run_until_parked();
     }
     assert!(ready(ui), "Не дождались шага: {step}");
-}
-
-/// Создаёт файл ожидаемого размера, чтобы тест запускал fake-захват без загрузки.
-fn install_ready_dictation_model(profile: &tempfile::TempDir) {
-    let model_path = profile.path().join("models/whisper/ggml-small-q5_1.bin");
-    std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&model_path)
-        .unwrap()
-        .set_len(190_085_487)
-        .unwrap();
 }
 
 /// Передаёт синтетическое изменение клавиш и обрабатывает результат в тестовом окне.

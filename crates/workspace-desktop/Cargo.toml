@@ -13,11 +13,14 @@ icu_plurals = { version = "2.4", optional = true }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
 log = "0.4"
 markdown = "1.0.0"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["load-dynamic", "api-24"], optional = true }
 rpassword = "7"
+rustfft = { version = "6.4", optional = true }
 rust-i18n = { version = "4.2.4", optional = true }
 semver = { version = "1", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = { version = "0.4", default-features = false, optional = true }
 tempfile = "3"
 tokio = { version = "1", features = ["net", "rt", "signal", "sync", "time"] }
 unicode-segmentation = { version = "1", optional = true }
@@ -64,6 +67,7 @@ whisper-rs = { version = "0.16.0", default-features = false, optional = true }
 
 [features]
 default = ["gpui"]
+gigaam-dictation = ["gpui", "dep:ort", "dep:rustfft", "dep:tar"]
 macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:raw-window-handle"]
 gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:embed-resource", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:raw-window-handle", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:whisper-rs", "dep:windows-sys", "dep:x11rb", "dep:zeroize", "macos-adapters"]
 gpui-test = ["gpui", "gpui/test-support"]

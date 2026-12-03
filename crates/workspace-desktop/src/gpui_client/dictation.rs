@@ -2,6 +2,8 @@
 //! Сначала доступны модель и события для GPUI, затем идут отдельные части захвата и распознавания.
 
 mod audio;
+#[cfg(feature = "gigaam-dictation")]
+mod gigaam;
 mod model;
 mod recognition;
 
@@ -18,13 +20,16 @@ use std::path::Path;
 use crate::gpui_client::preferences::Preferences;
 use gpui::App;
 
-/// Оставляет диктовку доступной в macOS, пока идёт отладка на других платформах.
+/// Включает диктовку на macOS и в экспериментальной сборке Windows с GigaAM.
 pub(super) fn ui_enabled(_app: &App) -> bool {
     #[cfg(all(test, feature = "gpui-test"))]
     if _app.has_global::<EnableDictationUi>() {
         return true;
     }
-    cfg!(target_os = "macos")
+    cfg!(any(
+        target_os = "macos",
+        all(target_os = "windows", feature = "gigaam-dictation")
+    ))
 }
 
 /// Включает интерфейс в одном тестовом приложении на любой платформе.

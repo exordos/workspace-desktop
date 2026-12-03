@@ -1,5 +1,5 @@
-//! Запускает модель Whisper и передаёт композеру полные обновляемые снимки текста.
-//! Сначала описаны события и управление сессией, затем поток захвата, сверка окна и тесты.
+//! Запускает локальное распознавание и передаёт композеру полные обновляемые снимки текста.
+//! Сначала описаны события и управление сессией, затем поток захвата, распознавание и тесты.
 
 use std::{
     sync::{
@@ -15,6 +15,9 @@ use futures::channel::mpsc::UnboundedSender;
 use uuid::Uuid;
 use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters};
 
+#[cfg(feature = "gigaam-dictation")]
+use super::gigaam::{GigaAmModel, GigaAmStream};
+use super::model::ModelKind;
 use super::{
     LocalModelStore,
     audio::{AudioRing, AudioWindow, SAMPLE_RATE},
@@ -27,6 +30,8 @@ const FIRST_SNAPSHOT_MILLISECONDS: usize = 1_200;
 const STABLE_DELAY_SECONDS: usize = 2;
 const INFERENCE_INTERVAL: Duration = Duration::from_millis(900);
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(80);
+#[cfg(feature = "gigaam-dictation")]
+const STREAMING_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const STOP_CAPTURE_GRACE: Duration = Duration::from_millis(300);
 
 /// Полная версия текста, которую можно безопасно применить целиком к черновику.
@@ -52,11 +57,14 @@ pub enum RecognitionEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RecognitionError {
     ModelUnavailable,           // Модель отсутствует или не прошла проверку целостности.
-    ModelLoad,                  // Whisper не смог открыть локальную модель.
+    ModelLoad,                  // Движок не смог открыть локальную модель.
     MicrophonePermissionDenied, // Система не разрешила приложению использовать микрофон.
     MicrophoneUnavailable,      // В системе не найдено устройство или его настройки.
-    MicrophoneFailed, // Системный аудиопоток завершился или вернул неподдерживаемый формат.
-    Transcription,    // Локальная модель не смогла обработать аудио.
+    MicrophoneFailed,           // Системный аудиопоток завершился с прочей ошибкой.
+    MicrophoneDisconnected,     // Отключилось устройство или изменились настройки потока.
+    AudioCaptureOverloaded,     // Переполнилась очередь между захватом и рабочим потоком.
+    AudioProcessingOverloaded,  // Распознавание не успело прочитать аудиобуфер до его перезаписи.
+    Transcription,              // Локальная модель не смогла обработать аудио.
 }
 
 /// Команда рабочему потоку остановить запись или отменить её без финального распознавания.
@@ -104,21 +112,29 @@ const MEMORY_SAVER_IDLE: Duration = Duration::from_secs(5 * 60);
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(in crate::gpui_client) enum ModelCacheStatus {
     #[default]
-    Unloaded, // Контекст Whisper не занимает память.
+    Unloaded, // Контекст модели не занимает память.
     Warming,   // Контекст проверяется или загружается в фоне.
     Loaded,    // Контекст готов к записи, активных записей сейчас нет.
     Busy,      // Запись использует контекст или ожидает его безопасной выгрузки.
     Unloading, // Ссылка кэша снята, native-контекст освобождается вне UI-потока.
 }
 
+/// Загруженные веса и вычислительный контекст выбранной модели.
+#[derive(Clone)]
+enum LoadedModel {
+    Whisper(Arc<WhisperContext>), // Контекст для повторного распознавания аудиоокон.
+    #[cfg(feature = "gigaam-dictation")]
+    GigaAm(Arc<GigaAmModel>), // Готовые ONNX-графы для нескольких записей.
+}
+
 /// Хранит контекст и правила его жизни между записями.
 struct ModelCacheState {
     store: Option<LocalModelStore>, // Путь модели для последующего пользовательского запуска.
-    context: Option<Arc<WhisperContext>>, // Сильная ссылка кэша, отдельно от ссылок активных записей.
-    status: ModelCacheStatus,             // Последнее состояние, которое видит экран настроек.
-    memory_saver: bool,                   // Истина включает выгрузку после пяти минут простоя.
-    active_sessions: usize,               // Число записей, которые ещё используют контекст.
-    pending_unload: bool,                 // Отложить снятие кэша до завершения последней записи.
+    context: Option<LoadedModel>,   // Сильная ссылка кэша, отдельно от ссылок активных записей.
+    status: ModelCacheStatus,       // Последнее состояние, которое видит экран настроек.
+    memory_saver: bool,             // Истина включает выгрузку после пяти минут простоя.
+    active_sessions: usize,         // Число записей, которые ещё используют контекст.
+    pending_unload: bool,           // Отложить снятие кэша до завершения последней записи.
     last_activity: Option<Instant>, // Момент последнего использования или завершения прогрева.
     manual_unload: bool, // Запрещает автоматический прогрев до следующего клика по микрофону.
     loading: bool,       // Истина, пока поток проверяет или создаёт native-контекст.
@@ -133,7 +149,7 @@ struct ModelCache {
     last_notified: Mutex<ModelCacheStatus>, // Не повторяет одинаковое состояние подписчикам.
 }
 
-/// Держит общий кэш Whisper до выхода процесса.
+/// Держит общий кэш выбранной модели до выхода процесса.
 static MODEL_CACHE: OnceLock<Arc<ModelCache>> = OnceLock::new();
 
 impl ModelCache {
@@ -420,7 +436,7 @@ fn unload_cached_model(cache: &Arc<ModelCache>, manual: bool) {
 }
 
 /// Уничтожает native-контекст в отдельном потоке и сообщает окончание выгрузки.
-fn drop_context_async(cache: &Arc<ModelCache>, context: Arc<WhisperContext>, generation: u64) {
+fn drop_context_async(cache: &Arc<ModelCache>, context: LoadedModel, generation: u64) {
     let cache = Arc::clone(cache);
     let _ = thread::Builder::new()
         .name("workspace-dictation-model-unload".to_owned())
@@ -454,12 +470,12 @@ fn drop_context_async(cache: &Arc<ModelCache>, context: Arc<WhisperContext>, gen
         });
 }
 
-/// Проверяет и создаёт Whisper вне блокировки, чтобы другие команды управления не ждали.
+/// Проверяет и загружает модель вне блокировки, чтобы другие команды управления не ждали.
 fn load_verified_context(
     store: &LocalModelStore,
     session_id: Uuid,
     session_started: Instant,
-) -> Result<Arc<WhisperContext>, RecognitionError> {
+) -> Result<LoadedModel, RecognitionError> {
     log::info!(
         "dictation session={session_id} state=model_verification_started elapsed_ms={}",
         session_started.elapsed().as_millis()
@@ -475,25 +491,38 @@ fn load_verified_context(
     );
 
     let load_started = Instant::now();
-    // Собственный журнал Whisper может вывести слова из диктовки и путь к модели.
-    // Записываем только технические события из этого модуля.
-    whisper_rs::install_logging_hooks();
-    let path = verified_path.to_string_lossy();
-    let context = WhisperContext::new_with_params(&*path, WhisperContextParameters::default())
-        .map_err(|_| RecognitionError::ModelLoad)?;
+    let kind = store.kind();
+    let context = match kind {
+        ModelKind::Whisper => {
+            // Собственный журнал Whisper может вывести слова из диктовки и путь к модели.
+            // Записываем только технические события из этого модуля.
+            whisper_rs::install_logging_hooks();
+            let path = verified_path.to_string_lossy();
+            let context =
+                WhisperContext::new_with_params(&*path, WhisperContextParameters::default())
+                    .map_err(|_| RecognitionError::ModelLoad)?;
+            LoadedModel::Whisper(Arc::new(context))
+        }
+        #[cfg(feature = "gigaam-dictation")]
+        ModelKind::GigaAm => {
+            let model =
+                GigaAmModel::load(&verified_path).map_err(|_| RecognitionError::ModelLoad)?;
+            LoadedModel::GigaAm(Arc::new(model))
+        }
+    };
     log::info!(
-        "dictation session={session_id} state=model_loaded elapsed_ms={} load_ms={}",
+        "dictation session={session_id} state=model_loaded model={kind:?} elapsed_ms={} load_ms={}",
         session_started.elapsed().as_millis(),
         load_started.elapsed().as_millis()
     );
-    Ok(Arc::new(context))
+    Ok(context)
 }
 
 /// Публикует результат загрузки, отбрасывая его после ручной выгрузки.
 fn finish_model_load(
     cache: &Arc<ModelCache>,
     generation: u64,
-    loaded: Result<Arc<WhisperContext>, RecognitionError>,
+    loaded: Result<LoadedModel, RecognitionError>,
     user_session: bool,
 ) {
     let (discard, status, error) = {
@@ -542,7 +571,7 @@ fn load_model_context(
     store: &LocalModelStore,
     session_id: Uuid,
     session_started: Instant,
-) -> Result<(Arc<WhisperContext>, ModelContextLease), RecognitionError> {
+) -> Result<(LoadedModel, ModelContextLease), RecognitionError> {
     let cache = Arc::clone(model_cache());
     loop {
         let mut state = cache
@@ -850,7 +879,7 @@ impl RecognitionSession {
     pub fn stop(&self) {
         let requested_at = Instant::now();
         let _ = self.commands.send(SessionCommand::Stop(requested_at));
-        // Таймер закрывает системный callback, даже если Whisper сейчас выполняет долгий decode.
+        // Таймер закрывает системный callback, даже если модель ещё распознаёт звук.
         let timer = schedule_capture_cutoff(self.capture_enabled.clone(), requested_at);
         if timer.is_err() {
             self.capture_enabled.store(false, Ordering::Release);
@@ -948,7 +977,7 @@ fn close_capture(buffer: &Mutex<CaptureBuffer>, capture_enabled: &AtomicBool) {
 }
 
 impl Drop for RecognitionSession {
-    /// Отправляет отмену без ожидания Whisper и без блокировки интерфейса.
+    /// Отправляет отмену без ожидания модели и без блокировки интерфейса.
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.close_capture();
@@ -994,7 +1023,7 @@ fn run_session(
             }
             let mapped = recognition_microphone_error(error);
             log::warn!(
-                "dictation session={session_id} state=microphone_start_failed error={mapped:?}"
+                "dictation session={session_id} state=microphone_start_failed cause={error:?} error={mapped:?}"
             );
             send_event(&events, RecognitionEvent::Failed(mapped));
             return;
@@ -1025,21 +1054,31 @@ fn run_session(
         send_event(&events, RecognitionEvent::Stopped);
         return;
     }
-    let warmup_audio_overflowed = buffer
+    if report_capture_failure(
+        capture.as_ref(),
+        &events,
+        session_id,
+        session_started,
+        "warmup",
+    ) {
+        capture.stop();
+        return;
+    }
+    let warmup_buffer_start = buffer
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .ring
         .as_ref()
-        .is_some_and(|ring| ring.start_sample() > 0);
-    if warmup_audio_overflowed {
+        .map_or(0, AudioRing::start_sample);
+    if warmup_buffer_start > 0 {
         capture.stop();
         log::error!(
-            "dictation session={session_id} state=warmup_audio_buffer_overflow elapsed_ms={}",
+            "dictation session={session_id} state=warmup_audio_buffer_overflow elapsed_ms={} dropped_samples={warmup_buffer_start}",
             session_started.elapsed().as_millis()
         );
         send_event(
             &events,
-            RecognitionEvent::Failed(RecognitionError::MicrophoneFailed),
+            RecognitionEvent::Failed(RecognitionError::AudioProcessingOverloaded),
         );
         return;
     }
@@ -1049,7 +1088,7 @@ fn run_session(
         events,
         cancelled,
         capture,
-        &mut *transcriber,
+        transcriber.decoder(session_id),
         session_started,
         capture_enabled,
         buffer,
@@ -1160,7 +1199,7 @@ fn run_recognition_loop(
             }
             let mapped = recognition_microphone_error(error);
             log::warn!(
-                "dictation session={session_id} state=microphone_start_failed error={mapped:?}"
+                "dictation session={session_id} state=microphone_start_failed cause={error:?} error={mapped:?}"
             );
             send_event(&events, RecognitionEvent::Failed(mapped));
             return;
@@ -1173,7 +1212,7 @@ fn run_recognition_loop(
         events,
         cancelled,
         capture,
-        transcriber,
+        CaptureDecoder::windowed(session_id, transcriber),
         session_started,
         capture_enabled,
         buffer,
@@ -1189,17 +1228,15 @@ fn run_capture_loop(
     events: UnboundedSender<RecognitionEvent>,
     cancelled: Arc<AtomicBool>,
     mut capture: Box<dyn CaptureHandle>,
-    transcriber: &mut dyn Transcriber,
+    mut decoder: CaptureDecoder<'_>,
     session_started: Instant,
     capture_enabled: Arc<AtomicBool>,
     buffer: Arc<Mutex<CaptureBuffer>>,
 ) {
-    let max_samples = SAMPLE_RATE as usize * ROLLING_WINDOW_SECONDS;
-    let minimum_samples = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1_000;
+    let (poll_interval, inference_interval) = decoder.intervals();
     let mut first_inference = true;
     let mut has_emitted_text = false;
     let mut last_inference = Instant::now();
-    let mut assembler = TranscriptAssembler::new(session_id);
     let mut processed_until = 0_u64; // Последняя позиция аудио, переданная модели независимо от текста.
     let mut stop = false;
     let mut stop_requested_at = None;
@@ -1211,7 +1248,7 @@ fn run_capture_loop(
             log::debug!("dictation session={session_id} state=receiver_closed");
             break;
         }
-        match commands.recv_timeout(WORKER_POLL_INTERVAL) {
+        match commands.recv_timeout(poll_interval) {
             Ok(SessionCommand::Stop(requested_at)) => {
                 stop = true;
                 stop_requested_at = Some(requested_at);
@@ -1233,46 +1270,45 @@ fn run_capture_loop(
             }
             Err(RecvTimeoutError::Timeout) => {}
         }
-        if let Some(error) = capture.try_error() {
-            let mapped = recognition_microphone_error(error);
-            log::warn!("dictation session={session_id} state=microphone_failed error={mapped:?}");
-            send_event(&events, RecognitionEvent::Failed(mapped));
+        if cancelled_session || cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        if report_capture_failure(
+            capture.as_ref(),
+            &events,
+            session_id,
+            session_started,
+            "recording",
+        ) {
             failed = true;
             break;
         }
-        if stop || cancelled_session || cancelled.load(Ordering::Acquire) {
+        if stop {
             break;
         }
-        if !first_inference && last_inference.elapsed() < INFERENCE_INTERVAL {
+        if !first_inference && last_inference.elapsed() < inference_interval {
             continue;
         }
-        let window_limit = if first_inference {
-            BUFFER_SECONDS * SAMPLE_RATE as usize
+        let pass = if first_inference {
+            DecodePass::First
         } else {
-            max_samples
+            DecodePass::Continue
         };
-        let window = buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ring
-            .as_ref()
-            .map(|ring| ring.snapshot(window_limit));
-        let Some(window) = window.filter(|window| window.samples.len() >= minimum_samples) else {
-            continue;
+        let window = match decoder.audio_for_pass(&buffer, pass, processed_until) {
+            Ok(Some(window)) => window,
+            Ok(None) => continue,
+            Err(start_sample) => {
+                log::error!(
+                    "dictation session={session_id} state=audio_buffer_overflow start_sample={start_sample} processed_until={processed_until}"
+                );
+                send_event(
+                    &events,
+                    RecognitionEvent::Failed(RecognitionError::AudioProcessingOverloaded),
+                );
+                failed = true;
+                break;
+            }
         };
-        if window.start_sample > processed_until {
-            log::error!(
-                "dictation session={session_id} state=audio_buffer_overflow start_sample={} processed_until={}",
-                window.start_sample,
-                processed_until
-            );
-            send_event(
-                &events,
-                RecognitionEvent::Failed(RecognitionError::MicrophoneFailed),
-            );
-            failed = true;
-            break;
-        }
         last_inference = Instant::now();
         let level = if first_inference {
             log::Level::Info
@@ -1286,33 +1322,36 @@ fn run_capture_loop(
             session_started.elapsed().as_millis(),
         );
         first_inference = false;
-        match transcriber.transcribe(&window.samples) {
-            Ok(segments) => {
-                if cancelled.load(Ordering::Acquire) {
-                    cancelled_session = true;
-                    continue;
-                }
-                let snapshot = assembler.update(&window, &segments, false);
+        let result = decoder.decode(&window, false, &cancelled);
+        if cancelled.load(Ordering::Acquire) {
+            cancelled_session = true;
+            continue;
+        }
+        match result {
+            Ok(DecodedAudio { snapshot, segments }) => {
                 log::log!(
                     level,
-                    "dictation session={session_id} state=rolling_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={} has_text={}",
+                    "dictation session={session_id} state=rolling_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={segments} has_text={}",
                     session_started.elapsed().as_millis(),
                     last_inference.elapsed().as_millis(),
-                    segments.len(),
-                    !snapshot.text.is_empty()
+                    snapshot
+                        .as_ref()
+                        .is_some_and(|snapshot| !snapshot.text.is_empty())
                 );
                 processed_until = window
                     .start_sample
                     .saturating_add(window.samples.len() as u64);
-                if !has_emitted_text && !snapshot.text.is_empty() {
-                    has_emitted_text = true;
-                    log::info!(
-                        "dictation session={session_id} state=first_text_snapshot elapsed_ms={} revision={}",
-                        session_started.elapsed().as_millis(),
-                        snapshot.revision,
-                    );
+                if let Some(snapshot) = snapshot {
+                    if !has_emitted_text && !snapshot.text.is_empty() {
+                        has_emitted_text = true;
+                        log::info!(
+                            "dictation session={session_id} state=first_text_snapshot elapsed_ms={} revision={}",
+                            session_started.elapsed().as_millis(),
+                            snapshot.revision,
+                        );
+                    }
+                    send_event(&events, RecognitionEvent::Snapshot(snapshot));
                 }
-                send_event(&events, RecognitionEvent::Snapshot(snapshot));
             }
             Err(error) => {
                 log::warn!(
@@ -1340,64 +1379,63 @@ fn run_capture_loop(
         capture_enabled.store(false, Ordering::Release);
         capture.stop();
         close_capture(&buffer, &capture_enabled);
-        let window = buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .ring
-            .as_ref()
-            .map(|ring| ring.snapshot(BUFFER_SECONDS * SAMPLE_RATE as usize))
-            .unwrap_or(AudioWindow {
-                start_sample: 0,
-                samples: Vec::new(),
-            });
-        if window.start_sample > processed_until {
-            log::error!(
-                "dictation session={session_id} state=audio_buffer_overflow_before_final_decode start_sample={} processed_until={}",
-                window.start_sample,
-                processed_until
-            );
-            send_event(
-                &events,
-                RecognitionEvent::Failed(RecognitionError::MicrophoneFailed),
-            );
+        if cancelled.load(Ordering::Acquire) {
+            cancelled_session = true;
+        } else if report_capture_failure(
+            capture.as_ref(),
+            &events,
+            session_id,
+            session_started,
+            "cutoff",
+        ) {
             failed = true;
-        }
-        if !failed && !window.samples.is_empty() {
-            let inference_started = Instant::now();
-            let audio_ms = window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
-            log::info!(
-                "dictation session={session_id} state=final_inference_started elapsed_ms={} audio_ms={audio_ms}",
-                session_started.elapsed().as_millis()
-            );
-            let result = transcriber.transcribe(&window.samples);
-            if cancelled.load(Ordering::Acquire) {
-                cancelled_session = true;
-            } else {
-                match result {
-                    Ok(segments) => {
-                        let snapshot = assembler.update(&window, &segments, true);
-                        log::info!(
-                            "dictation session={session_id} state=final_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={} has_text={}",
-                            session_started.elapsed().as_millis(),
-                            inference_started.elapsed().as_millis(),
-                            segments.len(),
-                            !snapshot.text.is_empty(),
-                        );
-                        send_event(&events, RecognitionEvent::Snapshot(snapshot));
-                    }
-                    Err(error) => {
-                        log::warn!("dictation session={session_id} state=final_inference_failed");
-                        send_event(&events, RecognitionEvent::Failed(error));
-                        failed = true;
+        } else {
+            match decoder.audio_for_pass(&buffer, DecodePass::Final, processed_until) {
+                Ok(Some(window)) => {
+                    let inference_started = Instant::now();
+                    let audio_ms = window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
+                    log::info!(
+                        "dictation session={session_id} state=final_inference_started elapsed_ms={} audio_ms={audio_ms}",
+                        session_started.elapsed().as_millis()
+                    );
+                    let result = decoder.decode(&window, true, &cancelled);
+                    if cancelled.load(Ordering::Acquire) {
+                        cancelled_session = true;
+                    } else {
+                        match result {
+                            Ok(DecodedAudio { snapshot, segments }) => {
+                                if let Some(snapshot) = snapshot {
+                                    log::info!(
+                                        "dictation session={session_id} state=final_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={segments} has_text={}",
+                                        session_started.elapsed().as_millis(),
+                                        inference_started.elapsed().as_millis(),
+                                        !snapshot.text.is_empty(),
+                                    );
+                                    send_event(&events, RecognitionEvent::Snapshot(snapshot));
+                                }
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "dictation session={session_id} state=final_inference_failed"
+                                );
+                                send_event(&events, RecognitionEvent::Failed(error));
+                                failed = true;
+                            }
+                        }
                     }
                 }
+                Ok(None) => unreachable!("при остановке распознаватель получает последний проход"),
+                Err(start_sample) => {
+                    log::error!(
+                        "dictation session={session_id} state=audio_buffer_overflow_before_final_decode start_sample={start_sample} processed_until={processed_until}"
+                    );
+                    send_event(
+                        &events,
+                        RecognitionEvent::Failed(RecognitionError::AudioProcessingOverloaded),
+                    );
+                    failed = true;
+                }
             }
-        } else if !failed {
-            log::info!(
-                "dictation session={session_id} state=final_inference_skipped reason=no_audio"
-            );
-            let snapshot = assembler.update(&window, &[], true);
-            send_event(&events, RecognitionEvent::Snapshot(snapshot));
         }
     } else {
         // Отмена и ошибки закрывают источник сразу, без финального распознавания.
@@ -1442,6 +1480,26 @@ fn wait_for_stop_grace(
     !cancelled.load(Ordering::Acquire)
 }
 
+/// Передаёт ошибку захвата и записывает системную причину отдельно от переполнения буфера модели.
+fn report_capture_failure(
+    capture: &dyn CaptureHandle,
+    events: &UnboundedSender<RecognitionEvent>,
+    session_id: Uuid,
+    session_started: Instant,
+    phase: &'static str,
+) -> bool {
+    let Some(error) = capture.try_error() else {
+        return false;
+    };
+    let mapped = recognition_microphone_error(error);
+    log::warn!(
+        "dictation session={session_id} state=microphone_failed phase={phase} elapsed_ms={} cause={error:?} error={mapped:?}",
+        session_started.elapsed().as_millis(),
+    );
+    send_event(events, RecognitionEvent::Failed(mapped));
+    true
+}
+
 /// Переводит низкоуровневую причину захвата в стабильную ошибку для композера.
 fn recognition_microphone_error(error: MicrophoneError) -> RecognitionError {
     match error {
@@ -1449,10 +1507,13 @@ fn recognition_microphone_error(error: MicrophoneError) -> RecognitionError {
         MicrophoneError::NoInputDevice | MicrophoneError::ReadInputConfig => {
             RecognitionError::MicrophoneUnavailable
         }
-        MicrophoneError::UnsupportedFormat | MicrophoneError::StreamFailed => {
-            RecognitionError::MicrophoneFailed
+        MicrophoneError::DeviceUnavailable | MicrophoneError::StreamInvalidated => {
+            RecognitionError::MicrophoneDisconnected
         }
-        MicrophoneError::Cancelled => RecognitionError::MicrophoneFailed,
+        MicrophoneError::QueueFull => RecognitionError::AudioCaptureOverloaded,
+        MicrophoneError::UnsupportedFormat
+        | MicrophoneError::StreamFailed
+        | MicrophoneError::Cancelled => RecognitionError::MicrophoneFailed,
     }
 }
 
@@ -1475,6 +1536,226 @@ trait Transcriber {
     fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError>;
 }
 
+/// Модель использует только новые образцы и возвращает полный текст записи.
+#[cfg(feature = "gigaam-dictation")]
+trait StreamingTranscriber {
+    /// Добавляет очередной блок моноаудио с частотой 16 кГц.
+    fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError>;
+
+    /// После подачи последних образцов завершает накопленный текст.
+    fn finish(&mut self) -> Result<&str, RecognitionError>;
+}
+
+/// Удерживает модель в кэше, пока запись использует потоковый контекст.
+#[cfg(feature = "gigaam-dictation")]
+struct GigaAmTranscriber {
+    stream: GigaAmStream,      // Состояние кодировщика и декодера для одной записи.
+    _lease: ModelContextLease, // Не даёт выгрузить активную модель.
+}
+
+#[cfg(feature = "gigaam-dictation")]
+impl StreamingTranscriber for GigaAmTranscriber {
+    /// Передаёт потоковому движку только новые образцы.
+    fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
+        self.stream
+            .push(samples)
+            .map_err(|_| RecognitionError::Transcription)
+    }
+
+    /// Получает оставшийся текст из состояния движка.
+    fn finish(&mut self) -> Result<&str, RecognitionError> {
+        self.stream
+            .finish()
+            .map_err(|_| RecognitionError::Transcription)
+    }
+}
+
+/// Держит выбранный при запуске распознаватель до завершения записи.
+enum SessionTranscriber {
+    Windowed(Box<dyn Transcriber>), // Whisper обрабатывает перекрывающиеся окна.
+    #[cfg(feature = "gigaam-dictation")]
+    Streaming(Box<dyn StreamingTranscriber>), // GigaAM обрабатывает каждый фрагмент один раз.
+}
+
+impl SessionTranscriber {
+    /// Добавляет к модели состояние, нужное для публикации снимков текущей записи.
+    fn decoder(&mut self, session_id: Uuid) -> CaptureDecoder<'_> {
+        match self {
+            Self::Windowed(transcriber) => {
+                CaptureDecoder::windowed(session_id, transcriber.as_mut())
+            }
+            #[cfg(feature = "gigaam-dictation")]
+            Self::Streaming(transcriber) => CaptureDecoder::Streaming {
+                transcriber: transcriber.as_mut(),
+                session_id,
+                revision: 0,
+                last_text: String::new(),
+            },
+        }
+    }
+}
+
+/// Выбирает аудио для первого, повторного или последнего прохода.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DecodePass {
+    First,    // Первый проход может прочитать звук, записанный при загрузке модели.
+    Continue, // Регулярный проход до остановки.
+    Final,    // Последний проход после вычитывания очереди микрофона.
+}
+
+/// Хранит стратегию чтения звука и подготовки снимков для выбранной модели.
+enum CaptureDecoder<'a> {
+    Windowed {
+        transcriber: &'a mut dyn Transcriber, // Модель для одного полного окна.
+        assembler: TranscriptAssembler, // Склеивает окна и исправляет последнее предположение.
+    },
+    #[cfg(feature = "gigaam-dictation")]
+    Streaming {
+        transcriber: &'a mut dyn StreamingTranscriber, // Результат с учётом всего принятого звука.
+        session_id: Uuid,                              // Запись, которой принадлежат снимки.
+        revision: u64,                                 // Номер последнего опубликованного снимка.
+        last_text: String,                             // Предыдущий текст для пропуска повторов.
+    },
+}
+
+/// Результат прохода для композера и диагностического журнала.
+struct DecodedAudio {
+    snapshot: Option<TranscriptSnapshot>, // None, если потоковый текст пока не изменился.
+    segments: usize,                      // Число сегментов окна Whisper, ноль для GigaAM.
+}
+
+impl<'a> CaptureDecoder<'a> {
+    /// Готовит распознаватель перекрывающихся окон.
+    fn windowed(session_id: Uuid, transcriber: &'a mut dyn Transcriber) -> Self {
+        Self::Windowed {
+            transcriber,
+            assembler: TranscriptAssembler::new(session_id),
+        }
+    }
+
+    /// Возвращает период проверки команд и паузу между вызовами модели.
+    fn intervals(&self) -> (Duration, Duration) {
+        match self {
+            Self::Windowed { .. } => (WORKER_POLL_INTERVAL, INFERENCE_INTERVAL),
+            #[cfg(feature = "gigaam-dictation")]
+            Self::Streaming { .. } => (STREAMING_POLL_INTERVAL, Duration::ZERO),
+        }
+    }
+
+    /// Копирует нужный фрагмент и освобождает буфер до распознавания. Ошибка содержит
+    /// индекс первого сохранившегося образца, если часть звука уже потеряна.
+    fn audio_for_pass(
+        &self,
+        buffer: &Mutex<CaptureBuffer>,
+        pass: DecodePass,
+        processed_until: u64,
+    ) -> Result<Option<AudioWindow>, u64> {
+        let buffer = buffer.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(ring) = &buffer.ring else {
+            return Ok((pass == DecodePass::Final).then(|| AudioWindow {
+                start_sample: 0,
+                samples: Vec::new(),
+            }));
+        };
+        match self {
+            Self::Windowed { .. } => {
+                let seconds = if pass == DecodePass::Continue {
+                    ROLLING_WINDOW_SECONDS
+                } else {
+                    BUFFER_SECONDS
+                };
+                let window = ring.snapshot(seconds * SAMPLE_RATE as usize);
+                let minimum = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1_000;
+                if pass != DecodePass::Final && window.samples.len() < minimum {
+                    return Ok(None);
+                }
+                if window.start_sample > processed_until {
+                    return Err(window.start_sample);
+                }
+                Ok(Some(window))
+            }
+            #[cfg(feature = "gigaam-dictation")]
+            Self::Streaming { .. } => {
+                let window = ring.snapshot_since(processed_until)?;
+                Ok((pass == DecodePass::Final || !window.samples.is_empty()).then_some(window))
+            }
+        }
+    }
+
+    /// Распознаёт звук и собирает новый снимок до его отправки рабочим потоком.
+    fn decode(
+        &mut self,
+        window: &AudioWindow,
+        is_final: bool,
+        cancelled: &AtomicBool,
+    ) -> Result<DecodedAudio, RecognitionError> {
+        // Отмена могла прийти сразу после чтения буфера.
+        if cancelled.load(Ordering::Acquire) {
+            return Ok(DecodedAudio {
+                snapshot: None,
+                segments: 0,
+            });
+        }
+        let decoded = match self {
+            Self::Windowed {
+                transcriber,
+                assembler,
+            } => {
+                let segments = if window.samples.is_empty() {
+                    Vec::new()
+                } else {
+                    transcriber.transcribe(&window.samples)?
+                };
+                DecodedAudio {
+                    snapshot: Some(assembler.update(window, &segments, is_final)),
+                    segments: segments.len(),
+                }
+            }
+            #[cfg(feature = "gigaam-dictation")]
+            Self::Streaming {
+                transcriber,
+                session_id,
+                revision,
+                last_text,
+            } => {
+                let text = if is_final {
+                    if !window.samples.is_empty() {
+                        transcriber.push(&window.samples)?;
+                    }
+                    // Stop сохраняет звук из очереди, а Cancel отбрасывает его результат.
+                    if cancelled.load(Ordering::Acquire) {
+                        return Ok(DecodedAudio {
+                            snapshot: None,
+                            segments: 0,
+                        });
+                    }
+                    transcriber.finish()?
+                } else {
+                    transcriber.push(&window.samples)?
+                };
+                let snapshot = if is_final || text != last_text.as_str() {
+                    *revision = revision.saturating_add(1);
+                    last_text.clear();
+                    last_text.push_str(text);
+                    Some(TranscriptSnapshot {
+                        session_id: *session_id,
+                        revision: *revision,
+                        text: text.to_owned(),
+                        is_final,
+                    })
+                } else {
+                    None
+                };
+                DecodedAudio {
+                    snapshot,
+                    segments: 0,
+                }
+            }
+        };
+        Ok(decoded)
+    }
+}
+
 /// Загружает распознаватель отдельно, чтобы задержку прогрева проверять без модели.
 trait ModelLoader {
     /// Возвращает локальный распознаватель или понятную ошибку загрузки модели.
@@ -1483,10 +1764,10 @@ trait ModelLoader {
         store: &LocalModelStore,
         session_id: Uuid,
         session_started: Instant,
-    ) -> Result<Box<dyn Transcriber>, RecognitionError>;
+    ) -> Result<SessionTranscriber, RecognitionError>;
 }
 
-/// Использует контекст Whisper, который проверен и загружен один раз за процесс.
+/// Использует проверенный контекст, который переиспользуется между записями.
 struct CachedModelLoader;
 
 impl ModelLoader for CachedModelLoader {
@@ -1496,20 +1777,32 @@ impl ModelLoader for CachedModelLoader {
         store: &LocalModelStore,
         session_id: Uuid,
         session_started: Instant,
-    ) -> Result<Box<dyn Transcriber>, RecognitionError> {
+    ) -> Result<SessionTranscriber, RecognitionError> {
         let (context, lease) = load_model_context(store, session_id, session_started)?;
-        let cpu = whisper_rs::SystemInfo::default();
-        log::info!(
-            "dictation session={session_id} state=whisper_cpu avx={} avx2={} fma={} f16c={}",
-            cpu.avx,
-            cpu.avx2,
-            cpu.fma,
-            cpu.f16c,
-        );
-        Ok(Box::new(WhisperTranscriber {
-            context,
-            _lease: lease,
-        }))
+        match context {
+            LoadedModel::Whisper(context) => {
+                let cpu = whisper_rs::SystemInfo::default();
+                log::info!(
+                    "dictation session={session_id} state=whisper_cpu avx={} avx2={} fma={} f16c={}",
+                    cpu.avx,
+                    cpu.avx2,
+                    cpu.fma,
+                    cpu.f16c,
+                );
+                Ok(SessionTranscriber::Windowed(Box::new(WhisperTranscriber {
+                    context,
+                    _lease: lease,
+                })))
+            }
+            #[cfg(feature = "gigaam-dictation")]
+            LoadedModel::GigaAm(context) => {
+                let stream = context.start().map_err(|_| RecognitionError::ModelLoad)?;
+                Ok(SessionTranscriber::Streaming(Box::new(GigaAmTranscriber {
+                    stream,
+                    _lease: lease,
+                })))
+            }
+        }
     }
 }
 
@@ -1819,9 +2112,16 @@ mod tests {
 
         let store = LocalModelStore::new(profile);
         let session_id = Uuid::new_v4();
-        let mut transcriber = CachedModelLoader
+        let mut transcriber = match CachedModelLoader
             .load(&store, session_id, Instant::now())
-            .expect("Whisper должен загрузить модель из профиля");
+            .expect("Whisper должен загрузить модель из профиля")
+        {
+            SessionTranscriber::Windowed(transcriber) => transcriber,
+            #[cfg(feature = "gigaam-dictation")]
+            SessionTranscriber::Streaming(_) => {
+                panic!("тестовый профиль должен использовать Whisper")
+            }
+        };
         eprintln!("Whisper CPU: {:?}", whisper_rs::SystemInfo::default());
         let mut assembler = TranscriptAssembler::new(session_id);
         for (samples, final_pass, expected) in [
@@ -1848,6 +2148,174 @@ mod tests {
                 "в снимке должно быть «{expected}»"
             );
         }
+    }
+
+    /// Пропускает настоящую GigaAM через рабочий цикл с воспроизводимым аудиозахватом.
+    #[cfg(feature = "gigaam-dictation")]
+    #[test]
+    #[ignore = "нужны WORKSPACE_GIGAAM_TEST_PROFILE, WORKSPACE_DICTATION_TEST_PCM и ONNX Runtime"]
+    fn gigaam_worker_transcribes_russian_pcm() {
+        let profile = std::env::var_os("WORKSPACE_GIGAAM_TEST_PROFILE")
+            .expect("укажите каталог профиля с проверенной моделью GigaAM");
+        let pcm_path = std::env::var_os("WORKSPACE_DICTATION_TEST_PCM")
+            .expect("укажите тестовое моно PCM s16le с частотой 16 кГц");
+        let pcm = std::fs::read(pcm_path).expect("не удалось прочитать тестовое PCM");
+        assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
+        let capture = FakeCaptureFactory {
+            blocks: pcm
+                .chunks(SAMPLE_RATE as usize / 5)
+                .map(|block| AudioBlock {
+                    samples: block
+                        .chunks_exact(2)
+                        .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.)
+                        .collect(),
+                    rms_level: 0.1,
+                })
+                .collect(),
+        };
+
+        let session_id = Uuid::new_v4();
+        let (commands, commands_rx) = mpsc::channel();
+        let (events_tx, mut events_rx) = futures::channel::mpsc::unbounded();
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let worker_cancelled = cancelled.clone();
+        let worker = thread::spawn(move || {
+            run_session(
+                LocalModelStore::for_kind(profile, ModelKind::GigaAm),
+                session_id,
+                commands_rx,
+                events_tx,
+                worker_cancelled,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(Mutex::new(CaptureBuffer::new())),
+                Instant::now(),
+                &capture,
+                &CachedModelLoader,
+            );
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("среда ожидания событий должна запуститься");
+        let result = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), async {
+                let mut partial = None;
+                let mut finished = None;
+                while let Some(event) = events_rx.next().await {
+                    match event {
+                        RecognitionEvent::Snapshot(snapshot) if snapshot.is_final => {
+                            finished = Some(snapshot);
+                        }
+                        RecognitionEvent::Snapshot(snapshot) if partial.is_none() => {
+                            partial = Some(snapshot);
+                            commands
+                                .send(SessionCommand::Stop(Instant::now()))
+                                .expect("рабочий поток должен принять команду остановки");
+                        }
+                        RecognitionEvent::Failed(error) => panic!("сессия GigaAM: {error:?}"),
+                        RecognitionEvent::Stopped => break,
+                        _ => {}
+                    }
+                }
+                (partial, finished)
+            })
+            .await
+        });
+        if result.is_err() {
+            cancelled.store(true, Ordering::Release);
+            let _ = commands.send(SessionCommand::Cancel);
+        }
+        worker.join().expect("рабочий поток должен завершиться");
+        let (partial, finished) = result.expect("сессия должна завершиться за 30 секунд");
+        let partial = partial.expect("до остановки должен быть промежуточный текст");
+        let finished = finished.expect("до события остановки должен быть итоговый текст");
+        assert_eq!(partial.session_id, session_id);
+        assert!(partial.text.to_lowercase().contains("привет"));
+        assert!(finished.revision > partial.revision);
+        assert!(finished.text.to_lowercase().contains("русского текста"));
+    }
+
+    /// Повторяет промежуточный текст и отдаёт новый текст только при завершении.
+    #[cfg(feature = "gigaam-dictation")]
+    #[derive(Default)]
+    struct RecordingStream {
+        received: Vec<f32>, // Все принятые образцы для проверки порядка и отсутствия повторов.
+        finished: usize,    // Число вызовов завершения потока.
+    }
+
+    #[cfg(feature = "gigaam-dictation")]
+    impl StreamingTranscriber for RecordingStream {
+        /// Сохраняет входной блок и имитирует стабильный промежуточный текст.
+        fn push(&mut self, samples: &[f32]) -> Result<&str, RecognitionError> {
+            self.received.extend_from_slice(samples);
+            Ok("Проверка")
+        }
+
+        /// Отдаёт последний фрагмент, даже если новых образцов к остановке уже нет.
+        fn finish(&mut self) -> Result<&str, RecognitionError> {
+            self.finished += 1;
+            Ok("Проверка завершена")
+        }
+    }
+
+    /// Поток читает новые образцы один раз, пропускает повторы текста и завершает пустой хвост.
+    #[cfg(feature = "gigaam-dictation")]
+    #[test]
+    fn streaming_reads_only_new_audio_and_flushes_without_new_samples() {
+        let session_id = Uuid::new_v4();
+        let mut model = RecordingStream::default();
+        let mut decoder = CaptureDecoder::Streaming {
+            transcriber: &mut model,
+            session_id,
+            revision: 0,
+            last_text: String::new(),
+        };
+        let buffer = Mutex::new(CaptureBuffer {
+            accepting: true,
+            ring: Some(AudioRing::new(SAMPLE_RATE)),
+        });
+        let cancelled = AtomicBool::new(false);
+        for (samples, pass, cursor, revision) in [
+            ([1., 2.], DecodePass::First, 0, Some(1)),
+            ([3., 4.], DecodePass::Continue, 2, None),
+        ] {
+            buffer
+                .lock()
+                .unwrap()
+                .ring
+                .as_mut()
+                .unwrap()
+                .push_mono(&samples);
+            let window = decoder
+                .audio_for_pass(&buffer, pass, cursor)
+                .unwrap()
+                .unwrap();
+            let update = decoder.decode(&window, false, &cancelled).unwrap();
+            assert_eq!(update.snapshot.map(|snapshot| snapshot.revision), revision);
+        }
+        assert!(
+            decoder
+                .audio_for_pass(&buffer, DecodePass::Continue, 4)
+                .unwrap()
+                .is_none()
+        );
+        let final_window = decoder
+            .audio_for_pass(&buffer, DecodePass::Final, 4)
+            .unwrap()
+            .unwrap();
+        assert!(final_window.samples.is_empty());
+        let update = decoder.decode(&final_window, true, &cancelled).unwrap();
+        assert_eq!(
+            update.snapshot,
+            Some(TranscriptSnapshot {
+                session_id,
+                revision: 2,
+                text: "Проверка завершена".to_owned(),
+                is_final: true,
+            })
+        );
+        assert_eq!(model.received, [1., 2., 3., 4.]);
+        assert_eq!(model.finished, 1);
     }
 
     /// Источник для теста передаёт блоки сразу, не включая настоящий микрофон.
@@ -2009,12 +2477,14 @@ mod tests {
             _store: &LocalModelStore,
             _session_id: Uuid,
             _session_started: Instant,
-        ) -> Result<Box<dyn Transcriber>, RecognitionError> {
+        ) -> Result<SessionTranscriber, RecognitionError> {
             let _ = self.entered.send(());
             let _ = self.release.recv();
-            Ok(Box::new(RecordingTranscriber {
-                samples_seen: self.samples_seen.clone(),
-            }))
+            Ok(SessionTranscriber::Windowed(Box::new(
+                RecordingTranscriber {
+                    samples_seen: self.samples_seen.clone(),
+                },
+            )))
         }
     }
 
@@ -2653,7 +3123,9 @@ mod tests {
 
         assert!(matches!(
             futures::executor::block_on(events_rx.next()),
-            Some(RecognitionEvent::Failed(RecognitionError::MicrophoneFailed))
+            Some(RecognitionEvent::Failed(
+                RecognitionError::AudioProcessingOverloaded
+            ))
         ));
         assert!(events_rx.try_recv().is_err());
     }
