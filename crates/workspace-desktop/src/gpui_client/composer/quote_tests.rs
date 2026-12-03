@@ -350,7 +350,16 @@ fn reply_selection_serializes_immutable_payload_and_preserves_new_tabs(cx: &mut 
     click(ui, "conversation-send");
     let retry = next(&requests.save, "повтор с той же разметкой");
     assert_eq!(retry.input.markdown, expected);
-    click(ui, "composer-reply-remove-0");
+    assert!(draft(&view, ui).is_empty());
+    assert!(ui.read(|app| {
+        !view
+            .read(app)
+            .tested_composer()
+            .unwrap()
+            .read(app)
+            .has_reply_tabs()
+    }));
+    choose(ui, SECOND, "history-reply-replace");
     paste(ui, "Ответ Б (новая версия)");
     saved(retry, Some(OTHER), ui);
     assert_eq!(draft(&view, ui), "Ответ Б (новая версия)");

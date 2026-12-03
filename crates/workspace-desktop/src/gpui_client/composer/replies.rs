@@ -333,7 +333,41 @@ impl Replies {
         self.tabs.iter().position(|tab| tab.id == id)
     }
 
-    /// Убирает ровно тот снимок ответов, который уже попал в очередь.
+    /// Отделяет вкладки отправляемого сообщения от следующего ввода.
+    pub(super) fn take_for_send(&mut self) -> Self {
+        let previous = std::mem::take(self);
+        self.revision = previous.revision.wrapping_add(1);
+        previous
+    }
+
+    /// Возвращает исходные вкладки перед новыми. True означает, что исходный текст виден в поле.
+    pub(super) fn restore_after_failed_send(&mut self, mut sent: Self, text: &str) -> bool {
+        let revision = self.revision.wrapping_add(1);
+        if self.tabs.is_empty() {
+            *self = sent;
+            self.revision = revision;
+            return true;
+        }
+
+        if sent.tabs.is_empty() {
+            return true;
+        }
+        sent.save_active(text);
+        self.active += sent.tabs.len();
+        sent.tabs.append(&mut self.tabs);
+        self.tabs = sent.tabs;
+        if !sent.plain.is_empty() {
+            if !self.plain.is_empty() {
+                sent.plain.push_str("\n\n");
+            }
+            sent.plain.push_str(&self.plain);
+            self.plain = sent.plain;
+        }
+        self.revision = revision;
+        false
+    }
+
+    /// Убирает все вкладки, например при отзыве доступа.
     pub(super) fn clear(&mut self) {
         self.tabs.clear();
         self.last_reveal.set(None);
