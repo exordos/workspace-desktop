@@ -7,7 +7,7 @@ use std::{
 };
 
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels,
+    AnyElement, App, Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels,
     Point, SharedString, Stateful, TextLayout, WeakEntity, Window, div, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
@@ -109,6 +109,7 @@ pub(super) struct ReplyControls {
     pub conversation: WeakEntity<Conversation>, // Действия закрытого разговора пропадут.
     pub focus: FocusHandle,                     // Точка фокуса истории для быстрого ответа.
     pub selection: Rc<RefCell<Selection>>,      // Общий диапазон из одной строки списка.
+    pub message_selection_clicks: bool, // Обычное нажатие по тексту может отметить всю строку.
 }
 
 impl ReplyControls {
@@ -265,7 +266,9 @@ impl ReplyControls {
             .on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 let index = start + byte_at(&mouse_layout, &mouse_visible, event.position);
                 controls.start_selection(id, body.clone(), index, window);
-                cx.stop_propagation();
+                if !controls.message_selection_clicks {
+                    cx.stop_propagation();
+                }
             })
             .on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 let Some(link) = link_layout
@@ -400,6 +403,51 @@ impl Conversation {
     /// Открывает ответ на сообщение или его выделенный фрагмент из быстрой панели.
     pub(super) fn quick_reply(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.reply_to(id, ReplyAction::Replace, window, cx);
+    }
+
+    /// Проверяет, что на каждую отмеченную строку можно ответить в текущей теме.
+    pub(super) fn selection_reply_enabled(&self, ids: &[Uuid], cx: &App) -> bool {
+        !ids.is_empty()
+            && self.local_composer_visible()
+            && self
+                .sending
+                .as_ref()
+                .is_some_and(|sending| sending.view.read(cx).reply_action_enabled(cx))
+            && ids.iter().all(|id| self.reply_text(*id).is_some())
+    }
+
+    /// Передаёт редактору все целые цитаты в порядке отметок после проверки каждой строки.
+    pub(super) fn reply_to_selected_messages(
+        &mut self,
+        ids: &[Uuid],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(sending) = self
+            .sending
+            .as_ref()
+            .filter(|_| self.local_composer_visible())
+        else {
+            return false;
+        };
+        let Some(quotes) = ids
+            .iter()
+            .map(|id| self.quote_for_fragment(*id, None))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        let applied = sending.view.update(cx, |composer, cx| {
+            composer.reply_to_messages(quotes, window, cx)
+        });
+        if applied {
+            log::debug!(
+                "gpui_history event=message_selection_reply_applied count={} stream_id={}",
+                ids.len(),
+                self.address.route.scope.stream_id,
+            );
+        }
+        applied
     }
 
     /// Передаёт проверенное серверное сообщение только редактору текущего разговора.

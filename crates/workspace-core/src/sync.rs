@@ -306,6 +306,13 @@ pub enum PrepareSendError {
     SourceChanged, // Исходная строка изменилась или отозван доступ к чату.
 }
 
+/// Версии оригиналов и областей, которые должны оставаться доступными до записи пересылки.
+pub(crate) struct ForwardPermit<'a> {
+    pub originals: &'a [(HistoryMessage, QuoteSourceFence)], // Тела и ревизии проверенных оригиналов.
+    pub streams: &'a FragmentOriginsPermit, // Разрешения чатов источников и получателя.
+    pub destination_revision: i64,          // Версия доступа к точной теме назначения.
+}
+
 /// Проверяет право сессии на запись и передаёт события в хранилище.
 pub struct Sync {
     pub(crate) avatar_cache: AvatarCache, // Временные файлы аватаров по владельцу и сессии.
@@ -1187,15 +1194,14 @@ impl Sync {
         )
     }
 
-    /// Сохраняет готовую пересылку, пока оригинал и наблюдаемые чаты ещё доступны.
+    /// Сохраняет одну пересылку, пока каждый оригинал и тема назначения доступны.
     pub(crate) fn prepare_forward(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
         scope: DraftScope,
         markdown: String,
-        origin: (&HistoryMessage, QuoteSourceFence),
-        access: &FragmentOriginsPermit,
+        permit: ForwardPermit<'_>,
     ) -> Result<PreparedSend, PrepareSendError> {
         self.save_prepared_body(
             owner,
@@ -1203,7 +1209,7 @@ impl Sync {
             scope,
             PreparedSendBody::Markdown(markdown),
             None,
-            Some((origin, access)),
+            Some(permit),
         )
     }
 
@@ -1215,7 +1221,7 @@ impl Sync {
         scope: DraftScope,
         body: PreparedSendBody,
         draft: Option<(&DraftAccess, DraftVersion)>,
-        forward: Option<((&HistoryMessage, QuoteSourceFence), &FragmentOriginsPermit)>,
+        forward: Option<ForwardPermit<'_>>,
     ) -> Result<PreparedSend, PrepareSendError> {
         let DraftScope {
             stream_id,
@@ -1243,15 +1249,27 @@ impl Sync {
                     Ok(message)
                 };
                 match forward {
-                    Some(((origin, fence), access)) => access
+                    Some(permit) => permit
+                        .streams
                         .with_current(|| {
-                            if !fence.scope_still_accessible(&self.storage, owner, origin)?
-                                || !self
-                                    .storage
-                                    .quote_source_matches(owner, origin)
-                                    .map_err(SyncError::from)?
+                            // Auth держит блокировку владельца до сохранения. События истории
+                            // и отзыв доступа используют ту же блокировку.
+                            let destination = HistoryScope {
+                                stream_id,
+                                topic_id: Some(topic_id),
+                            };
+                            if self
+                                .storage
+                                .media_access_revision(owner, destination)
+                                .map_err(SyncError::from)?
+                                != permit.destination_revision
                             {
                                 return Err(PrepareSendError::SourceChanged);
+                            }
+                            for (original, fence) in permit.originals {
+                                if !fence.still_matches(&self.storage, owner, original)? {
+                                    return Err(PrepareSendError::SourceChanged);
+                                }
                             }
                             save()
                         })

@@ -39,6 +39,7 @@ use super::{
     key_exchange::{KeyAction, KeyActionState, KeyPermission},
     media_album::{self, Tile},
     message_menu::MenuHit,
+    message_selection::{SelectionControls, selected_bubble_color},
     protected_body::{ProtectedLayout, ProtectedReferenceControls},
     protected_quotes::{QuotePresentation, QuoteSlot, render_quote},
     quick_actions::{
@@ -94,6 +95,7 @@ const BOTTOM_PADDING: Pixels = px(12.);
 const UNREAD_SPACE: Pixels = px(24.);
 const LOCKED_MESSAGE_HEIGHT: Pixels = px(36.);
 const LOCKED_MESSAGE_WIDTH: Pixels = px(480.);
+const MESSAGE_SELECTION_RAIL: Pixels = px(36.);
 
 /// Строка, которую можно рисовать после переноса снимка на поток UI.
 #[derive(Clone, Eq, PartialEq)]
@@ -157,6 +159,7 @@ pub(super) struct HistoryControls {
     pub pending_reads: HashSet<Uuid>, // Строки, до которых сейчас идёт серверная отметка.
     pub read_motion: Option<Motion>,  // Общая настройка импульса, None у стенда без Core.
     pub reply: Option<ReplyControls>, // Выделение текста и меню подтверждённых строк.
+    pub selection: Option<Rc<SelectionControls>>, // Отметки строк в режиме множественного выбора.
     pub show_full_quote_text: bool,   // Показывать тело цитаты с переносами.
     pub quick_reply: bool,            // Готовый обычный редактор позволяет показать быструю кнопку.
     pub quick_hidden: bool,           // Активное контекстное меню закрывает быстрые действия.
@@ -181,6 +184,11 @@ impl Row {
     /// Сообщает, что строка уже есть на сервере и доступна для действий истории.
     fn confirmed(&self) -> bool {
         matches!(self.time, RowTime::Sent(_))
+    }
+
+    /// Допускает к выбору только опубликованные обычные сообщения, включая вложения.
+    fn selectable(&self) -> bool {
+        self.confirmed() && !self.id.is_nil() && self.encrypted.is_none() && self.service.is_none()
     }
 
     /// Возвращает высоту частей строки перед сообщением, чтобы выровнять сам пузырь.
@@ -336,6 +344,7 @@ pub(super) struct Viewport {
     time_zone: String,  // Пояс, в котором рассчитаны даты текущих строк.
     prepared_bodies: HashMap<Uuid, CachedBody>, // Подготовка последних снимков текущего разговора.
     show_full_quote_text: bool, // Режим, для которого измерены строки с цитатами.
+    selection_layout: bool, // Измерена ли история с колонкой отметок слева.
 }
 
 impl Viewport {
@@ -363,6 +372,7 @@ impl Viewport {
             time_zone: String::new(),
             prepared_bodies: HashMap::new(),
             show_full_quote_text: false,
+            selection_layout: false,
         }
     }
 
@@ -376,6 +386,13 @@ impl Viewport {
         self.index
             .get(&id)
             .is_some_and(|&index| self.rows[index].confirmed())
+    }
+
+    /// Проверяет доступность строки для режима выбора по её публичному UUID.
+    pub(super) fn can_select_message(&self, id: Uuid) -> bool {
+        self.index
+            .get(&id)
+            .is_some_and(|&index| self.rows[index].selectable())
     }
 
     /// Проверяет точную цитату в подтверждённой строке тела или подписи.
@@ -498,6 +515,7 @@ impl Viewport {
 
     /// Сбрасывает позицию перед загрузкой того же разговора, оставляя сверяемый по телу кеш.
     pub(super) fn reset_for_reopen(&mut self) {
+        self.selection_layout = false;
         self.rows = Rc::default();
         self.index = Rc::default();
         *self.selection.borrow_mut() = Selection::default();
@@ -1095,11 +1113,28 @@ impl Viewport {
         let reading = (!following_tail)
             .then(|| self.reflow_reading(previous_scroll))
             .flatten();
+        let selection_layout = controls.selection.is_some();
+        let selection_layout_changed = self.selection_layout != selection_layout;
+        self.selection_layout = selection_layout;
+        if selection_layout_changed {
+            // Сужение пузырей может перенести текст и изменить высоту строк вне экрана.
+            let count = self.rows.len();
+            self.list.splice(0..count, count);
+            self.list.scroll_to(if following_tail {
+                ListOffset {
+                    item_ix: count,
+                    offset_in_item: px(0.),
+                }
+            } else {
+                previous_scroll
+            });
+        }
         let reflow_anchor = self.reflow_anchor.clone();
         let edit_anchor = self.edit_anchor.take();
         let marked_message = self.marked_message.map(|mark| mark.id);
         let message_center = self.message_center.clone();
-        let memoize = controls.conversation.is_some() && self.has_encrypted_rows();
+        let memoize =
+            controls.conversation.is_some() && !selection_layout && self.has_encrypted_rows();
         let ordinary_views = self.ordinary_views.clone();
         ordinary_views
             .borrow_mut()
@@ -1210,7 +1245,7 @@ impl Viewport {
                             let row = &rows[index];
                             let (element, _) = message(row, window, app);
                             row_container(row, palette, locale)
-                                .child(element)
+                                .child(message_row_content().child(message_selection_slot(selection_layout).child(element)))
                                 .into_any_element()
                                 .layout_as_root(available, window, app)
                                 .height
@@ -1237,7 +1272,7 @@ impl Viewport {
                     });
                     reflow_anchor.set(retained);
                     let Some(row) = row else { return };
-                    let resized = bounds.size.width != previous_width;
+                    let resized = bounds.size.width != previous_width || selection_layout_changed;
                     let edit = edit_anchor.filter(|edit| row.id == edit.id && same_offset(scroll, edit.scroll));
                     let (op_id, retained_target, source) = if let Some(edit) = &edit {
                         (edit.op_id, None, Some(&edit.source))
@@ -1252,7 +1287,8 @@ impl Viewport {
                             retained_target.or_else(|| source?.target(&text.body()))
                         }, |window, app| {
                             let (message, text) = message(row, window, app);
-                            (row_container(row, palette, locale).child(message), text)
+                            (row_container(row, palette, locale)
+                                .child(message_row_content().child(message_selection_slot(selection_layout).child(message))), text)
                         })
                     } else {
                         None
@@ -1322,10 +1358,7 @@ impl Viewport {
                 let (message, layout) = message(row, window, app);
                 (message.into_any_element(), RenderedText::Fresh(layout))
             };
-            row_container(row, palette, locale)
-                .when_some(focus, |row, focus| row.track_focus(&focus))
-                .children(floating_avatar)
-                .child(div().relative().w_full().when(marked_message == Some(id), |row| {
+            let message = message_selection_slot(selection_layout).relative().when(marked_message == Some(id), |row| {
                     row.rounded_md()
                         .bg(palette.accent.opacity(0.18))
                         .debug_selector(move || format!("history-message-mark-{id}"))
@@ -1353,7 +1386,20 @@ impl Viewport {
                         log::debug!("gpui_history op_id={} event=anchor_measured anchor_uuid={id} y_before_px={} y_after_px={} target_inset_px={} observed_inset_px={} delta_px={}",
                             m.op_id, f32::from(m.anchor.y), f32::from(y_after), f32::from(-m.anchor.y), f32::from(-y_after), f32::from(y_after - m.anchor.y));
                     }
-                }).absolute().inset_0()))
+                }).absolute().inset_0());
+            let content = message_row_content().children(floating_avatar);
+            let content = match controls.selection.as_ref().filter(|_| row.selectable()) {
+                Some(selection) => {
+                    let checkbox = div().absolute().left(px(47.)).bottom(px(2.))
+                        .child(selection.checkbox(id, selection.checked(id), palette, app));
+                    selection.clickable_row(content.child(message.child(checkbox)), id, palette)
+                        .into_any_element()
+                }
+                None => content.child(message).into_any_element(),
+            };
+            row_container(row, palette, locale)
+                .when_some(focus, |row, focus| row.track_focus(&focus))
+                .child(content)
                 .into_any_element()
         }).flex_1().min_h_0().w_full().pb(BOTTOM_PADDING);
         // GPUI подготавливает детей по порядку. Сначала измеряем и выставляем опору,
@@ -1713,12 +1759,11 @@ fn same_offset(a: ListOffset, b: ListOffset) -> bool {
     a.item_ix == b.item_ix && a.offset_in_item == b.offset_in_item
 }
 
-/// Задаёт отступы для строки списка и для её пробного измерения.
+/// Размещает вертикальные отступы и разделители перед содержимым строки.
 fn row_container(row: &Row, palette: Palette, locale: Language) -> Div {
     div()
         .relative()
         .w_full()
-        .px_3()
         .pt(row.inset())
         .children(
             row.date
@@ -1729,6 +1774,18 @@ fn row_container(row: &Row, palette: Palette, locale: Language) -> Div {
             row.unread_marker
                 .then(|| unread_separator(row, palette, locale)),
         )
+}
+
+/// Оставляет боковые отступы внутри области наведения и клика.
+fn message_row_content() -> Div {
+    div().w_full().px_3()
+}
+
+/// Оставляет один и тот же отступ перед содержимым при показе и измерении строки.
+fn message_selection_slot(active: bool) -> Div {
+    div()
+        .w_full()
+        .when(active, |slot| slot.pl(MESSAGE_SELECTION_RAIL))
 }
 
 /// Рисует границу непрочитанного, оставляя сообщение адресуемой строкой списка.
@@ -1848,6 +1905,19 @@ fn message_row(
             accent: palette.text_secondary,
             ..palette
         }
+    };
+    let message_selected = controls
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.checked(id));
+    let bubble_palette = if message_selected {
+        Palette {
+            message: selected_bubble_color(bubble_palette.message),
+            message_own: selected_bubble_color(bubble_palette.message_own),
+            ..bubble_palette
+        }
+    } else {
+        bubble_palette
     };
     let mut bubble = MessageBubble {
         author: (!row.own && row.starts_group).then_some(author),
@@ -2339,6 +2409,7 @@ fn message_row(
             },
             controls.jitsi_location.clone(),
             join,
+            message_selected,
         );
         align_call_bubble(row.own, frame_call_card(card, accessory, overlay))
     } else if let Some(url) = call_link {
@@ -2358,6 +2429,7 @@ fn message_row(
             controls.conversation.clone(),
             accessory,
             overlay,
+            message_selected,
         )
     } else if let Some(sticker) = sticker_content {
         bubble.render_standalone_media(
@@ -2507,6 +2579,7 @@ fn call_bubble(
     conversation: Option<WeakEntity<Conversation>>,
     accessory: Option<AnyElement>,
     overlay: Option<AnyElement>,
+    selected: bool,
 ) -> Div {
     let card = call_card(
         palette,
@@ -2521,6 +2594,7 @@ fn call_bubble(
         |palette| ellipsized_label(palette, TextRole::Label, room),
         location,
         None,
+        selected,
     );
     let card = frame_call_card(card, accessory, overlay);
     let card = if confirmed {
@@ -2574,6 +2648,7 @@ fn call_card(
     room: impl FnOnce(Palette) -> Div,
     location: Option<String>,
     join: Option<AnyElement>,
+    selected: bool,
 ) -> Div {
     let card_palette = Palette {
         text: rgb(0xffffff).into(),
@@ -2626,6 +2701,12 @@ fn call_card(
     let first_line = first_line
         .child(div().flex_1().min_w_0())
         .child(Icon::Phone.element(px(18.), palette.presence_online));
+    let background = rgb(0x1c2b20).into();
+    let background = if selected {
+        selected_bubble_color(background)
+    } else {
+        background
+    };
     let mut card = div()
         .flex()
         .flex_col()
@@ -2639,7 +2720,7 @@ fn call_card(
         .rounded(px(8.))
         .rounded_bl(if bubble.own { px(8.) } else { px(0.) })
         .rounded_br(if bubble.own { px(0.) } else { px(8.) })
-        .bg(rgb(0x1c2b20))
+        .bg(background)
         .child(first_line)
         .children(location)
         .child(

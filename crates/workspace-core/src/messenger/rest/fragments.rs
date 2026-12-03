@@ -7,7 +7,7 @@ use crate::{
     context::OwnerContext,
     messenger::{history::OpenHistoryError, send::DirectSendError},
     runtime::SourceError,
-    storage::HistoryScope,
+    storage::{DraftScope, HistoryScope},
 };
 
 use super::{RestClient, WireStream, check_explicit_owner, parse_uuid};
@@ -42,6 +42,29 @@ impl RestClient {
         token: &str,
         scope: HistoryScope,
     ) -> Result<Uuid, DirectSendError> {
+        let (topic_id, direct) = self
+            .resolve_fragment_send_topic(owner, token, scope)
+            .await?;
+        self.check_fragment_send_topic(
+            owner,
+            token,
+            DraftScope {
+                stream_id: scope.stream_id,
+                topic_id,
+            },
+            direct,
+        )
+        .await?;
+        Ok(topic_id)
+    }
+
+    /// Уточняет точную тему, чтобы можно было запомнить её ревизию до запроса доступа.
+    pub(in crate::messenger) async fn resolve_fragment_send_topic(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: HistoryScope,
+    ) -> Result<(Uuid, bool), DirectSendError> {
         let row = self.fragment_stream(owner, token, scope.stream_id).await?;
         row.check_plain_send()?;
         let direct = row.is_direct();
@@ -53,8 +76,19 @@ impl RestClient {
             .or(default_topic(&row).filter(|_| direct))
             .filter(|id| !id.is_nil())
             .ok_or(DirectSendError::TopicUnavailable)?;
+        Ok((topic, direct))
+    }
+
+    /// Подтверждает принадлежность и открытое состояние точной темы назначения.
+    pub(in crate::messenger) async fn check_fragment_send_topic(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: DraftScope,
+        direct: bool,
+    ) -> Result<(), DirectSendError> {
         let target = self
-            .topic_access(owner, token, scope.stream_id, topic)
+            .topic_access(owner, token, scope.stream_id, scope.topic_id)
             .await?;
         check_explicit_owner(
             owner,
@@ -62,9 +96,9 @@ impl RestClient {
             target.user_uuid.as_deref(),
         )?;
         match target.is_done {
-            Some(false) => Ok(topic),
+            Some(false) => Ok(()),
             Some(true) => Err(DirectSendError::TopicClosed),
-            None if direct => Ok(topic),
+            None if direct => Ok(()),
             None => Err(SourceError::InvalidResponse.into()),
         }
     }

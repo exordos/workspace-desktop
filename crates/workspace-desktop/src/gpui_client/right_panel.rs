@@ -404,6 +404,13 @@ impl RightPanel {
             .is_some_and(|modal| modal.body.entity_type() == std::any::TypeId::of::<V>())
     }
 
+    /// Проверяет, что результат фоновой команды относится к тому же экземпляру диалога.
+    pub(super) fn modal_has_entity(&self, id: EntityId) -> bool {
+        self.modal
+            .as_ref()
+            .is_some_and(|modal| modal.body.entity_id() == id)
+    }
+
     /// Возвращает регион и начальную кнопку панели для клавиши F6.
     pub(super) fn keyboard_area(&self) -> Option<(FocusHandle, FocusHandle)> {
         self.entries

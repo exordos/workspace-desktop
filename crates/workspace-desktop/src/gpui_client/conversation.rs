@@ -33,6 +33,8 @@ mod message_delete;
 mod message_menu;
 #[path = "history/message_navigation.rs"]
 mod message_navigation;
+#[path = "history/message_selection.rs"]
+mod message_selection;
 pub(super) use message_navigation::{
     MessageNavigationSource, OpenMessageTarget, resolve_message_target,
 };
@@ -418,6 +420,7 @@ pub struct Conversation {
     screen_focus: FocusHandle, // Запасной фокус при исчезновении истории и панели.
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
+    message_selection: message_selection::MessageSelection, // UUID, отмеченные в текущей истории.
     reactions: Reactions,     // Популярность и ожидающие реакции открытого разговора.
     message_delete: message_delete::MessageDelete, // Подтверждение и ход удаления одного сообщения.
     time_reference: Option<references::TimeReference>, // Панель момента из активной строки истории.
@@ -447,7 +450,7 @@ impl Conversation {
             .sending
             .as_ref()
             .map(|sending| sending.view.read(app))
-            .filter(|_| self.local_composer_visible())
+            .filter(|_| self.local_composer_visible() && !self.message_selection.is_active())
             .map(|editor| editor.editor_focus(app));
         (self.history_focus.clone(), editor)
     }
@@ -621,6 +624,7 @@ impl Conversation {
             screen_focus: cx.focus_handle(),
             history_focus: cx.focus_handle().tab_stop(true),
             message_menu: MessageMenu::new(cx.focus_handle()),
+            message_selection: message_selection::MessageSelection::new(cx.focus_handle()),
             reactions: Reactions::default(),
             message_delete: message_delete::MessageDelete::default(),
             time_reference: None,
@@ -726,6 +730,7 @@ impl Conversation {
             self.action_error = None;
             self.restore = None;
             self.entry = ChatEntry::Around(id);
+            self.message_selection.clear();
             self.show(snapshot, checked, flight, false, cx);
             if self.has_access() && self.viewport.contains_confirmed(id) {
                 self.mark_message(id, flight.id, cx);
@@ -1173,6 +1178,7 @@ impl Conversation {
         self.avatars_visible = visible;
         self.refresh_heading_avatar(cx);
         if !visible {
+            self.message_selection.clear();
             self.clear_history_avatars();
             self.cancel_gallery_export();
             self.attachments.invalidate(|_| true, cx);
@@ -1405,6 +1411,7 @@ impl Conversation {
         self.attachments.reset(cx);
         self.clear_history_avatars();
         self.message_menu.invalidate(None);
+        self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
         // Повтор текущего маршрута, в том числе явный переход в конец, сохраняет его цель.
@@ -1458,6 +1465,7 @@ impl Conversation {
         self.attachments.reset(cx);
         self.clear_history_avatars();
         self.message_menu.invalidate(None);
+        self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
         cx.notify();
@@ -1807,6 +1815,8 @@ impl Conversation {
             self.clear_history_avatars();
         }
         let first_view = !self.has_access();
+        self.message_selection
+            .retain(|id| self.viewport.can_select_message(id));
         self.state = State::Ready(window);
         self.refresh_gallery_counts(cx);
         if first_view {
@@ -2449,6 +2459,7 @@ impl Conversation {
                         conversation: cx.entity().downgrade(),
                         focus: self.history_focus.clone(),
                         selection: self.viewport.selection(),
+                        message_selection_clicks: self.message_selection.is_active(),
                     });
                     let quick_reply = self
                         .sending
@@ -2461,6 +2472,7 @@ impl Conversation {
                         .map(|encryption| &encryption.activation);
                     let cards = self.attachments.cards(&self.address, activation, cx);
                     let fragments = self.fragment_runtime(cx);
+                    let message_selection = self.selection_controls(cx);
                     self.viewport
                         .render(
                             palette,
@@ -2471,6 +2483,7 @@ impl Conversation {
                                     Preferences::animations_enabled(cx),
                                 )),
                                 reply,
+                                selection: message_selection,
                                 show_full_quote_text: Preferences::read_for(
                                     cx,
                                     &self.address.route.owner,
@@ -2479,7 +2492,8 @@ impl Conversation {
                                 quick_reply,
                                 reactions: self.reaction_controls(locale, cx),
                                 people: self.history_people.labels.clone(),
-                                quick_hidden: self.message_menu.is_open(),
+                                quick_hidden: self.message_menu.is_open()
+                                    || self.message_selection.is_active(),
                                 conversation: Some(cx.entity().downgrade()),
                                 protected: self
                                     .encryption
@@ -2598,9 +2612,11 @@ impl Conversation {
                 .children(self.render_message_delete(palette, locale, cx))
                 .children(self.render_attachment_copy_error(palette, locale, cx))
                 .children(self.render_history_export(palette, locale, cx))
+                .children(self.render_message_selection(palette, locale, cx))
                 .children(
                     self.sending
                         .as_ref()
+                        .filter(|_| !self.message_selection.is_active())
                         .map(|sending| self.render_chat_footer(sending, palette, cx)),
                 )
                 .children(self.is_archived().then(|| {
@@ -2624,9 +2640,12 @@ impl Render for Conversation {
         let palette = Palette::for_window(window, cx);
         self.observe_read_activation(window, cx);
         self.restore_details_for_verified_history(window, cx);
+        self.restore_removed_selection_focus(window, cx);
         if let Some(sending) = &self.sending {
             let editor = sending.view.read(cx);
-            if !self.local_composer_visible() && editor.editor_focus(cx).is_focused(window) {
+            if (!self.local_composer_visible() || self.message_selection.is_active())
+                && editor.editor_focus(cx).is_focused(window)
+            {
                 let focus = if self.has_access() {
                     &self.history_focus
                 } else {
@@ -2662,11 +2681,15 @@ impl Render for Conversation {
             .min_w_0()
             .track_focus(&self.screen_focus)
             .on_key_down(cx.listener(|view, event: &KeyDownEvent, window, cx| {
-                if view.attachments.is_open() {
+                if view.attachments.is_open()
+                    || view.handle_message_selection_key(event, window, cx)
+                {
                     cx.stop_propagation();
                 } else {
                     view.message_menu_hotkey(event, window, cx);
-                    view.reply_hotkey(event, window, cx);
+                    if !view.message_selection.is_active() {
+                        view.reply_hotkey(event, window, cx);
+                    }
                 }
             }))
             .child(self.render_chat(palette, window, cx))

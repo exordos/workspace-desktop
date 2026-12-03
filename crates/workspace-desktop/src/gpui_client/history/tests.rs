@@ -5,7 +5,7 @@ use std::{
     time::Duration,
 };
 
-use gpui::{Entity, Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px, size};
 use workspace_core::{
     bootstrap::ChatListStatus,
     context::{AccountId, OwnerContext, SessionGeneration},
@@ -485,6 +485,149 @@ fn click(ui: &mut VisualTestContext, selector: &'static str) {
         .center();
     ui.simulate_click(center, Modifiers::none());
     ui.run_until_parked();
+}
+
+/// Выбирает сообщения из меню, по тексту и по галочке, сохраняя действия внутри текста.
+#[gpui::test]
+fn message_selection_handles_click_drag_and_links(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let (view, ui, requests) = scenario(cx, &address);
+    let first = Uuid::from_u128(10);
+    let second = Uuid::from_u128(11);
+    let first_checked = "history-selection-checked-00000000-0000-0000-0000-00000000000a-true";
+    let second_unchecked = "history-selection-checked-00000000-0000-0000-0000-00000000000b-false";
+    let mut snapshot = window(
+        address.route.scope,
+        10..12,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let source = "Содержимое перед ссылкой https://example.test и после неё";
+    snapshot.messages[1].body = MessageBody::Markdown(source.into());
+    answer(
+        request(&requests, Load::Open(ChatEntry::Latest)),
+        snapshot,
+        ui,
+    );
+
+    let select_first = |ui: &mut VisualTestContext| {
+        let bubble = ui
+            .debug_bounds("history-message-00000000-0000-0000-0000-00000000000a")
+            .unwrap();
+        let menu_anchor = point(bubble.center().x, bubble.bottom() - px(5.));
+        ui.simulate_mouse_down(menu_anchor, MouseButton::Right, Modifiers::none());
+        ui.simulate_mouse_up(menu_anchor, MouseButton::Right, Modifiers::none());
+        ui.run_until_parked();
+        click(ui, "history-select-message");
+    };
+    select_first(ui);
+    assert!(ui.debug_bounds("history-selection-bar").is_some());
+    let marked = ui.debug_bounds(first_checked).unwrap();
+    let empty = ui.debug_bounds(second_unchecked).unwrap();
+    assert_eq!(marked.size, size(px(20.), px(20.)));
+    assert_eq!(empty.size, marked.size);
+    assert_eq!(empty.center().x, marked.center().x);
+    let (viewport, body) = ui.read(|app| {
+        let view = view.read(app);
+        view.tested_history_row_bounds(second).unwrap()
+    });
+    let row = ui
+        .debug_bounds("history-selection-row-00000000-0000-0000-0000-00000000000b")
+        .unwrap();
+    assert_eq!(row.left(), viewport.left());
+    assert_eq!(row.right(), viewport.right());
+    assert!(row.left() < body.left() && row.right() > body.right());
+    let edge = point(row.right() - px(2.), row.center().y);
+    ui.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first]));
+    ui.simulate_click(edge, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first, second]));
+    ui.simulate_click(edge, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first]));
+    assert_eq!(
+        ui.debug_bounds("history-selection-forward")
+            .unwrap()
+            .size
+            .height,
+        px(40.)
+    );
+
+    let text_position = |ui: &VisualTestContext, offset| {
+        ui.read(|app| {
+            let layout = view.read(app).viewport.tested_text_layout(second).unwrap();
+            layout.position_for_index(offset).unwrap() + point(px(2.), px(6.))
+        })
+    };
+    let link = text_position(ui, source.find("example").unwrap());
+    ui.simulate_click(link, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first]));
+
+    let start = text_position(ui, 0);
+    let end = text_position(ui, source.find(" перед").unwrap());
+    ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first]));
+
+    ui.simulate_click(start, Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first, second]));
+    let checkbox = ui
+        .debug_bounds("history-selection-checkbox-00000000-0000-0000-0000-00000000000a")
+        .unwrap();
+    ui.simulate_click(checkbox.center(), Modifiers::none());
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [second]));
+
+    // Удаление последней выбранной строки убирает всю панель и возвращает фокус с галочки.
+    assert!(!ui.update(|window, app| view.read(app).history_focus.is_focused(window)));
+    sync(
+        &view,
+        ui,
+        &address,
+        SyncChange::HistoryMessageChanged { message_id: second },
+    );
+    answer(
+        request(&requests, Load::Read(41)),
+        window(
+            address.route.scope,
+            10..11,
+            HistoryEdge::End,
+            HistoryEdge::End,
+        ),
+        ui,
+    );
+    assert!(!ui.read(|app| view.read(app).message_selection.is_active()));
+    ui.update(|window, app| window.draw(app).clear());
+    assert!(ui.update(|window, app| view.read(app).history_focus.is_focused(window)));
+
+    select_first(ui);
+    let old_revision = ui.read(|app| view.read(app).message_selection_revision());
+    ui.simulate_keystrokes("escape");
+    ui.run_until_parked();
+    ui.update(|window, app| {
+        assert!(
+            !view.read(app).message_selection.is_active(),
+            "Escape должен снять выбор"
+        );
+        window.draw(app).clear();
+    });
+    assert!(ui.update(|window, app| view.read(app).history_focus.is_focused(window)));
+
+    // Поздний результат пересылки относится к прежнему выбору даже при том же UUID.
+    select_first(ui);
+    ui.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.finish_message_selection(old_revision, cx)
+        });
+    });
+    ui.run_until_parked();
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [first]));
 }
 
 /// Нажатие по моменту открывает локальный календарь и часы в режиме просмотра.
