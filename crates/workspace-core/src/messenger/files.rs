@@ -1,11 +1,6 @@
 //! Открывает вложения из известной истории и предоставляет загрузку и очистку файлов композера.
 
-use std::{
-    collections::HashMap,
-    io::{self, Read, Write},
-    sync::{Arc, Mutex, Weak},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::io::{self, Read, Write};
 
 use futures::StreamExt;
 use reqwest::{Response, header};
@@ -28,7 +23,12 @@ use crate::{
     sync::Sync,
 };
 
-use super::{MessengerSource, history::MediaAccess, rest::RestClient};
+use super::{
+    MessengerSource,
+    history::MediaAccess,
+    media::{MediaLoadKey, unix_seconds},
+    rest::RestClient,
+};
 
 mod protected;
 pub(super) mod upload;
@@ -146,36 +146,6 @@ impl Read for MediaFile {
     }
 }
 
-/// Ключ работающей загрузки в памяти одного профиля.
-type LoadKey = (OwnerContext, u64, MediaKey);
-
-/// Общая точка ожидания для одновременных открытий одного варианта.
-type LoadGate = tokio::sync::Mutex<()>;
-
-/// Позволяет одной загрузке наполнить кэш для всех потребителей текущего входа.
-#[derive(Default)]
-pub(crate) struct MediaLoads(Mutex<HashMap<LoadKey, Weak<LoadGate>>>);
-
-impl MediaLoads {
-    /// Возвращает тот же затвор для повторного запроса, пока им кто-то пользуется.
-    fn gate(
-        &self,
-        owner: &OwnerContext,
-        generation: SessionGeneration,
-        key: MediaKey,
-    ) -> Arc<LoadGate> {
-        let mut gates = self.0.lock().unwrap_or_else(|error| error.into_inner());
-        let key = (owner.clone(), generation.0, key);
-        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
-            return gate;
-        }
-        gates.retain(|_, gate| gate.strong_count() != 0);
-        let gate = Arc::new(LoadGate::default());
-        gates.insert(key, Arc::downgrade(&gate));
-        gate
-    }
-}
-
 impl MessengerSource {
     /// Открывает вложение по допуску истории, не подтверждая разговор повторным HTTP-запросом.
     pub async fn open_media(
@@ -275,7 +245,9 @@ impl MessengerSource {
                 }
             },
         )??;
-        let gate = sync.media_loads.gate(owner, generation, key);
+        let gate = sync
+            .media_loads
+            .gate(owner, generation, MediaLoadKey::Attachment(key));
         let _guard = gate.lock().await;
         let operation = Uuid::new_v4();
         let open = || {
@@ -500,11 +472,4 @@ fn attachment_name(disposition: &str) -> Option<String> {
         return None;
     }
     Some(name.to_owned())
-}
-
-/// Возвращает время обращения для сортировки недавно использованных копий.
-fn unix_seconds() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |value| value.as_secs())
 }

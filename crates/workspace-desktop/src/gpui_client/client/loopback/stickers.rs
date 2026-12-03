@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::gpui_client::runtime::WorkerServices;
+use sha2::{Digest, Sha256};
 use workspace_core::auth::{SessionSnapshot, SessionStatus};
 
 const ID: &str = "10000000-0000-4000-8000-000000000910";
@@ -10,6 +11,7 @@ const IMPORT: &str = "/api/workspace/v1/messenger/stickers/actions/import_archiv
 const IAM: &str = "/api/core/v1/iam/clients/default/actions/introspect";
 const STICKER_TAB: &str = "composer-stickers-tab";
 const TILE: &str = "sticker-select-10000000-0000-4000-8000-000000000910";
+const PREVIEW: &str = "sticker-preview-10000000-0000-4000-8000-000000000910";
 const FAVORITE: &str = "sticker-favorite-10000000-0000-4000-8000-000000000910";
 const EDIT: &str = "sticker-admin-10000000-0000-4000-8000-000000000910";
 const DELETE: &str = "sticker-delete-10000000-0000-4000-8000-000000000910";
@@ -26,6 +28,7 @@ pub(super) struct Fixture {
     received_post: AtomicBool,     // Сервер принял тело отправки до выдачи квитанции.
     held_post: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает первую квитанцию.
     downloads: AtomicUsize,        // Сколько авторизованных ответов с PNG запросил клиент.
+    revalidated: AtomicUsize,      // Сколько копий подтверждено без повторной передачи PNG.
     favorite: AtomicBool,          // Персональная запись избранного на сервере.
     deleted: AtomicBool,           // Удалённая карточка пропадает из каталога, но не из сообщения.
 }
@@ -73,9 +76,27 @@ impl Fixture {
             }
             (&Method::GET, path) if path == card_path => json_response(StatusCode::OK, card),
             (&Method::GET, path) if path == media_path => {
+                if self.deleted.load(Ordering::SeqCst) {
+                    return json_response(StatusCode::NOT_FOUND, Value::Null);
+                }
+                let etag = format!("\"{:x}\"", Sha256::digest(AVATAR_PNG));
+                if request
+                    .headers()
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|value| value.to_str().ok())
+                    == Some(etag.as_str())
+                {
+                    self.revalidated.fetch_add(1, Ordering::SeqCst);
+                    return Response::builder()
+                        .status(StatusCode::NOT_MODIFIED)
+                        .header(header::ETAG, etag)
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                }
                 self.downloads.fetch_add(1, Ordering::SeqCst);
                 Response::builder()
                     .header(header::CONTENT_TYPE, "image/png")
+                    .header(header::ETAG, etag)
                     .body(Full::new(Bytes::from_static(AVATAR_PNG)))
                     .unwrap()
             }
@@ -164,17 +185,16 @@ fn sticker_admin_sends_multipart_and_updates_only_changed_fields() {
             .request(|services| async move {
                 let session = active_session(&services).await;
                 let id = Uuid::parse_str(ID).unwrap();
-                let catalog = services.messenger.stickers();
-                assert!(catalog.can_manage(&services.auth, &session).await.unwrap());
+                let catalog = services.messenger.stickers(&services.sync);
+                assert!(catalog.can_manage(&session).await.unwrap());
                 let imported = catalog
-                    .import_archive(&services.auth, &session, "stickers.zip", ARCHIVE.to_vec())
+                    .import_archive(&session, "stickers.zip", ARCHIVE.to_vec())
                     .await
                     .unwrap();
                 assert_eq!(imported.created, 1);
                 assert_eq!(imported.items[0].sticker_uuid, id);
                 let card = catalog
                     .update(
-                        &services.auth,
                         &session,
                         id,
                         StickerUpdateBody {
@@ -190,6 +210,81 @@ fn sticker_admin_sends_multipart_and_updates_only_changed_fields() {
             })
             .await
             .unwrap();
+    });
+}
+
+/// Проверяет одну передачу оригинала, повторное открытие профиля и отзыв с другого клиента.
+#[test]
+fn sticker_media_revalidates_saved_bytes_after_restart_and_rejects_remote_deletion() {
+    use workspace_core::messenger::stickers::StickerError;
+
+    let server = Server::serve(Received {
+        stickers: Some(Fixture::default()),
+        ..Received::default()
+    });
+    let fixture = server.state.stickers.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let account = saved_account(&server, USER, Uuid::nil());
+    futures::executor::block_on(async {
+        let (runtime, _events) = start_runtime(profile.path(), account.clone());
+        runtime.ready().await.unwrap();
+        runtime
+            .request(|services| async move {
+                let session = active_session(&services).await;
+                let catalog = services.messenger.stickers(&services.sync);
+                let card = catalog
+                    .get(&session, Uuid::parse_str(ID).unwrap())
+                    .await
+                    .unwrap();
+                let (first, second) = tokio::join!(
+                    catalog.download(&session, &card),
+                    catalog.download(&session, &card)
+                );
+                assert_eq!(first.unwrap().bytes, AVATAR_PNG);
+                assert_eq!(second.unwrap().bytes, AVATAR_PNG);
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixture.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.revalidated.load(Ordering::SeqCst), 1);
+        assert_eq!(runtime.shutdown().await, RuntimeExit::Clean);
+
+        let (runtime, _events) = start_runtime(profile.path(), account);
+        runtime.ready().await.unwrap();
+        let card = runtime
+            .request(|services| async move {
+                let session = active_session(&services).await;
+                let catalog = services.messenger.stickers(&services.sync);
+                let card = catalog
+                    .get(&session, Uuid::parse_str(ID).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    catalog.download(&session, &card).await.unwrap().bytes,
+                    AVATAR_PNG
+                );
+                card
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixture.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.revalidated.load(Ordering::SeqCst), 2);
+
+        fixture.deleted.store(true, Ordering::SeqCst);
+        runtime
+            .request(|services| async move {
+                let session = active_session(&services).await;
+                let catalog = services.messenger.stickers(&services.sync);
+                assert!(matches!(
+                    catalog.download(&session, &card).await,
+                    Err(StickerError::Unavailable)
+                ));
+            })
+            .await
+            .unwrap();
+        assert_eq!(fixture.downloads.load(Ordering::SeqCst), 1);
+        assert_eq!(fixture.revalidated.load(Ordering::SeqCst), 2);
+        assert_eq!(runtime.shutdown().await, RuntimeExit::Clean);
     });
 }
 
@@ -242,7 +337,7 @@ fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestA
     until(
         ui,
         "карточка и авторизованное превью",
-        |ui| ui.debug_bounds(TILE).is_some() && fixture.downloads.load(Ordering::SeqCst) != 0,
+        |ui| ui.debug_bounds(PREVIEW).is_some(),
     );
     click(ui, FAVORITE);
     until(
@@ -257,6 +352,8 @@ fn sticker_picker_sends_a_separate_message_and_history_renders_it(cx: &mut TestA
         |ui| fixture.received_post.load(Ordering::SeqCst) && ui.debug_bounds(IMAGE).is_some(),
     );
     assert!(fixture.history.lock().unwrap().is_none());
+    assert_eq!(fixture.downloads.load(Ordering::SeqCst), 1);
+    assert!(fixture.revalidated.load(Ordering::SeqCst) >= 1);
     assert_sticker_layout(ui);
     ui.read(|app| {
         let view = client.read(app).conversation.as_ref().unwrap().read(app);
@@ -400,10 +497,9 @@ fn sticker_catalog_is_available_on_the_test_workspace() {
             runtime
                 .request(|services| async move {
                     let session = active_session(&services).await;
-                    let catalog = services.messenger.stickers();
+                    let catalog = services.messenger.stickers(&services.sync);
                     let page = catalog
                         .list(
-                            &services.auth,
                             &session,
                             StickerListQuery {
                                 page_limit: Some(1),
@@ -414,17 +510,17 @@ fn sticker_catalog_is_available_on_the_test_workspace() {
                         .expect("Чтение каталога стикеров");
                     if let Some(card) = page.items.first() {
                         let card = catalog
-                            .get(&services.auth, &session, card.id)
+                            .get(&session, card.id)
                             .await
                             .expect("Чтение отдельной карточки");
                         let media = catalog
-                            .download(&services.auth, &session, &card)
+                            .download(&session, &card)
                             .await
                             .expect("Авторизованная загрузка изображения");
                         assert!(!media.bytes.is_empty(), "Медиа из каталога пустое");
                     }
                     let can_manage = catalog
-                        .can_manage(&services.auth, &session)
+                        .can_manage(&session)
                         .await
                         .expect("Проверка разрешения управления в IAM");
                     (!page.items.is_empty(), can_manage)

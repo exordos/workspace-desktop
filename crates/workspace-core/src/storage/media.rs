@@ -1,11 +1,13 @@
 //! Хранит индекс вложений и копий, управляет записью и удалением локальных файлов.
 //! Запросы для каталога и сводки вынесены в соседний модуль.
 
+mod catalog;
 mod links;
 mod queries;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use catalog::{CatalogMediaFence, MediaNamespace};
 pub use links::{LinkHistoryCursor, LinkHistoryItem, LinkHistoryPage};
 pub use queries::{
     GalleryCounts, MediaClearReport, MediaCopy, MediaCopyCursor, MediaCopyPage, MediaCopyQuery,
@@ -100,7 +102,7 @@ pub struct MediaMetadata {
 /// Программные ограничения общего кэша профиля.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MediaCachePolicy {
-    pub budget_bytes: u64,     // Бюджет всех копий вложений в профиле.
+    pub budget_bytes: u64,     // Бюджет всех локальных копий медиа в профиле.
     pub max_object_bytes: u64, // Ограничение одной сохраняемой копии.
 }
 
@@ -184,7 +186,7 @@ struct Disk {
     policy: MediaCachePolicy,             // Граница размера кэша и файла.
 }
 
-/// Управляет дисковыми копиями вложений и использует общую SQLite.
+/// Управляет дисковыми копиями медиа мессенджера и использует общую SQLite.
 #[derive(Clone)]
 pub struct MediaCache {
     storage: Arc<Storage>, // Хранилище сообщений и индекса вложений.
@@ -206,7 +208,14 @@ pub(crate) struct MediaReader {
     cache: MediaCache,      // Индекс и счётчики читателей.
     fence: MediaWriteFence, // Ссылка, через которую открыта копия.
     object: Object,         // Версия конкретных байтов.
-    file: Option<File>,     // Дескриптор до освобождения читателя.
+    file: PinnedFile,       // Открытая копия, которую пока нельзя вытеснить.
+}
+
+/// Удерживает физическую копию в бюджете до закрытия открытого файла.
+struct PinnedFile {
+    disk: Arc<Disk>,    // Общий счётчик активных читателей.
+    id: Uuid,           // UUID физической копии на диске.
+    file: Option<File>, // Дескриптор освобождается до уменьшения счётчика.
 }
 
 /// Создаёт индекс истории, индекс файлов и версии для защиты публикации.
@@ -677,11 +686,29 @@ impl MediaCache {
             return Ok(None);
         };
         let id = object.id;
-        let path = self.disk.object_path(id);
-        let file = match File::open(path) {
-            Ok(file) if file.metadata()?.len() == object.size => file,
+        let Some(file) = self.open_object_file(&connection, id, object.size, now)? else {
+            return Ok(None);
+        };
+        Ok(Some(MediaReader {
+            cache: self.clone(),
+            fence: fence.clone(),
+            object,
+            file,
+        }))
+    }
+
+    /// Открывает физическую копию, проверяет размер и отмечает обращение в индексе.
+    fn open_object_file(
+        &self,
+        connection: &Connection,
+        id: Uuid,
+        size: u64,
+        now: u64,
+    ) -> Result<Option<PinnedFile>, MediaCacheError> {
+        let file = match File::open(self.disk.object_path(id)) {
+            Ok(file) if file.metadata()?.len() == size => file,
             Ok(_) => {
-                mark_pending(&connection, id)?;
+                mark_pending(connection, id)?;
                 return Ok(None);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -704,10 +731,9 @@ impl MediaCache {
             .lock()
             .map_err(|_| StorageError::Poisoned)?;
         *readers.entry(id).or_default() += 1;
-        Ok(Some(MediaReader {
-            cache: self.clone(),
-            fence: fence.clone(),
-            object,
+        Ok(Some(PinnedFile {
+            disk: self.disk.clone(),
+            id,
             file: Some(file),
         }))
     }
@@ -801,10 +827,7 @@ impl MediaCache {
                 };
                 let kind = type_from_mime(metadata.mime.as_deref())
                     .map_or(reference_kind, |kind| kind as i64);
-                let final_path = self.disk.object_path(staged.id);
-                fs::rename(&staged.path, &final_path)?;
-                // До commit файл остаётся собственностью временной записи и удалится при ошибке.
-                staged.path = final_path;
+                self.install_object_file(&mut staged)?;
                 transaction.execute(
                     "INSERT INTO messenger_media_objects
                      (id, owner, file, variant, kind, size, used_at, name, mime, file_stream)
@@ -831,6 +854,14 @@ impl MediaCache {
         )?;
         transaction.commit()?;
         staged.published = new_copy;
+        Ok(())
+    }
+
+    /// Перемещает готовые байты, оставляя их под очисткой временной записи до фиксации индекса.
+    fn install_object_file(&self, staged: &mut MediaTempFile) -> Result<(), MediaCacheError> {
+        let final_path = self.disk.object_path(staged.id);
+        fs::rename(&staged.path, &final_path)?;
+        staged.path = final_path;
         Ok(())
     }
 
@@ -1066,29 +1097,32 @@ impl Read for MediaReader {
         }
         // Вызывающий повторяет проверку перед публикацией порции в текущей сессии.
         let length = buffer.len().min(64 * 1024);
-        self.file
-            .as_mut()
-            .expect("читатель владеет файлом")
-            .read(&mut buffer[..length])
+        self.file.file().read(&mut buffer[..length])
     }
 }
 
-impl Drop for MediaReader {
+impl PinnedFile {
+    /// Даёт читать дескриптор, пока копия отмечена занятой.
+    fn file(&mut self) -> &mut File {
+        self.file.as_mut().expect("читатель владеет файлом")
+    }
+}
+
+impl Drop for PinnedFile {
     /// Освобождает дескриптор до снятия отметки о том, что байты заняты.
     fn drop(&mut self) {
         drop(self.file.take());
         let mut readers = self
-            .cache
             .disk
             .readers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        let Some(readers_count) = readers.get_mut(&self.object.id) else {
+        let Some(readers_count) = readers.get_mut(&self.id) else {
             return;
         };
         *readers_count -= 1;
         if *readers_count == 0 {
-            readers.remove(&self.object.id);
+            readers.remove(&self.id);
         }
     }
 }
