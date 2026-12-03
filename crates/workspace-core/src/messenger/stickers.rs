@@ -1,6 +1,8 @@
 //! Описывает стикеры Messenger и выполняет авторизованные команды каталога.
 //! Сначала идут DTO и валидация, затем вызовы с проверкой поколения сессии.
 
+mod media;
+
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -8,8 +10,9 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    auth::{Auth, AuthError, Service, SessionSnapshot},
+    auth::{AuthError, Service, SessionSnapshot},
     runtime::SourceError,
+    sync::Sync,
 };
 
 use super::rest::{RestClient, stickers as sticker_rest};
@@ -136,6 +139,8 @@ pub enum StickerError {
     Auth(#[from] AuthError), // Нет действующей сессии для запроса.
     #[error(transparent)]
     Source(#[from] SourceError), // Сервер отклонил запрос или вернул неверный ответ.
+    #[error("sticker is unavailable")]
+    Unavailable, // Сервер подтвердил удаление или потерю доступа к карточке.
     #[error("invalid sticker query or metadata")]
     InvalidInput, // Запрос или значения полей выходят за пределы контракта.
     #[error("sticker archive exceeds 40 MiB")]
@@ -146,100 +151,69 @@ pub enum StickerError {
 #[derive(Clone)]
 pub struct Stickers {
     rest: Arc<RestClient>, // Настройки соединения и общий клиент запросов Messenger.
+    sync: Arc<Sync>,       // Авторизация и дисковые копии текущего профиля.
 }
 
 impl Stickers {
     /// Создаёт клиент каталога на общем HTTP transport Messenger.
-    pub(super) fn new(rest: Arc<RestClient>) -> Self {
-        Self { rest }
+    pub(super) fn new(rest: Arc<RestClient>, sync: Arc<Sync>) -> Self {
+        Self { rest, sync }
     }
 
     /// Загружает страницу с проверкой фильтров и поколения входа.
     pub async fn list(
         &self,
-        auth: &Auth,
         session: &SessionSnapshot,
         query: StickerListQuery,
     ) -> Result<StickerPage, StickerError> {
         validate_query(&query)?;
-        let token = token(auth, session).await?;
+        let token = self.token(session).await?;
         let result = sticker_rest::list(&self.rest, &session.context, &token, &query).await?;
-        ensure_active(auth, session)?;
+        self.ensure_active(session)?;
         Ok(result)
     }
 
     /// Загружает одну карточку; 404 означает недоступный стикер.
     pub async fn get(
         &self,
-        auth: &Auth,
         session: &SessionSnapshot,
         id: Uuid,
     ) -> Result<WorkspaceSticker, StickerError> {
-        let token = token(auth, session).await?;
-        let result = sticker_rest::get(&self.rest, &session.context, &token, id).await?;
-        ensure_active(auth, session)?;
-        Ok(result)
-    }
-
-    /// Скачивает медиа только с ожидаемого endpoint карточки.
-    pub async fn download(
-        &self,
-        auth: &Auth,
-        session: &SessionSnapshot,
-        card: &WorkspaceSticker,
-    ) -> Result<StickerMediaBytes, StickerError> {
-        let expected = format!(
-            "/api/workspace/v1/messenger/stickers/{}/actions/download",
-            card.id
-        );
-        if card.media.url != expected {
-            return Err(StickerError::InvalidInput);
+        let token = self.token(session).await?;
+        let fence = self.media_fence(session, id)?;
+        let result = sticker_rest::get(&self.rest, &session.context, &token, id).await;
+        self.ensure_active(session)?;
+        match result {
+            Err(StickerError::Unavailable) => self.reject_media(session, fence.as_ref())?,
+            Ok(_) => self.check_media(fence.as_ref())?,
+            Err(_) => {}
         }
-        let token = token(auth, session).await?;
-        let bytes = sticker_rest::download(
-            &self.rest,
-            &session.context,
-            &token,
-            card.id,
-            card.media.format,
-        )
-        .await?;
-        ensure_active(auth, session)?;
-        Ok(StickerMediaBytes {
-            format: card.media.format,
-            bytes,
-        })
+        result
     }
 
     /// Меняет флаг избранного на сервере для текущего пользователя.
     pub async fn set_favorite(
         &self,
-        auth: &Auth,
         session: &SessionSnapshot,
         id: Uuid,
         favorite: bool,
     ) -> Result<(), StickerError> {
-        let token = token(auth, session).await?;
+        let token = self.token(session).await?;
         sticker_rest::set_favorite(&self.rest, &session.context, &token, id, favorite).await?;
-        ensure_active(auth, session)
+        self.ensure_active(session)
     }
 
     /// Проверяет разрешение управления через IAM introspection текущего владельца.
-    pub async fn can_manage(
-        &self,
-        auth: &Auth,
-        session: &SessionSnapshot,
-    ) -> Result<bool, StickerError> {
-        let token = token(auth, session).await?;
+    pub async fn can_manage(&self, session: &SessionSnapshot) -> Result<bool, StickerError> {
+        let token = self.token(session).await?;
         let allowed = sticker_rest::can_manage(&self.rest, &session.context, &token).await?;
-        ensure_active(auth, session)?;
+        self.ensure_active(session)?;
         Ok(allowed)
     }
 
     /// Импортирует ZIP-архив; сервер проверяет требуемое IAM-разрешение.
     pub async fn import_archive(
         &self,
-        auth: &Auth,
         session: &SessionSnapshot,
         filename: &str,
         bytes: Vec<u8>,
@@ -251,52 +225,52 @@ impl Stickers {
                 StickerError::InvalidInput
             });
         }
-        let token = token(auth, session).await?;
+        let token = self.token(session).await?;
         let result =
             sticker_rest::import_archive(&self.rest, &session.context, &token, filename, bytes)
                 .await?;
-        ensure_active(auth, session)?;
+        self.ensure_active(session)?;
         Ok(result)
     }
 
     /// Проверяет формат полей, затем обновляет карточку на сервере.
     pub async fn update(
         &self,
-        auth: &Auth,
         session: &SessionSnapshot,
         id: Uuid,
         body: StickerUpdateBody,
     ) -> Result<WorkspaceSticker, StickerError> {
         validate_update(&body)?;
-        let token = token(auth, session).await?;
+        let token = self.token(session).await?;
         let result = sticker_rest::update(&self.rest, &session.context, &token, id, &body).await?;
-        ensure_active(auth, session)?;
+        self.ensure_active(session)?;
         Ok(result)
     }
 
     /// Удаляет карточку; исторические ссылки после этого станут недоступны.
-    pub async fn delete(
-        &self,
-        auth: &Auth,
-        session: &SessionSnapshot,
-        id: Uuid,
-    ) -> Result<(), StickerError> {
-        let token = token(auth, session).await?;
+    pub async fn delete(&self, session: &SessionSnapshot, id: Uuid) -> Result<(), StickerError> {
+        let token = self.token(session).await?;
         sticker_rest::delete(&self.rest, &session.context, &token, id).await?;
-        ensure_active(auth, session)
+        let fence = self.media_fence(session, id)?;
+        self.reject_media(session, fence.as_ref())
     }
-}
 
-/// Берёт токен только для поколения сессии из запроса.
-async fn token(auth: &Auth, session: &SessionSnapshot) -> Result<String, StickerError> {
-    Ok(auth
-        .access_token_for_generation(&session.context, Service::Messenger, session.generation)
-        .await?)
-}
-/// Отклоняет ответ, если пользователь уже переключил или завершил вход.
-fn ensure_active(auth: &Auth, session: &SessionSnapshot) -> Result<(), StickerError> {
-    auth.with_active_generation(&session.context, session.generation, || ())?;
-    Ok(())
+    /// Берёт токен только для поколения сессии из запроса.
+    async fn token(&self, session: &SessionSnapshot) -> Result<String, StickerError> {
+        Ok(self
+            .sync
+            .auth()
+            .access_token_for_generation(&session.context, Service::Messenger, session.generation)
+            .await?)
+    }
+
+    /// Отклоняет ответ, если пользователь уже переключил или завершил вход.
+    fn ensure_active(&self, session: &SessionSnapshot) -> Result<(), StickerError> {
+        self.sync
+            .auth()
+            .with_active_generation(&session.context, session.generation, || ())?;
+        Ok(())
+    }
 }
 /// Проверяет лимиты параметров до сетевого запроса.
 fn validate_query(query: &StickerListQuery) -> Result<(), StickerError> {

@@ -15,6 +15,7 @@ mod folder_sync;
 pub mod folders;
 pub mod forward;
 pub mod history;
+pub(crate) mod media;
 pub mod message_actions;
 mod outbox;
 pub mod own_profile;
@@ -72,9 +73,9 @@ impl MessengerSource {
         catalog::Catalog::new(self.rest.clone(), storage, self.catalog_refresh.clone())
     }
 
-    /// Даёт доступ к каталогу стикеров через общий авторизованный клиент Messenger.
-    pub fn stickers(&self) -> stickers::Stickers {
-        stickers::Stickers::new(self.rest.clone())
+    /// Даёт доступ к каталогу стикеров и локальным копиям текущего профиля.
+    pub fn stickers(&self, sync: &Arc<Sync>) -> stickers::Stickers {
+        stickers::Stickers::new(self.rest.clone(), sync.clone())
     }
 
     /// Даёт доступ к снимкам и командам папок через общий клиент Messenger.

@@ -298,15 +298,9 @@ impl Thumbnail {
                     let Some(session) = session else {
                         return Err(());
                     };
-                    let api = services.messenger.stickers();
-                    let card = api
-                        .get(&services.auth, &session, id)
-                        .await
-                        .map_err(|_| ())?;
-                    let media = api
-                        .download(&services.auth, &session, &card)
-                        .await
-                        .map_err(|_| ())?;
+                    let api = services.messenger.stickers(&services.sync);
+                    let card = api.get(&session, id).await.map_err(|_| ())?;
+                    let media = api.download(&session, &card).await.map_err(|_| ())?;
                     if media.bytes.len() > MAX_ENCODED_BYTES {
                         return Err(());
                     }

@@ -233,8 +233,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .list(&services.auth, &session, request)
+                            .stickers(&services.sync)
+                            .list(&session, request)
                             .await,
                     )
                 })
@@ -323,8 +323,8 @@ impl StickerPicker {
                                 Some(
                                     services
                                         .messenger
-                                        .stickers()
-                                        .download(&services.auth, &session, &card)
+                                        .stickers(&services.sync)
+                                        .download(&session, &card)
                                         .await,
                                 )
                             })
@@ -371,8 +371,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .can_manage(&services.auth, &session)
+                            .stickers(&services.sync)
+                            .can_manage(&session)
                             .await,
                     )
                 })
@@ -422,8 +422,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .set_favorite(&services.auth, &session, id, favorite)
+                            .stickers(&services.sync)
+                            .set_favorite(&session, id, favorite)
                             .await,
                     )
                 })
@@ -510,8 +510,8 @@ impl StickerPicker {
                             Some(
                                 services
                                     .messenger
-                                    .stickers()
-                                    .import_archive(&services.auth, &session, &filename, bytes)
+                                    .stickers(&services.sync)
+                                    .import_archive(&session, &filename, bytes)
                                     .await,
                             )
                         })
@@ -607,8 +607,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .update(&services.auth, &session, id, body)
+                            .stickers(&services.sync)
+                            .update(&session, id, body)
                             .await,
                     )
                 })
@@ -653,8 +653,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .delete(&services.auth, &session, id)
+                            .stickers(&services.sync)
+                            .delete(&session, id)
                             .await,
                     )
                 })
@@ -936,6 +936,7 @@ impl Render for StickerPicker {
                 img(ImageSource::Render(image))
                     .size(px(64.))
                     .object_fit(gpui::ObjectFit::Contain)
+                    .debug_selector(move || format!("sticker-preview-{id}"))
                     .into_any_element()
             } else {
                 label(palette, TextRole::Caption, card.title.clone()).into_any_element()
