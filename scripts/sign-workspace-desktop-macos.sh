@@ -16,6 +16,10 @@ fi
 
 builds=$1
 output=$2
+release_version=${3#v}
+release_version=${release_version%%-*}
+[[ "$release_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+entitlements="$(dirname "$0")/../crates/workspace-desktop/macos/Release.entitlements"
 
 umask 077
 signing_dir=$(mktemp -d "$RUNNER_TEMP/workspace-signing.XXXXXX")
@@ -43,7 +47,11 @@ for arch in x86_64 arm64; do
   archive="workspace-desktop-macos-$arch.zip"
   app="$signing_dir/$arch/Workspace Desktop.app"
   ditto -x -k "$builds/$archive" "$signing_dir/$arch"
-  codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp "$app"
+  info="$app/Contents/Info.plist"
+  plutil -replace CFBundleShortVersionString -string "$release_version" "$info"
+  plutil -replace CFBundleVersion -string "$release_version" "$info"
+  codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp \
+    --entitlements "$entitlements" "$app"
   codesign --verify --strict "$app"
   ditto -c -k --keepParent "$app" "$signing_dir/$archive"
   xcrun notarytool submit "$signing_dir/$archive" --wait --output-format json \
@@ -59,6 +67,11 @@ for arch in x86_64 arm64; do
   test -x "$executable"
   test "$(lipo -archs "$executable")" = "$arch"
   codesign --verify --deep --strict "$verified_app"
+  info="$verified_app/Contents/Info.plist"
+  test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$release_version"
+  codesign -d --entitlements - "$verified_app" > "$signing_dir/verified-entitlements.plist"
+  test "$(plutil -extract com\\.apple\\.security\\.device\\.audio-input raw \
+    "$signing_dir/verified-entitlements.plist")" = true
   signature=$(codesign -dvvv "$verified_app" 2>&1)
   grep -q '^Authority=Developer ID Application:' <<< "$signature"
   grep -Eq '^CodeDirectory .*flags=.*runtime' <<< "$signature"
