@@ -45,7 +45,7 @@ use self::{
     editor::{EditPreviousRequested, PasteFilesRequested, PasteImageRequested, SubmitRequested},
     reference_source::ReferenceDirectory,
     replies::Replies,
-    sticker_picker::StickerPopup,
+    sticker_picker::MediaPopup,
     time_insert::TimeInsert,
 };
 use super::{
@@ -245,8 +245,8 @@ pub(super) struct Composer {
     toolbar: Toolbar, // Кнопка раскрытия, команды и их клавиатурный фокус.
     reference_directory: ReferenceDirectory, // Состояние запроса справочника для @.
     time_insert: Option<TimeInsert>, // Открытая форма выбора местной даты и времени.
-    sticker_popup: Option<StickerPopup>, // Открытый каталог стикеров и фокус его кнопки.
-    sticker_focus: FocusHandle, // Постоянный фокус кнопки каталога.
+    media_popup: Option<MediaPopup>, // Открытая панель эмодзи и стикеров.
+    media_focus: FocusHandle, // Постоянный фокус общей кнопки панели.
     attachment_upload: AttachmentState, // Карточки, передачи и права на очистку вложений.
     writing: Option<Writing>, // Текущая запись; None позволяет начать следующую.
     write_failure: Option<(u64, u64, WriteFailure)>, // Версии ввода и вкладок при отказе записи.
@@ -390,8 +390,8 @@ impl Composer {
             toolbar: Toolbar::new(cx),
             reference_directory: ReferenceDirectory::default(),
             time_insert: None,
-            sticker_popup: None,
-            sticker_focus: cx.focus_handle(),
+            media_popup: None,
+            media_focus: cx.focus_handle(),
             attachment_upload: AttachmentState::default(),
             writing: None,
             write_failure: None,
@@ -617,7 +617,7 @@ impl Composer {
         self.editor
             .update(cx, |editor, cx| editor.set_reference_suggestions(false, cx));
         self.time_insert = None;
-        self.sticker_popup = None;
+        self.media_popup = None;
         cx.emit(ComposerEvent::DestinationChanged);
         cx.notify();
     }
@@ -730,7 +730,7 @@ impl Composer {
     fn can_send(&self, app: &App) -> bool {
         let editor = self.editor.read(app);
         let dictation_live = self.dictation.blocks_submission();
-        let markdown = self.replies.markdown(editor.text());
+        let markdown = self.submission_markdown(editor.text());
         let marked =
             workspace_core::messenger::encryption::fragments::has_protected_draft(&markdown);
         let markers_supported = !marked
@@ -782,7 +782,7 @@ impl Composer {
             self.prepare_draft_send(attempt.op_id, cx)
         };
         let editor = self.editor.read(cx);
-        let markdown = self.attachment_markdown(&self.replies.markdown(editor.text()));
+        let markdown = self.attachment_markdown(&self.submission_markdown(editor.text()));
         let submission = Submission {
             draft,
             address: self.address.clone(),
@@ -1023,7 +1023,8 @@ impl Render for Composer {
                 self.focus_editor(window, cx);
             }
         }
-        let too_long = over_limit(&self.attachment_markdown(&self.replies.markdown(editor.text())));
+        let too_long =
+            over_limit(&self.attachment_markdown(&self.submission_markdown(editor.text())));
         let embedded_sticker = contains_sticker_image(editor.text());
         let write_failure = self.current_write_failure(cx);
         let explanation = if too_long {
@@ -1073,8 +1074,8 @@ impl Render for Composer {
             Some(dictation_focus),
             cx,
         ));
-        let sticker_button = (!compact_recording && self.draft_runtime.is_some())
-            .then(|| self.sticker_button(palette, locale, cx));
+        let media_button = (!compact_recording && self.draft_runtime.is_some())
+            .then(|| self.media_button(palette, locale, cx));
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
                 file: self.attachment_button(palette, locale, &file, false, cx),
@@ -1226,7 +1227,7 @@ impl Render for Composer {
                             .items_end()
                             .gap(ACTION_GAP)
                             .flex_none()
-                            .children(sticker_button)
+                            .children(media_button)
                             .children(dictation_button)
                             .child(
                                 send.render(send_palette, None, move |window, app| {
@@ -1271,7 +1272,7 @@ impl Render for Composer {
                     .flatten(),
             )
             .children(
-                self.render_sticker_picker(palette, window, cx)
+                self.render_media_picker(palette, window, cx)
                     .into_iter()
                     .flatten(),
             )

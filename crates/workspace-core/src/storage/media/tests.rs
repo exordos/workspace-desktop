@@ -111,6 +111,54 @@ fn get(cache: &MediaCache, owner: &OwnerContext, source: MediaSource, key: Media
     bytes
 }
 
+/// Копия каталога переживает перезапуск, а её отзыв блокирует позднюю запись того же UUID.
+#[test]
+fn catalog_media_is_durable_and_isolated_from_attachments() {
+    let profile = TempDir::new().unwrap();
+    let cache = open_profile(&profile, 100);
+    let account = owner("a");
+    let other = owner("b");
+    let key = key(3);
+    let source = source(10, 1, 5);
+    let namespace = MediaNamespace::Stickers;
+    add(&cache, &account, source, key);
+    put(&cache, &account, source, key, b"attachment", 1);
+    let fence = cache
+        .prepare_catalog(namespace, &account, key.file_id)
+        .unwrap();
+    let staged = cache.stage_catalog(b"sticker").unwrap();
+    cache
+        .publish_catalog(&fence, staged, MediaKind::Image, 2)
+        .unwrap();
+    drop(cache);
+
+    let cache = open_profile(&profile, 100);
+    let other_fence = cache
+        .prepare_catalog(namespace, &other, key.file_id)
+        .unwrap();
+    assert!(cache.read_catalog(&other_fence, 20, 3).unwrap().is_none());
+    let fence = cache
+        .prepare_catalog(namespace, &account, key.file_id)
+        .unwrap();
+    assert_eq!(
+        cache.read_catalog(&fence, 20, 3).unwrap().as_deref(),
+        Some(&b"sticker"[..])
+    );
+
+    let late = cache.stage_catalog(b"late").unwrap();
+    cache.reject_catalog(&fence).unwrap();
+    assert!(matches!(
+        cache.publish_catalog(&fence, late, MediaKind::Image, 4),
+        Err(MediaCacheError::Stale)
+    ));
+    let current = cache
+        .prepare_catalog(namespace, &account, key.file_id)
+        .unwrap();
+    assert!(cache.read_catalog(&current, 20, 5).unwrap().is_none());
+    assert_eq!(cache.reap().unwrap().freed_bytes, 7);
+    assert_eq!(get(&cache, &account, source, key), b"attachment");
+}
+
 /// Очистка темы сохраняет общую копию, а отложенное удаление не трогает новую.
 #[test]
 fn clears_shared_copy_once_without_deleting_new_incarnation() {

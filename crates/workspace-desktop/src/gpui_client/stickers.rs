@@ -1,47 +1,49 @@
 //! Показывает каталог стикеров и ограниченные по правам действия управления.
 //! Сначала описаны события и состояние, затем запросы, фильтры и отрисовка карточек.
 
-use std::{
-    collections::{HashMap, HashSet},
-    io::{Cursor, Read},
-    sync::Arc,
-};
+mod cache;
+pub(in crate::gpui_client) mod media;
 
-use futures::{StreamExt, stream::FuturesUnordered};
+use std::{collections::HashSet, io::Read};
+
+use futures::{StreamExt, stream};
 
 use gpui::{
-    App, Context, Div, Entity, EventEmitter, ImageSource, Render, RenderImage, Stateful, Task,
-    Window, div, img, prelude::*, px,
+    App, Context, Div, Entity, EventEmitter, Pixels, Render, Stateful, Task, Window, div,
+    prelude::*, px,
 };
-use image::{Frame, ImageFormat, ImageReader, Limits};
 use uuid::Uuid;
 use workspace_core::{
-    auth::SessionSnapshot,
+    auth::{AuthError, SessionSnapshot, SessionStatus},
     messenger::stickers::{
-        StickerCategory, StickerListQuery, StickerMediaFormat, StickerUpdateBody, WorkspaceSticker,
+        StickerCategory, StickerError, StickerListQuery, StickerMediaBytes, StickerPage,
+        StickerUpdateBody, WorkspaceSticker,
     },
+    runtime::SourceError,
 };
 
 use super::{
-    contracts::ConversationAddress,
-    preferences::Language,
-    runtime::{RuntimeClient, WorkerServices},
-    ui::{Icon, Palette, TextInput, TextRole, label},
+    contracts::{AccountSession, ConversationAddress},
+    preferences::{Language, Preferences},
+    runtime::{RequestError, RuntimeClient, WorkerServices},
+    ui::{EmojiPicker, Icon, Palette, TextInput, TextRole, animation::Motion, label},
 };
+
+use cache::{Cache, Catalog, Query, Scope};
+use media::{Preview, decode_attempt, sticker_image};
 
 const PAGE_SIZE: u8 = 24;
 const MAX_QUERY_CHARS: usize = 200;
-const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
-const MAX_PREVIEW_SIDE: u32 = 4096;
-const MAX_PREVIEW_ALLOC: u64 = 64 * 1024 * 1024;
+const PREVIEW_REQUESTS: usize = 4;
 
 /// Возвращает выбранный UUID родителю, который отправляет отдельное сообщение.
 #[derive(Clone, Debug)]
 pub(in crate::gpui_client) enum StickerPickerEvent {
-    Selected(Uuid), // UUID каталога для ссылки urn:sticker.
-    Deleted(Uuid),  // История очищает превью удалённого стикера.
+    Selected(Uuid),    // UUID каталога для ссылки urn:sticker.
+    Unavailable(Uuid), // История очищает превью с подтверждённым отказом.
 }
 
+/// Разделы каталога, между которыми переключается пользователь.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Filter {
     All,       // Все карточки.
@@ -54,37 +56,44 @@ enum Filter {
 pub(in crate::gpui_client) struct StickerPicker {
     runtime: RuntimeClient,       // Фоновый исполнитель авторизованных запросов.
     address: ConversationAddress, // Полный адрес разговора, которому принадлежит ответ.
+    scope: Scope,                 // Владелец общих страниц и превью этого входа.
     language: Language,           // Язык аккаунта для всех подписей этого экрана.
     search: Entity<TextInput>,    // Поле поиска с системным вводом и выделением.
     _search_updates: gpui::Subscription, // Перечитывает каталог после изменения запроса.
-    items: Vec<WorkspaceSticker>, // Текущая серверная страница каталога.
-    previews: HashMap<Uuid, Arc<RenderImage>>, // Успешно загруженные превью текущего показа.
-    cursor: Option<String>,       // Непрозрачный указатель следующей страницы.
-    filter: Filter,               // Текущий фильтр каталога.
-    loading: bool,                // Идёт запрос страницы или следующего фрагмента.
-    error: bool,                  // Последний запрос каталога завершился ошибкой.
-    favorite_error: bool,         // Последняя операция избранного завершилась ошибкой.
-    pending_favorites: HashSet<Uuid>, // Избранное меняется для этих карточек.
-    manage_error: bool,           // Последняя команда управления завершилась ошибкой.
-    permission_checked: bool,     // Проверка доступа к управлению завершена.
-    can_manage: bool,             // Core подтвердил право управления каталогом.
-    managing: bool,               // Показан экран загрузки и управления карточками.
-    pending: bool,                // Идёт изменение каталога; закрытие временно запрещено.
-    deleting: Option<Uuid>,       // Требуется подтверждение удаления этой карточки.
+    _motion_updates: gpui::Subscription, // Включает или выключает кадры по общей настройке.
+    _cache_updates: gpui::Subscription, // Убирает карточку, которую отозвал другой экран того же входа.
+    items: Vec<WorkspaceSticker>,       // Текущая серверная страница каталога.
+    visible: HashSet<Uuid>,             // Плитки, пересёкшие видимую область последней раскладки.
+    animated: bool,                     // Движение включено в настройках профиля.
+    query: Option<Query>,               // Фильтр и текст, которым соответствуют текущие карточки.
+    first: Option<StickerPage>,         // None, пока первая страница ещё недоступна.
+    cursor: Option<String>,             // Непрозрачный указатель следующей страницы.
+    filter: Filter,                     // Текущий фильтр каталога.
+    loading: bool,                      // Идёт запрос страницы или следующего фрагмента.
+    loading_more: bool,                 // Индикатор нужен, когда пользователь явно попросил ещё.
+    error: bool,                        // Последний запрос каталога завершился ошибкой.
+    favorite_error: bool,               // Последняя операция избранного завершилась ошибкой.
+    pending_favorites: HashSet<Uuid>,   // Избранное меняется для этих карточек.
+    manage_error: bool,                 // Последняя команда управления завершилась ошибкой.
+    permission_checked: bool,           // Проверка доступа к управлению завершена.
+    can_manage: bool,                   // Core подтвердил право управления каталогом.
+    managing: bool,                     // Показан экран загрузки и управления карточками.
+    pending: bool,                      // Идёт изменение каталога; закрытие временно запрещено.
+    deleting: Option<Uuid>,             // Требуется подтверждение удаления этой карточки.
     selected_for_edit: Option<WorkspaceSticker>, // Карточка, открытая в редакторе.
-    edit_category: StickerCategory, // Категория, выбранная в форме метаданных.
-    title: Entity<TextInput>,     // Черновик названия карточки.
-    alt_text: Entity<TextInput>,  // Черновик описания для доступности.
-    tags: Entity<TextInput>,      // Черновик меток, разделённых запятыми.
-    emoji: Entity<TextInput>,     // Черновик эмодзи, разделённых запятыми.
-    load_task: Option<Task<()>>,  // Последняя загрузка, отменяемая новым запросом.
-    preview_task: Option<Task<()>>, // Загрузка превью отменяется при смене страницы.
-    debounce_task: Option<Task<()>>, // Задержка поиска, заменяемая новым вводом.
-    catalog_revision: u64,        // Отсекает ответы от старого поиска или фильтра.
+    edit_category: StickerCategory,     // Категория, выбранная в форме метаданных.
+    title: Entity<TextInput>,           // Черновик названия карточки.
+    alt_text: Entity<TextInput>,        // Черновик описания для доступности.
+    tags: Entity<TextInput>,            // Черновик меток, разделённых запятыми.
+    emoji: Entity<TextInput>,           // Черновик эмодзи, разделённых запятыми.
+    load_task: Option<Task<()>>,        // Последняя загрузка, отменяемая новым запросом.
+    preview_task: Option<Task<()>>,     // Загрузка превью отменяется при смене страницы.
+    debounce_task: Option<Task<()>>,    // Задержка поиска, заменяемая новым вводом.
+    catalog_revision: u64,              // Отсекает ответы от старого поиска или фильтра.
 }
 
 impl StickerPicker {
-    /// Создаёт каталог для текущей беседы и сразу начинает загрузку первой страницы.
+    /// Создаёт каталог для беседы и восстанавливает известную страницу текущего входа.
     pub(in crate::gpui_client) fn new(
         runtime: RuntimeClient,
         address: ConversationAddress,
@@ -132,23 +141,56 @@ impl StickerPicker {
             let query = search.read(cx).text().to_owned();
             picker.search_changed(query, cx);
         });
+        let scope = cache_scope(&runtime, &address);
+        Cache::select(cx, &scope);
+        let permission = Cache::read(cx, &scope).and_then(|cache| cache.can_manage);
+        let motion_updates = cx.observe_global::<Preferences>(|picker, cx| {
+            let animated = Motion::from_preference(Preferences::animations_enabled(cx)).allows();
+            if picker.animated != animated {
+                picker.animated = animated;
+                picker.load_previews(cx);
+                cx.notify();
+            }
+        });
+        let cache_updates = cx.observe_global::<Cache>(|picker, cx| {
+            let before = picker.items.len();
+            let scope = &picker.scope;
+            picker
+                .items
+                .retain(|card| !Cache::is_revoked(cx, scope, card.id));
+            if let Some(first) = &mut picker.first {
+                first
+                    .items
+                    .retain(|card| !Cache::is_revoked(cx, scope, card.id));
+            }
+            if picker.items.len() != before {
+                cx.notify();
+            }
+        });
         let mut picker = Self {
             runtime,
             address,
+            scope,
             language,
             search,
             _search_updates: search_updates,
+            _motion_updates: motion_updates,
+            _cache_updates: cache_updates,
             items: Vec::new(),
-            previews: HashMap::new(),
+            visible: HashSet::new(),
+            animated: Motion::from_preference(Preferences::animations_enabled(cx)).allows(),
+            query: None,
+            first: None,
             cursor: None,
             filter: Filter::All,
             loading: false,
+            loading_more: false,
             error: false,
             favorite_error: false,
             pending_favorites: HashSet::new(),
             manage_error: false,
-            permission_checked: false,
-            can_manage: false,
+            permission_checked: permission.is_some(),
+            can_manage: permission.unwrap_or(false),
             managing: false,
             pending: false,
             deleting: None,
@@ -163,8 +205,10 @@ impl StickerPicker {
             debounce_task: None,
             catalog_revision: 0,
         };
-        picker.load_catalog(None, cx);
-        picker.check_permission(cx);
+        picker.show_catalog(cx);
+        if permission.is_none() {
+            picker.check_permission(cx);
+        }
         picker
     }
 
@@ -189,71 +233,152 @@ impl StickerPicker {
         self.can_manage && !self.items.is_empty()
     }
 
-    /// Убирает старую страницу и загружает результат нового поиска или фильтра.
-    fn load_catalog(&mut self, marker: Option<String>, cx: &mut Context<Self>) {
-        if self.search.read(cx).text().chars().count() > MAX_QUERY_CHARS {
+    /// Проверяет карточку и её кадр в действительно открытом фильтре.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_tile(
+        &self,
+        id: Uuid,
+        favorites: bool,
+        app: &App,
+    ) -> Option<(bool, bool)> {
+        let expected = if favorites {
+            Filter::Favorites
+        } else {
+            Filter::All
+        };
+        if self.managing || self.filter != expected {
+            return None;
+        }
+        let has_card = self.items.iter().any(|card| card.id == id);
+        let has_preview = has_card
+            && Cache::read(app, &self.scope).is_some_and(|cache| cache.preview(id).is_some());
+        Some((has_card, has_preview))
+    }
+
+    /// Показывает последний снимок нового фильтра, если он уже открывался.
+    fn select_query(&mut self, cx: &mut Context<Self>) -> Option<Query> {
+        let text = self.search.read(cx).text();
+        let query = (text.chars().count() <= MAX_QUERY_CHARS).then(|| Query {
+            filter: self.filter,
+            text: text.trim().to_owned(),
+        });
+        if self.query != query {
             self.items.clear();
+            self.visible.clear();
+            self.first = None;
             self.cursor = None;
-            self.error = false;
-            self.loading = false;
-            cx.notify();
+            self.query = query.clone();
+            if let Some(query) = &query
+                && let Some(cache) = Cache::write(cx, &self.scope)
+                && let Some(catalog) = cache.catalog(query)
+            {
+                self.items = catalog.items;
+                self.first = Some(catalog.first);
+                self.cursor = catalog.cursor;
+            }
+        }
+        query
+    }
+
+    /// Использует уже известную страницу, запрашивая каталог только при промахе.
+    fn show_catalog(&mut self, cx: &mut Context<Self>) {
+        self.select_query(cx);
+        if self.first.is_none() {
+            self.load_catalog(None, cx);
             return;
         }
-        let query = self.search.read(cx).text().trim().to_owned();
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        self.load_task.take();
+        self.loading = false;
+        self.loading_more = false;
+        self.error = false;
+        self.load_previews(cx);
+        cx.notify();
+    }
+
+    /// Запрашивает неизвестный фильтр, явное продолжение или страницу после изменения каталога.
+    fn load_catalog(&mut self, marker: Option<String>, cx: &mut Context<Self>) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        self.load_task.take();
+        self.preview_task.take();
+        let Some(query) = self.select_query(cx) else {
+            self.error = false;
+            self.loading = false;
+            self.loading_more = false;
+            cx.notify();
+            return;
+        };
         let revision = self.catalog_revision;
-        let filter = self.filter;
         let mut request = StickerListQuery {
-            q: (!query.is_empty()).then_some(query),
+            q: (!query.text.is_empty()).then(|| query.text.clone()),
             page_limit: Some(PAGE_SIZE),
             page_marker: marker.clone(),
             ..Default::default()
         };
-        match filter {
+        match query.filter {
             Filter::All => {}
             Filter::Favorites => request.favorite = Some(true),
             Filter::Gif => request.category = Some(StickerCategory::Gif),
             Filter::Sticker => request.category = Some(StickerCategory::Sticker),
         }
-        if marker.is_none() {
-            self.items.clear();
-            self.previews.clear();
-            self.preview_task.take();
-        }
         self.loading = true;
+        self.loading_more = marker.is_some();
         self.error = false;
-        self.load_task.take();
         let runtime = self.runtime.clone();
         let address = self.address.clone();
         let target = cx.weak_entity();
         self.load_task = Some(cx.spawn(async move |_, cx| {
             let reply = runtime
                 .conversation(address, move |services, address| async move {
-                    let session = current_sticker_session(&services, &address)?;
-                    Some(
-                        services
-                            .messenger
-                            .stickers()
-                            .list(&services.auth, &session, request)
-                            .await,
-                    )
+                    let session = catalog_session(&services, &address)?;
+                    services
+                        .messenger
+                        .stickers(&services.sync)
+                        .list(&session, request)
+                        .await
                 })
                 .await;
-            let page = reply.value.ok().flatten().and_then(Result::ok);
             let _ = target.update(cx, |picker, cx| {
                 if reply.address != picker.address || picker.catalog_revision != revision {
                     return;
                 }
                 picker.loading = false;
-                picker.error = page.is_none();
-                if let Some(page) = page {
-                    if marker.is_none() {
-                        picker.items = page.items;
-                    } else {
-                        picker.items.extend(page.items);
+                picker.loading_more = false;
+                match reply.value {
+                    Ok(Ok(mut page)) => {
+                        page.items
+                            .retain(|card| !Cache::is_revoked(cx, &picker.scope, card.id));
+                        if marker.is_some() {
+                            let mut known: HashSet<_> =
+                                picker.items.iter().map(|card| card.id).collect();
+                            picker.items.extend(
+                                page.items.into_iter().filter(|card| known.insert(card.id)),
+                            );
+                            picker.cursor = page.next_page_marker;
+                        } else if picker.first.as_ref() != Some(&page) {
+                            picker.items.clone_from(&page.items);
+                            picker.cursor.clone_from(&page.next_page_marker);
+                            picker.first = Some(page);
+                        }
+                        if let Some(first) = &picker.first
+                            && let Some(cache) = Cache::write(cx, &picker.scope)
+                        {
+                            cache.store_catalog(
+                                query,
+                                Catalog {
+                                    first: first.clone(),
+                                    items: picker.items.clone(),
+                                    cursor: picker.cursor.clone(),
+                                },
+                            );
+                        }
+                        picker.load_previews(cx);
                     }
-                    picker.cursor = page.next_page_marker;
-                    picker.load_previews(revision, cx);
+                    Ok(Err(ref error)) if access_lost(error) => picker.forget_catalog(cx),
+                    Err(RequestError::Stopped) => picker.forget_catalog(cx),
+                    _ => {
+                        picker.error = picker.first.is_none() || marker.is_some();
+                    }
                 }
                 cx.notify();
             });
@@ -261,13 +386,19 @@ impl StickerPicker {
         cx.notify();
     }
 
-    /// Перечитывает страницу после изменения поисковой строки.
+    /// Сразу показывает известный поиск и отправляет новый запрос после паузы ввода.
     fn search_changed(&mut self, query: String, cx: &mut Context<Self>) {
         self.debounce_task.take();
         self.load_task.take();
         self.preview_task.take();
         self.catalog_revision = self.catalog_revision.wrapping_add(1);
-        if query.chars().count() <= MAX_QUERY_CHARS {
+        let valid = self.select_query(cx).is_some();
+        self.loading = valid && self.first.is_none();
+        self.loading_more = false;
+        self.error = false;
+        if self.first.is_some() {
+            self.load_previews(cx);
+        } else if valid {
             let target = cx.weak_entity();
             let timer = cx
                 .background_executor()
@@ -276,87 +407,106 @@ impl StickerPicker {
                 timer.await;
                 let _ = target.update(cx, |picker, cx| {
                     if picker.search.read(cx).text() == query {
-                        picker.load_catalog(None, cx);
+                        picker.show_catalog(cx);
                     }
                 });
             }));
-        } else {
-            self.items.clear();
-            self.previews.clear();
-            self.load_task.take();
-            self.preview_task.take();
-            self.cursor = None;
-            self.error = false;
-            self.loading = false;
         }
         cx.notify();
     }
 
-    /// Загружает и декодирует превью карточек через авторизованный транспорт.
-    fn load_previews(&mut self, revision: u64, cx: &mut Context<Self>) {
-        let cards: Vec<_> = self
+    /// Скрывает содержимое каталога после подтверждённой потери доступа.
+    fn forget_catalog(&mut self, cx: &mut Context<Self>) {
+        self.catalog_revision = self.catalog_revision.wrapping_add(1);
+        self.items.clear();
+        self.visible.clear();
+        self.first = None;
+        self.cursor = None;
+        self.error = true;
+        self.loading = false;
+        self.loading_more = false;
+        self.can_manage = false;
+        Cache::clear_scope(cx, &self.scope);
+    }
+
+    /// Готовит оригиналы видимых плиток. Готовому кадру не нужны новые запросы.
+    fn load_previews(&mut self, cx: &mut Context<Self>) {
+        self.preview_task.take();
+        let cached = Cache::read(cx, &self.scope);
+        let animated = self.animated;
+        let requests: Vec<_> = self
             .items
             .iter()
-            .filter(|card| !self.previews.contains_key(&card.id))
-            .cloned()
+            .filter(|card| self.visible.contains(&card.id))
+            .filter_map(|card| {
+                let preview = cached.and_then(|cache| cache.preview(card.id));
+                // При повторном включении движения старый кадр уже готов, анимируем только из локального оригинала.
+                (!preview.is_some_and(|preview| !animated || preview.motion_decoded))
+                    .then(|| (card.clone(), preview.is_some()))
+            })
             .collect();
-        if cards.is_empty() {
+        if requests.is_empty() {
             return;
         }
+        let revision = self.catalog_revision;
         let runtime = self.runtime.clone();
         let address = self.address.clone();
         let target = cx.weak_entity();
-        let background = cx.background_executor().clone();
         self.preview_task = Some(cx.spawn(async move |_, cx| {
-            let mut cards = cards.into_iter();
-            loop {
-                let mut batch = FuturesUnordered::new();
-                for card in cards.by_ref().take(4) {
-                    let runtime = runtime.clone();
-                    let address = address.clone();
-                    let background = background.clone();
-                    batch.push(async move {
-                        let id = card.id;
-                        let reply = runtime
-                            .conversation(address, move |services, address| async move {
-                                let session = current_sticker_session(&services, &address)?;
-                                Some(
-                                    services
-                                        .messenger
-                                        .stickers()
-                                        .download(&services.auth, &session, &card)
-                                        .await,
-                                )
-                            })
-                            .await;
-                        let media = reply.value.ok().flatten().and_then(Result::ok)?;
-                        let image = background
-                            .spawn(async move { decode_preview(media.bytes, media.format) })
-                            .await?;
-                        Some((reply.address, id, image))
-                    });
+            let mut batch = stream::iter(requests.into_iter().map(|(card, disk_only)| {
+                let runtime = runtime.clone();
+                let address = address.clone();
+                async move {
+                    (
+                        card.id,
+                        request_preview(runtime, address, card, disk_only, animated).await,
+                    )
                 }
-                if batch.is_empty() {
-                    break;
-                }
-                while let Some(result) = batch.next().await {
-                    let Some((reply_address, id, image)) = result else {
-                        continue;
-                    };
-                    let _ = target.update(cx, |picker, cx| {
-                        if picker.address == reply_address && picker.catalog_revision == revision {
-                            if picker.previews.len() >= 64
-                                && let Some(candidate) = picker.previews.keys().next().copied()
-                            {
-                                picker.previews.remove(&candidate);
-                            }
-                            picker.previews.insert(id, image);
+            }))
+            .buffer_unordered(PREVIEW_REQUESTS);
+            while let Some((id, result)) = batch.next().await {
+                let result = target.update(cx, |picker, cx| {
+                    if picker.catalog_revision != revision
+                        || Cache::is_revoked(cx, &picker.scope, id)
+                    {
+                        return true;
+                    }
+                    match result {
+                        Ok(Ok(Some(preview))) => {
+                            Cache::remember(cx, &picker.scope, id, preview);
                             cx.notify();
                         }
-                    });
+                        Ok(Err(StickerError::Unavailable)) => {
+                            picker.remove_card(id, cx);
+                            cx.emit(StickerPickerEvent::Unavailable(id));
+                        }
+                        other
+                            if matches!(other, Err(RequestError::Stopped))
+                                || matches!(other, Ok(Err(ref error)) if access_lost(error)) =>
+                        {
+                            picker.forget_catalog(cx);
+                            cx.notify();
+                            return false;
+                        }
+                        _ => {}
+                    }
+                    true
+                });
+                if !result.unwrap_or(false) {
+                    return;
                 }
             }
         }));
+    }
+
+    /// Убирает подтверждённо недоступную карточку из открытого запроса и кэша представления.
+    pub(in crate::gpui_client) fn remove_card(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        self.items.retain(|card| card.id != id);
+        if let Some(first) = &mut self.first {
+            first.items.retain(|card| card.id != id);
+        }
+        forget_sticker_preview(&self.runtime, &self.address, id, cx);
+        cx.notify();
     }
 
     /// Проверяет право управления на сервере и скрывает действия при любой ошибке.
@@ -371,8 +521,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .can_manage(&services.auth, &session)
+                            .stickers(&services.sync)
+                            .can_manage(&session)
                             .await,
                     )
                 })
@@ -382,12 +532,11 @@ impl StickerPicker {
                     return;
                 }
                 picker.permission_checked = true;
-                picker.can_manage = reply
-                    .value
-                    .ok()
-                    .flatten()
-                    .and_then(Result::ok)
-                    .unwrap_or(false);
+                let permission = reply.value.ok().flatten().and_then(Result::ok);
+                picker.can_manage = permission.unwrap_or(false);
+                if let Some(cache) = Cache::write(cx, &picker.scope) {
+                    cache.can_manage = permission;
+                }
                 cx.notify();
             });
         })
@@ -399,8 +548,9 @@ impl StickerPicker {
         if self.pending || self.filter == filter {
             return;
         }
+        self.debounce_task.take();
         self.filter = filter;
-        self.load_catalog(None, cx);
+        self.show_catalog(cx);
     }
 
     /// Переключает отметку избранного и оставляет ошибку рядом с фильтром.
@@ -422,8 +572,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .set_favorite(&services.auth, &session, id, favorite)
+                            .stickers(&services.sync)
+                            .set_favorite(&session, id, favorite)
                             .await,
                     )
                 })
@@ -441,6 +591,20 @@ impl StickerPicker {
                     }
                     if picker.filter == Filter::Favorites && !favorite {
                         picker.items.retain(|item| item.id != id);
+                    }
+                    if let Some(first) = &mut picker.first {
+                        if picker.filter == Filter::Favorites && !favorite {
+                            first.items.retain(|item| item.id != id);
+                        } else if let Some(item) = first.items.iter_mut().find(|item| item.id == id)
+                        {
+                            item.is_favorite = favorite;
+                        }
+                    }
+                    if let Some(cache) = Cache::write(cx, &picker.scope) {
+                        cache.favorite(id, favorite);
+                    }
+                    if picker.loading {
+                        picker.load_catalog(None, cx);
                     }
                 }
                 cx.notify();
@@ -510,8 +674,8 @@ impl StickerPicker {
                             Some(
                                 services
                                     .messenger
-                                    .stickers()
-                                    .import_archive(&services.auth, &session, &filename, bytes)
+                                    .stickers(&services.sync)
+                                    .import_archive(&session, &filename, bytes)
                                     .await,
                             )
                         })
@@ -529,6 +693,9 @@ impl StickerPicker {
                 picker.pending = false;
                 if result {
                     picker.managing = false;
+                    if let Some(cache) = Cache::write(cx, &picker.scope) {
+                        cache.invalidate_queries();
+                    }
                     picker.load_catalog(None, cx);
                 } else if had_path {
                     picker.manage_error = true;
@@ -607,8 +774,8 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .update(&services.auth, &session, id, body)
+                            .stickers(&services.sync)
+                            .update(&session, id, body)
                             .await,
                     )
                 })
@@ -623,6 +790,9 @@ impl StickerPicker {
                 {
                     picker.selected_for_edit = None;
                     picker.manage_error = false;
+                    if let Some(cache) = Cache::write(cx, &picker.scope) {
+                        cache.invalidate_queries();
+                    }
                     picker.load_catalog(None, cx);
                 } else {
                     picker.manage_error = true;
@@ -653,21 +823,26 @@ impl StickerPicker {
                     Some(
                         services
                             .messenger
-                            .stickers()
-                            .delete(&services.auth, &session, id)
+                            .stickers(&services.sync)
+                            .delete(&session, id)
                             .await,
                     )
                 })
                 .await;
+            let deleted = reply
+                .value
+                .ok()
+                .flatten()
+                .is_some_and(|result| result.is_ok());
+            if deleted {
+                // Запрос удаления переживает закрытие панели. Отзыв нужен и следующему разговору.
+                let _ = cx.update(|app| forget_sticker_preview(&runtime, &reply.address, id, app));
+            }
             let _ = target.update(cx, |picker, cx| {
                 picker.pending = false;
-                if reply
-                    .value
-                    .ok()
-                    .flatten()
-                    .is_some_and(|result| result.is_ok())
-                {
-                    cx.emit(StickerPickerEvent::Deleted(id));
+                if deleted {
+                    picker.remove_card(id, cx);
+                    cx.emit(StickerPickerEvent::Unavailable(id));
                     picker.selected_for_edit = None;
                     picker.deleting = None;
                     picker.manage_error = false;
@@ -903,7 +1078,7 @@ impl Render for StickerPicker {
             (Filter::Gif, "desktop.messenger.stickers.gif"),
             (Filter::Sticker, "desktop.messenger.stickers.sticker"),
         ];
-        let mut filters = div().flex().gap_1().px_2().py_1();
+        let mut filters = div().flex().flex_wrap().gap_1().px_2().py_1();
         for (filter, key) in filter_buttons {
             let selected = self.filter == filter;
             let title = self.language.tr(key);
@@ -914,36 +1089,89 @@ impl Render for StickerPicker {
                     palette,
                     cx.listener(move |view, _, _, cx| view.set_filter(filter, cx)),
                 )
-                .when(selected, |button| button.bg(palette.card)),
+                .when(selected, |button| button.bg(palette.card_selected)),
             );
         }
-        let mut grid = div().flex().flex_wrap().gap_1().p_2();
+        let (columns, side) = grid_dimensions(window);
+        let tile_ids: Vec<_> = self.items.iter().map(|card| card.id).collect();
+        let old_visibility = self.visible.clone();
+        let target = cx.weak_entity();
+        let revision = self.catalog_revision;
+        let mut grid = div()
+            .grid()
+            .grid_cols(columns)
+            .gap(px(6.))
+            .p_2()
+            .on_children_prepainted(move |children, window, app| {
+                let viewport = window.content_mask().bounds;
+                let visible: HashSet<_> = tile_ids
+                    .iter()
+                    .copied()
+                    .zip(children)
+                    .filter(|(_, bounds)| bounds.intersects(&viewport))
+                    .map(|(id, _)| id)
+                    .collect();
+                if visible != old_visibility {
+                    let target = target.clone();
+                    window.defer(app, move |_, app| {
+                        let _ = target.update(app, |picker, cx| {
+                            if picker.catalog_revision == revision
+                                && picker.visible != visible
+                                && !picker.managing
+                            {
+                                picker.visible = visible;
+                                picker.load_previews(cx);
+                                cx.notify();
+                            }
+                        });
+                    });
+                }
+            })
+            .debug_selector(|| "sticker-catalog-grid".into());
         for card in self.items.iter().cloned() {
             let id = card.id;
-            let image = self.previews.get(&id).cloned();
+            let image = Cache::read(cx, &self.scope)
+                .and_then(|cache| cache.preview(id))
+                .map(|preview| preview.image.clone());
             let card_for_fav = card.clone();
             let mut tile = div()
                 .id(gpui::SharedString::from(format!("sticker-card-{id}")))
                 .tab_index(0)
                 .relative()
-                .size(px(72.))
+                .min_w_0()
+                .w_full()
+                .h(side)
+                .p_1()
                 .rounded(px(8.))
-                .bg(palette.card)
+                .overflow_hidden()
+                .hover(|style| style.bg(palette.card_hover))
+                .focus(|style| style.border_1().border_color(palette.focus))
                 .flex()
                 .items_center()
                 .justify_center();
             tile = tile.child(if let Some(image) = image {
-                img(ImageSource::Render(image))
-                    .size(px(64.))
-                    .object_fit(gpui::ObjectFit::Contain)
-                    .into_any_element()
+                sticker_image(
+                    image,
+                    "sticker-preview-image",
+                    self.animated && self.visible.contains(&id),
+                )
+                .size_full()
+                .debug_selector(move || format!("sticker-preview-{id}"))
+                .into_any_element()
             } else {
-                label(palette, TextRole::Caption, card.title.clone()).into_any_element()
+                label(palette, TextRole::Caption, card.title.clone())
+                    .min_w_0()
+                    .w_full()
+                    .truncate()
+                    .text_center()
+                    .text_color(palette.text_muted)
+                    .into_any_element()
             });
             tile = tile
                 .on_click(cx.listener(move |view, _, _, cx| {
-                    cx.emit(StickerPickerEvent::Selected(id));
-                    let _ = view;
+                    if !Cache::is_revoked(cx, &view.scope, id) {
+                        cx.emit(StickerPickerEvent::Selected(id));
+                    }
                 }))
                 .debug_selector(move || format!("sticker-select-{id}"));
             let favorite_icon = if card.is_favorite { "★" } else { "☆" };
@@ -964,8 +1192,8 @@ impl Render for StickerPicker {
                     favorite,
                 )
                 .absolute()
-                .bottom(px(0.))
-                .right(px(0.))
+                .bottom(px(2.))
+                .right(px(2.))
                 .min_w(px(22.))
                 .h(px(22.)),
             );
@@ -979,16 +1207,18 @@ impl Render for StickerPicker {
             .flex_1()
             .overflow_y_scroll()
             .child(grid);
-        if self.loading {
+        if self.loading && (self.first.is_none() || self.loading_more) {
             content = content.child(
-                label(
-                    palette,
-                    TextRole::Caption,
-                    self.language
-                        .tr("desktop.messenger.stickers.catalogLoading"),
-                )
-                .px_3()
-                .py_2(),
+                div()
+                    .debug_selector(|| "sticker-catalog-loading".into())
+                    .px_3()
+                    .py_2()
+                    .child(label(
+                        palette,
+                        TextRole::Caption,
+                        self.language
+                            .tr("desktop.messenger.stickers.catalogLoading"),
+                    )),
             );
         }
         if self.error {
@@ -1026,7 +1256,7 @@ impl Render for StickerPicker {
                 .py_2(),
             );
         }
-        if !self.loading && !self.error && self.items.is_empty() {
+        if self.query.is_some() && self.first.is_some() && !self.error && self.items.is_empty() {
             content = content.child(
                 label(
                     palette,
@@ -1037,7 +1267,7 @@ impl Render for StickerPicker {
                 .py_2(),
             );
         }
-        if self.cursor.is_some() {
+        if self.cursor.is_some() && !self.loading_more {
             content = content.child(
                 action_button(
                     "sticker-load-more",
@@ -1067,8 +1297,6 @@ impl Render for StickerPicker {
                 palette,
                 cx.listener(|view, _, _, cx| view.open_manage(cx)),
             ));
-        } else {
-            footer = footer.child(div());
         }
         div()
             .size_full()
@@ -1078,9 +1306,165 @@ impl Render for StickerPicker {
             .child(div().px_2().py_2().child(search))
             .child(filters)
             .child(content)
-            .child(footer)
+            .when(self.permission_checked && self.can_manage, |body| {
+                body.child(footer)
+            })
             .into_any_element()
     }
+}
+
+/// Выбирает кэш, соответствующий приложению, владельцу и номеру действующего входа.
+fn cache_scope(runtime: &RuntimeClient, address: &ConversationAddress) -> Scope {
+    Scope {
+        runtime: runtime.avatar_runtime_id(),
+        session: AccountSession {
+            owner: address.route.owner.clone(),
+            generation: address.generation,
+        },
+    }
+}
+
+/// Выбирает кэш для уже открытой поверхности и её рабочего входа.
+pub(in crate::gpui_client) fn select_sticker_preview_scope(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    app: &mut App,
+) {
+    Cache::select(app, &cache_scope(runtime, address));
+}
+
+/// Отдаёт общий кадр для того же рабочего входа, чтобы история не ждала чтения файла.
+pub(in crate::gpui_client) fn cached_sticker_preview(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    id: Uuid,
+    app: &App,
+) -> Option<Preview> {
+    Cache::read(app, &cache_scope(runtime, address))?
+        .preview(id)
+        .cloned()
+}
+
+/// Запоминает кадр истории только в области, которую окно выбрало для нового показа.
+pub(in crate::gpui_client) fn remember_sticker_preview(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    id: Uuid,
+    preview: Preview,
+    app: &mut App,
+) {
+    Cache::remember(app, &cache_scope(runtime, address), id, preview);
+}
+
+/// Убирает подтверждённо недоступный стикер, даже если его пикер уже закрыт.
+pub(in crate::gpui_client) fn forget_sticker_preview(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    id: Uuid,
+    app: &mut App,
+) {
+    let scope = cache_scope(runtime, address);
+    if Cache::revoke(app, &scope, id) {
+        app.refresh_windows();
+    }
+}
+
+/// Не пропускает в историю уже отозванный кадр текущего профиля и поколения.
+pub(in crate::gpui_client) fn sticker_preview_revoked(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    id: Uuid,
+    app: &App,
+) -> bool {
+    Cache::is_revoked(app, &cache_scope(runtime, address), id)
+}
+
+/// Подбирает число квадратных плиток под фактическую ширину общей панели.
+fn grid_dimensions(window: &Window) -> (u16, Pixels) {
+    let panel_width = EmojiPicker::WIDTH.min(window.viewport_size().width - px(8.));
+    let available = (panel_width - px(18.)).max(px(1.));
+    let gap = px(6.);
+    let columns = ((available + gap) / (px(62.) + gap)).floor().max(1.) as u16;
+    let side = (available - gap * f32::from(columns - 1)) / f32::from(columns);
+    (columns, side)
+}
+
+/// Различает временный сбой входа и потерю адресованного поколения сессии.
+fn catalog_session(
+    services: &WorkerServices,
+    address: &ConversationAddress,
+) -> Result<SessionSnapshot, StickerError> {
+    let session = services.auth.snapshot().into_iter().find(|session| {
+        session.context == address.route.owner && session.generation == address.generation
+    });
+    match session {
+        Some(session) if session.status == SessionStatus::Active => Ok(session),
+        Some(session)
+            if matches!(
+                session.status,
+                SessionStatus::Restoring | SessionStatus::TemporarilyUnavailable
+            ) =>
+        {
+            Err(SourceError::Temporary.into())
+        }
+        _ => Err(AuthError::SessionUnavailable.into()),
+    }
+}
+
+/// Определяет ошибки, после которых нельзя сохранять снимок каталога на экране.
+fn access_lost(error: &StickerError) -> bool {
+    matches!(
+        error,
+        StickerError::Auth(
+            AuthError::SessionUnavailable
+                | AuthError::ReauthenticationRequired
+                | AuthError::LogoutPending
+        ) | StickerError::Source(SourceError::Unauthorized | SourceError::Forbidden)
+    )
+}
+
+/// Открывает кэш без сети, а при промахе запрашивает исходный файл у Core.
+async fn request_preview(
+    runtime: RuntimeClient,
+    address: ConversationAddress,
+    card: WorkspaceSticker,
+    disk_only: bool,
+    animated: bool,
+) -> Result<Result<Option<Preview>, StickerError>, RequestError> {
+    runtime
+        .conversation(address, move |services, address| async move {
+            let session = catalog_session(&services, &address)?;
+            let stickers = services.messenger.stickers(&services.sync);
+            let cached = stickers
+                .open_cached(&session, card.id)
+                .await?
+                .filter(|media| media.format == card.media.format);
+            let media = match cached {
+                Some(media) => match decode_on_worker(media, animated).await {
+                    Some(Ok(preview)) => return Ok(Some(preview)),
+                    Some(Err(digest)) if !disk_only => {
+                        stickers.recover_cached(&session, &card, digest).await?
+                    }
+                    _ => return Ok(None),
+                },
+                None if disk_only => return Ok(None),
+                None => stickers.download(&session, &card).await?,
+            };
+            // Сетевой ответ не повторяем при ошибке декодирования этого тела.
+            Ok(decode_on_worker(media, animated).await.and_then(Result::ok))
+        })
+        .await
+        .value
+}
+
+/// Декодирует и проверяет вес кадра вне рабочего потока и GPUI.
+async fn decode_on_worker(
+    media: StickerMediaBytes,
+    animated: bool,
+) -> Option<Result<Preview, [u8; 32]>> {
+    tokio::task::spawn_blocking(move || decode_attempt(media, animated))
+        .await
+        .ok()
 }
 
 /// Получает сессию только если её поколение совпадает с адресом popup.
@@ -1093,29 +1477,6 @@ fn current_sticker_session(
             && session.generation == address.generation
             && session.status == workspace_core::auth::SessionStatus::Active
     })
-}
-
-/// Декодирует PNG, WebP или GIF в кадр, который GPUI может показать в карточке.
-fn decode_preview(bytes: Vec<u8>, format: StickerMediaFormat) -> Option<Arc<RenderImage>> {
-    if bytes.len() > MAX_PREVIEW_BYTES {
-        return None;
-    }
-    let format = match format {
-        StickerMediaFormat::Gif => ImageFormat::Gif,
-        StickerMediaFormat::Webp => ImageFormat::WebP,
-        StickerMediaFormat::Png => ImageFormat::Png,
-    };
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_PREVIEW_SIDE);
-    limits.max_image_height = Some(MAX_PREVIEW_SIDE);
-    limits.max_alloc = Some(MAX_PREVIEW_ALLOC);
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits);
-    let mut image = reader.decode().ok()?.thumbnail(160, 160).to_rgba8();
-    for pixel in image.pixels_mut() {
-        pixel.0.swap(0, 2);
-    }
-    Some(Arc::new(RenderImage::new(vec![Frame::new(image)])))
 }
 
 /// Создаёт компактную кнопку каталога с общими цветами интерфейса.

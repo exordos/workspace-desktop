@@ -10,8 +10,10 @@ if [ "$(uname -s)" != Darwin ] || [ ! -x "$executable" ]; then
 fi
 
 app=$(dirname -- "$executable")'/Workspace Desktop.app'
-mkdir -p "$app/Contents/MacOS"
+emoji_licenses="$app/Contents/Resources/licenses/emoji"
+mkdir -p "$app/Contents/MacOS" "$emoji_licenses"
 cp "$executable" "$app/Contents/MacOS/workspace-desktop"
 cp "$project_dir/crates/workspace-desktop/macos/Info.plist" "$app/Contents/Info.plist"
+cp "$project_dir/crates/workspace-desktop/assets/emoji/"*.txt "$emoji_licenses/"
 codesign --force --sign - "$app" >&2
 printf '%s\n' "$app"

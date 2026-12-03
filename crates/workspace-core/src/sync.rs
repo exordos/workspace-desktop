@@ -22,7 +22,8 @@ use crate::{
     messenger::{
         details::{AvatarCache, SidebarCache, SidebarChange},
         encryption::fragments::has_protected_draft,
-        files::{MediaLoads, OpenMediaError},
+        files::OpenMediaError,
+        media::MediaLoads,
         quick_reactions::{self, QuickReactionUsage},
         quote::QuoteSourceFence,
         send::PlainSendTarget,

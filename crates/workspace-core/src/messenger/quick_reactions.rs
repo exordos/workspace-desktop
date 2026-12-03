@@ -10,6 +10,7 @@ use std::{
 };
 
 pub use emoji::{canonical_reaction_name, reaction_glyph};
+pub(super) use emoji::{catalog_names, shortcode_glyph};
 
 const BASE: [(&str, &str); 6] = [
     ("heart", "❤️"),

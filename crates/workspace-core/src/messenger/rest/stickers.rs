@@ -12,8 +12,8 @@ use uuid::Uuid;
 use crate::{context::OwnerContext, runtime::SourceError};
 
 use super::super::stickers::{
-    StickerCategory, StickerImportResult, StickerListQuery, StickerMediaFormat, StickerPage,
-    StickerUpdateBody, WorkspaceSticker,
+    StickerCategory, StickerError, StickerImportResult, StickerListQuery, StickerMediaFormat,
+    StickerPage, StickerUpdateBody, WorkspaceSticker,
 };
 use super::{RestClient, check_status, request_error, workspace_origin};
 
@@ -62,7 +62,7 @@ pub(in crate::messenger) async fn can_manage(
 
 const ROOT: &str = "/api/workspace/v1/messenger/stickers/";
 /// Максимальный размер отдельного медиафайла по контракту backend.
-const MAX_MEDIA_BYTES: usize = 10 * 1024 * 1024;
+pub(in crate::messenger) const MAX_MEDIA_BYTES: usize = 10 * 1024 * 1024;
 
 /// Загружает страницу и извлекает курсор из стандартных заголовков Messenger.
 pub(in crate::messenger) async fn list(
@@ -123,29 +123,29 @@ pub(in crate::messenger) async fn get(
     owner: &OwnerContext,
     token: &str,
     id: Uuid,
-) -> Result<WorkspaceSticker, SourceError> {
+) -> Result<WorkspaceSticker, StickerError> {
     let response = rest
         .request(owner, token, &format!("{ROOT}{id}"))?
         .send()
         .await
         .map_err(request_error)?;
-    check_status(response.status())?;
+    check_media_status(response.status())?;
     let card = parse_json::<WorkspaceSticker>(response).await?;
     if card.id != id {
-        return Err(SourceError::InvalidResponse);
+        return Err(SourceError::InvalidResponse.into());
     }
     validate_card(&card)?;
     Ok(card)
 }
 
-/// Скачивает байты по фиксированному защищённому маршруту карточки.
+/// Скачивает оригинал с подтверждённым форматом после промаха локального кэша.
 pub(in crate::messenger) async fn download(
     rest: &RestClient,
     owner: &OwnerContext,
     token: &str,
     id: Uuid,
     format: StickerMediaFormat,
-) -> Result<Vec<u8>, SourceError> {
+) -> Result<Vec<u8>, StickerError> {
     let mut url = workspace_origin(owner)?;
     url.set_path(&format!("{ROOT}{id}/actions/download"));
     let response = rest
@@ -156,7 +156,7 @@ pub(in crate::messenger) async fn download(
         .send()
         .await
         .map_err(request_error)?;
-    check_status(response.status())?;
+    check_media_status(response.status())?;
     if response
         .headers()
         .get(CONTENT_TYPE)
@@ -165,7 +165,7 @@ pub(in crate::messenger) async fn download(
         .map(str::trim)
         != Some(format.mime_type())
     {
-        return Err(SourceError::InvalidResponse);
+        return Err(SourceError::InvalidResponse.into());
     }
     if response
         .headers()
@@ -174,7 +174,7 @@ pub(in crate::messenger) async fn download(
         .and_then(|value| value.parse::<usize>().ok())
         .is_some_and(|size| size > MAX_MEDIA_BYTES)
     {
-        return Err(SourceError::InvalidResponse);
+        return Err(SourceError::InvalidResponse.into());
     }
     let capacity = response
         .content_length()
@@ -185,11 +185,19 @@ pub(in crate::messenger) async fn download(
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(request_error)?;
         if bytes.len().saturating_add(chunk.len()) > MAX_MEDIA_BYTES {
-            return Err(SourceError::InvalidResponse);
+            return Err(SourceError::InvalidResponse.into());
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Различает подтверждённую недоступность карточки и временную ошибку сервера.
+fn check_media_status(status: StatusCode) -> Result<(), StickerError> {
+    match status {
+        StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Err(StickerError::Unavailable),
+        status => Ok(check_status(status)?),
+    }
 }
 
 /// Переключает избранное через стандартное action invoke API.
