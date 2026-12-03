@@ -71,9 +71,9 @@ git push origin refs/tags/v0.1.0
 
 Стабильный MSI может обновить предварительную сборку с тем же номером. После установки стабильной версии MSI предварительной сборки с тем же номером отклоняется.
 
-В прогоне по новому тегу GitHub собирает и проверяет все четыре пакета. Пока все пять секретов отсутствуют, в релиз попадают исходные ZIP для Intel и Apple Silicon с ad hoc подписью. GitHub Actions предупреждает об этом в журнале, а macOS может потребовать ручного разрешения при первом запуске.
+По новому тегу CI собирает и проверяет четыре пакета. Для публикации macOS-архивов нужны все пять секретов окружения `macos-release`: `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_API_PRIVATE_KEY_P8_BASE64`, `APPLE_API_KEY_ID` и `APPLE_API_ISSUER_ID`. Их формат совпадает с Workspace UI. GitHub предоставляет их только заданию релизного тега.
 
-Когда настроены все пять секретов, CI подписывает обе `.app` с Hardened Runtime, отправляет ZIP на нотарификацию Apple и прикрепляет полученный билет к `.app`. Затем CI распаковывает финальные ZIP и проверяет подпись и билет. Если задана только часть секретов или подпись, нотарификация либо проверка завершается с ошибкой, публикация останавливается. [Нотарификация ZIP](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+CI подписывает обе `.app` сертификатом Developer ID Application с Hardened Runtime и защищённой меткой времени, отправляет ZIP на нотариализацию Apple и прикрепляет полученный билет к `.app`. Из финальных ZIP CI проверяет архитектуру, подпись, билет и допуск Gatekeeper. Отсутствие любого секрета или ошибка любой из проверок останавливает публикацию. [Нотариализация ZIP](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
 После успешных проверок GitHub публикует выпуск `Workspace Desktop v…` с описанием и четырьмя пакетами в Assets. Пакеты остаются доступны после истечения срока хранения артефактов Actions. [Последний стабильный выпуск](https://github.com/exordos/workspace-desktop/releases/latest)
 
