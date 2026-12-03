@@ -72,9 +72,7 @@ for arch in x86_64 arm64; do
   codesign --verify --deep --strict "$verified_app"
   info="$verified_app/Contents/Info.plist"
   test "$(plutil -extract CFBundleShortVersionString raw "$info")" = "$release_version"
-  codesign -d --entitlements - "$verified_app" > "$signing_dir/verified-entitlements.plist"
-  test "$(plutil -extract com\\.apple\\.security\\.device\\.audio-input raw \
-    "$signing_dir/verified-entitlements.plist")" = true
+  python3 "$(dirname "$0")/verify-workspace-desktop-macos-entitlements.py" "$verified_app"
   signature=$(codesign -dvvv "$verified_app" 2>&1)
   grep -q '^Authority=Developer ID Application:' <<< "$signature"
   grep -Eq '^CodeDirectory .*flags=.*runtime' <<< "$signature"

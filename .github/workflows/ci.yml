@@ -33,6 +33,8 @@ jobs:
       - run: cargo check-architecture
       - name: Reject releases with missing macOS credentials
         run: bash tests/macos-release-credentials.sh
+      - name: Check XML entitlement verification
+        run: bash tests/macos-release-entitlements.sh
 
   test:
     name: Tests (x86_64-unknown-linux-gnu)
