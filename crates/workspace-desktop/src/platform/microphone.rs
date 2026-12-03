@@ -2,17 +2,17 @@
 //! Сначала описаны ошибки и данные, затем сессия захвата и преобразование форматов cpal.
 
 use std::{
-    sync::mpsc::{self, Receiver, SyncSender},
+    sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
 use cpal::{
-    Data, Device, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
+    Data, Device, ErrorKind, Sample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use uuid::Uuid;
@@ -34,7 +34,10 @@ pub(crate) enum MicrophoneError {
     ReadInputConfig,   // Система не выдала настройки устройства.
     UnsupportedFormat, // Устройство вернуло неподдерживаемый формат звука.
     PermissionDenied,  // Система не разрешила приложению открыть микрофон.
-    StreamFailed,      // Уже работающий поток завершился с ошибкой.
+    StreamFailed,      // Системный поток не запустился или завершился с ошибкой.
+    DeviceUnavailable, // Устройство, с которого шла запись, стало недоступно.
+    StreamInvalidated, // Система завершила действие текущих настроек аудиопотока.
+    QueueFull,         // Очередь между микрофоном и сборщиком потеряла блок аудио.
     Cancelled,         // Пользователь остановил запись до готовности потока.
 }
 
@@ -93,6 +96,7 @@ impl MicrophoneSession {
         let sample_rate = config.sample_rate;
         let (audio_tx, audio) = mpsc::sync_channel(64);
         let (error_tx, errors) = mpsc::sync_channel(2);
+        let notices = Arc::new(CaptureNotices::default());
 
         let stream_started = Instant::now();
         let stream = match sample_format {
@@ -102,6 +106,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::F64 => build_stream::<f64>(
@@ -110,6 +115,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::I8 => build_stream::<i8>(
@@ -118,6 +124,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::I16 => build_stream::<i16>(
@@ -126,6 +133,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::I24 => build_stream::<cpal::I24>(
@@ -134,6 +142,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::I32 => build_stream::<i32>(
@@ -142,6 +151,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::I64 => build_stream::<i64>(
@@ -150,6 +160,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::U8 => build_stream::<u8>(
@@ -158,6 +169,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::U16 => build_stream::<u16>(
@@ -166,6 +178,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::U24 => build_stream::<cpal::U24>(
@@ -174,6 +187,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::U32 => build_stream::<u32>(
@@ -182,6 +196,7 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             SampleFormat::U64 => build_stream::<u64>(
@@ -190,13 +205,14 @@ impl MicrophoneSession {
                 channels,
                 audio_tx,
                 error_tx.clone(),
+                &notices,
                 capture_enabled.clone(),
             ),
             _ => return Err(MicrophoneError::UnsupportedFormat),
         }
         .map_err(|error| capture_error(error, MicrophoneError::StreamFailed))?;
         log::info!(
-            "dictation session={session_id} state=cpal_stream_built elapsed_ms={} build_ms={}",
+            "dictation session={session_id} state=cpal_stream_built elapsed_ms={} build_ms={} sample_rate_hz={sample_rate} channels={channels} sample_format={sample_format:?}",
             session_started.elapsed().as_millis(),
             stream_started.elapsed().as_millis()
         );
@@ -221,6 +237,7 @@ impl MicrophoneSession {
                         thread::sleep(Duration::from_millis(5));
                     }
                     drop(stream);
+                    notices.log(session_id, session_started);
                 }
             })
             .map_err(|_| MicrophoneError::StreamFailed)?;
@@ -342,6 +359,68 @@ enum PermissionStatus {
     Granted,       // Доступ уже разрешён.
 }
 
+/// Собирает системные предупреждения, при которых аудиопоток продолжает работать.
+#[derive(Default)]
+struct CaptureNotices {
+    xruns: AtomicU32,           // Число разрывов между соседними пакетами.
+    denied_priority: AtomicU32, // Число отказов в повышении приоритета потока.
+    route_changes: AtomicU32,   // Число автоматических переключений аудиовыхода или входа.
+}
+
+impl CaptureNotices {
+    /// Записывает счётчики после закрытия аудио, вне системного callback.
+    fn log(&self, session_id: Uuid, session_started: Instant) {
+        let xruns = self.xruns.load(Ordering::Relaxed);
+        let denied_priority = self.denied_priority.load(Ordering::Relaxed);
+        let route_changes = self.route_changes.load(Ordering::Relaxed);
+        if xruns != 0 || denied_priority != 0 || route_changes != 0 {
+            log::info!(
+                "dictation session={session_id} state=cpal_stream_notices elapsed_ms={} xruns={xruns} denied_priority={denied_priority} route_changes={route_changes}",
+                session_started.elapsed().as_millis(),
+            );
+        }
+    }
+}
+
+/// Сохраняет системное предупреждение или передаёт ошибку, после которой нужна новая запись.
+fn report_stream_error(
+    kind: ErrorKind,
+    errors: &SyncSender<MicrophoneError>,
+    notices: &CaptureNotices,
+) {
+    let terminal = match kind {
+        // WASAPI передаёт текущий пакет и после сообщения о разрыве в аудио.
+        ErrorKind::Xrun => {
+            notices.xruns.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        ErrorKind::RealtimeDenied => {
+            notices.denied_priority.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        ErrorKind::DeviceChanged => {
+            notices.route_changes.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        ErrorKind::PermissionDenied => MicrophoneError::PermissionDenied,
+        ErrorKind::DeviceNotAvailable => MicrophoneError::DeviceUnavailable,
+        ErrorKind::StreamInvalidated => MicrophoneError::StreamInvalidated,
+        _ => MicrophoneError::StreamFailed,
+    };
+    let _ = errors.try_send(terminal);
+}
+
+/// Кладёт блок без ожидания. Закрытая очередь при завершении записи ошибки не создаёт.
+fn forward_audio_block(
+    audio: &SyncSender<AudioBlock>,
+    errors: &SyncSender<MicrophoneError>,
+    block: AudioBlock,
+) {
+    if matches!(audio.try_send(block), Err(TrySendError::Full(_))) {
+        let _ = errors.try_send(MicrophoneError::QueueFull);
+    }
+}
+
 /// Создаёт callback выбранного системного формата и не ждёт распознавания.
 fn build_stream<T>(
     device: &Device,
@@ -349,6 +428,7 @@ fn build_stream<T>(
     channels: usize,
     audio: SyncSender<AudioBlock>,
     errors: SyncSender<MicrophoneError>,
+    notices: &Arc<CaptureNotices>,
     capture_enabled: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::Error>
 where
@@ -357,7 +437,7 @@ where
 {
     let format = T::FORMAT;
     let data_errors = errors.clone();
-    let overflow_errors = errors.clone();
+    let notices = Arc::clone(notices);
     device.build_input_stream_raw(
         config,
         format,
@@ -371,15 +451,9 @@ where
             };
             let samples = downmix(input, channels);
             let rms_level = rms_level(&samples);
-            // Не блокируем аудиопоток, если распознавание временно отстаёт.
-            if audio.try_send(AudioBlock { samples, rms_level }).is_err() {
-                // После потери блока нельзя продолжать с неверными временными метками.
-                let _ = overflow_errors.try_send(MicrophoneError::StreamFailed);
-            }
+            forward_audio_block(&audio, &data_errors, AudioBlock { samples, rms_level });
         },
-        move |error| {
-            let _ = errors.try_send(capture_error(error, MicrophoneError::StreamFailed));
-        },
+        move |error| report_stream_error(error.kind(), &errors, &notices),
         None,
     )
 }
@@ -442,6 +516,60 @@ mod tests {
             capture_error(cpal::Error::new(cpal::ErrorKind::DeviceBusy), fallback),
             fallback
         );
+    }
+
+    /// После уведомления WASAPI следующий блок поступает, а отключение останавливает запись.
+    #[test]
+    fn stream_errors_distinguish_recoverable_notices_from_disconnection() {
+        let (errors_tx, errors_rx) = mpsc::sync_channel(2);
+        let (audio_tx, audio_rx) = mpsc::sync_channel(1);
+        let notices = CaptureNotices::default();
+
+        for kind in [
+            ErrorKind::Xrun,
+            ErrorKind::RealtimeDenied,
+            ErrorKind::DeviceChanged,
+        ] {
+            report_stream_error(kind, &errors_tx, &notices);
+        }
+        forward_audio_block(
+            &audio_tx,
+            &errors_tx,
+            AudioBlock {
+                samples: vec![0.4],
+                rms_level: 0.4,
+            },
+        );
+        assert_eq!(audio_rx.try_recv().unwrap().samples, [0.4]);
+        assert_eq!(errors_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert_eq!(notices.xruns.load(Ordering::Relaxed), 1);
+        assert_eq!(notices.denied_priority.load(Ordering::Relaxed), 1);
+        assert_eq!(notices.route_changes.load(Ordering::Relaxed), 1);
+
+        report_stream_error(ErrorKind::DeviceNotAvailable, &errors_tx, &notices);
+        assert_eq!(errors_rx.try_recv(), Ok(MicrophoneError::DeviceUnavailable));
+        report_stream_error(ErrorKind::StreamInvalidated, &errors_tx, &notices);
+        assert_eq!(errors_rx.try_recv(), Ok(MicrophoneError::StreamInvalidated));
+    }
+
+    /// Отдельно сообщает потерю блока при заполнении очереди, но не при её закрытии.
+    #[test]
+    fn audio_queue_full_has_distinct_error_and_closed_queue_is_silent() {
+        let (errors_tx, errors_rx) = mpsc::sync_channel(2);
+        let (audio_tx, audio_rx) = mpsc::sync_channel(1);
+        let block = || AudioBlock {
+            samples: vec![0.5],
+            rms_level: 0.5,
+        };
+
+        forward_audio_block(&audio_tx, &errors_tx, block());
+        forward_audio_block(&audio_tx, &errors_tx, block());
+        assert_eq!(errors_rx.try_recv(), Ok(MicrophoneError::QueueFull));
+        assert_eq!(audio_rx.try_recv().unwrap().samples, [0.5]);
+
+        drop(audio_rx);
+        forward_audio_block(&audio_tx, &errors_tx, block());
+        assert_eq!(errors_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
     }
 
     /// Явный отказ отделяется от неизвестного ответа системы и ошибки устройства.

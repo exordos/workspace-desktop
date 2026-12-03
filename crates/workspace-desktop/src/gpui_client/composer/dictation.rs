@@ -38,8 +38,29 @@ use crate::gpui_client::{
 use super::{Composer, SEND_SIZE, composer_field_palette};
 use crate::gpui_client::ui::CONTROL_BORDER;
 
-const MODEL_DISPLAY_SIZE: &str = "181 MiB";
 const HOLD_THRESHOLD_MS: u64 = 300;
+
+/// Выбирает локализуемую подсказку по причине завершения записи.
+fn recognition_error_key(error: RecognitionError) -> &'static str {
+    match error {
+        RecognitionError::ModelUnavailable | RecognitionError::ModelLoad => {
+            "desktop.messenger.composer.dictationModelUnavailable"
+        }
+        RecognitionError::MicrophonePermissionDenied => {
+            "desktop.messenger.composer.dictationMicrophonePermission"
+        }
+        RecognitionError::MicrophoneUnavailable | RecognitionError::MicrophoneFailed => {
+            "desktop.messenger.composer.dictationMicrophoneUnavailable"
+        }
+        RecognitionError::MicrophoneDisconnected => {
+            "desktop.messenger.composer.dictationMicrophoneDisconnected"
+        }
+        RecognitionError::AudioCaptureOverloaded | RecognitionError::AudioProcessingOverloaded => {
+            "desktop.messenger.composer.dictationAudioOverloaded"
+        }
+        RecognitionError::Transcription => "desktop.messenger.composer.dictationRecognitionFailed",
+    }
+}
 
 /// Проверяет, что все модификаторы назначенной комбинации ещё удерживаются.
 fn modifiers_contain(current: Modifiers, required: Modifiers) -> bool {
@@ -785,21 +806,7 @@ impl DictationState {
                 self.hold_owner = None;
                 self.phase = Phase::Failed;
                 self.transcript_expanded = false;
-                self.error_key = Some(match error {
-                    RecognitionError::ModelUnavailable | RecognitionError::ModelLoad => {
-                        "desktop.messenger.composer.dictationModelUnavailable"
-                    }
-                    RecognitionError::MicrophonePermissionDenied => {
-                        "desktop.messenger.composer.dictationMicrophonePermission"
-                    }
-                    RecognitionError::MicrophoneUnavailable
-                    | RecognitionError::MicrophoneFailed => {
-                        "desktop.messenger.composer.dictationMicrophoneUnavailable"
-                    }
-                    RecognitionError::Transcription => {
-                        "desktop.messenger.composer.dictationRecognitionFailed"
-                    }
-                });
+                self.error_key = Some(recognition_error_key(error));
                 self.waveform.clear();
                 tracing::warn!(event = "dictation_recognition_failed", session_id = %session_id, reason = ?error);
             }
@@ -1497,7 +1504,7 @@ impl Composer {
     }
 }
 
-/// Диалог, который объясняет размер локальной модели до начала загрузки.
+/// Диалог, который показывает выбранную модель и её размер до начала загрузки.
 struct DictationConfirm {
     region: FocusHandle, // Фокус внутри общего RightPanel modal host.
     composer: gpui::WeakEntity<Composer>, // Композер, который запросил подтверждение.
@@ -1513,6 +1520,15 @@ impl Render for DictationConfirm {
             .upgrade()
             .map(|composer| composer.read(cx).language(cx))
             .unwrap_or_default();
+        let model = dictation::model_store(cx);
+        const MIB: u64 = 1024 * 1024;
+        let size_mib = ((model.download_size() + MIB / 2) / MIB).to_string();
+        let model_details: SharedString = language
+            .tr_with(
+                "desktop.messenger.composer.dictationModelSize",
+                &[("model", model.display_name()), ("size", &size_mib)],
+            )
+            .into();
         let composer = self.composer.clone();
         let panel = self.panel.clone();
         let mut cancel_button = Button::new(
@@ -1520,12 +1536,14 @@ impl Render for DictationConfirm {
             language.tr("desktop.messenger.composer.dictationCancel"),
         );
         cancel_button.appearance = ButtonAppearance::Neutral;
-        let cancel = cancel_button.render(palette, None, move |window, app| {
-            if let Some(panel) = panel.upgrade() {
-                panel.update(app, |panel, cx| panel.close_modal(window, cx));
-            }
-            tracing::info!(event = "dictation_confirmation_cancelled");
-        });
+        let cancel = cancel_button
+            .render(palette, None, move |window, app| {
+                if let Some(panel) = panel.upgrade() {
+                    panel.update(app, |panel, cx| panel.close_modal(window, cx));
+                }
+                tracing::info!(event = "dictation_confirmation_cancelled");
+            })
+            .debug_selector(|| "dictation-model-cancel".into());
         let panel = self.panel.clone();
         let accept_composer = composer.clone();
         let mut confirm_button = Button::new(
@@ -1533,14 +1551,16 @@ impl Render for DictationConfirm {
             language.tr("desktop.messenger.composer.dictationDownload"),
         );
         confirm_button.appearance = ButtonAppearance::Primary;
-        let confirm = confirm_button.render(palette, None, move |window, app| {
-            if let Some(composer) = accept_composer.upgrade() {
-                let panel = panel.upgrade();
-                composer.update(app, |composer, cx| {
-                    composer.dictation.start_download(panel, window, cx)
-                });
-            }
-        });
+        let confirm = confirm_button
+            .render(palette, None, move |window, app| {
+                if let Some(composer) = accept_composer.upgrade() {
+                    let panel = panel.upgrade();
+                    composer.update(app, |composer, cx| {
+                        composer.dictation.start_download(panel, window, cx)
+                    });
+                }
+            })
+            .debug_selector(|| "dictation-model-download".into());
         let body = div()
             .flex()
             .flex_col()
@@ -1550,14 +1570,10 @@ impl Render for DictationConfirm {
                 TextRole::Body,
                 language.tr("desktop.messenger.composer.dictationConfirmBody"),
             ))
-            .child(label(
-                palette,
-                TextRole::Caption,
-                format!(
-                    "{} {MODEL_DISPLAY_SIZE}",
-                    language.tr("desktop.messenger.composer.dictationModelSize")
-                ),
-            ));
+            .child(
+                label(palette, TextRole::Caption, model_details.clone())
+                    .debug_selector(|| model_details.to_string()),
+            );
         dialog_card(
             "dictation-model-confirmation",
             language.tr("desktop.messenger.composer.dictationConfirmTitle"),
@@ -1572,8 +1588,27 @@ impl Render for DictationConfirm {
 
 #[cfg(test)]
 mod tests {
-    use super::{DictationState, Phase};
+    use super::{DictationState, Language, Phase, RecognitionError, recognition_error_key};
     use uuid::Uuid;
+
+    /// При отключении микрофона и перегрузке захвата показывает разные подсказки.
+    #[test]
+    fn recognition_errors_explain_disconnection_and_overload() {
+        let disconnected = recognition_error_key(RecognitionError::MicrophoneDisconnected);
+        let overloaded = recognition_error_key(RecognitionError::AudioCaptureOverloaded);
+        assert_eq!(
+            recognition_error_key(RecognitionError::AudioProcessingOverloaded),
+            overloaded
+        );
+        assert_eq!(
+            Language::Ru.tr(disconnected),
+            "Микрофон отключился. Подключите его и попробуйте снова."
+        );
+        assert_eq!(
+            Language::En.tr(overloaded),
+            "Dictation stopped because audio processing fell behind. Try again."
+        );
+    }
 
     /// Отменённый запрос больше не может менять видимый прогресс.
     #[test]

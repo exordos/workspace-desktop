@@ -9,7 +9,7 @@ const AUDIO_BUFFER_SECONDS: usize = 60;
 /// Недавний монофрагмент с его позицией в полной записи.
 pub(super) struct AudioWindow {
     pub(super) start_sample: u64, // Индекс первого образца от начала записи.
-    pub(super) samples: Vec<f32>, // Моноаудио 16 кГц для Whisper.
+    pub(super) samples: Vec<f32>, // Моноаудио 16 кГц для локальной модели.
 }
 
 /// Хранит до минуты звука, чтобы сохранить начало, пока проверяется и загружается модель.
@@ -47,6 +47,18 @@ impl AudioRing {
             start_sample: self.start_sample.saturating_add(skip as u64),
             samples: self.samples.iter().skip(skip).copied().collect(),
         }
+    }
+
+    /// Копирует только новые образцы. При потере звука возвращает индекс начала буфера.
+    #[cfg(feature = "gigaam-dictation")]
+    pub(super) fn snapshot_since(&self, position: u64) -> Result<AudioWindow, u64> {
+        let skip = position
+            .checked_sub(self.start_sample)
+            .ok_or(self.start_sample)?;
+        Ok(AudioWindow {
+            start_sample: position,
+            samples: self.samples.iter().skip(skip as usize).copied().collect(),
+        })
     }
 
     /// Возвращает индекс первого сохранённого образца для проверки потери буфера прогрева.
@@ -125,6 +137,51 @@ mod tests {
         actual.extend(split.push(&input[17..]));
         assert_eq!(actual, expected);
         assert_eq!(actual.len(), 16);
+    }
+
+    /// Последовательные чтения получают только новые образцы и сообщают потерю старых.
+    #[cfg(feature = "gigaam-dictation")]
+    #[test]
+    fn ring_snapshot_since_reads_only_new_audio_and_detects_loss() {
+        let mut ring = AudioRing::new(SAMPLE_RATE);
+        ring.capacity = 4;
+        ring.push_mono(&[1., 2., 3.]);
+        let first = ring.snapshot_since(0).expect("начало записи есть в буфере");
+        assert_eq!(first.samples, [1., 2., 3.]);
+
+        ring.push_mono(&[4., 5., 6.]);
+        let next = ring
+            .snapshot_since(3)
+            .expect("непрочитанный хвост сохранился");
+        assert_eq!(next.start_sample, 3);
+        assert_eq!(next.samples, [4., 5., 6.]);
+        assert!(
+            ring.snapshot_since(6)
+                .expect("позиция на конце буфера")
+                .samples
+                .is_empty()
+        );
+        assert_eq!(ring.snapshot_since(1).err(), Some(2));
+    }
+
+    /// По мере записи можно вытеснить больше минуты старого звука без потерь новых блоков.
+    #[cfg(feature = "gigaam-dictation")]
+    #[test]
+    fn ring_streaming_cursor_continues_after_capacity_wraps() {
+        let mut ring = AudioRing::new(SAMPLE_RATE);
+        let mut cursor = 0;
+        for second in 0..AUDIO_BUFFER_SECONDS + 5 {
+            let block = vec![second as f32; SAMPLE_RATE as usize];
+            ring.push_mono(&block);
+            let window = ring
+                .snapshot_since(cursor)
+                .expect("вытеснен только уже обработанный звук");
+            assert_eq!(window.start_sample, cursor);
+            assert_eq!(window.samples, block);
+            cursor += window.samples.len() as u64;
+        }
+        assert_eq!(ring.start_sample(), u64::from(SAMPLE_RATE) * 5);
+        assert!(ring.snapshot_since(cursor).unwrap().samples.is_empty());
     }
 
     /// Буфер удаляет старые образцы и сохраняет индекс начала оставшегося окна.

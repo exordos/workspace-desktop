@@ -66,7 +66,7 @@ fn parse_options(mut args: &[String]) -> Option<workspace_desktop::gpui_client::
     Some(options)
 }
 
-/// Печатает только записи GPUI-клиента с идентификаторами операций и безопасными статусами.
+/// Печатает технические записи GPUI-клиента и захвата микрофона.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 struct DesktopLog;
 
@@ -74,9 +74,9 @@ struct DesktopLog;
 impl log::Log for DesktopLog {
     /// Исключает сетевые библиотеки и сообщения core, которые могут включать ответ сервера.
     fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata
-            .target()
-            .starts_with("workspace_desktop::gpui_client")
+        let target = metadata.target();
+        target.starts_with("workspace_desktop::gpui_client")
+            || target == "workspace_desktop::platform::microphone"
     }
 
     /// Выводит безопасную диагностическую запись рабочего окна.

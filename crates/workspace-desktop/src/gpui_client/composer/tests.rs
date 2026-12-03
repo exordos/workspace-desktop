@@ -137,6 +137,16 @@ fn conversation(
     revision: u64,
     cx: &mut Context<Conversation>,
 ) -> (Conversation, Requests) {
+    conversation_with_panel(name, revision, None, cx)
+}
+
+/// Подключает к тестовому разговору тот же хост диалогов, что и у рабочего окна.
+fn conversation_with_panel(
+    name: &'static str,
+    revision: u64,
+    panel: Option<Entity<RightPanel>>,
+    cx: &mut Context<Conversation>,
+) -> (Conversation, Requests) {
     let address = ConversationAddress {
         route: ChatRoute {
             owner: OwnerContext {
@@ -168,7 +178,7 @@ fn conversation(
             resolve: Arc::new(move |address, _| send_request(&resolve, address)),
             save: Arc::new(move |submission| send_request(&save, submission)),
         },
-        None,
+        panel,
         cx,
     );
     (
@@ -523,16 +533,7 @@ fn clicking_local_dictation_uses_fake_capture_without_reentrant_composer_read(
     cx: &mut TestAppContext,
 ) {
     let profile = tempfile::tempdir().unwrap();
-    let model_path = profile.path().join("models/whisper/ggml-small-q5_1.bin");
-    std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .open(&model_path)
-        .unwrap()
-        .set_len(190_085_487)
-        .unwrap();
-    cx.update(|app| crate::gpui_client::dictation::install(profile.path(), app));
+    cx.update(|app| install_ready_dictation_model(profile.path(), app));
 
     let (view, ui, requests) = start(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
@@ -552,6 +553,22 @@ fn clicking_local_dictation_uses_fake_capture_without_reentrant_composer_read(
     assert!(ui.read(|app| composer.read(app).is_dictation_recording_for_test()));
     assert!(ui.debug_bounds("composer-dictation-waveform").is_some());
     click(ui, "composer-dictation-toggle");
+}
+
+/// Создаёт пустой файл нужного размера для выбранной модели. Тесты подменяют распознавание.
+fn install_ready_dictation_model(profile: &std::path::Path, app: &mut App) {
+    use crate::gpui_client::dictation;
+
+    // Устанавливаем хранилище до создания файла, чтобы фоновой прогрев его не открывал.
+    dictation::install(profile, app);
+    let store = dictation::model_store(app);
+    let model_path = store.model_path();
+    assert!(model_path.starts_with(profile));
+    std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+    std::fs::File::create_new(model_path)
+        .unwrap()
+        .set_len(store.download_size())
+        .unwrap();
 }
 
 /// Второе нажатие во время подготовки отменяет запуск, не открывая микрофон.
