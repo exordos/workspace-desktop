@@ -47,6 +47,20 @@
                                Name="StableVersion" Type="string" Value="[ProductVersion]" KeyPath="yes" />
               </Component>
             <?endif?>
+            <Directory Id="LicensesFolder" Name="licenses">
+              <Directory Id="EmojiLicensesFolder" Name="emoji">
+                <Component Id="EmojiLicenses" Guid="495E8B7C-BDB2-42F9-A216-330FB21F3D07" Win64="yes">
+                  <File Id="NotoEmojiLicense" Source="$(var.EmojiLicenses)\LICENSE-Noto.txt" />
+                  <File Id="UnicodeEmojiLicense" Source="$(var.EmojiLicenses)\LICENSE-Unicode.txt" />
+                  <File Id="EmojiFlagsLicense" Source="$(var.EmojiLicenses)\LICENSE-Flags.txt" />
+                  <File Id="EmojiNotices" Source="$(var.EmojiLicenses)\NOTICE.txt" />
+                  <RemoveFolder Id="RemoveEmojiLicensesFolder" On="uninstall" />
+                  <RemoveFolder Id="RemoveLicensesFolder" Directory="LicensesFolder" On="uninstall" />
+                  <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                                 Name="EmojiLicenses" Type="integer" Value="1" KeyPath="yes" />
+                </Component>
+              </Directory>
+            </Directory>
           </Directory>
         </Directory>
       </Directory>
@@ -57,6 +71,7 @@
       <?ifdef OpenBlasDll ?>
         <ComponentRef Id="OpenBlasRuntime" />
       <?endif?>
+      <ComponentRef Id="EmojiLicenses" />
       <?if $(var.Prerelease) = no ?>
         <ComponentRef Id="StableChannel" />
       <?endif?>

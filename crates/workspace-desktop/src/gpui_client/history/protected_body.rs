@@ -142,6 +142,11 @@ impl ProtectedLayout {
         ))
     }
 
+    /// Определяет, занимает ли стикер всё расшифрованное сообщение.
+    pub(super) fn is_standalone_sticker(&self) -> bool {
+        matches!(&self.0[..], [Part::Sticker(_)])
+    }
+
     /// Возвращает указатели цитат, не удерживая подписи и фрагменты из оригинального текста.
     pub(super) fn quotes(&self) -> impl Iterator<Item = Uuid> + '_ {
         self.0.iter().filter_map(|part| match part {
@@ -280,26 +285,17 @@ impl ProtectedLayout {
                     quote_position += 1;
                     item
                 }
-                Part::Sticker(sticker) => {
-                    let Some((cards, app, language)) = media.as_mut() else {
-                        content = content.child(crate::gpui_client::ui::label(
-                            palette,
-                            TextRole::Caption,
-                            references
-                                .language
-                                .tr("desktop.messenger.stickers.unavailable"),
-                        ));
-                        continue;
-                    };
-                    cards.render_sticker(
+                Part::Sticker(sticker) => match media.as_mut() {
+                    Some((cards, app, language)) => cards.render_sticker(
                         *sticker,
                         id,
                         Some(access.clone()),
                         *language,
                         palette,
                         app,
-                    )
-                }
+                    ),
+                    None => Cards::unavailable_sticker(*sticker, references.language, palette),
+                },
                 Part::File {
                     id: file,
                     kind,

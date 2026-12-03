@@ -89,6 +89,8 @@ pub(super) struct PreferenceValues {
     pub(super) activity_expanded: bool,   // Показывать подписи вместо компактного ряда значков.
     pub(super) dictation_memory_saver: bool, // Выгружать модель диктовки после пяти минут простоя.
     pub(super) dictation_button_hold_to_record: bool, // Записывать только пока кнопка микрофона нажата.
+    #[serde(skip_serializing_if = "super::ui::EmojiUsage::is_empty")]
+    pub(super) emoji_usage: super::ui::EmojiUsage, // Недавние эмодзи и оттенки владельца записи.
     #[serde(skip_serializing_if = "Option::is_none")]
     animations_enabled: Option<bool>, // Читается из общей записи профиля. None — включено.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -113,6 +115,7 @@ impl Default for PreferenceValues {
             activity_expanded: false,
             dictation_memory_saver: false,
             dictation_button_hold_to_record: false,
+            emoji_usage: super::ui::EmojiUsage::default(),
             animations_enabled: None,
             workspace_direct: None,
         }
@@ -151,6 +154,24 @@ impl Preferences {
         app.try_global::<Self>()
             .and_then(|store| store.values.get(&Some(owner.clone())))
             .unwrap_or(&DEFAULTS)
+    }
+
+    /// Записывает выбранный эмодзи в настройках владельца открытого разговора.
+    pub(super) fn remember_emoji(
+        app: &mut App,
+        owner: &OwnerContext,
+        selection: &super::ui::EmojiSelection,
+    ) -> io::Result<()> {
+        let mut values = app
+            .try_global::<Self>()
+            .map(|store| store.values.clone())
+            .unwrap_or_default();
+        values
+            .entry(Some(owner.clone()))
+            .or_default()
+            .emoji_usage
+            .record(selection);
+        Self::save(app, values)
     }
 
     /// Читает общий флаг профиля. Галерея и старые профили включают анимации по умолчанию.

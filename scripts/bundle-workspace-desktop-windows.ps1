@@ -19,13 +19,14 @@ if ($OpenBlasDll) {
     $openBlasLicensePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../packaging/windows/OpenBLAS-LICENSE.txt')).Path
     $openBlasDefinitions = @("-dOpenBlasDll=$openBlasDllPath", "-dOpenBlasLicense=$openBlasLicensePath")
 }
+$emojiLicenses = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/emoji')).Path
 $scratch = New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $installerPath) "workspace-msi-$([guid]::NewGuid())")
 
 try {
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
     $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
     & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
-        "-dPrerelease=$releaseChannel" @openBlasDefinitions -out $object $manifest
+        "-dPrerelease=$releaseChannel" "-dEmojiLicenses=$emojiLicenses" @openBlasDefinitions -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
@@ -54,6 +55,14 @@ try {
                 (Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $openBlasFiles[$name]).Hash) {
                 throw "The Windows installer does not contain the expected OpenBLAS file $name"
             }
+        }
+    }
+    $installedLicenses = Join-Path $installedExe.DirectoryName 'licenses/emoji'
+    foreach ($license in Get-ChildItem -LiteralPath $emojiLicenses -File -Filter '*.txt') {
+        $installedLicense = Join-Path $installedLicenses $license.Name
+        if (!(Test-Path -LiteralPath $installedLicense -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $installedLicense).Hash -ne (Get-FileHash -LiteralPath $license.FullName).Hash) {
+            throw "The Windows installer does not contain the expected emoji license $($license.Name)"
         }
     }
 

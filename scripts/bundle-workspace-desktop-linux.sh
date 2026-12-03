@@ -17,9 +17,11 @@ staging=$(mktemp -d)
 trap 'rm -rf -- "$staging"' EXIT
 package=workspace-desktop-linux-x64
 project_dir=$(cd -- "$(dirname -- "$0")/.." && pwd)
-mkdir -p "$staging/$package/licenses/xattr"
+emoji_licenses=( "$project_dir/crates/workspace-desktop/assets/emoji/"*.txt )
+mkdir -p "$staging/$package/licenses/xattr" "$staging/$package/licenses/emoji"
 install -m 755 "$executable" "$staging/$package/workspace-desktop"
 install -m 644 "$project_dir/third_party/xattr-0.2.3/"LICENSE-* "$staging/$package/licenses/xattr/"
+install -m 644 "${emoji_licenses[@]}" "$staging/$package/licenses/emoji/"
 cat > "$staging/$package/README.txt" <<'EOF'
 Workspace Desktop for Linux x86_64
 
@@ -41,6 +43,9 @@ EOF
 tar -czf "$output" -C "$staging" "$package"
 mkdir "$staging/verify"
 tar -xzf "$output" -C "$staging/verify"
+for license in "${emoji_licenses[@]}"; do
+    cmp -- "$license" "$staging/verify/$package/licenses/emoji/${license##*/}"
+done
 binary="$staging/verify/$package/workspace-desktop"
 header=$(LC_ALL=C readelf -h "$binary")
 if [[ "$header" != *'Advanced Micro Devices X86-64'* ]]; then

@@ -8,6 +8,7 @@ mod controls;
 mod conversation_notice;
 mod date_time;
 mod dialog_card;
+mod emoji_picker;
 mod filter_group;
 mod focus;
 mod icons;
@@ -41,6 +42,8 @@ pub use date_time::{
     PickerOptions, TimePicker, TimePickerChanged, TimePrecision,
 };
 pub use dialog_card::dialog_card;
+pub(super) use emoji_picker::EmojiUsage;
+pub use emoji_picker::{EmojiPicker, EmojiSelection};
 pub use filter_group::{FilterGroup, filter_button};
 pub use focus::track_focus_input;
 pub use icons::{Icon, SEARCH_ICON_SIZE, WorkspaceAssets};

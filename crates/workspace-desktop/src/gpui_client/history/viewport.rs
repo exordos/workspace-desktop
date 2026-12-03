@@ -120,8 +120,8 @@ struct Row {
 /// Подпись рядом с отметкой доставки.
 #[derive(Clone, Eq, PartialEq)]
 enum RowTime {
-    Sent(Option<String>),  // Местное время принятого сообщения, если оно известно.
-    Pending(&'static str), // Ключ пояснения для локального сообщения.
+    Sent(Option<String>), // Местное время принятого сообщения, если оно известно.
+    Pending(Option<&'static str>), // Пояснение сбоя или неопределённого исхода, если оно есть.
 }
 
 impl RowTime {
@@ -129,7 +129,7 @@ impl RowTime {
     fn caption(&self, language: Language) -> Option<SharedString> {
         match self {
             Self::Sent(time) => time.clone().map(Into::into),
-            Self::Pending(key) => Some(language.tr(key).into()),
+            Self::Pending(key) => key.map(|key| language.tr(key).into()),
         }
     }
 }
@@ -464,6 +464,12 @@ impl Viewport {
         self.rows
             .iter()
             .any(|row| row.encrypted.is_some() || row.body.has_fragments)
+    }
+
+    /// Считает виртуальные строки с тем же публичным UUID после подтверждения отправки.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_count_rows(&self, id: Uuid) -> usize {
+        self.rows.iter().filter(|row| row.id == id).count()
     }
 
     /// Проверяет, читает ли пользователь хвост, к которому можно прикрепить новые строки.
@@ -1850,10 +1856,6 @@ fn message_row(
         own: row.own,
         delivery: row.delivery,
     };
-    let external_author = row
-        .encrypted
-        .as_ref()
-        .and_then(|_| bubble.take_author_header(bubble_palette));
     let confirmed_message = row.confirmed();
     let reactions = row.reactions(controls);
     let chips = reactions.map_or_else(Vec::new, |reactions| {
@@ -1930,6 +1932,7 @@ fn message_row(
     let mut has_terminal_text = false;
     let mut readable = protected_call.is_some();
     let mut compact_placeholder = false;
+    let mut standalone_sticker = false;
     let content = if is_call_bubble || protected_call.is_some() {
         None
     } else if let Some(state) = &row.encrypted {
@@ -1945,6 +1948,7 @@ fn message_row(
                 let protected_tail = has_terminal_text.then_some(metadata).flatten();
                 let body = if let Some(layout) = controls.protected.get(&id) {
                     has_body = !separate_album || layout.has_footer();
+                    standalone_sticker = layout.is_standalone_sticker();
                     layout.render(
                         id,
                         text,
@@ -2001,16 +2005,12 @@ fn message_row(
             ))
         }
     } else if let Some(sticker_id) = standalone_sticker_id(&row.body.text) {
+        standalone_sticker = true;
         let content = match (extras.media, extras.app.as_deref_mut()) {
             (Some(cards), Some(app)) => {
                 cards.render_sticker(sticker_id, id, None, controls.locale, bubble_palette, app)
             }
-            _ => label(
-                bubble_palette,
-                TextRole::Caption,
-                controls.locale.tr("desktop.messenger.stickers.unavailable"),
-            )
-            .into_any_element(),
+            _ => Cards::unavailable_sticker(sticker_id, controls.locale, bubble_palette),
         };
         Some(content)
     } else if let Some(cards) = extras.media.filter(|_| !row.media.is_empty()) {
@@ -2199,6 +2199,14 @@ fn message_row(
             )
         }
     };
+    let external_author = (row.encrypted.is_some() || standalone_sticker)
+        .then(|| bubble.take_author_header(bubble_palette))
+        .flatten();
+    let (sticker_content, content) = if standalone_sticker {
+        (content, None)
+    } else {
+        (None, content)
+    };
     let accessory = extras.accessory.or_else(|| {
         let canonical = row.retry_send?;
         let conversation = controls.conversation.clone()?;
@@ -2348,6 +2356,15 @@ fn message_row(
             id,
             expected_body,
             controls.conversation.clone(),
+            accessory,
+            overlay,
+        )
+    } else if let Some(sticker) = sticker_content {
+        bubble.render_standalone_media(
+            (gpui::ElementId::from(id), "sticker").into(),
+            bubble_palette,
+            sticker,
+            Cards::STICKER_SIDE,
             accessory,
             overlay,
         )
@@ -4189,8 +4206,12 @@ fn build_rows(
             let stamp = local.history_stamp(&message.metadata.created_at);
             let (body, media) =
                 prepare_row_body(prepared, message.id, text, true, encrypted.is_some());
-            let plain_text =
-                encrypted.is_none() && service.is_none() && media.is_empty() && body.plain();
+            // Стикеру нужен доступ к загрузчику медиа, которого нет у кешированной строки текста.
+            let plain_text = encrypted.is_none()
+                && service.is_none()
+                && media.is_empty()
+                && body.plain()
+                && standalone_sticker_id(text).is_none();
             Row {
                 id: message.id,
                 own,
@@ -4319,25 +4340,43 @@ fn prepare_row_body(
     (body, media)
 }
 
-/// Определяет подпись очереди, чтобы ожидание и неизвестный исход различались.
-fn delivery_caption_key(status: DeliveryStatus) -> &'static str {
+/// Даёт пояснение к сбою или неизвестному исходу. При отправке хватает значка часов.
+fn delivery_caption_key(status: DeliveryStatus) -> Option<&'static str> {
     match status {
-        DeliveryStatus::Waiting => "desktop.messenger.history.deliveryQueued",
-        DeliveryStatus::Sending => "message.sending",
-        DeliveryStatus::Unknown => "desktop.messenger.history.deliveryUnknown",
+        DeliveryStatus::Waiting | DeliveryStatus::Sending => None,
+        DeliveryStatus::Unknown => Some("desktop.messenger.history.deliveryUnknown"),
         DeliveryStatus::Blocked(SendBlock::AccessLost) => {
-            "desktop.messenger.history.deliveryNoAccess"
+            Some("desktop.messenger.history.deliveryNoAccess")
         }
         DeliveryStatus::Blocked(SendBlock::EncryptionUnavailable) => {
-            "desktop.messenger.history.deliveryPlaintextUnavailable"
+            Some("desktop.messenger.history.deliveryPlaintextUnavailable")
         }
-        DeliveryStatus::Rejected(_) => "desktop.messenger.history.deliveryRejected",
+        DeliveryStatus::Rejected(_) => Some("desktop.messenger.history.deliveryRejected"),
     }
 }
 
 #[cfg(test)]
 mod selection_tests {
     use super::*;
+
+    /// Очередь и отправка отображают значок без подписи, а сбои сохраняют пояснение.
+    #[test]
+    fn pending_delivery_has_no_caption() {
+        for status in [DeliveryStatus::Waiting, DeliveryStatus::Sending] {
+            assert!(
+                RowTime::Pending(delivery_caption_key(status))
+                    .caption(Language::Ru)
+                    .is_none()
+            );
+        }
+        for status in [DeliveryStatus::Unknown, DeliveryStatus::Rejected(Some(400))] {
+            assert!(
+                RowTime::Pending(delivery_caption_key(status))
+                    .caption(Language::Ru)
+                    .is_some()
+            );
+        }
+    }
 
     /// Выделяемые участки останавливаются на обеих сторонах каждого secret fragment.
     #[test]

@@ -1,34 +1,36 @@
 //! Загружает авторизованные превью стикеров только для видимых строк истории.
 //! Здесь хранятся ограниченные сущности кадров, состояния повтора и проверка входа.
 
-use std::{cell::RefCell, collections::VecDeque, io::Cursor, rc::Rc, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
 
 use gpui::{
-    AnyElement, App, Context, Entity, ImageSource, IntoElement, Render, RenderImage, Task,
-    WeakEntity, Window, canvas, div, img, prelude::*, px,
+    AnyElement, App, Context, Div, Entity, IntoElement, Pixels, Render, Stateful, Task, WeakEntity,
+    Window, canvas, div, prelude::*, px,
 };
-use image::{AnimationDecoder, Frame, ImageDecoder, ImageReader, Limits, RgbaImage};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use workspace_core::{
-    auth::SessionStatus,
-    messenger::{encryption::ProtectedMessage, stickers::StickerMediaFormat},
+    auth::{AuthError, SessionSnapshot, SessionStatus},
+    messenger::{encryption::ProtectedMessage, stickers::StickerError},
+    runtime::SourceError,
 };
 
 use super::Conversation;
 use crate::gpui_client::{
     contracts::{AccountSession, ConversationAddress},
     preferences::{Language, Preferences},
-    runtime::RuntimeClient,
+    runtime::{RuntimeClient, WorkerServices},
+    stickers::{
+        cached_sticker_preview,
+        media::{FRAME_SIDE, Preview, decode_media, sticker_image},
+        remember_sticker_preview, select_sticker_preview_scope, sticker_preview_revoked,
+    },
     ui::{Button, ButtonAppearance, Icon, Palette, TextRole, label},
 };
 
 const MAX_STICKERS: usize = 8;
-const MAX_ENCODED_BYTES: usize = 10 * 1024 * 1024;
-const MAX_FRAME_SIDE: u32 = 160;
-const MAX_SOURCE_SIDE: u32 = 4096;
-const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ANIMATION_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ANIMATION_FRAMES: usize = 40;
+/// Сторона области стикера в истории в логических пикселях.
+pub(super) const DISPLAY_SIDE: Pixels = px(FRAME_SIDE as f32);
 
 /// Адрес запроса истории стикера в одном разговоре.
 #[derive(Clone)]
@@ -54,80 +56,84 @@ struct Thumbnail {
     guard: Option<Arc<ProtectedMessage>>, // Кадр защищённой строки виден только при активном ключе.
     language: Language, // Локаль аккаунта для статуса и действия повтора.
     animated: bool, // Отключает движение по настройке профиля.
-    image: Option<Arc<RenderImage>>, // Ограниченные декодированные пиксели.
-    failed: bool, // Кнопка повтора видна только после ошибки.
+    image: Option<Preview>, // Готовый кадр из общего кэша или рабочей загрузки.
+    status: Status, // Показывает загрузку только после промаха дискового кэша.
     task: Option<Task<()>>, // Отмена ожидания при удалении карточки.
 }
 
+/// Различает быстрый поиск на диске, сетевую загрузку и исход попытки.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Status {
+    CheckingCache, // Область уже отведена, короткая проверка локальной копии ещё идёт.
+    Loading,       // Копии нет, ждём запрос к каталогу.
+    Ready,         // Готовое изображение можно показать сразу.
+    Unavailable,   // Сервер подтвердил удаление или потерю доступа.
+    Retry,         // Временный сбой, после которого можно запросить кадр ещё раз.
+}
+
+/// Различает готовый локальный кадр, промах и повреждённую копию.
+enum LocalPreview {
+    Ready(Preview),    // Подходит для показа без сетевой загрузки.
+    Missing,           // Дисковой копии нет.
+    Corrupt([u8; 32]), // Отпечаток битой копии позволяет безопасно восстановить её один раз.
+}
+
+/// Передаёт готовый сетевой кадр и описание каталога в текущую строку.
+struct Loaded {
+    alt: String,      // Описание из карточки каталога.
+    preview: Preview, // Декодированный кадр загруженного оригинала.
+}
+
+/// Определяет, можно ли оставить прежний кадр после неудачной проверки.
+enum CheckFailure {
+    Revoked,     // Каталог подтвердил отказ, надо удалить кадр из истории и пикера.
+    Unavailable, // Сессия больше не даёт показывать кадр из этого разговора.
+    Retry,       // Временная или техническая ошибка оставляет ранее показанный кадр.
+}
+
 impl Render for Thumbnail {
-    /// Показывает стикер либо одну из локализованных заглушек в стабильной рамке.
+    /// Показывает стикер или локализованный статус в области постоянной высоты.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self
             .guard
             .as_ref()
             .is_some_and(|guard| guard.with_current(|| ()).is_none())
         {
-            self.image = None;
-            self.task.take();
-            self.failed = false;
+            self.retire(cx);
+            self.status = Status::CheckingCache;
         }
         let palette = Palette::for_window(window, cx);
+        if let Some(preview) = &self.image {
+            return preview_content(
+                self.key.id,
+                preview,
+                self.animated,
+                self.alt.clone(),
+                self.language,
+                palette,
+            );
+        }
         let element_id = gpui::ElementId::Uuid(self.key.id);
         let debug_id = self.key.id;
-        let failed = self.failed;
-        let mut content = div()
+        let status = self.status;
+        let mut content = sticker_space()
             .id(element_id)
-            .debug_selector(move || {
-                if failed {
+            .debug_selector(move || match status {
+                Status::Unavailable | Status::Retry => {
                     format!("history-sticker-unavailable-{debug_id}")
-                } else {
-                    format!("history-sticker-{debug_id}")
                 }
-            })
-            .size(px(160.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .overflow_hidden()
-            .rounded(px(12.))
-            .bg(palette.card);
-        if let Some(image) = &self.image {
-            let language = self.language;
-            let alt = self.alt.clone();
-            let sticker_id = self.key.id;
-            content = content
-                .child(
-                    img(ImageSource::Render(image.clone()))
-                        .max_w_full()
-                        .max_h_full()
-                        .object_fit(gpui::ObjectFit::Contain)
-                        .debug_selector(move || format!("history-sticker-image-{sticker_id}")),
-                )
-                .tooltip(move |_, app| {
-                    crate::gpui_client::ui::popup::tooltip(
-                        palette,
-                        if alt.trim().is_empty() {
-                            language.tr("desktop.messenger.stickers.altFallback").into()
-                        } else {
-                            alt.clone().into()
-                        },
-                        app,
-                    )
-                });
+                Status::Loading => format!("history-sticker-loading-{debug_id}"),
+                _ => format!("history-sticker-{debug_id}"),
+            });
+        if status == Status::CheckingCache {
+            content = content.child(Icon::Image.element(px(28.), palette.text_secondary));
         } else {
-            let text = if self.failed {
-                "desktop.messenger.stickers.unavailable"
-            } else {
-                "desktop.messenger.stickers.loading"
-            };
-            content = content
-                .flex_col()
-                .gap_2()
-                .px_3()
-                .py_2()
-                .child(Icon::Image.element(px(28.), palette.text_secondary))
-                .child(label(palette, TextRole::Caption, self.language.tr(text)));
-            if self.failed {
+            content = content.child(placeholder_status(
+                self.language,
+                palette,
+                status != Status::Loading,
+            ));
+            if status == Status::Retry {
                 let mut retry = Button::new(
                     gpui::ElementId::NamedInteger(
                         "history-sticker-retry".into(),
@@ -155,16 +161,50 @@ pub(super) struct Thumbnails {
     entries: Rc<RefCell<Entries>>, // Одни и те же сущности между отрисовками истории.
 }
 
+#[cfg(all(test, feature = "gpui-test"))]
+impl Conversation {
+    /// Проверяет, сколько строк с заданным UUID собрано для показа.
+    pub(in crate::gpui_client) fn tested_sticker_row_count(&self, id: Uuid) -> usize {
+        self.viewport.tested_count_rows(id)
+    }
+
+    /// Возвращает исходящие строки стикера по публичному UUID и фактическому статусу очереди.
+    pub(in crate::gpui_client) fn tested_sticker_outbox(
+        &self,
+        id: Uuid,
+    ) -> Vec<(Uuid, workspace_core::storage::DeliveryStatus)> {
+        self.outbox
+            .iter()
+            .filter_map(|entry| {
+                let markdown = entry.snapshot.body.markdown()?;
+                (workspace_core::messenger::sticker_reference::standalone_sticker_id(markdown)
+                    == Some(id))
+                .then_some((entry.snapshot.public_id, entry.status))
+            })
+            .collect()
+    }
+}
+
 impl Thumbnails {
+    /// Останавливает кадры старого открытия, даже если следующий показ использует тот же адрес.
+    pub(super) fn clear(&self, cx: &mut Context<Conversation>) {
+        let entries = std::mem::take(&mut *self.entries.borrow_mut());
+        for (_, entry) in entries {
+            entry.update(cx, Thumbnail::retire);
+        }
+    }
+
     /// Отзывает готовые кадры и прерывает запросы удалённого стикера.
     pub(super) fn invalidate(&self, id: Uuid, cx: &mut Context<Conversation>) {
-        self.entries.borrow_mut().retain(|(key, entry)| {
-            if key.id != id {
-                return true;
+        for (key, entry) in self.entries.borrow().iter() {
+            if key.id == id {
+                entry.update(cx, |thumbnail, cx| {
+                    thumbnail.retire(cx);
+                    thumbnail.status = Status::Unavailable;
+                    cx.notify();
+                });
             }
-            entry.update(cx, Thumbnail::retire);
-            false
-        });
+        }
         cx.notify();
     }
 
@@ -178,6 +218,16 @@ impl Thumbnails {
         palette: Palette,
         app: &mut App,
     ) -> AnyElement {
+        if sticker_preview_revoked(&load.runtime, &load.address, id, app) {
+            self.entries.borrow_mut().retain(|(key, entry)| {
+                if key.id != id {
+                    return true;
+                }
+                entry.update(app, Thumbnail::retire);
+                false
+            });
+            return unavailable(id, language, palette);
+        }
         let key = Key {
             id,
             row: protected.as_ref().map(|(row, _)| *row),
@@ -204,13 +254,40 @@ impl Thumbnails {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 _ => false,
             };
-            if matching_guard {
+            if matching_guard && entry.read(app).animated == animated {
+                let thumbnail = entry.read(app);
+                if thumbnail.image.is_none()
+                    && thumbnail.status != Status::Unavailable
+                    && let Some(preview) = self.cached_preview(&load, id, protected.as_deref(), app)
+                {
+                    entry.update(app, |thumbnail, cx| {
+                        thumbnail.task.take();
+                        thumbnail.image = Some(preview);
+                        thumbnail.start(cx);
+                        cx.notify();
+                    });
+                }
                 entries.push_back((key, entry.clone()));
                 return entry.into_any_element();
             }
             entry.update(app, Thumbnail::retire);
         }
-        let frame = placeholder(palette);
+        // Первая отрисовка сразу показывает готовый кадр текущего профиля, даже до создания Thumbnail.
+        let cached = self.cached_preview(&load, id, protected.as_deref(), app);
+        if let Some(preview) = &cached
+            && (!animated || preview.motion_decoded)
+        {
+            return preview_content(id, preview, animated, String::new(), language, palette)
+                .into_any_element();
+        }
+        let frame = match cached {
+            Some(preview) => {
+                preview_content(id, &preview, animated, String::new(), language, palette)
+            }
+            None => sticker_space()
+                .id(gpui::ElementId::Uuid(id))
+                .child(Icon::Image.element(px(28.), palette.text_secondary)),
+        };
         frame
             .child(
                 canvas(
@@ -259,18 +336,31 @@ impl Thumbnails {
         animated: bool,
         cx: &mut Context<Conversation>,
     ) {
+        if sticker_preview_revoked(&load.runtime, &load.address, key.id, cx) {
+            return;
+        }
         let oldest = {
             let mut entries = self.entries.borrow_mut();
             if entries.iter().any(|(stored, _)| stored == &key) {
                 return;
             }
-            (entries.len() >= MAX_STICKERS)
-                .then(|| entries.pop_front())
-                .flatten()
+            if entries.len() < MAX_STICKERS {
+                None
+            } else if let Some(index) = entries
+                .iter()
+                .position(|(_, entry)| entry.read(cx).task.is_none())
+            {
+                entries.remove(index)
+            } else {
+                // Одновременно выполняется ограниченное число запросов. Завершение кадра обновит список.
+                return;
+            }
         };
         if let Some((_, oldest)) = oldest {
             oldest.update(cx, Thumbnail::retire);
         }
+        select_sticker_preview_scope(&load.runtime, &load.address, cx);
+        let image = self.cached_preview(&load, key.id, guard.as_deref(), cx);
         let cache_key = key.clone();
         let entry = cx.new(|cx: &mut Context<Thumbnail>| {
             let mut thumbnail = Thumbnail {
@@ -280,8 +370,8 @@ impl Thumbnails {
                 guard,
                 language,
                 animated,
-                image: None,
-                failed: false,
+                image,
+                status: Status::CheckingCache,
                 task: None,
             };
             thumbnail.start(cx);
@@ -290,76 +380,135 @@ impl Thumbnails {
         self.entries.borrow_mut().push_back((cache_key, entry));
         cx.notify();
     }
+
+    /// Использует общий кадр только у владельца разговора и с действующим ключом защищённой строки.
+    fn cached_preview(
+        &self,
+        load: &Load,
+        id: Uuid,
+        guard: Option<&ProtectedMessage>,
+        app: &App,
+    ) -> Option<Preview> {
+        if guard.is_some_and(|guard| guard.with_current(|| ()).is_none()) {
+            return None;
+        }
+        cached_sticker_preview(&load.runtime, &load.address, id, app)
+    }
 }
 
 impl Thumbnail {
-    /// Загружает карточку и файл через Core; ошибки сети не раскрывают адреса или токены.
+    /// Показывает готовый кадр памяти или диска и обращается к серверу только на промахе.
     fn start(&mut self, cx: &mut Context<Self>) {
         let load = self.load.clone();
         let id = self.key.id;
-        let guard = self.guard.clone();
         let animated = self.animated;
-        self.failed = false;
-        self.image = None;
+        let has_image = self.image.is_some();
+        if let Some(preview) = &self.image {
+            self.status = Status::Ready;
+            if !animated || preview.motion_decoded {
+                return;
+            }
+        } else {
+            self.status = Status::CheckingCache;
+        }
+
         self.task = Some(cx.spawn(async move |entry, cx| {
-            let address = load.address.clone();
-            let reply = load
-                .runtime
-                .conversation(load.address, move |services, address| async move {
-                    let session = services.auth.snapshot().into_iter().find(|session| {
-                        session.context == address.route.owner
-                            && session.generation == address.generation
-                            && session.status == SessionStatus::Active
-                    });
-                    let Some(session) = session else {
-                        return Err(());
-                    };
-                    let api = services.messenger.stickers();
-                    let card = api
-                        .get(&services.auth, &session, id)
-                        .await
-                        .map_err(|_| ())?;
-                    let media = api
-                        .download(&services.auth, &session, &card)
-                        .await
-                        .map_err(|_| ())?;
-                    if media.bytes.len() > MAX_ENCODED_BYTES {
-                        return Err(());
-                    }
-                    tokio::task::spawn_blocking(move || {
-                        let image = decode(&media.bytes, media.format, animated)?;
-                        Ok::<_, ()>((Arc::new(image), card.alt_text))
-                    })
-                    .await
-                    .map_err(|_| ())?
-                })
-                .await;
-            let result = reply.for_current(Some(&address)).and_then(Result::ok);
-            let result = result.filter(|_| {
-                guard
-                    .as_ref()
-                    .is_none_or(|guard| guard.with_current(|| ()).is_some())
-            });
-            let _ = entry.update(cx, |thumbnail, cx| {
-                if thumbnail.task.is_some() {
-                    match result {
-                        Some(Ok((image, alt))) => {
-                            thumbnail.image = Some(image);
-                            thumbnail.alt = if alt.trim().is_empty() {
-                                thumbnail
-                                    .language
-                                    .tr("desktop.messenger.stickers.altFallback")
-                                    .into()
-                            } else {
-                                alt
-                            };
+            let result = match load.read_cached(id, animated).await {
+                Ok(LocalPreview::Ready(preview)) => Some(Ok(Loaded {
+                    preview,
+                    alt: String::new(),
+                })),
+                Ok(_) if has_image => None,
+                Ok(miss) => {
+                    let visible = entry.update(cx, |thumbnail, cx| {
+                        if !thumbnail.can_update(cx) {
+                            return false;
                         }
-                        _ => thumbnail.failed = true,
+                        thumbnail.status = Status::Loading;
+                        cx.notify();
+                        true
+                    });
+                    if !visible.unwrap_or(false) {
+                        return;
                     }
-                    cx.notify();
+                    let failed_digest = match miss {
+                        LocalPreview::Corrupt(digest) => Some(digest),
+                        _ => None,
+                    };
+                    Some(load.fetch(id, animated, failed_digest).await)
                 }
+                Err(error) => Some(Err(error)),
+            };
+            let revoked = matches!(&result, Some(Err(CheckFailure::Revoked)));
+            let applied = entry.update(cx, |thumbnail, cx| {
+                if !thumbnail.can_update(cx) {
+                    return false;
+                }
+                thumbnail.task.take();
+                match result {
+                    Some(Ok(loaded)) => {
+                        remember_sticker_preview(
+                            &load.runtime,
+                            &load.address,
+                            id,
+                            loaded.preview.clone(),
+                            cx,
+                        );
+                        thumbnail.clear_image(cx);
+                        thumbnail.image = Some(loaded.preview);
+                        thumbnail.alt = loaded.alt;
+                        thumbnail.status = Status::Ready;
+                    }
+                    Some(Err(CheckFailure::Revoked | CheckFailure::Unavailable)) => {
+                        thumbnail.clear_image(cx);
+                        thumbnail.status = Status::Unavailable;
+                    }
+                    Some(Err(CheckFailure::Retry)) if thumbnail.image.is_none() => {
+                        thumbnail.status = Status::Retry;
+                    }
+                    _ => {}
+                }
+                cx.notify();
+                true
             });
+            if applied.unwrap_or(false) {
+                let _ = load.target.update(cx, |view, cx| {
+                    if view.address == load.address && view.has_access() {
+                        if revoked {
+                            view.attachments.invalidate_sticker(id, cx);
+                            if let Some(sending) = &view.sending {
+                                sending.view.update(cx, |composer, cx| {
+                                    composer.invalidate_catalog_sticker(id, cx);
+                                });
+                            } else {
+                                crate::gpui_client::stickers::forget_sticker_preview(
+                                    &load.runtime,
+                                    &load.address,
+                                    id,
+                                    cx,
+                                );
+                            }
+                        }
+                        // Освободился слот для других видимых строк.
+                        cx.notify();
+                    }
+                });
+            }
         }));
+    }
+
+    /// Проверяет, что запрос ещё принадлежит открытому экрану и действующему защищённому ключу.
+    fn can_update(&self, cx: &App) -> bool {
+        self.task.is_some()
+            && !sticker_preview_revoked(&self.load.runtime, &self.load.address, self.key.id, cx)
+            && self
+                .guard
+                .as_ref()
+                .is_none_or(|guard| guard.with_current(|| ()).is_some())
+            && self.load.target.upgrade().is_some_and(|view| {
+                let view = view.read(cx);
+                view.has_access() && view.address == self.load.address
+            })
     }
 
     /// Повторяет загрузку из той же активной истории после явного нажатия.
@@ -369,9 +518,8 @@ impl Thumbnail {
             .as_ref()
             .is_some_and(|guard| guard.with_current(|| ()).is_none())
         {
-            self.image = None;
-            self.failed = false;
-            self.task.take();
+            self.retire(cx);
+            self.status = Status::CheckingCache;
             cx.notify();
             return;
         }
@@ -383,149 +531,191 @@ impl Thumbnail {
     /// Отменяет ожидание и освобождает кадр при удалении сущности из ограниченного кэша.
     fn retire(&mut self, cx: &mut Context<Self>) {
         self.task.take();
-        if let Some(image) = self.image.take() {
-            cx.defer(move |app| app.drop_image(image, None));
+        self.clear_image(cx);
+    }
+
+    /// Освобождает текстуру старого кадра после завершения текущей отрисовки.
+    fn clear_image(&mut self, cx: &mut Context<Self>) {
+        if let Some(preview) = self.image.take()
+            && Arc::strong_count(&preview.image) == 1
+        {
+            cx.defer(move |app| app.drop_image(preview.image, None));
         }
     }
 }
 
-/// Показывает стабильную заглушку до входа строки в видимую область.
-fn placeholder(palette: Palette) -> gpui::Div {
+impl Load {
+    /// Читает и декодирует локальную копию в том же входе до любых запросов каталога.
+    async fn read_cached(&self, id: Uuid, animated: bool) -> Result<LocalPreview, CheckFailure> {
+        self.runtime
+            .conversation(self.address.clone(), move |services, address| async move {
+                let session = current_session(&services, &address)?;
+                let api = services.messenger.stickers(&services.sync);
+                let Some(media) = api
+                    .open_cached(&session, id)
+                    .await
+                    .map_err(sticker_failure)?
+                else {
+                    return Ok(LocalPreview::Missing);
+                };
+                tokio::task::spawn_blocking(move || {
+                    let digest: [u8; 32] = Sha256::digest(&media.bytes).into();
+                    match decode_media(media, animated, None) {
+                        Ok(Some(preview)) => LocalPreview::Ready(preview),
+                        _ => LocalPreview::Corrupt(digest),
+                    }
+                })
+                .await
+                .map_err(|_| CheckFailure::Retry)
+            })
+            .await
+            .for_current(Some(&self.address))
+            .and_then(Result::ok)
+            .unwrap_or(Err(CheckFailure::Retry))
+    }
+
+    /// Получает карточку только на промахе и восстанавливает повреждённую копию один раз.
+    async fn fetch(
+        &self,
+        id: Uuid,
+        animated: bool,
+        failed_digest: Option<[u8; 32]>,
+    ) -> Result<Loaded, CheckFailure> {
+        self.runtime
+            .conversation(self.address.clone(), move |services, address| async move {
+                let session = current_session(&services, &address)?;
+                let api = services.messenger.stickers(&services.sync);
+                let card = api.get(&session, id).await.map_err(sticker_failure)?;
+                let media = match failed_digest {
+                    Some(digest) => api.recover_cached(&session, &card, digest).await,
+                    None => api.download(&session, &card).await,
+                }
+                .map_err(sticker_failure)?;
+                let preview =
+                    tokio::task::spawn_blocking(move || decode_media(media, animated, None))
+                        .await
+                        .map_err(|_| CheckFailure::Retry)?
+                        .ok()
+                        .flatten()
+                        .ok_or(CheckFailure::Retry)?;
+                Ok(Loaded {
+                    alt: card.alt_text,
+                    preview,
+                })
+            })
+            .await
+            .for_current(Some(&self.address))
+            .and_then(Result::ok)
+            .unwrap_or(Err(CheckFailure::Retry))
+    }
+}
+
+/// Берёт действующее поколение аккаунта, для которого открыт разговор.
+fn current_session(
+    services: &WorkerServices,
+    address: &ConversationAddress,
+) -> Result<SessionSnapshot, CheckFailure> {
+    let session = services.auth.snapshot().into_iter().find(|session| {
+        session.context == address.route.owner && session.generation == address.generation
+    });
+    let Some(session) = session else {
+        return Err(CheckFailure::Unavailable);
+    };
+    match session.status {
+        SessionStatus::Active => Ok(session),
+        SessionStatus::Restoring | SessionStatus::TemporarilyUnavailable => {
+            Err(CheckFailure::Retry)
+        }
+        SessionStatus::ReauthenticationRequired | SessionStatus::SigningOut => {
+            Err(CheckFailure::Unavailable)
+        }
+    }
+}
+
+/// Отличает подтверждённую потерю доступа от сбоя, который можно переждать.
+fn sticker_failure(error: StickerError) -> CheckFailure {
+    match error {
+        StickerError::Unavailable
+        | StickerError::Source(SourceError::Unauthorized | SourceError::Forbidden) => {
+            CheckFailure::Revoked
+        }
+        StickerError::Auth(
+            AuthError::SessionUnavailable
+            | AuthError::ReauthenticationRequired
+            | AuthError::LogoutPending,
+        ) => CheckFailure::Unavailable,
+        _ => CheckFailure::Retry,
+    }
+}
+
+/// Рисует готовые байты одинаково при первом показе, в ожидающей строке и после подтверждения.
+fn preview_content(
+    id: Uuid,
+    preview: &Preview,
+    animated: bool,
+    alt: String,
+    language: Language,
+    palette: Palette,
+) -> Stateful<Div> {
+    sticker_space()
+        .id(gpui::ElementId::Uuid(id))
+        .debug_selector(move || format!("history-sticker-{id}"))
+        .child(
+            sticker_image(preview.image.clone(), "history-sticker-image", animated)
+                .max_w_full()
+                .max_h_full()
+                .object_fit(gpui::ObjectFit::Contain)
+                .debug_selector(move || format!("history-sticker-image-{id}")),
+        )
+        .tooltip(move |_, app| {
+            crate::gpui_client::ui::popup::tooltip(
+                palette,
+                if alt.trim().is_empty() {
+                    language.tr("desktop.messenger.stickers.altFallback").into()
+                } else {
+                    alt.clone().into()
+                },
+                app,
+            )
+        })
+}
+
+/// Сохраняет место в ленте при загрузке, оставляя фон стикера прозрачным.
+fn sticker_space() -> Div {
     div()
-        .size(px(160.))
+        .relative()
+        .size(DISPLAY_SIDE)
+        .max_w_full()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .rounded(px(12.))
-        .bg(palette.card)
-        .child(Icon::Image.element(px(28.), palette.text_secondary))
+        .gap_2()
 }
 
-/// Ограничивает декодирование и приводит неподдерживаемые форматы к закрытой ошибке.
-fn decode(bytes: &[u8], format: StickerMediaFormat, animated: bool) -> Result<RenderImage, ()> {
-    if bytes.is_empty() || bytes.len() > MAX_ENCODED_BYTES {
-        return Err(());
-    }
-    let limits = limits();
-    if animated {
-        match format {
-            StickerMediaFormat::Gif => {
-                let mut decoder =
-                    image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| ())?;
-                decoder.set_limits(limits).map_err(|_| ())?;
-                return render_frames(decoder.into_frames());
-            }
-            StickerMediaFormat::Webp => {
-                let decoder =
-                    image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|_| ())?;
-                if !safe_dimensions(decoder.dimensions()) {
-                    return Err(());
-                }
-                return render_frames(decoder.into_frames());
-            }
-            StickerMediaFormat::Png => {}
-        }
-    }
-    let format = match format {
-        StickerMediaFormat::Gif => image::ImageFormat::Gif,
-        StickerMediaFormat::Webp => image::ImageFormat::WebP,
-        StickerMediaFormat::Png => image::ImageFormat::Png,
+/// Показывает статус загрузки или недоступности рядом со значком.
+fn placeholder_status(language: Language, palette: Palette, failed: bool) -> Div {
+    let text = if failed {
+        "desktop.messenger.stickers.unavailable"
+    } else {
+        "desktop.messenger.stickers.loading"
     };
-    let mut reader = ImageReader::with_format(Cursor::new(bytes), format);
-    reader.limits(limits);
-    let image = reader.decode().map_err(|_| ())?.into_rgba8();
-    if !safe_dimensions(image.dimensions()) {
-        return Err(());
-    }
-    let image = resize_frame(image);
-    Ok(RenderImage::new(vec![frame(
-        image,
-        image::Delay::from_numer_denom_ms(100, 1),
-    )]))
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .text_center()
+        .child(Icon::Image.element(px(28.), palette.text_secondary))
+        .child(label(palette, TextRole::Caption, language.tr(text)))
 }
 
-/// Даёт одной загрузке общий предел по размеру исходника и выделению памяти.
-fn limits() -> Limits {
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_SOURCE_SIDE);
-    limits.max_image_height = Some(MAX_SOURCE_SIDE);
-    limits.max_alloc = Some(MAX_SOURCE_BYTES);
-    limits
-}
-
-/// Отсекает нулевые и чрезмерно большие исходники до декодирования кадров.
-fn safe_dimensions((width, height): (u32, u32)) -> bool {
-    width > 0 && height > 0 && width <= MAX_SOURCE_SIDE && height <= MAX_SOURCE_SIDE
-}
-
-/// Сохраняет короткую GIF/WebP анимацию, а при превышении бюджета оставляет первый кадр.
-fn render_frames<'a>(
-    frames: impl Iterator<Item = image::ImageResult<Frame>> + 'a,
-) -> Result<RenderImage, ()> {
-    let mut rendered = Vec::new();
-    let mut byte_count = 0;
-    for next in frames.take(MAX_ANIMATION_FRAMES + 1) {
-        let source = next.map_err(|_| ())?;
-        let delay = source.delay();
-        let source = source.into_buffer();
-        if !safe_dimensions(source.dimensions()) {
-            return Err(());
-        }
-        let image = resize_frame(source);
-        byte_count += image.as_raw().len();
-        if byte_count > MAX_ANIMATION_BYTES || rendered.len() == MAX_ANIMATION_FRAMES {
-            rendered.truncate(1);
-            break;
-        }
-        rendered.push(frame(image, delay));
-    }
-    if rendered.is_empty() {
-        return Err(());
-    }
-    Ok(RenderImage::new(rendered))
-}
-
-/// Уменьшает изображение до рамки стикера, сохраняя исходные пропорции.
-fn resize_frame(image: RgbaImage) -> RgbaImage {
-    if image.width().max(image.height()) <= MAX_FRAME_SIDE {
-        return image;
-    }
-    image::DynamicImage::ImageRgba8(image)
-        .thumbnail(MAX_FRAME_SIDE, MAX_FRAME_SIDE)
-        .into_rgba8()
-}
-
-/// Меняет порядок каналов и готовит кадр GPUI с сохранённой длительностью.
-fn frame(mut image: RgbaImage, delay: image::Delay) -> Frame {
-    for color in image.pixels_mut() {
-        color.0.swap(0, 2);
-    }
-    Frame::from_parts(image, 0, 0, delay)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Декодирует GIF с несколькими кадрами и сохраняет пропорции при уменьшении.
-    #[test]
-    fn sticker_gif_respects_animation_preference_and_frame_size() {
-        let mut bytes = Vec::new();
-        let frames = [30, 70, 120].map(|green| {
-            let image = RgbaImage::from_pixel(320, 160, image::Rgba([5, green, 180, 255]));
-            Frame::from_parts(image, 0, 0, image::Delay::from_numer_denom_ms(100, 1))
-        });
-        image::codecs::gif::GifEncoder::new(&mut bytes)
-            .encode_frames(frames)
-            .unwrap();
-
-        let animated = decode(&bytes, StickerMediaFormat::Gif, true).unwrap();
-        let static_image = decode(&bytes, StickerMediaFormat::Gif, false).unwrap();
-        assert_eq!(animated.frame_count(), 3);
-        assert_eq!(static_image.frame_count(), 1);
-        assert_eq!(animated.size(0).width.0, 160);
-        assert_eq!(animated.size(0).height.0, 80);
-        assert_eq!(&animated.as_bytes(0).unwrap()[..4], &[180, 30, 5, 255]);
-    }
+/// Показывает стикер без доступа к загрузке в той же области истории.
+pub(super) fn unavailable(id: Uuid, language: Language, palette: Palette) -> AnyElement {
+    sticker_space()
+        .id(gpui::ElementId::Uuid(id))
+        .debug_selector(move || format!("history-sticker-unavailable-{id}"))
+        .child(placeholder_status(language, palette, true))
+        .into_any_element()
 }

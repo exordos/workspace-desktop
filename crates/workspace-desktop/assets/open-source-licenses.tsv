@@ -49,6 +49,7 @@ byteorder-lite	0.1.0	Unlicense OR MIT	—
 bytes	1.12.1	MIT	Carl Lerche, Sean McArthur
 cfg-if	1.0.5	MIT OR Apache-2.0	Alex Crichton
 cgl	0.3.2	MIT / Apache-2.0	The Servo Project Developers
+cldr-annotations	49.0.0	Unicode-3.0	Unicode, Inc.
 cocoa	0.26.0	MIT OR Apache-2.0	The Servo Project Developers
 cocoa-foundation	0.2.0	MIT OR Apache-2.0	The Servo Project Developers
 color_quant	1.1.0	MIT	nwin
@@ -239,6 +240,8 @@ nohash-hasher	0.2.0	Apache-2.0 OR MIT	Parity Technologies
 nom	8.0.0	MIT	—
 noop_proc_macro	0.3.0	MIT	Luca Barbato
 normpath	1.5.2	MIT OR Apache-2.0	dylni
+noto-emoji	v2026-09-24-unicode18_0	Apache-2.0	Google
+noto-emoji-region-flags	v2026-09-24-unicode18_0	Public Domain / original flag sources	Noto Emoji contributors and original flag authors
 num-bigint	0.4.8	MIT OR Apache-2.0	The Rust Project Developers
 num-derive	0.4.2	MIT OR Apache-2.0	The Rust Project Developers
 num-integer	0.1.47	MIT OR Apache-2.0	The Rust Project Developers
@@ -405,6 +408,7 @@ unicase	2.10.0	MIT OR Apache-2.0	Sean McArthur
 unicode-bidi	0.3.18	MIT OR Apache-2.0	The Servo Project Developers
 unicode-bidi-mirroring	0.4.0	MIT/Apache-2.0	Yevhenii Reizner
 unicode-ccc	0.4.0	MIT/Apache-2.0	Yevhenii Reizner
+unicode-emoji-data	18.0	Unicode-3.0	Unicode, Inc.
 unicode-id	0.3.7	MIT OR Apache-2.0	Boshen, erick.tryzelaar, kwantam, Manish Goregaokar
 unicode-ident	1.0.27	(MIT OR Apache-2.0) AND Unicode-3.0	David Tolnay
 unicode-properties	0.1.5	(MIT OR Apache-2.0) AND Unicode-3.0	Charles Lew, Manish Goregaokar

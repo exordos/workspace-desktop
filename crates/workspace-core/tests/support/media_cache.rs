@@ -1,7 +1,8 @@
-//! Проверяет работу кэша вложений через открытие истории, файловый API и журнал мессенджера.
+//! Проверяет работу кэша вложений и стикеров через историю, REST и журнал мессенджера.
 //! Сначала описывает локальный сервер, затем проверяет чтение, очистку и отзыв доступа.
 
 use std::{
+    fs,
     io::Read,
     sync::{
         Arc, Mutex,
@@ -14,20 +15,22 @@ use futures::{SinkExt, StreamExt};
 use reqwest::Url;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::{io::AsyncWriteExt, sync::Notify, time::timeout};
 use tokio_tungstenite::tungstenite::Message as Frame;
 use uuid::Uuid;
 use workspace_core::{
-    auth::Auth,
+    auth::{Auth, AuthError},
     context::{OwnerContext, SessionGeneration},
     messenger::{
         MessengerSource, SOURCE_ID,
         encryption::{EncryptionSession, GroupKey, MessageEncryption},
         files::OpenMediaError,
         history::{LatestHistoryOpening, OpenHistoryError},
+        stickers::{StickerError, StickerMediaFormat},
     },
     notification_target::NotificationTarget,
-    runtime::{EventSource, SourceSession},
+    runtime::{EventSource, SourceError, SourceSession},
     storage::{
         Cursor, HistoryChange, HistoryScope, Message, MessageBody, MessagePlacement,
         PreparedSendBody, Storage,
@@ -46,6 +49,12 @@ const OLD_KEY: Uuid = Uuid::from_u128(91);
 const CURRENT_KEY: Uuid = Uuid::from_u128(92);
 const DEVICE: Uuid = Uuid::from_u128(93);
 const OUTSIDE_FILE: Uuid = Uuid::from_u128(94);
+const STICKER: Uuid = Uuid::from_u128(95);
+const STICKER_BYTES: &[u8] = &[
+    137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 2, 8, 2, 0,
+    0, 0, 253, 212, 154, 115, 0, 0, 0, 16, 73, 68, 65, 84, 120, 156, 99, 208, 205, 222, 13, 68, 12,
+    16, 10, 0, 34, 234, 5, 77, 31, 20, 234, 4, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 const FIRST_BYTES: &[u8] = b"attachment visible to first account";
 const SECOND_BYTES: &[u8] = b"response for the other account";
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -56,7 +65,7 @@ pub(super) struct Api {
     requests: AtomicUsize,        // Все HTTPS-запросы к истории, файлам и журналу.
     downloads: AtomicUsize,       // Только запросы байтов вложения.
     hold_next: AtomicBool,        // Задержать следующий запрос файла до сигнала.
-    download_status: AtomicUsize, // Подменённый статус файлового API, 0 означает полный ответ.
+    download_status: AtomicUsize, // Подменённый статус скачивания или ответа карточки стикера.
     anchor_changed: AtomicBool,   // Сервер уже убрал вложение из целевого сообщения.
     received: Notify,             // Сервер получил задержанный запрос.
     release: Notify,              // Тест разрешил вернуть задержанный ответ.
@@ -101,6 +110,24 @@ impl Api {
         assert!(["first", "second"].contains(&user));
         let (status, mime, body) = if path.ends_with("/events/") {
             ("200 OK", "application/json", b"[]".to_vec())
+        } else if path.ends_with(&format!("/stickers/{STICKER}")) {
+            match self.download_status.load(Relaxed) {
+                401 => ("401 Unauthorized", "text/plain", Vec::new()),
+                404 => ("404 Not Found", "text/plain", Vec::new()),
+                503 => ("503 Service Unavailable", "text/plain", Vec::new()),
+                _ => json_response(json!({
+                    "id": STICKER, "title": "Стикер", "alt_text": "Стикер",
+                    "emoji": [], "tags": [], "category": "sticker", "is_favorite": false,
+                    "media": {"format": "png", "url": format!("{path}/actions/download")}
+                })),
+            }
+        } else if path.ends_with(&format!("/stickers/{STICKER}/actions/download")) {
+            match self.download_status.load(Relaxed) {
+                401 => ("401 Unauthorized", "text/plain", Vec::new()),
+                404 => ("404 Not Found", "text/plain", Vec::new()),
+                503 => ("503 Service Unavailable", "text/plain", Vec::new()),
+                _ => ("200 OK", "image/png", STICKER_BYTES.to_vec()),
+            }
         } else if path.ends_with(&format!("/files/{FILE}/actions/download")) {
             self.downloads.fetch_add(1, Relaxed);
             if self.hold_next.swap(false, Relaxed) {
@@ -842,6 +869,167 @@ async fn media_cache_coalesces_download_and_reuses_local_bytes_after_restart() {
     })
     .await
     .expect("не завершилась загрузка или повторное открытие кэша");
+}
+
+/// Читает тёплый стикер без HTTP, восстанавливает битый оригинал и закрывает доступ при отказе.
+#[tokio::test]
+async fn sticker_cache_reads_local_copy_for_its_active_owner_until_server_denial() {
+    timeout(DEADLINE, async {
+        let api = Arc::new(Api::default());
+        let (url, server) = server(api.clone()).await;
+        let fixture =
+            Fixture::new(|user, _| Ok(super::super::project_token(user, user, Some(user))));
+        let first = fixture.login_at(&url, "first");
+        let second = fixture.login_at(&url, "second");
+        let profile = tempfile::tempdir().unwrap();
+        let client = source();
+        let active = |auth: &Auth, owner: &OwnerContext| {
+            auth.snapshot()
+                .into_iter()
+                .find(|session| &session.context == owner)
+                .unwrap()
+        };
+        let card = {
+            let sync = Arc::new(sync_for(&fixture.auth, &profile));
+            let stickers = client.stickers(&sync);
+            let session = active(&fixture.auth, &first);
+            assert!(
+                stickers
+                    .open_cached(&session, STICKER)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let card = stickers.get(&session, STICKER).await.unwrap();
+            let requests = api.requests.load(Relaxed);
+            let (one, two) = tokio::join!(
+                stickers.download(&session, &card),
+                stickers.download(&session, &card),
+            );
+            assert_eq!(one.unwrap().bytes, STICKER_BYTES);
+            assert_eq!(two.unwrap().bytes, STICKER_BYTES);
+            assert_eq!(api.requests.load(Relaxed), requests + 1);
+            card
+        };
+
+        let auth = fixture.restart();
+        auth.restore().await.unwrap();
+        let sync = Arc::new(sync_for(&auth, &profile));
+        let stickers = client.stickers(&sync);
+        let session = active(&auth, &first);
+        let other = active(&auth, &second);
+        let requests = api.requests.load(Relaxed);
+        let copy = stickers
+            .open_cached(&session, STICKER)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(copy.bytes, STICKER_BYTES);
+        assert_eq!(copy.format, StickerMediaFormat::Png);
+        assert!(
+            stickers
+                .open_cached(&other, STICKER)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stickers.download(&session, &card).await.unwrap(), copy);
+        assert_eq!(api.requests.load(Relaxed), requests);
+
+        api.download_status.store(503, Relaxed);
+        assert_eq!(stickers.download(&session, &card).await.unwrap(), copy);
+        assert_eq!(api.requests.load(Relaxed), requests);
+        assert!(matches!(
+            stickers.get(&session, STICKER).await,
+            Err(StickerError::Source(_))
+        ));
+        assert_eq!(
+            stickers.open_cached(&session, STICKER).await.unwrap(),
+            Some(copy.clone()),
+        );
+
+        // Портим сжатые данные PNG, оставляя прежними размер файла и заголовок.
+        let path = fs::read_dir(profile.path().join("media"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "bin"))
+            .unwrap();
+        let mut damaged = STICKER_BYTES.to_vec();
+        damaged[41] ^= 0xff;
+        fs::write(path, &damaged).unwrap();
+        assert_eq!(
+            stickers
+                .open_cached(&session, STICKER)
+                .await
+                .unwrap()
+                .unwrap()
+                .bytes,
+            damaged,
+        );
+        api.download_status.store(0, Relaxed);
+        let requests = api.requests.load(Relaxed);
+        let failed_digest = Sha256::digest(&damaged).into();
+        assert_eq!(
+            stickers
+                .recover_cached(&session, &card, failed_digest)
+                .await
+                .unwrap(),
+            copy,
+        );
+        assert_eq!(api.requests.load(Relaxed), requests + 1);
+        assert_eq!(
+            stickers
+                .recover_cached(&session, &card, failed_digest)
+                .await
+                .unwrap(),
+            copy,
+        );
+        assert_eq!(api.requests.load(Relaxed), requests + 1);
+
+        // Точный запрос карточки узнаёт об отказе и закрывает тёплый путь для её UUID.
+        api.download_status.store(401, Relaxed);
+        assert!(matches!(
+            stickers.get(&session, STICKER).await,
+            Err(StickerError::Source(SourceError::Unauthorized))
+        ));
+        assert!(
+            stickers
+                .open_cached(&session, STICKER)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            stickers.download(&session, &card).await,
+            Err(StickerError::Source(SourceError::Unauthorized))
+        ));
+
+        api.download_status.store(0, Relaxed);
+        assert_eq!(stickers.download(&session, &card).await.unwrap(), copy);
+
+        api.download_status.store(404, Relaxed);
+        assert!(matches!(
+            stickers.get(&session, STICKER).await,
+            Err(StickerError::Unavailable)
+        ));
+        assert!(
+            stickers
+                .open_cached(&session, STICKER)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        api.download_status.store(0, Relaxed);
+        assert_eq!(stickers.download(&session, &card).await.unwrap(), copy);
+        auth.logout(&first.account_id).unwrap();
+        assert!(matches!(
+            stickers.open_cached(&session, STICKER).await,
+            Err(StickerError::Auth(AuthError::SessionUnavailable))
+        ));
+        server.abort();
+    })
+    .await
+    .expect("не завершилась проверка тёплого стикера и подтверждённого отзыва");
 }
 
 /// Отказ или неполный ответ не создаёт копию, а права проверяются в файловом API.
