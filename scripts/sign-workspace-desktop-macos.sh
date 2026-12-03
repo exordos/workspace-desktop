@@ -1,0 +1,68 @@
+#!/bin/bash
+set -euo pipefail
+
+secret_names=(MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD
+  APPLE_API_PRIVATE_KEY_P8_BASE64 APPLE_API_KEY_ID APPLE_API_ISSUER_ID)
+missing_secrets=()
+for name in "${secret_names[@]}"; do
+  if [[ -z "${!name:-}" ]]; then
+    missing_secrets+=("$name")
+  fi
+done
+if (( ${#missing_secrets[@]} > 0 )); then
+  printf '::error::Missing macOS release secret: %s\n' "${missing_secrets[@]}"
+  exit 1
+fi
+
+builds=$1
+output=$2
+
+umask 077
+signing_dir=$(mktemp -d "$RUNNER_TEMP/workspace-signing.XXXXXX")
+keychain="$signing_dir/signing.keychain-db"
+trap 'security delete-keychain "$keychain" 2>/dev/null || true; rm -rf "$signing_dir"' EXIT
+keychain_password=$(openssl rand -hex 32)
+printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 -D > "$signing_dir/certificate.p12"
+printf '%s' "$APPLE_API_PRIVATE_KEY_P8_BASE64" | base64 -D > "$signing_dir/AuthKey.p8"
+security create-keychain -p "$keychain_password" "$keychain"
+security set-keychain-settings -lut 3600 "$keychain"
+security unlock-keychain -p "$keychain_password" "$keychain"
+security import "$signing_dir/certificate.p12" -f pkcs12 -k "$keychain" \
+  -P "$MACOS_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain"
+security list-keychains -d user -s "$keychain"
+identity=$(security find-identity -v -p codesigning "$keychain" |
+  awk '/"Developer ID Application: / { print $2 }')
+if [[ ! "$identity" =~ ^[[:xdigit:]]{40}$ ]]; then
+  echo '::error::The P12 must contain exactly one valid Developer ID Application identity'
+  exit 1
+fi
+
+mkdir "$output"
+for arch in x86_64 arm64; do
+  archive="workspace-desktop-macos-$arch.zip"
+  app="$signing_dir/$arch/Workspace Desktop.app"
+  ditto -x -k "$builds/$archive" "$signing_dir/$arch"
+  codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp "$app"
+  codesign --verify --strict "$app"
+  ditto -c -k --keepParent "$app" "$signing_dir/$archive"
+  xcrun notarytool submit "$signing_dir/$archive" --wait --output-format json \
+    --key "$signing_dir/AuthKey.p8" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" \
+    | tee "$signing_dir/$arch-notary.json"
+  jq -e '.status == "Accepted"' "$signing_dir/$arch-notary.json" > /dev/null
+  xcrun stapler staple "$app"
+
+  ditto -c -k --keepParent "$app" "$output/$archive"
+  ditto -x -k "$output/$archive" "$signing_dir/verified/$arch"
+  verified_app="$signing_dir/verified/$arch/Workspace Desktop.app"
+  executable="$verified_app/Contents/MacOS/workspace-desktop"
+  test -x "$executable"
+  test "$(lipo -archs "$executable")" = "$arch"
+  codesign --verify --deep --strict "$verified_app"
+  signature=$(codesign -dvvv "$verified_app" 2>&1)
+  grep -q '^Authority=Developer ID Application:' <<< "$signature"
+  grep -Eq '^CodeDirectory .*flags=.*runtime' <<< "$signature"
+  grep -q '^Timestamp=' <<< "$signature"
+  xcrun stapler validate "$verified_app"
+  spctl --assess --type execute --verbose=4 "$verified_app"
+done
