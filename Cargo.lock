@@ -8322,6 +8322,7 @@ dependencies = [
  "block2 0.5.1",
  "chrono",
  "cpal",
+ "embed-resource",
  "futures",
  "gpui",
  "http-body-util",
@@ -8359,6 +8360,7 @@ dependencies = [
  "whisper-rs",
  "windows-sys 0.61.2",
  "workspace-core",
+ "x11rb",
  "zeroize",
 ]
 

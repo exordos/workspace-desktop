@@ -6,6 +6,8 @@
     <string>Workspace Desktop</string>
     <key>CFBundleExecutable</key>
     <string>workspace-desktop</string>
+    <key>CFBundleIconFile</key>
+    <string>app-icon.icns</string>
     <key>CFBundleIdentifier</key>
     <string>com.exordos.workspace-desktop</string>
     <key>CFBundleName</key>

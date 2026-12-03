@@ -9,11 +9,26 @@ if [ "$(uname -s)" != Darwin ] || [ ! -x "$executable" ]; then
     exit 1
 fi
 
+desktop_dir="$project_dir/crates/workspace-desktop"
+plist="$desktop_dir/macos/Info.plist"
+icon_file=app-icon.icns
+icon="$desktop_dir/assets/branding/$icon_file"
+dark_icon="$desktop_dir/assets/branding/app-icon-dark.icns"
+if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$plist")" != "$icon_file" ]; then
+    printf '%s\n' 'Info.plist должен ссылаться на app-icon.icns.' >&2
+    exit 1
+fi
+for image in "$icon" "$dark_icon"; do
+    sips -g pixelWidth -g pixelHeight "$image" >/dev/null
+done
+
 app=$(dirname -- "$executable")'/Workspace Desktop.app'
-emoji_licenses="$app/Contents/Resources/licenses/emoji"
+resources="$app/Contents/Resources"
+emoji_licenses="$resources/licenses/emoji"
 mkdir -p "$app/Contents/MacOS" "$emoji_licenses"
 cp "$executable" "$app/Contents/MacOS/workspace-desktop"
-cp "$project_dir/crates/workspace-desktop/macos/Info.plist" "$app/Contents/Info.plist"
-cp "$project_dir/crates/workspace-desktop/assets/emoji/"*.txt "$emoji_licenses/"
+cp "$plist" "$app/Contents/Info.plist"
+cp "$desktop_dir/assets/emoji/"*.txt "$emoji_licenses/"
+cp "$icon" "$dark_icon" "$resources/"
 codesign --force --sign - "$app" >&2
 printf '%s\n' "$app"

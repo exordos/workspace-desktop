@@ -77,7 +77,12 @@ jobs:
           executable="$app/Contents/MacOS/workspace-desktop"
           lipo "$executable" -verify_arch "$ARCH"
           "$executable" --help
-          ditto -c -k --keepParent "$app" "workspace-desktop-macos-$ARCH.zip"
+          archive="workspace-desktop-macos-$ARCH.zip"
+          ditto -c -k --keepParent "$app" "$archive"
+          for icon in app-icon.icns app-icon-dark.icns; do
+            unzip -p "$archive" "Workspace Desktop.app/Contents/Resources/$icon" \
+              | cmp - "crates/workspace-desktop/assets/branding/$icon"
+          done
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           path: workspace-desktop-macos-${{ matrix.arch }}.zip
@@ -247,6 +252,9 @@ jobs:
             ditto -x -k "release-macos/$archive" "$signing_dir/verified/$arch"
             verified_app="$signing_dir/verified/$arch/Workspace Desktop.app"
             test -x "$verified_app/Contents/MacOS/workspace-desktop"
+            for icon in app-icon.icns app-icon-dark.icns; do
+              cmp "$app/Contents/Resources/$icon" "$verified_app/Contents/Resources/$icon"
+            done
             codesign --verify --strict "$verified_app"
             xcrun stapler validate "$verified_app"
           done
