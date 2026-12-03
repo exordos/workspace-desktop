@@ -379,6 +379,7 @@ impl Attachments {
     /// Забывает допуск и изображения старого открытия истории.
     pub(super) fn reset(&mut self, cx: &mut Context<Conversation>) {
         self.invalidate(|_| true, cx);
+        self.sticker_thumbs.clear(cx);
         self.access = None;
         self.focus.borrow_mut().clear();
     }
@@ -663,7 +664,9 @@ impl Cards {
         palette: Palette,
         app: &mut App,
     ) -> AnyElement {
-        if let Some(load) = self.sticker_load.clone() {
+        if self.enabled
+            && let Some(load) = self.sticker_load.clone()
+        {
             return self.sticker_thumbs.render(
                 id,
                 protected.map(|access| (row, access)),

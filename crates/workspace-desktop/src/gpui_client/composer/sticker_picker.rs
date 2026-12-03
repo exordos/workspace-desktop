@@ -12,7 +12,7 @@ use workspace_core::messenger::sticker_reference::sticker_markdown;
 use crate::gpui_client::{
     NextControl, PreviousControl,
     preferences::{Language, Preferences},
-    stickers::{StickerPicker, StickerPickerEvent},
+    stickers::{StickerPicker, StickerPickerEvent, forget_sticker_preview},
     ui::{Button, ButtonAppearance, EmojiPicker, EmojiSelection, Icon, Palette, popup},
 };
 
@@ -66,6 +66,31 @@ impl Composer {
     #[cfg(all(test, feature = "gpui-test"))]
     pub(in crate::gpui_client) fn tested_sticker_picker_open(&self) -> bool {
         self.media_popup.is_some()
+    }
+
+    /// Проверяет активную вкладку, когда GPUI ещё помнит геометрию скрытых элементов.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_sticker_tab_active(&self) -> bool {
+        self.media_popup
+            .as_ref()
+            .is_some_and(|picker| picker.tab == MediaTab::Stickers)
+    }
+
+    /// Читает состояние плитки текущего каталога, обходя устаревшие отладочные границы.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_sticker_picker_tile(
+        &self,
+        id: Uuid,
+        favorites: bool,
+        app: &gpui::App,
+    ) -> Option<(bool, bool)> {
+        self.media_popup
+            .as_ref()
+            .filter(|picker| picker.tab == MediaTab::Stickers)?
+            .stickers
+            .as_ref()?
+            .read(app)
+            .tested_tile(id, favorites, app)
     }
 
     /// Ждёт загрузки нового каталога перед нажатием кнопки управления.
@@ -263,11 +288,30 @@ impl Composer {
                         composer.submit_sticker(id, cx);
                         cx.notify();
                     }
-                    StickerPickerEvent::Deleted(id) => cx.emit(ComposerEvent::StickerDeleted(id)),
+                    StickerPickerEvent::Unavailable(id) => {
+                        cx.emit(ComposerEvent::StickerDeleted(id))
+                    }
                 }
             }
         });
         (view, selection)
+    }
+
+    /// Убирает подтверждённо недоступный в истории стикер из открытого и сохранённого каталога.
+    pub(in crate::gpui_client) fn invalidate_catalog_sticker(
+        &mut self,
+        id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(view) = self
+            .media_popup
+            .as_ref()
+            .and_then(|picker| picker.stickers.as_ref())
+        {
+            view.update(cx, |view, cx| view.remove_card(id, cx));
+        } else if let Some(runtime) = &self.draft_runtime {
+            forget_sticker_preview(runtime, &self.address, id, cx);
+        }
     }
 
     /// Возвращает фокус к кнопке, если нет незавершённой операции каталога.
@@ -383,28 +427,28 @@ impl Composer {
     fn render_media_tabs(&self, picker: &MediaPopup, palette: Palette, cx: &Context<Self>) -> Div {
         let language = self.language(cx);
         let target = cx.weak_entity();
-        div()
-            .flex()
-            .flex_none()
-            .gap_1()
-            .px_2()
-            .py_1()
-            .border_b_1()
-            .border_color(palette.border)
-            .children(
-                [
-                    (
-                        MediaTab::Emoji,
-                        "composer-emoji-tab",
-                        "desktop.messenger.emoji.tab",
-                    ),
-                    (
-                        MediaTab::Stickers,
-                        "composer-stickers-tab",
-                        "desktop.messenger.stickers.sticker",
-                    ),
-                ]
-                .map(|(tab, id, key)| {
+        let tabs = [
+            (
+                MediaTab::Emoji,
+                "composer-emoji-tab",
+                "desktop.messenger.emoji.tab",
+            ),
+            (
+                MediaTab::Stickers,
+                "composer-stickers-tab",
+                "desktop.messenger.stickers.sticker",
+            ),
+        ];
+        div().flex_none().px_1().pt_1().pb_1().child(
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(tabs.len() as u16)
+                .gap(px(2.))
+                .p(px(2.))
+                .rounded(px(9.))
+                .bg(palette.field)
+                .children(tabs.map(|(tab, id, key)| {
                     let mut button = Button::new(id, language.tr(key));
                     button.appearance = ButtonAppearance::Ghost;
                     button.disabled = (tab == MediaTab::Stickers
@@ -417,11 +461,14 @@ impl Composer {
                                 composer.switch_media_tab(tab, window, cx)
                             });
                         })
-                        .h(px(30.))
+                        .w_full()
+                        .min_w_0()
+                        .h(px(32.))
+                        .rounded(px(7.))
                         .when(tab == picker.tab, |button| button.bg(palette.card_selected))
                         .debug_selector(move || id.into())
-                }),
-            )
+                })),
+        )
     }
 
     /// Передаёт стикер в штатную очередь, не включая в снимок содержимое редактора.
