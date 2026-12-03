@@ -21,7 +21,6 @@ use super::{
 };
 use crate::gpui_client::{contracts::AccountSession, platform_window::header::WindowHeader};
 
-const HEIGHT: f32 = 77.;
 const SECTION_SIZE: f32 = 48.;
 const SECTION_GAP: f32 = 12.;
 const SECTION_ICON_SIZE: f32 = 32.;
@@ -133,6 +132,9 @@ impl EventEmitter<TopBarSelection> for TopBar {}
 impl EventEmitter<TopBarAction> for TopBar {}
 
 impl TopBar {
+    /// Общая высота панели разделов и компактного баннера уведомлений в логических пикселях.
+    pub(in crate::gpui_client) const HEIGHT: f32 = 77.;
+
     /// Создаёт закрытое меню и независимые точки фокуса.
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
@@ -485,7 +487,7 @@ impl TopBar {
         viewport: gpui::Size<gpui::Pixels>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let height = px(320.).min((viewport.height - px(HEIGHT + 4.)).max(px(32.)));
+        let height = px(320.).min((viewport.height - px(Self::HEIGHT + 4.)).max(px(32.)));
         menu_surface(
             "workspace-account-menu",
             palette,
@@ -782,7 +784,7 @@ impl Render for TopBar {
             .debug_selector(|| "workspace-top-bar".to_owned())
             .relative()
             .w_full()
-            .h(px(HEIGHT))
+            .h(px(Self::HEIGHT))
             .flex_none()
             .flex()
             .items_center()
@@ -886,7 +888,7 @@ impl Render for TopBar {
             .when(self.highlight.is_some(), |bar| {
                 let origin = point(
                     trigger_x,
-                    px((HEIGHT + TRIGGER_SIZE) / 2. + 6.) + account_drop,
+                    px((Self::HEIGHT + TRIGGER_SIZE) / 2. + 6.) + account_drop,
                 );
                 menu_navigation(bar, &self.menu_focus, cx, Self::menu_input).children(menu_layer(
                     viewport,
