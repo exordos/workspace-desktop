@@ -3,7 +3,11 @@
 
 use std::{borrow::Cow, ops::Range, sync::LazyLock};
 
-use markdown::{ParseOptions, mdast::Node, to_mdast};
+use markdown::{
+    ParseOptions,
+    mdast::{Node, ReferenceKind},
+    to_mdast,
+};
 
 use super::quick_reactions::{catalog_names, shortcode_glyph};
 
@@ -85,6 +89,9 @@ pub fn expand_markdown(source: &str) -> Cow<'_, str> {
                 }) =>
             {
                 // У автоссылки подпись является самим адресом.
+            }
+            Node::LinkReference(link) if link.reference_kind != ReferenceKind::Full => {
+                // В краткой записи текст ссылки служит её идентификатором.
             }
             Node::Image(_) | Node::ImageReference(_) => {}
             _ => pending.extend(node.children().into_iter().flatten().rev()),
@@ -222,5 +229,7 @@ mod tests {
             expand_markdown("[смотри :smile:][x]\n\n[x]: https://example.test/:smile:"),
             "[смотри 😄][x]\n\n[x]: https://example.test/:smile:"
         );
+        let short_references = "[:smile:] и [:smile:][]\n\n[:smile:]: https://example.test/";
+        assert_eq!(expand_markdown(short_references), short_references);
     }
 }
