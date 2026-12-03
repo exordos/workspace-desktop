@@ -475,6 +475,9 @@ fn load_verified_context(
     );
 
     let load_started = Instant::now();
+    // Собственный журнал Whisper может вывести слова из диктовки и путь к модели.
+    // Записываем только технические события из этого модуля.
+    whisper_rs::install_logging_hooks();
     let path = verified_path.to_string_lossy();
     let context = WhisperContext::new_with_params(&*path, WhisperContextParameters::default())
         .map_err(|_| RecognitionError::ModelLoad)?;
@@ -1099,8 +1102,9 @@ fn start_capture(
             drop(buffer);
             if !callback_first_seen.swap(true, Ordering::AcqRel) {
                 log::info!(
-                    "dictation session={session_id} state=first_audio_callback elapsed_ms={}",
-                    session_started.elapsed().as_millis()
+                    "dictation session={session_id} state=first_audio_callback elapsed_ms={} sample_rate_hz={sample_rate} samples={}",
+                    session_started.elapsed().as_millis(),
+                    block.samples.len(),
                 );
             }
             if callback_levels_enabled.load(Ordering::Acquire)
@@ -1193,6 +1197,7 @@ fn run_capture_loop(
     let max_samples = SAMPLE_RATE as usize * ROLLING_WINDOW_SECONDS;
     let minimum_samples = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1_000;
     let mut first_inference = true;
+    let mut has_emitted_text = false;
     let mut last_inference = Instant::now();
     let mut assembler = TranscriptAssembler::new(session_id);
     let mut processed_until = 0_u64; // Последняя позиция аудио, переданная модели независимо от текста.
@@ -1210,7 +1215,13 @@ fn run_capture_loop(
             Ok(SessionCommand::Stop(requested_at)) => {
                 stop = true;
                 stop_requested_at = Some(requested_at);
-                log::debug!("dictation session={session_id} state=stop_requested");
+                log::info!(
+                    "dictation session={session_id} state=stop_requested elapsed_ms={} queue_ms={}",
+                    requested_at
+                        .saturating_duration_since(session_started)
+                        .as_millis(),
+                    requested_at.elapsed().as_millis(),
+                );
             }
             Err(RecvTimeoutError::Disconnected) => {
                 stop = true;
@@ -1262,36 +1273,43 @@ fn run_capture_loop(
             failed = true;
             break;
         }
-        first_inference = false;
         last_inference = Instant::now();
-        let inference_started = Instant::now();
-        log::debug!(
-            "dictation session={session_id} state=inference_started elapsed_ms={} audio_ms={}",
+        let level = if first_inference {
+            log::Level::Info
+        } else {
+            log::Level::Debug
+        };
+        let audio_ms = window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
+        log::log!(
+            level,
+            "dictation session={session_id} state=inference_started elapsed_ms={} audio_ms={audio_ms}",
             session_started.elapsed().as_millis(),
-            window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64
         );
+        first_inference = false;
         match transcriber.transcribe(&window.samples) {
             Ok(segments) => {
                 if cancelled.load(Ordering::Acquire) {
                     cancelled_session = true;
                     continue;
                 }
-                log::debug!(
-                    "dictation session={session_id} state=rolling_inference_complete elapsed_ms={} inference_ms={} audio_ms={} segments={}",
-                    session_started.elapsed().as_millis(),
-                    inference_started.elapsed().as_millis(),
-                    window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64,
-                    segments.len()
-                );
                 let snapshot = assembler.update(&window, &segments, false);
+                log::log!(
+                    level,
+                    "dictation session={session_id} state=rolling_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={} has_text={}",
+                    session_started.elapsed().as_millis(),
+                    last_inference.elapsed().as_millis(),
+                    segments.len(),
+                    !snapshot.text.is_empty()
+                );
                 processed_until = window
                     .start_sample
                     .saturating_add(window.samples.len() as u64);
-                let is_first_snapshot = snapshot.revision == 1;
-                if is_first_snapshot {
+                if !has_emitted_text && !snapshot.text.is_empty() {
+                    has_emitted_text = true;
                     log::info!(
-                        "dictation session={session_id} state=first_snapshot elapsed_ms={}",
-                        session_started.elapsed().as_millis()
+                        "dictation session={session_id} state=first_text_snapshot elapsed_ms={} revision={}",
+                        session_started.elapsed().as_millis(),
+                        snapshot.revision,
                     );
                 }
                 send_event(&events, RecognitionEvent::Snapshot(snapshot));
@@ -1300,7 +1318,7 @@ fn run_capture_loop(
                 log::warn!(
                     "dictation session={session_id} state=rolling_inference_failed elapsed_ms={} inference_ms={}",
                     session_started.elapsed().as_millis(),
-                    inference_started.elapsed().as_millis()
+                    last_inference.elapsed().as_millis()
                 );
                 send_event(&events, RecognitionEvent::Failed(error));
                 failed = true;
@@ -1322,7 +1340,6 @@ fn run_capture_loop(
         capture_enabled.store(false, Ordering::Release);
         capture.stop();
         close_capture(&buffer, &capture_enabled);
-        log::info!("dictation session={session_id} state=final_inference_started");
         let window = buffer
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -1346,19 +1363,26 @@ fn run_capture_loop(
             failed = true;
         }
         if !failed && !window.samples.is_empty() {
+            let inference_started = Instant::now();
+            let audio_ms = window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64;
+            log::info!(
+                "dictation session={session_id} state=final_inference_started elapsed_ms={} audio_ms={audio_ms}",
+                session_started.elapsed().as_millis()
+            );
             let result = transcriber.transcribe(&window.samples);
             if cancelled.load(Ordering::Acquire) {
                 cancelled_session = true;
             } else {
                 match result {
                     Ok(segments) => {
-                        log::info!(
-                            "dictation session={session_id} state=final_inference_complete elapsed_ms={} audio_ms={} segments={}",
-                            session_started.elapsed().as_millis(),
-                            window.samples.len() as u64 * 1000 / SAMPLE_RATE as u64,
-                            segments.len()
-                        );
                         let snapshot = assembler.update(&window, &segments, true);
+                        log::info!(
+                            "dictation session={session_id} state=final_inference_complete elapsed_ms={} inference_ms={} audio_ms={audio_ms} segments={} has_text={}",
+                            session_started.elapsed().as_millis(),
+                            inference_started.elapsed().as_millis(),
+                            segments.len(),
+                            !snapshot.text.is_empty(),
+                        );
                         send_event(&events, RecognitionEvent::Snapshot(snapshot));
                     }
                     Err(error) => {
@@ -1369,6 +1393,9 @@ fn run_capture_loop(
                 }
             }
         } else if !failed {
+            log::info!(
+                "dictation session={session_id} state=final_inference_skipped reason=no_audio"
+            );
             let snapshot = assembler.update(&window, &[], true);
             send_event(&events, RecognitionEvent::Snapshot(snapshot));
         }
@@ -1471,6 +1498,14 @@ impl ModelLoader for CachedModelLoader {
         session_started: Instant,
     ) -> Result<Box<dyn Transcriber>, RecognitionError> {
         let (context, lease) = load_model_context(store, session_id, session_started)?;
+        let cpu = whisper_rs::SystemInfo::default();
+        log::info!(
+            "dictation session={session_id} state=whisper_cpu avx={} avx2={} fma={} f16c={}",
+            cpu.avx,
+            cpu.avx2,
+            cpu.fma,
+            cpu.f16c,
+        );
         Ok(Box::new(WhisperTranscriber {
             context,
             _lease: lease,
@@ -1584,6 +1619,7 @@ impl Transcriber for WhisperTranscriber {
         params.set_n_threads(4);
         params.set_no_context(true);
         params.set_suppress_blank(true);
+        params.set_print_progress(false);
         state
             .full(params, samples)
             .map_err(|_| RecognitionError::Transcription)?;
@@ -1731,6 +1767,59 @@ fn normalized_word(word: &str) -> String {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    /// Проверяет настоящее распознавание короткого и полного фрагмента русской речи.
+    #[test]
+    #[ignore = "нужны WORKSPACE_DICTATION_TEST_PROFILE и WORKSPACE_DICTATION_TEST_PCM"]
+    fn whisper_transcribes_russian_pcm() {
+        let profile = std::env::var_os("WORKSPACE_DICTATION_TEST_PROFILE")
+            .expect("укажите каталог профиля с проверенной моделью Whisper");
+        let pcm_path = std::env::var_os("WORKSPACE_DICTATION_TEST_PCM")
+            .expect("укажите тестовое моно PCM s16le с частотой 16 кГц");
+        let pcm = std::fs::read(pcm_path).expect("не удалось прочитать тестовое PCM");
+        let mut frames = pcm.chunks_exact(2);
+        let samples: Vec<_> = frames
+            .by_ref()
+            .map(|pair| f32::from(i16::from_le_bytes([pair[0], pair[1]])) / 32768.)
+            .collect();
+        let first_window_len = SAMPLE_RATE as usize * FIRST_SNAPSHOT_MILLISECONDS / 1000;
+        assert!(
+            frames.remainder().is_empty() && samples.len() > first_window_len,
+            "тестовое PCM должно содержать больше 1,2 секунды целых 16-битных образцов"
+        );
+
+        let store = LocalModelStore::new(profile);
+        let session_id = Uuid::new_v4();
+        let mut transcriber = CachedModelLoader
+            .load(&store, session_id, Instant::now())
+            .expect("Whisper должен загрузить модель из профиля");
+        eprintln!("Whisper CPU: {:?}", whisper_rs::SystemInfo::default());
+        let mut assembler = TranscriptAssembler::new(session_id);
+        for (samples, final_pass, expected) in [
+            (&samples[..first_window_len], false, "привет"),
+            (&samples[..], true, "русского текста"),
+        ] {
+            let window = AudioWindow {
+                start_sample: 0,
+                samples: samples.to_vec(),
+            };
+            let started = Instant::now();
+            let segments = transcriber
+                .transcribe(&window.samples)
+                .expect("Whisper должен обработать тестовую речь");
+            let snapshot = assembler.update(&window, &segments, final_pass);
+            eprintln!(
+                "final={final_pass} audio_ms={} inference_ms={} segments={}",
+                samples.len() * 1000 / SAMPLE_RATE as usize,
+                started.elapsed().as_millis(),
+                segments.len(),
+            );
+            assert!(
+                snapshot.text.to_lowercase().contains(expected),
+                "в снимке должно быть «{expected}»"
+            );
+        }
+    }
 
     /// Источник для теста передаёт блоки сразу, не включая настоящий микрофон.
     struct FakeCaptureFactory {
