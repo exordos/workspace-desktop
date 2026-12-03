@@ -92,7 +92,6 @@
   "desktop.messenger.history.chatKeyUpdated": "Chat key updated",
   "desktop.messenger.history.deliveryNoAccess": "Chat or topic unavailable",
   "desktop.messenger.history.deliveryPlaintextUnavailable": "Sending plaintext is unavailable",
-  "desktop.messenger.history.deliveryQueued": "Queued",
   "desktop.messenger.history.deliveryRejected": "Not sent",
   "desktop.messenger.history.deliveryUnknown": "Delivery uncertain. Looking for the message",
   "desktop.messenger.history.encryptedMessage": "Encrypted message",

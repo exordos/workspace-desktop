@@ -147,7 +147,6 @@
   "desktop.messenger.history.chatKeyUpdated": "Ключ чата обновлён",
   "desktop.messenger.history.deliveryNoAccess": "Чат или тема недоступны",
   "desktop.messenger.history.deliveryPlaintextUnavailable": "Отправка открытого текста недоступна",
-  "desktop.messenger.history.deliveryQueued": "В очереди",
   "desktop.messenger.history.deliveryRejected": "Не отправлено",
   "desktop.messenger.history.deliveryUnknown": "Исход неизвестен. Ищем сообщение",
   "desktop.messenger.history.encryptedMessage": "Зашифрованное сообщение",
