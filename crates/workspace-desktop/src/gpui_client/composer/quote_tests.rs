@@ -83,7 +83,6 @@ fn message_menu_copies_only_the_link_at_the_pointer(cx: &mut TestAppContext) {
     assert!(ui.debug_bounds("history-select-message").is_some());
     assert!(ui.debug_bounds("history-delete-message").is_none());
 
-    click(ui, "history-select-message");
     assert!(ui.debug_bounds("history-copy-link").is_some());
     click(ui, "history-copy-link");
     let copied = ui.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
@@ -92,6 +91,66 @@ fn message_menu_copies_only_the_link_at_the_pointer(cx: &mut TestAppContext) {
     choose(ui, MESSAGE, "history-copy-message");
     let copied = ui.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(copied.as_deref(), Some(text));
+}
+
+/// Отвечает на отмеченные сообщения в порядке кликов и сохраняет исходный ввод.
+#[gpui::test]
+fn message_selection_reply_carries_draft_into_the_first_tab(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        history(),
+        vec![],
+        ui,
+    );
+    allow(&requests, Ok(TOPIC), ui);
+    paste(ui, "Текст до выбора");
+
+    choose(ui, SECOND, "history-select-message");
+    ui.update(|window, app| window.draw(app).clear());
+    assert!(
+        ui.debug_bounds("history-selection-checked-00000000-0000-0000-0000-0000000007d3-true")
+            .is_some()
+    );
+    click(
+        ui,
+        "history-selection-checkbox-00000000-0000-0000-0000-0000000007d1",
+    );
+    ui.update(|window, app| window.draw(app).clear());
+    let incoming = ui
+        .debug_bounds("history-selection-checked-00000000-0000-0000-0000-0000000007d1-true")
+        .expect("галочка входящего сообщения");
+    let outgoing = ui
+        .debug_bounds("history-selection-checked-00000000-0000-0000-0000-0000000007d3-true")
+        .expect("галочка исходящего сообщения");
+    assert_eq!(incoming.center().x, outgoing.center().x);
+    assert!(ui.read(|app| view.read(app).tested_message_selection_ids() == [SECOND, MESSAGE]));
+    assert!(ui.read(|app| view.read(app).history_and_editor_focus(app).1.is_none()));
+    assert_ne!(
+        ui.update(|window, app| view.read(app).keyboard_focus(window, app)),
+        Some("редактор"),
+    );
+    click(ui, "history-selection-reply");
+    ui.update(|window, app| window.draw(app).clear());
+
+    assert!(!ui.read(|app| view.read(app).message_selection.is_active()));
+    assert!(ui.debug_bounds("composer-reply-tab-1").is_some());
+    assert_eq!(
+        ui.update(|window, app| view.read(app).keyboard_focus(window, app)),
+        Some("редактор")
+    );
+    assert!(draft(&view, ui).is_empty());
+    click(ui, "composer-reply-tab-0");
+    assert_eq!(draft(&view, ui), "Текст до выбора");
+    click(ui, "conversation-send");
+
+    let queued = next(&requests.save, "ответ на два сообщения");
+    assert_eq!(
+        queued.input.markdown,
+        format!("[Вы](urn:quote:{SECOND})\n\nТекст до выбора\n\n[Участник](urn:quote:{MESSAGE})")
+    );
+    saved(queued, None, ui);
 }
 
 /// Пропускает недоступный ответ и пересылку, когда меню открыли клавиатурой.

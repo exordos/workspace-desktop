@@ -350,7 +350,7 @@ impl Conversation {
                 .chain(download)
                 .chain(link)
                 .chain([(Action::Copy, true), permalink])
-                .chain((!protected).then_some((Action::Select, false))),
+                .chain((!protected).then_some((Action::Select, self.can_select_message(id)))),
         );
 
         if own && !self.is_archived() {
@@ -490,7 +490,7 @@ impl Conversation {
                     self.save_history_attachment(key, window, cx);
                 }
             }
-            Action::Select => {}
+            Action::Select => self.toggle_message_selection(id, window, cx),
         }
     }
 

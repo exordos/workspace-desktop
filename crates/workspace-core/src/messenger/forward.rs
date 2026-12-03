@@ -1,6 +1,11 @@
 //! Кодирует нативную пересылку, разбирает снимок сообщения и проверяет её точные маршруты.
 
-use std::{borrow::Cow, fmt::Write, ops::Range};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt::Write,
+    ops::Range,
+};
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use markdown::{ParseOptions, mdast::Node, to_mdast};
@@ -11,7 +16,7 @@ use crate::{
     auth::Service,
     context::{OwnerContext, SessionGeneration},
     storage::{DraftScope, HistoryScope, HistoryTime, PreparedSend},
-    sync::{MAX_MESSAGE_CHARACTERS, PrepareSendError, Sync, SyncError},
+    sync::{ForwardPermit, MAX_MESSAGE_CHARACTERS, PrepareSendError, Sync, SyncError},
 };
 
 use super::{
@@ -263,9 +268,10 @@ pub enum ProtectedForwardError {
 }
 
 /// Выбирает допустимое тело снимка для старого маршрута фрагментов или меню сообщения.
+#[derive(Clone, Copy)]
 enum ForwardContent<'a> {
-    Protected,
-    Message(Option<&'a str>),
+    Protected,                // Полный снимок с защищёнными ссылками оригинала.
+    Message(Option<&'a str>), // None пересылает полный снимок, Some — открытый фрагмент.
 }
 
 /// Проверяет, поддерживает ли очередь пересылку такого тела в обычную тему.
@@ -313,7 +319,7 @@ impl MessengerSource {
             sync,
             owner,
             generation,
-            origin,
+            std::slice::from_ref(origin),
             target,
             ForwardContent::Protected,
         )
@@ -334,84 +340,163 @@ impl MessengerSource {
             sync,
             owner,
             generation,
-            origin,
+            std::slice::from_ref(origin),
             target,
             ForwardContent::Message(fragment),
         )
         .await
     }
 
-    /// Проверяет источник и цель в той же сессии, затем сохраняет готовую пересылку.
+    /// Ставит подтверждённые оригиналы в одну запись очереди в переданном порядке.
+    pub async fn prepare_messages_forward(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        origins: &[ForwardOrigin],
+        target: HistoryScope,
+    ) -> Result<PreparedSend, ProtectedForwardError> {
+        self.prepare_forward_content(
+            sync,
+            owner,
+            generation,
+            origins,
+            target,
+            ForwardContent::Message(None),
+        )
+        .await
+    }
+
+    /// Проверяет каждый оригинал и цель в одной сессии, затем сохраняет общий снимок.
     async fn prepare_forward_content(
         &self,
         sync: &Sync,
         owner: &OwnerContext,
         generation: SessionGeneration,
-        origin: &ForwardOrigin,
+        origins: &[ForwardOrigin],
         target: HistoryScope,
         content: ForwardContent<'_>,
     ) -> Result<PreparedSend, ProtectedForwardError> {
+        let mut ids = HashSet::new();
+        if origins.is_empty()
+            || origins
+                .iter()
+                .any(|origin| origin.message_id.is_nil() || !ids.insert(origin.message_id))
+        {
+            return Err(ProtectedForwardError::InvalidSource);
+        }
+
+        let streams: Vec<_> = origins
+            .iter()
+            .map(|origin| origin.scope.stream_id)
+            .chain(std::iter::once(target.stream_id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
         let access = sync
-            .prepare_fragment_origins(
-                owner,
-                generation,
-                &[origin.scope.stream_id, target.stream_id],
-            )
+            .prepare_fragment_origins(owner, generation, &streams)
             .map_err(SyncError::from)?;
         let token = sync
             .auth()
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await
             .map_err(SyncError::from)?;
-        let source_is_direct = self
+        let destination_revision = target
+            .topic_id
+            .map(|_| sync.storage().media_access_revision(owner, target))
+            .transpose()
+            .map_err(SyncError::from)?;
+        let mut originals = Vec::new();
+        let mut stream_kinds = HashMap::new();
+        let mut markdown = String::new();
+        let mut characters = 0;
+        for origin in origins {
+            let source_is_direct = match stream_kinds.entry(origin.scope.stream_id) {
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(
+                    self.rest
+                        .forward_source_is_direct(owner, &token, origin.scope.stream_id)
+                        .await
+                        .map_err(SourceCheckError::from)?,
+                ),
+            };
+            let (original, fence) = self
+                .quote_original_with_fence(
+                    sync,
+                    owner,
+                    generation,
+                    Some(origin.scope),
+                    origin.message_id,
+                )
+                .await
+                .map_err(SourceCheckError::from)?;
+            let stored = original
+                .body
+                .markdown()
+                .ok_or(ProtectedForwardError::InvalidSource)?;
+            let (snapshot, plain) = forward_snapshot(stored, content)?;
+            let card = ForwardReference {
+                id: original.id,
+                author: display_or_id(
+                    &origin.author,
+                    original.metadata.author_id.unwrap_or(original.id),
+                ),
+                snapshot: snapshot.to_owned(),
+                plain,
+                source: Some(ForwardSource {
+                    label: display_or_id(&origin.chat, original.stream_id),
+                    direct: source_is_direct,
+                    created_at: original.metadata.created_at.clone(),
+                }),
+            }
+            .to_markdown();
+            if !markdown.is_empty() {
+                markdown.push_str("\n\n");
+                characters += 2;
+            }
+            characters += card.chars().count();
+            if characters > MAX_MESSAGE_CHARACTERS {
+                return Err(ProtectedForwardError::TooLong);
+            }
+            markdown.push_str(&card);
+            originals.push((original, fence));
+        }
+        let (topic_id, direct) = self
             .rest
-            .forward_source_is_direct(owner, &token, origin.scope.stream_id)
-            .await
-            .map_err(SourceCheckError::from)?;
-        let topic_id = self.rest.fragment_send_topic(owner, &token, target).await?;
-        let (original, fence) = self
-            .quote_original_with_fence(
-                sync,
-                owner,
-                generation,
-                Some(origin.scope),
-                origin.message_id,
-            )
-            .await
-            .map_err(SourceCheckError::from)?;
-        let stored = original
-            .body
-            .markdown()
-            .ok_or(ProtectedForwardError::InvalidSource)?;
-        let (snapshot, plain) = forward_snapshot(stored, content)?;
-        let markdown = ForwardReference {
-            id: original.id,
-            author: display_or_id(
-                &origin.author,
-                original.metadata.author_id.unwrap_or(original.id),
-            ),
-            snapshot: snapshot.to_owned(),
-            plain,
-            source: Some(ForwardSource {
-                label: display_or_id(&origin.chat, original.stream_id),
-                direct: source_is_direct,
-                created_at: original.metadata.created_at.clone(),
-            }),
-        }
-        .to_markdown();
-        if markdown.chars().count() > MAX_MESSAGE_CHARACTERS {
-            return Err(ProtectedForwardError::TooLong);
-        }
+            .resolve_fragment_send_topic(owner, &token, target)
+            .await?;
+        let destination = DraftScope {
+            stream_id: target.stream_id,
+            topic_id,
+        };
+        // У лички точная тема становится известна только после ответа стрима. Её версию
+        // проверяем до запроса самой темы, как и для явной цели.
+        let destination_revision = match destination_revision {
+            Some(revision) => revision,
+            None => sync
+                .storage()
+                .media_access_revision(
+                    owner,
+                    HistoryScope {
+                        stream_id: target.stream_id,
+                        topic_id: Some(topic_id),
+                    },
+                )
+                .map_err(SyncError::from)?,
+        };
+        self.rest
+            .check_fragment_send_topic(owner, &token, destination, direct)
+            .await?;
         Ok(sync.prepare_forward(
             owner,
             generation,
-            DraftScope {
-                stream_id: target.stream_id,
-                topic_id,
-            },
+            destination,
             markdown,
-            (&original, fence),
-            &access,
+            ForwardPermit {
+                originals: &originals,
+                streams: &access,
+                destination_revision,
+            },
         )?)
     }
 }

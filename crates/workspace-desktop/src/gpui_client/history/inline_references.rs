@@ -552,6 +552,7 @@ impl InlineText {
                     {
                         return;
                     }
+                    cx.stop_propagation();
                     let _ = open.update(cx, |view, cx| {
                         view.activate_inline_reference(row, &clicks[index].1, window, cx);
                     });

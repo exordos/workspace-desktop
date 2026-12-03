@@ -11,7 +11,7 @@ use super::{Icon, Palette, animation::Motion};
 
 const TRANSITION_TIME: Duration = Duration::from_millis(120);
 
-/// Отметка управляемого чекбокса размером 16 × 16 px.
+/// Отметка управляемого чекбокса с размером и цветами по месту использования.
 #[derive(IntoElement)]
 pub struct Checkbox {
     id: ElementId,          // Стабильный ключ отметки внутри строки.
@@ -22,11 +22,13 @@ pub struct Checkbox {
 
 /// Визуальные свойства отметки в состоянии выбора и без него.
 struct Appearance {
-    radius: Pixels,     // Радиус скругления границы.
-    check_size: Pixels, // Длина стороны иконки галочки.
-    border: Hsla,       // Цвет границы пустой отметки.
-    fill: Hsla,         // Цвет заливки и границы выбранной отметки.
-    check: Hsla,        // Цвет галочки на выбранной отметке.
+    size: Pixels,         // Длина стороны отметки.
+    radius: Pixels,       // Радиус скругления границы.
+    check_size: Pixels,   // Длина стороны иконки галочки.
+    border: Hsla,         // Цвет границы пустой отметки.
+    checked_border: Hsla, // Цвет границы выбранной отметки.
+    fill: Hsla,           // Цвет заливки выбранной отметки.
+    check: Hsla,          // Цвет галочки на выбранной отметке.
 }
 
 impl Checkbox {
@@ -36,9 +38,35 @@ impl Checkbox {
             id: id.into(),
             checked,
             appearance: Appearance {
+                size: px(16.),
                 radius: px(8.),
                 check_size: px(8.),
                 border: color,
+                checked_border: color,
+                fill: color,
+                check: rgb(0xffffff).into(),
+            },
+            motion,
+        }
+    }
+
+    /// Создаёт круглую отметку сообщения с контрастным пустым контуром.
+    pub fn message(
+        id: impl Into<ElementId>,
+        checked: bool,
+        palette: Palette,
+        color: Hsla,
+        motion: Motion,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            checked,
+            appearance: Appearance {
+                size: px(20.),
+                radius: px(10.),
+                check_size: px(12.),
+                border: palette.text,
+                checked_border: palette.text,
                 fill: color,
                 check: rgb(0xffffff).into(),
             },
@@ -57,9 +85,11 @@ impl Checkbox {
             id: id.into(),
             checked,
             appearance: Appearance {
+                size: px(16.),
                 radius: px(3.),
                 check_size: px(12.),
                 border: palette.icon,
+                checked_border: palette.accent,
                 fill: palette.accent,
                 check: palette.on_accent,
             },
@@ -71,14 +101,18 @@ impl Checkbox {
     fn indicator(&self, progress: f32) -> Div {
         let appearance = &self.appearance;
         div()
-            .size(px(16.))
+            .size(appearance.size)
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
             .rounded(appearance.radius)
             .border_1()
-            .border_color(appearance.border.blend(appearance.fill.opacity(progress)))
+            .border_color(
+                appearance
+                    .border
+                    .blend(appearance.checked_border.opacity(progress)),
+            )
             .when(progress > 0., |indicator| {
                 indicator.bg(appearance.fill.opacity(progress)).child(
                     Icon::Check
