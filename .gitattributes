@@ -1,2 +1,5 @@
 tools/workspace-stand/stand.sh text eol=lf
 tools/workspace-stand/backend.conf text eol=lf
+crates/workspace-desktop/assets/branding/*.svg text eol=lf
+packaging/linux/*.desktop text eol=lf
+packaging/linux/*.sh text eol=lf

@@ -1,0 +1,3 @@
+// GPUI и проводник используют ресурс 1. Окно меняет его на ресурс 2 при тёмной теме оболочки.
+1 ICON "assets/branding/app-icon.ico"
+2 ICON "assets/branding/app-icon-dark.ico"

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Workspace Desktop
+Exec=/usr/bin/env ./workspace-desktop
+Icon=com.exordos.workspace-desktop
+Terminal=false
+StartupWMClass=com.exordos.workspace-desktop
+Categories=Network;

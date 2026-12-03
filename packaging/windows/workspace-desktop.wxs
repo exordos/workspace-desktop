@@ -6,6 +6,8 @@
     <MajorUpgrade Schedule="afterInstallInitialize" AllowSameVersionUpgrades="yes"
                   DowngradeErrorMessage="A newer version of Workspace Desktop is already installed." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="WorkspaceDesktop.ico" SourceFile="$(var.AppIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="WorkspaceDesktop.ico" />
 
     <!-- MSI сравнивает только числовую версию. RC проверяет, не установлен ли уже стабильный выпуск с тем же номером. -->
     <?if $(var.Prerelease) = yes ?>
@@ -33,6 +35,7 @@
             <?endif?>
             <Component Id="DesktopClient" Guid="03EA48E7-05FE-47E0-AB65-4F490EAB5199" Win64="yes">
               <File Id="DesktopExe" Source="$(var.Executable)" Name="workspace-desktop.exe">
+                <!-- Ярлык в меню «Пуск» берёт значок из DesktopExe. -->
                 <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
                           Name="Workspace Desktop" Advertise="no" WorkingDirectory="INSTALLFOLDER" />
               </File>
