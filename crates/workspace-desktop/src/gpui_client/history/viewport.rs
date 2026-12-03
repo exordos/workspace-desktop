@@ -1850,10 +1850,6 @@ fn message_row(
         own: row.own,
         delivery: row.delivery,
     };
-    let external_author = row
-        .encrypted
-        .as_ref()
-        .and_then(|_| bubble.take_author_header(bubble_palette));
     let confirmed_message = row.confirmed();
     let reactions = row.reactions(controls);
     let chips = reactions.map_or_else(Vec::new, |reactions| {
@@ -1930,6 +1926,7 @@ fn message_row(
     let mut has_terminal_text = false;
     let mut readable = protected_call.is_some();
     let mut compact_placeholder = false;
+    let mut standalone_sticker = false;
     let content = if is_call_bubble || protected_call.is_some() {
         None
     } else if let Some(state) = &row.encrypted {
@@ -1945,6 +1942,7 @@ fn message_row(
                 let protected_tail = has_terminal_text.then_some(metadata).flatten();
                 let body = if let Some(layout) = controls.protected.get(&id) {
                     has_body = !separate_album || layout.has_footer();
+                    standalone_sticker = layout.is_standalone_sticker();
                     layout.render(
                         id,
                         text,
@@ -2001,16 +1999,12 @@ fn message_row(
             ))
         }
     } else if let Some(sticker_id) = standalone_sticker_id(&row.body.text) {
+        standalone_sticker = true;
         let content = match (extras.media, extras.app.as_deref_mut()) {
             (Some(cards), Some(app)) => {
                 cards.render_sticker(sticker_id, id, None, controls.locale, bubble_palette, app)
             }
-            _ => label(
-                bubble_palette,
-                TextRole::Caption,
-                controls.locale.tr("desktop.messenger.stickers.unavailable"),
-            )
-            .into_any_element(),
+            _ => Cards::unavailable_sticker(sticker_id, controls.locale, bubble_palette),
         };
         Some(content)
     } else if let Some(cards) = extras.media.filter(|_| !row.media.is_empty()) {
@@ -2199,6 +2193,14 @@ fn message_row(
             )
         }
     };
+    let external_author = (row.encrypted.is_some() || standalone_sticker)
+        .then(|| bubble.take_author_header(bubble_palette))
+        .flatten();
+    let (sticker_content, content) = if standalone_sticker {
+        (content, None)
+    } else {
+        (None, content)
+    };
     let accessory = extras.accessory.or_else(|| {
         let canonical = row.retry_send?;
         let conversation = controls.conversation.clone()?;
@@ -2348,6 +2350,15 @@ fn message_row(
             id,
             expected_body,
             controls.conversation.clone(),
+            accessory,
+            overlay,
+        )
+    } else if let Some(sticker) = sticker_content {
+        bubble.render_standalone_media(
+            (gpui::ElementId::from(id), "sticker").into(),
+            bubble_palette,
+            sticker,
+            Cards::STICKER_SIDE,
             accessory,
             overlay,
         )
@@ -4189,8 +4200,12 @@ fn build_rows(
             let stamp = local.history_stamp(&message.metadata.created_at);
             let (body, media) =
                 prepare_row_body(prepared, message.id, text, true, encrypted.is_some());
-            let plain_text =
-                encrypted.is_none() && service.is_none() && media.is_empty() && body.plain();
+            // Стикеру нужен доступ к загрузчику медиа, которого нет у кешированной строки текста.
+            let plain_text = encrypted.is_none()
+                && service.is_none()
+                && media.is_empty()
+                && body.plain()
+                && standalone_sticker_id(text).is_none();
             Row {
                 id: message.id,
                 own,
