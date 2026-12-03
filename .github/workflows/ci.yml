@@ -204,7 +204,9 @@ jobs:
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: macos-release-packages
-          path: release-macos/*.zip
+          path: |
+            release-macos/*.dmg
+            release-macos/*.zip
           if-no-files-found: error
           retention-days: 14
 
@@ -231,7 +233,7 @@ jobs:
         with:
           name: macos-release-packages
           path: release-assets
-      - name: Create the release with all four packages
+      - name: Publish signed disk images and release packages
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -249,5 +251,7 @@ jobs:
           gh release create "$RELEASE_TAG" "${options[@]}" \
             'release-assets/workspace-desktop-linux-x64.tar.gz#Linux x64' \
             'release-assets/workspace-desktop-windows-x64.msi#Windows x64 installer (MSI)' \
-            'release-assets/workspace-desktop-macos-x86_64.zip#macOS Intel x64' \
-            'release-assets/workspace-desktop-macos-arm64.zip#macOS ARM64'
+            'release-assets/workspace-desktop-macos-x86_64.dmg#macOS Intel (DMG)' \
+            'release-assets/workspace-desktop-macos-arm64.dmg#macOS Apple Silicon (DMG)' \
+            'release-assets/workspace-desktop-macos-x86_64.zip#macOS Intel (ZIP)' \
+            'release-assets/workspace-desktop-macos-arm64.zip#macOS Apple Silicon (ZIP)'
