@@ -98,7 +98,11 @@ for arch in x86_64 arm64; do
   ln -s /Applications "$image_source/Applications"
 
   image="$output/workspace-desktop-macos-$arch.dmg"
-  hdiutil create -srcfolder "$image_source" -volname 'Workspace Desktop' -format UDZO -o "$image"
+  # Оставляем запас для метаданных файловой системы и копирования подписанного приложения.
+  image_source_kib=$(du -Ask "$image_source" | cut -f1)
+  image_kib=$((image_source_kib + image_source_kib / 4 + 65536))
+  hdiutil create -srcfolder "$image_source" -size "${image_kib}k" \
+    -volname 'Workspace Desktop' -format UDZO -o "$image"
   bundle_id=$(plutil -extract CFBundleIdentifier raw "$info")
   codesign --keychain "$keychain" --sign "$identity" --timestamp \
     --identifier "$bundle_id.dmg.$arch" "$image"
