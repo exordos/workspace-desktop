@@ -1,24 +1,23 @@
 import hashlib
 import json
+import pathlib
 import subprocess
 import tempfile
 import unittest
 import zipfile
-from pathlib import Path
 
-SCRIPT = Path(__file__).resolve().parents[1] / "build-update-policy.py"
+
+SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "build-update-policy.py"
 
 
 class BuildUpdatePolicyTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp.name)
+        self.root = pathlib.Path(self.temp.name)
         self.packages = self.root / "packages"
         self.packages.mkdir()
         for name in ("workspace-desktop-windows-x64.msi", "workspace-desktop-linux-x64.tar.gz"):
             (self.packages / name).write_bytes(("package:" + name).encode())
-        with zipfile.ZipFile(self.packages / "workspace-desktop-macos-x86_64.zip", "w") as archive:
-            archive.writestr("Workspace Desktop.app/Contents/Info.plist", b"<?xml version='1.0'?><plist version='1.0'><dict><key>LSMinimumSystemVersion</key><string>11.0</string></dict></plist>")
         with zipfile.ZipFile(self.packages / "workspace-desktop-macos-arm64.zip", "w") as archive:
             archive.writestr("Workspace Desktop.app/Contents/Info.plist", b"<?xml version='1.0'?><plist version='1.0'><dict><key>LSMinimumSystemVersion</key><string>12.0</string></dict></plist>")
         self.policy = self.root / "policy.json"
@@ -38,6 +37,7 @@ class BuildUpdatePolicyTests(unittest.TestCase):
         self.assertEqual(payload["product"], "workspace-desktop")
         self.assertEqual(payload["channel"], "stable")
         self.assertEqual(payload["releaseVersion"], "1.2.3")
+        self.assertEqual(set(payload["packages"]), {"macos-aarch64", "windows-x86_64", "linux-x86_64"})
         self.assertEqual(payload["packages"]["macos-aarch64"]["minimumOsVersion"], "12.0")
         self.assertNotIn("minimumOsVersion", payload["packages"]["linux-x86_64"])
         for platform, item in payload["packages"].items():
@@ -50,6 +50,12 @@ class BuildUpdatePolicyTests(unittest.TestCase):
         result = self.run_script()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("duplicate JSON field", result.stderr)
+
+    def test_requires_the_apple_silicon_package(self):
+        (self.packages / "workspace-desktop-macos-arm64.zip").unlink()
+        result = self.run_script()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or empty package: workspace-desktop-macos-arm64.zip", result.stderr)
 
     def test_rejects_malformed_and_unknown_policy(self):
         policy = json.loads(self.policy.read_text())
