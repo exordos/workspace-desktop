@@ -976,9 +976,9 @@ fn sticker_submission_preserves_the_composer_draft(cx: &mut TestAppContext) {
     publish(&requests, Load::Read(7), vec![], vec![], ui);
 }
 
-/// Передаёт Unicode в очередь и хранит исходный черновик до подтверждения.
+/// Передаёт Unicode в очередь и сразу освобождает поле для следующего сообщения.
 #[gpui::test]
-fn composer_sends_known_shortcodes_without_changing_the_pending_draft(cx: &mut TestAppContext) {
+fn composer_sends_known_shortcodes_and_clears_the_draft(cx: &mut TestAppContext) {
     let (view, ui, requests) = start(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
@@ -991,7 +991,7 @@ fn composer_sends_known_shortcodes_without_changing_the_pending_draft(cx: &mut T
         submission.input.markdown,
         "Привет 😄 `:smile:` :smi :unknown:"
     );
-    assert_eq!(draft(&view, ui), original);
+    assert!(draft(&view, ui).is_empty());
     saved(submission, Some(MESSAGE), ui);
     assert!(draft(&view, ui).is_empty());
     publish(&requests, Load::Read(7), vec![], vec![], ui);
