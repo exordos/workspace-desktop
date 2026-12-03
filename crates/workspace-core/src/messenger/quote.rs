@@ -61,8 +61,8 @@ pub(crate) struct QuoteSourceFence {
 }
 
 impl QuoteSourceFence {
-    /// Сверяет отзыв в точной теме перед записью пересылки.
-    pub(crate) fn scope_still_accessible(
+    /// Сверяет ревизию оригинала, его тело и доступ к теме перед записью пересылки.
+    pub(crate) fn still_matches(
         &self,
         storage: &Storage,
         owner: &OwnerContext,
@@ -72,7 +72,11 @@ impl QuoteSourceFence {
             stream_id: original.stream_id,
             topic_id: Some(original.topic_id),
         };
-        Ok(storage.media_access_revision(owner, scope)? == self.access)
+        Ok(storage.media_access_revision(owner, scope)? == self.access
+            && storage
+                .quote_source_revision(owner, original.id)?
+                .is_some_and(|(_, revision)| revision == self.state.1)
+            && storage.quote_source_matches(owner, original)?)
     }
 
     /// Читает локальные версии при действующем поколении авторизации.

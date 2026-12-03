@@ -1,4 +1,4 @@
-# Упаковывает релизный клиент в MSI и проверяет бинарник из установочного пакета.
+# Упаковывает клиент в MSI и проверяет значки и запуск установленного файла.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Executable,
@@ -9,10 +9,65 @@ param(
     [string]$OpenBlasDll
 )
 
+# Проверяет, что список установленных приложений получит ожидаемый значок из MSI.
+function Assert-MsiAppIcon([string]$MsiPath, [string]$IconPath, [string]$ScratchPath) {
+    $installerApi = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installerApi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installerApi, @($MsiPath, 0))
+    $query = 'SELECT `Value` FROM `Property` WHERE `Property` = ''ARPPRODUCTICON'''
+    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
+    try {
+        $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+        if (!$record -or $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1)) -ne 'WorkspaceDesktop.ico') {
+            throw 'The Windows installer does not reference the expected product icon'
+        }
+        $null = $database.GetType().InvokeMember('Export', 'InvokeMethod', $null, $database, @('Icon', $ScratchPath, 'Icon.idt'))
+        $msiIcon = Join-Path $ScratchPath 'Icon/WorkspaceDesktop.ico.ibd'
+        if (!(Test-Path -LiteralPath $msiIcon -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $msiIcon).Hash -ne (Get-FileHash -LiteralPath $IconPath).Hash) {
+            throw 'The Windows installer does not contain the expected product icon'
+        }
+    } finally {
+        $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+    }
+}
+
+# Читает группу значков из EXE без запуска приложения.
+function Assert-ExecutableAppIcon([string]$ExePath) {
+    if (!('WorkspaceDesktop.ExecutableResources' -as [type])) {
+        Add-Type -Namespace WorkspaceDesktop -Name ExecutableResources -MemberDefinition @'
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern IntPtr LoadLibraryExW(string path, IntPtr reserved, uint flags);
+
+[DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+public static extern IntPtr FindResourceW(IntPtr module, IntPtr name, IntPtr type);
+
+[DllImport("kernel32.dll")]
+public static extern bool FreeLibrary(IntPtr module);
+'@
+    }
+    # LOAD_LIBRARY_AS_DATAFILE позволяет читать ресурсы без загрузки зависимых DLL.
+    $module = [WorkspaceDesktop.ExecutableResources]::LoadLibraryExW($ExePath, [IntPtr]::Zero, 2)
+    if ($module -eq [IntPtr]::Zero) {
+        throw 'Could not read resources from the packaged Windows executable'
+    }
+    try {
+        # Тип 14 обозначает группу изображений одного значка. Группа 1 светлая, группа 2 тёмная.
+        foreach ($resourceId in 1, 2) {
+            if ([WorkspaceDesktop.ExecutableResources]::FindResourceW($module, [IntPtr]$resourceId, [IntPtr]14) -eq [IntPtr]::Zero) {
+                throw "The packaged Windows executable is missing application icon resource $resourceId"
+            }
+        }
+    } finally {
+        $null = [WorkspaceDesktop.ExecutableResources]::FreeLibrary($module)
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
 $installerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Installer)
 $manifest = Join-Path $PSScriptRoot '../packaging/windows/workspace-desktop.wxs'
+$appIcon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/branding/app-icon.ico')).Path
 $openBlasDefinitions = @()
 if ($OpenBlasDll) {
     $openBlasDllPath = (Resolve-Path -LiteralPath $OpenBlasDll).Path
@@ -26,7 +81,7 @@ try {
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
     $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
     & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
-        "-dPrerelease=$releaseChannel" "-dEmojiLicenses=$emojiLicenses" @openBlasDefinitions -out $object $manifest
+        "-dPrerelease=$releaseChannel" "-dAppIcon=$appIcon" "-dEmojiLicenses=$emojiLicenses" @openBlasDefinitions -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
@@ -83,6 +138,9 @@ try {
     } finally {
         $stream.Dispose()
     }
+
+    Assert-MsiAppIcon $installerPath $appIcon $scratch.FullName
+    Assert-ExecutableAppIcon $installedExe.FullName
 
     $helpFile = Join-Path $scratch.FullName 'help.txt'
     $process = Start-Process -FilePath $installedExe.FullName -ArgumentList '--help' `

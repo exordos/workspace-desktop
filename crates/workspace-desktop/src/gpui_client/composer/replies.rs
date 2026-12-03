@@ -265,6 +265,27 @@ impl Replies {
         self.change()
     }
 
+    /// Добавляет вкладки в порядке выбора и переносит свободный черновик в первую новую вкладку.
+    fn quote_many(
+        &mut self,
+        quotes: Vec<ReplyQuote>,
+        current: &str,
+        cx: &Context<Composer>,
+    ) -> Option<String> {
+        let mut quotes = quotes.into_iter();
+        let first = quotes.next()?;
+        let first_action = if self.tabs.is_empty() {
+            ReplyAction::Replace
+        } else {
+            ReplyAction::Add
+        };
+        let mut text = self.quote(first_action, first, None, current, cx);
+        for quote in quotes {
+            text = self.quote(ReplyAction::Add, quote, None, &text, cx);
+        }
+        Some(text)
+    }
+
     /// Выбирает вкладку и сохраняет текст прежнего ответа.
     fn select(&mut self, id: Uuid, current: &str) -> Option<String> {
         let index = self.index(id)?;
@@ -432,6 +453,24 @@ impl Composer {
         }
         let text = self.replies.quote(action, quote, None, editor.text(), cx);
         self.show_reply_text(text, true, window, cx);
+    }
+
+    /// Открывает все подготовленные цитаты за одно обновление редактора и черновика.
+    pub(in crate::gpui_client) fn reply_to_messages(
+        &mut self,
+        quotes: Vec<ReplyQuote>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.reply_action_enabled(cx) {
+            return false;
+        }
+        let editor = self.editor.read(cx);
+        let Some(text) = self.replies.quote_many(quotes, editor.text(), cx) else {
+            return false;
+        };
+        self.show_reply_text(text, true, window, cx);
+        true
     }
 
     /// Ставит ссылку на целый исходник в композере подтверждённой защищённой темы.

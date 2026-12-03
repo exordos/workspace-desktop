@@ -1,9 +1,15 @@
-//! Связывает главное окно GPUI с треем, уведомлениями и остановкой фоновой работы.
+//! Связывает главное окно GPUI со значком приложения, треем, уведомлениями и остановкой фоновой работы.
 //! Здесь находятся настройки окна и обработчики системных действий.
 
+#[cfg(target_os = "linux")]
+mod linux_icon;
 #[cfg(target_os = "macos")]
 pub(super) mod macos;
+#[cfg(target_os = "macos")]
+mod macos_icon;
 mod window_size;
+#[cfg(target_os = "windows")]
+mod windows_icon;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +43,16 @@ use crate::platform::{
 #[cfg(target_os = "macos")]
 use macos::NativeWindow;
 use window_size::{SizeObserver, SizeWriter};
+
+/// Подключает обновление значка главного окна при смене системной темы.
+pub(super) fn install_app_icon(window: &mut Window, app: &mut App) {
+    #[cfg(target_os = "linux")]
+    linux_icon::install(window, app);
+    #[cfg(target_os = "macos")]
+    macos_icon::install(window, app);
+    #[cfg(target_os = "windows")]
+    windows_icon::install(window, app);
+}
 
 /// Привязывает локальный монитор левой и правой Command к нативному окну GPUI.
 #[cfg(target_os = "macos")]

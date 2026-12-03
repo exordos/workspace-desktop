@@ -147,18 +147,18 @@ pub(super) struct Picker {
     expanded: Option<Field>, // None скрывает оба списка выбора канала.
     channel: Option<Uuid>,   // Выбранный канал, даже если тема ещё не указана.
     channel_choice: Option<HistoryScope>, // Выбранная область канала и темы.
-    direct_choice: Option<HistoryScope>, // Выбор в личках или отдельном защищённом диалоге.
+    list_choice: Option<HistoryScope>, // Адрес из списка личек или общего списка.
     topic_focus: FocusHandle, // Куда перейти с клавиатуры после выбора канала.
 }
 
 impl Picker {
-    /// Оставляет у защищённого источника прежний выбор, а для обычного открывает вкладку канала.
+    /// Для набора и защищённого источника открывает общий список чатов и тем.
     pub(super) fn new(
         selection: &ForwardSelection,
         locale: Language,
         cx: &mut Context<ForwardDialog>,
     ) -> Self {
-        let search = matches!(selection, ForwardSelection::Message(_)).then(|| {
+        let search = matches!(selection, ForwardSelection::Message(..)).then(|| {
             let input = cx.new(|cx| {
                 TextInput::new(
                     "forward-direct-query",
@@ -179,7 +179,7 @@ impl Picker {
             expanded: None,
             channel: None,
             channel_choice: None,
-            direct_choice: None,
+            list_choice: None,
             topic_focus: cx.focus_handle(),
         }
     }
@@ -198,7 +198,7 @@ impl Picker {
         if self.search.is_some() && self.tab == Tab::Channel {
             self.channel_choice
         } else {
-            self.direct_choice
+            self.list_choice
         }
     }
 
@@ -291,7 +291,7 @@ impl Picker {
             .px_4()
             .pt_4();
         match (&self.search, self.tab) {
-            (None, _) => body.flex_1().child(self.protected(dialog, palette, cx)),
+            (None, _) => body.flex_1().child(self.combined(dialog, palette, cx)),
             (Some(search), Tab::Direct) => {
                 body.flex_1()
                     .child(search.input.clone())
@@ -316,8 +316,8 @@ impl Picker {
         }
     }
 
-    /// Отображает список прежнего защищённого маршрута с теми же идентификаторами строк.
-    fn protected(
+    /// Показывает общий список доступных личных чатов и точных тем каналов.
+    fn combined(
         &self,
         dialog: &ForwardDialog,
         palette: Palette,
@@ -627,7 +627,7 @@ impl ForwardDialog {
             self.picker.channel_choice = Some(scope);
             self.picker.expanded = None;
         } else {
-            self.picker.direct_choice = Some(scope);
+            self.picker.list_choice = Some(scope);
         }
         self.failed = false;
         Self::focus_next(self.submit_focus.clone(), window, cx);

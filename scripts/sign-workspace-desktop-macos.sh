@@ -65,6 +65,9 @@ for arch in x86_64 arm64; do
   verified_app="$signing_dir/verified/$arch/Workspace Desktop.app"
   executable="$verified_app/Contents/MacOS/workspace-desktop"
   test -x "$executable"
+  for icon in app-icon.icns app-icon-dark.icns; do
+    cmp "$app/Contents/Resources/$icon" "$verified_app/Contents/Resources/$icon"
+  done
   test "$(lipo -archs "$executable")" = "$arch"
   codesign --verify --deep --strict "$verified_app"
   info="$verified_app/Contents/Info.plist"

@@ -8,6 +8,8 @@ use workspace_core::messenger::{
 use super::*;
 
 const ORIGINAL: &str = "10000000-0000-4000-8000-000000000042";
+const SECOND: &str = "10000000-0000-4000-8000-000000000043";
+const SECOND_BODY: &str = "Второй источник пересылки";
 const SECRET: &str = "PRIVATE-FORWARD-FIXTURE";
 // Синтетические конверты для ключа [7;32], вычисленные через Node/OpenSSL.
 const SNAPSHOT: &str = concat!(
@@ -21,6 +23,8 @@ const SNAPSHOT: &str = concat!(
 #[derive(Default)]
 pub(super) struct Fixture {
     sent: Mutex<Option<Value>>, // Эхо принятого Markdown после штатной очереди.
+    posts: AtomicUsize,         // Число отправленных сообщений для проверки общей записи.
+    with_second: bool,          // Добавляет второй источник в сценарии выбора.
     deny_original: AtomicBool,  // Сервер отказывает в переходе к оригиналу.
     denied_original_reads: AtomicUsize, // Подтверждает точный GET запрещённого оригинала.
 }
@@ -30,6 +34,7 @@ impl Fixture {
     pub(super) fn handles(&self, request: &Request<Incoming>) -> bool {
         matches!(request.uri().path(), MESSAGES)
             || request.uri().path() == format!("{MESSAGES}{ORIGINAL}")
+            || (self.with_second && request.uri().path() == format!("{MESSAGES}{SECOND}"))
     }
 
     /// Отдаёт оригинал и принимает одну пересылку с сохранением точной полезной нагрузки.
@@ -40,6 +45,7 @@ impl Fixture {
         peer: &str,
     ) -> Response<Full<Bytes>> {
         if request.method() == Method::POST {
+            self.posts.fetch_add(1, Ordering::SeqCst);
             let bytes = request.into_body().collect().await.unwrap().to_bytes();
             let post: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(post["payload"]["kind"], "markdown");
@@ -67,19 +73,156 @@ impl Fixture {
             "user_uuid":user, "author_uuid":peer, "source_name":"native",
             "created_at":"2026-01-01T12:00:00Z", "payload":{"kind":"markdown","content":SNAPSHOT},
         });
+        let second = || {
+            json!({
+                "uuid":SECOND, "stream_uuid":STREAM, "topic_uuid":TOPIC, "project_id":PROJECT,
+                "user_uuid":user, "author_uuid":peer, "source_name":"native",
+                "created_at":"2026-01-01T12:00:30Z", "payload":{"kind":"markdown","content":SECOND_BODY},
+            })
+        };
         let result = if request.uri().path() != MESSAGES {
-            if self.deny_original.load(Ordering::SeqCst) {
+            if request.uri().path().ends_with(ORIGINAL) && self.deny_original.load(Ordering::SeqCst)
+            {
                 self.denied_original_reads.fetch_add(1, Ordering::SeqCst);
                 return json_response(StatusCode::FORBIDDEN, Value::Null);
             }
-            row
+            if request.uri().path().ends_with(SECOND) {
+                second()
+            } else {
+                row
+            }
         } else if query_value(&request, "stream_uuid") == Some(CHANNEL) {
             json!(self.sent.lock().unwrap().iter().collect::<Vec<_>>())
+        } else if self.with_second {
+            json!([row, second()])
         } else {
             json!([row])
         };
         json_response(StatusCode::OK, result)
     }
+}
+
+/// Даёт модальному окну закончить раскладку и переводит указатель на видимый элемент.
+fn click_forward_control(ui: &mut VisualTestContext, step: &str, selector: &'static str) {
+    until(ui, step, |ui| {
+        ui.update(|window, app| window.draw(app).clear());
+        ui.debug_bounds(selector).is_some()
+    });
+    let position = ui.debug_bounds(selector).unwrap().center();
+    ui.simulate_mouse_move(position, None, Modifiers::none());
+    click(ui, selector);
+    ui.update(|window, app| window.draw(app).clear());
+}
+
+/// Сохраняет отметки при отмене диалога и отправляет все снимки одним запросом в порядке кликов.
+#[gpui::test]
+fn message_selection_forward_posts_one_ordered_message(cx: &mut TestAppContext) {
+    cx.update(bind_keys);
+    let server = Server::serve(Received {
+        fragment_forward: Some(Fixture {
+            with_second: true,
+            ..Fixture::default()
+        }),
+        topic: Some(TopicAcceptance::default()),
+        ..Received::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    let modal_open =
+        |ui: &VisualTestContext| ui.read(|app| client.read(app).right_panel.read(app).has_modal());
+    let selection_matches = |ui: &VisualTestContext, expected: &[Uuid]| {
+        ui.read(|app| {
+            client
+                .read(app)
+                .conversation
+                .as_ref()
+                .is_some_and(|view| view.read(app).tested_message_selection_ids() == expected)
+        })
+    };
+    ui.simulate_resize(size(px(1400.), px(900.)));
+    until(ui, "доступна личка", |ui| {
+        ui.debug_bounds(CHAT_ROW).is_some()
+    });
+    click(ui, CHAT_ROW);
+    let second = "history-message-10000000-0000-4000-8000-000000000043";
+    until(ui, "видны оба источника", |ui| {
+        ui.debug_bounds(second).is_some()
+            && ui
+                .debug_bounds("history-message-10000000-0000-4000-8000-000000000042")
+                .is_some()
+    });
+    open_history_context_menu(ui, second);
+    click(ui, "history-select-message");
+    click(
+        ui,
+        "history-selection-checkbox-10000000-0000-4000-8000-000000000042",
+    );
+    let expected_selection = [SECOND.parse().unwrap(), ORIGINAL.parse().unwrap()];
+    until(
+        ui,
+        "отмечены оба источника в порядке кликов",
+        |ui| selection_matches(ui, &expected_selection),
+    );
+    click_forward_control(
+        ui,
+        "доступна групповая пересылка",
+        "history-selection-forward",
+    );
+    until(ui, "открыт диалог групповой пересылки", |ui| modal_open(ui));
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "диалог закрылся и отметки остались",
+        |ui| !modal_open(ui) && selection_matches(ui, &expected_selection),
+    );
+
+    click_forward_control(ui, "снова доступна пересылка", "history-selection-forward");
+    let topic = "fragment-forward-target-10000000-0000-4000-8000-000000000009";
+    click_forward_control(ui, "в общем списке есть тема назначения", topic);
+    let fixture = server.state.fragment_forward.as_ref().unwrap();
+    fixture.deny_original.store(true, Ordering::SeqCst);
+    click_forward_control(
+        ui,
+        "подтверждение пересылки в выбранную тему",
+        "fragment-forward-submit",
+    );
+    until(
+        ui,
+        "отказ по второму снимку виден в диалоге",
+        |ui| ui.debug_bounds("fragment-forward-error").is_some(),
+    );
+    assert!(modal_open(ui));
+    assert!(selection_matches(ui, &expected_selection));
+    assert_eq!(fixture.posts.load(Ordering::SeqCst), 0);
+
+    fixture.deny_original.store(false, Ordering::SeqCst);
+    click_forward_control(ui, "повтор пересылки", "fragment-forward-submit");
+    until(
+        ui,
+        "диалог и выбор закрылись, запрос принят",
+        |ui| {
+            !modal_open(ui) && selection_matches(ui, &[]) && fixture.sent.lock().unwrap().is_some()
+        },
+    );
+    let row = fixture.sent.lock().unwrap().clone().unwrap();
+    let markdown = row["payload"]["content"].as_str().unwrap();
+    let snapshots: Vec<_> = forward_spans(markdown)
+        .into_iter()
+        .map(|span| span.reference.unwrap())
+        .collect();
+    assert_eq!(fixture.posts.load(Ordering::SeqCst), 1);
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[0].id.to_string(), SECOND);
+    assert_eq!(snapshots[0].snapshot, SECOND_BODY);
+    assert_eq!(snapshots[1].id.to_string(), ORIGINAL);
+    assert_eq!(snapshots[1].snapshot, SNAPSHOT);
 }
 
 /// Сверяет всю панель редактора в подтверждённой нативной личке.

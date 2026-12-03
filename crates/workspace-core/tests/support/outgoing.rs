@@ -32,6 +32,7 @@ use workspace_core::{
             ChatKeyAddress, ChatKeyStore, EncryptionActivation, EncryptionError, EncryptionSession,
             GroupKey, HeldChatKey, KeyStoreError, MessageEncryption,
         },
+        forward::{ForwardOrigin, ProtectedForwardError, forward_spans},
         message_actions::MessageTarget,
         quote::{Source as QuoteSource, SourceCheckError},
         send::DirectSendError,
@@ -84,6 +85,7 @@ struct Post {
 
 /// Удерживает ответ точного GET после чтения неизменного снимка.
 struct LookupGate {
+    message_id: Option<Uuid>, // None удерживает ближайший GET независимо от UUID.
     captured: oneshot::Sender<()>, // Сообщает тесту, что ответ готов и ждёт.
     release: oneshot::Receiver<()>, // Разрешает вернуть старый снимок.
 }
@@ -291,7 +293,17 @@ impl Api {
                 ("503 Service Unavailable", Value::Null)
             } else {
                 let message = self.lookups.lock().unwrap().get(&id).cloned();
-                let gate = self.lookup_gate.lock().unwrap().take();
+                let gate = {
+                    let mut gate = self.lookup_gate.lock().unwrap();
+                    if gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.message_id.is_none_or(|target| target == id))
+                    {
+                        gate.take()
+                    } else {
+                        None
+                    }
+                };
                 if let Some(gate) = gate {
                     gate.captured.send(()).unwrap();
                     gate.release.await.unwrap();
@@ -578,8 +590,6 @@ async fn own_plain_markdown_edit_can_add_first_fragment_and_observes_origin_revo
 /// Пересылает выделение из обычного сообщения в точную цель и проверяет формат снимка.
 #[tokio::test]
 async fn message_forward_queues_only_the_selected_text() {
-    use workspace_core::messenger::forward::{ForwardOrigin, ProtectedForwardError, forward_spans};
-
     let test = Test::new().await;
     *test.api.access.lock().unwrap() = Access::NativeMarkdown;
     *test.api.default_topic.lock().unwrap() = OTHER_TOPIC;
@@ -629,6 +639,188 @@ async fn message_forward_queues_only_the_selected_text() {
     assert_eq!(forwarded.snapshot, "выделения");
     assert!(forwarded.plain);
     assert!(forwarded.source.unwrap().direct);
+}
+
+/// Выдаёт два подтверждённых оригинала в порядке, который отличается от порядка истории.
+fn forward_pair(test: &Test, text: [&str; 2]) -> [ForwardOrigin; 2] {
+    *test.api.access.lock().unwrap() = Access::NativeMarkdown;
+    let mut lookups = test.api.lookups.lock().unwrap();
+    let [later, earlier] = text;
+    [
+        (761, "2026-01-01T12:01:00Z", later),
+        (760, "2026-01-01T12:00:00Z", earlier),
+    ]
+    .map(|(number, created, content)| {
+        let id = Uuid::from_u128(number);
+        lookups.insert(
+            id,
+            json!({
+                "uuid": id, "stream_uuid": CHAT, "topic_uuid": TOPIC,
+                "project_id": "project", "user_uuid": B, "author_uuid": B, "source_name": "native",
+                "created_at": created, "payload": {"kind": "markdown", "content": content}
+            }),
+        );
+        ForwardOrigin {
+            scope: HistoryScope {
+                topic_id: Some(TOPIC),
+                ..SCOPE
+            },
+            message_id: id,
+            author: "Автор".into(),
+            chat: "Исходный чат".into(),
+        }
+    })
+}
+
+/// Принимает два оригинала в одну запись и сохраняет порядок выбора при разборе снимка.
+#[tokio::test]
+async fn messages_forward_queues_one_ordered_batch() {
+    let test = Test::new().await;
+    let (storage, sync) = test.open();
+    let session = test.session();
+    let originals = forward_pair(&test, ["Второй в истории", "Первый в истории"]);
+    let target = HistoryScope {
+        stream_id: NEXT_CHAT,
+        topic_id: None,
+    };
+    let record = test
+        .source
+        .prepare_messages_forward(
+            &sync,
+            &session.context,
+            session.generation,
+            &originals,
+            target,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (record.stream_id, record.topic_id),
+        (NEXT_CHAT, OTHER_TOPIC)
+    );
+    let cards: Vec<_> = forward_spans(record.body.markdown().unwrap())
+        .into_iter()
+        .map(|span| span.reference.unwrap())
+        .collect();
+    assert_eq!(cards.len(), 2);
+    assert_eq!(cards[0].id, originals[0].message_id);
+    assert_eq!(cards[0].snapshot, "Второй в истории");
+    assert_eq!(cards[1].id, originals[1].message_id);
+    assert_eq!(cards[1].snapshot, "Первый в истории");
+    assert_eq!(storage.pending_sends(&session.context).unwrap(), [record]);
+}
+
+/// Отклоняет всю пересылку, когда суммарный снимок велик или одна строка недоступна.
+#[tokio::test]
+async fn messages_forward_never_queues_a_partial_batch() {
+    let test = Test::new().await;
+    let (storage, sync) = test.open();
+    let session = test.session();
+    let long = "a".repeat(16_000);
+    let originals = forward_pair(&test, [&long, &long]);
+    let target = HistoryScope {
+        stream_id: NEXT_CHAT,
+        topic_id: None,
+    };
+    let prepare = async |origins: &[ForwardOrigin]| {
+        test.source
+            .prepare_messages_forward(&sync, &session.context, session.generation, origins, target)
+            .await
+    };
+    assert!(matches!(
+        prepare(&originals).await,
+        Err(ProtectedForwardError::TooLong)
+    ));
+    let duplicate = [originals[0].clone(), originals[0].clone()];
+    assert!(matches!(
+        prepare(&duplicate).await,
+        Err(ProtectedForwardError::InvalidSource)
+    ));
+    let empty: [ForwardOrigin; 0] = [];
+    assert!(matches!(
+        prepare(&empty[..]).await,
+        Err(ProtectedForwardError::InvalidSource)
+    ));
+    test.api
+        .lookups
+        .lock()
+        .unwrap()
+        .remove(&originals[1].message_id);
+    assert!(matches!(
+        prepare(&originals).await,
+        Err(ProtectedForwardError::Source(SourceCheckError::Missing))
+    ));
+    assert!(storage.pending_sends(&session.context).unwrap().is_empty());
+}
+
+/// Отклоняет всю пересылку, если за время загрузки последней строки изменился оригинал или цель.
+#[tokio::test]
+async fn messages_forward_checks_every_original_and_destination_again_at_commit() {
+    for close_destination in [false, true] {
+        let test = Test::new().await;
+        let (storage, sync) = test.open();
+        let session = test.session();
+        let originals = forward_pair(&test, ["Проверено первым", "Медленный ответ"]);
+        let target = HistoryScope {
+            topic_id: Some(TOPIC),
+            ..SCOPE
+        };
+        let (captured, snapshot_captured) = oneshot::channel();
+        let (release_get, release) = oneshot::channel();
+        *test.api.lookup_gate.lock().unwrap() = Some(LookupGate {
+            message_id: Some(originals[1].message_id),
+            captured,
+            release,
+        });
+        let prepare = test.source.prepare_messages_forward(
+            &sync,
+            &session.context,
+            session.generation,
+            &originals,
+            target,
+        );
+        let revoke = async {
+            timeout(Duration::from_secs(3), snapshot_captured)
+                .await
+                .unwrap()
+                .unwrap();
+            if close_destination {
+                test.api.topic_done.store(true, Relaxed);
+            } else {
+                sync.apply(
+                    &session.context,
+                    session.generation,
+                    workspace_core::messenger::SOURCE_ID,
+                    Event::HistoryChanged {
+                        cursor: Cursor {
+                            epoch_generation: "test".into(),
+                            epoch_version: 2,
+                        },
+                        change: HistoryChange::RemoveMessage(originals[0].message_id.to_string()),
+                    },
+                )
+                .unwrap();
+            }
+            release_get.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(prepare, revoke);
+        if close_destination {
+            assert!(matches!(
+                result,
+                Err(ProtectedForwardError::Destination(
+                    DirectSendError::TopicClosed
+                ))
+            ));
+        } else {
+            assert!(matches!(
+                result,
+                Err(ProtectedForwardError::Queue(
+                    workspace_core::sync::PrepareSendError::SourceChanged
+                ))
+            ));
+        }
+        assert!(storage.pending_sends(&session.context).unwrap().is_empty());
+    }
 }
 
 /// Пересылает исходный конверт в другую тему и отзывает чтение по исходному чату.
@@ -1469,7 +1661,11 @@ async fn encrypted_send_preserves_envelope_and_fails_closed_when_key_changes() {
         .unwrap();
     let (captured, snapshot_captured) = oneshot::channel();
     let (release_get, release) = oneshot::channel();
-    *test.api.lookup_gate.lock().unwrap() = Some(LookupGate { captured, release });
+    *test.api.lookup_gate.lock().unwrap() = Some(LookupGate {
+        message_id: None,
+        captured,
+        release,
+    });
     let edit =
         source.edit_encrypted_message(&sync, &activation, target, &expected, replacement.into());
     let local_update = async {
