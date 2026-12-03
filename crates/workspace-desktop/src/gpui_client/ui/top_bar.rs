@@ -736,6 +736,8 @@ impl Render for TopBar {
             .as_ref()
             .map(|header| (header.leading, header.trailing, header.frame_inset))
             .unwrap_or_default();
+        // На macOS ряд организаций проходит под нативными кнопками окна.
+        let account_drop = if leading > px(0.) { px(8.) } else { px(0.) };
         let width = f32::from(viewport.width - frame_inset);
         let sections: &[TopBarSection] = if self.mail_preview {
             &TopBarSection::ALL[..3]
@@ -744,14 +746,11 @@ impl Render for TopBar {
         };
         let count = sections.len() as f32;
         // Резервируем край под оконные кнопки, удерживая разделы в центре.
-        let side_min = (f32::from(leading) + TRIGGER_SIZE).max(
-            f32::from(trailing)
-                + if header.is_some() {
-                    SECTION_SIZE
-                } else {
-                    TRIGGER_SIZE
-                },
-        );
+        let side_min = if trailing > px(0.) {
+            f32::from(trailing) + SECTION_SIZE
+        } else {
+            TRIGGER_SIZE
+        };
         let available = (width - 2. * side_min).max(0.);
         let section_gap =
             (if self.mail_preview { 20. } else { SECTION_GAP }).min(available / (count * 2.));
@@ -764,16 +763,14 @@ impl Render for TopBar {
             section_size * count
         };
         let side = (width - (sections_width + gaps)) / 2.;
-        let account_space = side - f32::from(leading);
-        let quick = quick_count(self.accounts.len(), account_space);
+        let quick = quick_count(self.accounts.len(), side);
         let hidden = self.accounts.len() - quick;
         let quick_width = quick as f32 * (QUICK_SIZE + GAP);
-        let overflow =
-            hidden > 0 && account_space - quick_width >= TRIGGER_SIZE + GAP + OVERFLOW_SIZE;
+        let overflow = hidden > 0 && side - quick_width >= TRIGGER_SIZE + GAP + OVERFLOW_SIZE;
         let trigger_offset = quick_width + if overflow { OVERFLOW_SIZE + GAP } else { 0. };
         // Сначала оставляем место кнопкам аккаунтов, затем внешнему отступу.
-        let inset = (account_space - trigger_offset - TRIGGER_SIZE).clamp(0., START_INSET);
-        let trigger_x = leading + px(inset + trigger_offset);
+        let inset = (side - trigger_offset - TRIGGER_SIZE).clamp(0., START_INSET);
+        let trigger_x = px(inset + trigger_offset);
 
         let target = cx.entity().downgrade();
         let mut trigger = Button::new("workspace-account-menu-trigger", "");
@@ -794,7 +791,8 @@ impl Render for TopBar {
             .child(
                 div()
                     .w(px(side))
-                    .pl(leading + px(inset))
+                    .pl(px(inset))
+                    .pt(account_drop * 2.)
                     .flex_none()
                     .flex()
                     .items_center()
@@ -886,7 +884,10 @@ impl Render for TopBar {
                 )
             })
             .when(self.highlight.is_some(), |bar| {
-                let origin = point(trigger_x, px((HEIGHT + TRIGGER_SIZE) / 2. + 6.));
+                let origin = point(
+                    trigger_x,
+                    px((HEIGHT + TRIGGER_SIZE) / 2. + 6.) + account_drop,
+                );
                 menu_navigation(bar, &self.menu_focus, cx, Self::menu_input).children(menu_layer(
                     viewport,
                     origin,

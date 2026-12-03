@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, Render, Subscription, Window, div,
-    prelude::*, px,
+    App, Context, Div, FocusHandle, IntoElement, KeyDownEvent, Pixels, Render, Subscription,
+    Window, div, prelude::*, px,
 };
 
 use crate::{
@@ -31,6 +31,7 @@ pub(super) struct NotificationBannerActions {
     pub status: fn(&App) -> (Option<NotificationPermission>, bool), // Статус и ожидание ответа ОС.
     pub request: fn(&mut App),                                      // Попросить разрешение macOS.
     pub open_settings: fn(&App) -> bool, // Открыть настройки или сообщить о сбое запуска.
+    pub control_insets: fn(&Window, &App) -> (Pixels, Pixels), // Место под кнопки окна слева и справа.
 }
 
 /// Режим показа планки в течение запуска приложения.
@@ -310,6 +311,7 @@ impl NotificationBanner {
             }));
         }
         let palette = Palette::for_window(window, cx);
+        let (leading, trailing) = (self.actions.control_insets)(window, cx);
         let strip_view = cx.entity().downgrade();
         let strip = div()
             .id("notification-permission-strip")
@@ -352,8 +354,8 @@ impl NotificationBanner {
             .debug_selector(|| "notification-permission-banner".into())
             .absolute()
             .top_0()
-            .left_0()
-            .right_0()
+            .left(leading)
+            .right(trailing)
             .h(px(STRIP_HEIGHT + CONTENT_HEIGHT * progress))
             .overflow_hidden()
             .occlude()

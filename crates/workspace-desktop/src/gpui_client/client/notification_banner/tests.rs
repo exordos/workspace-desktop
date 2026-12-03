@@ -32,6 +32,7 @@ fn notification_banner_finishes_in_progress_slide_when_animations_are_disabled(
                 status: |_| (Some(NotificationPermission::NeedsPermission), false),
                 request: |_| panic!("пользователь не запрашивал разрешение"),
                 open_settings: |_| panic!("пользователь не открывал настройки ОС"),
+                control_insets: |_, _| (px(0.), px(0.)),
             },
             return_focus,
             cx,
@@ -78,4 +79,38 @@ fn notification_banner_finishes_in_progress_slide_when_animations_are_disabled(
     assert_eq!(height(ui), expanded);
     assert!(ui.read(|app| banner.read(app).slide_started.is_none()));
     assert!(ui.update(|window, app| banner.read(app).primary.is_focused(window)));
+}
+
+/// Проверяет, что планка и свёрнутая полоска оставляют место под кнопки с любой стороны.
+#[gpui::test]
+fn notification_banner_leaves_window_controls_accessible(cx: &mut TestAppContext) {
+    cx.update(|app| Preferences::set_animations_enabled(app, false).unwrap());
+    let macos: fn(&Window, &App) -> (Pixels, Pixels) = |_, _| (px(76.), px(0.));
+    let windows: fn(&Window, &App) -> (Pixels, Pixels) = |_, _| (px(0.), px(138.));
+    for (control_insets, left, right) in [(macos, px(76.), px(700.)), (windows, px(0.), px(562.))] {
+        let (_, ui) = cx.add_window_view(|_, cx| {
+            let return_focus = cx.focus_handle();
+            NotificationBanner::new(
+                NotificationBannerActions {
+                    status: |_| (Some(NotificationPermission::NeedsPermission), false),
+                    request: |_| panic!("пользователь не запрашивал разрешение"),
+                    open_settings: |_| panic!("пользователь не открывал настройки ОС"),
+                    control_insets,
+                },
+                return_focus,
+                cx,
+            )
+        });
+        ui.simulate_resize(size(px(700.), px(600.)));
+        ui.run_until_parked();
+
+        let banner = ui.debug_bounds("notification-permission-banner").unwrap();
+        assert_eq!((banner.left(), banner.right()), (left, right));
+        let later = ui.debug_bounds("notification-permission-later").unwrap();
+        ui.simulate_click(later.center(), Modifiers::none());
+        ui.run_until_parked();
+        let strip = ui.debug_bounds("notification-permission-strip").unwrap();
+        assert_eq!((strip.left(), strip.right()), (left, right));
+        assert_eq!(height(ui), px(STRIP_HEIGHT));
+    }
 }

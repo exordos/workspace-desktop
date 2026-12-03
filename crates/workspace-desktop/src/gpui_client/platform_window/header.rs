@@ -14,13 +14,42 @@ pub(in crate::gpui_client) struct WindowHeader {
 }
 
 impl WindowHeader {
+    /// Возвращает место, которое нужно оставить под кнопки окна слева и справа.
+    pub(in crate::gpui_client) fn control_insets(window: &Window, app: &App) -> (Pixels, Pixels) {
+        if !is_main_window(window, app) || window.is_fullscreen() {
+            return (px(0.), px(0.));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            (px(76.), px(0.))
+        }
+        #[cfg(target_os = "windows")]
+        {
+            (px(0.), px(super::windows_frame::CONTROL_WIDTH))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let trailing = if matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            ) {
+                super::wayland_frame::CONTROL_WIDTH
+            } else {
+                0.
+            };
+            (px(0.), px(trailing))
+        }
+    }
+
     /// Подключает оформление только к рабочему окну вне полноэкранного режима.
     pub(in crate::gpui_client) fn for_window(
         window: &Window,
         app: &App,
         palette: Palette,
     ) -> Option<Self> {
-        if !is_main_window(window, app) || window.is_fullscreen() {
+        let (leading, trailing) = Self::control_insets(window, app);
+        if leading == px(0.) && trailing == px(0.) {
             return None;
         }
 
@@ -28,8 +57,8 @@ impl WindowHeader {
         {
             let _ = palette;
             Some(Self {
-                leading: px(76.),
-                trailing: px(0.),
+                leading,
+                trailing,
                 frame_inset: px(0.),
                 controls: None,
             })
@@ -41,8 +70,8 @@ impl WindowHeader {
         #[cfg(target_os = "windows")]
         {
             Some(Self {
-                leading: px(0.),
-                trailing: px(super::windows_frame::CONTROL_WIDTH),
+                leading,
+                trailing,
                 frame_inset: px(0.),
                 controls: Some(super::windows_frame::controls(palette, language, window)),
             })
@@ -52,8 +81,8 @@ impl WindowHeader {
         {
             let controls = super::wayland_frame::controls(palette, language, window)?;
             Some(Self {
-                leading: px(0.),
-                trailing: px(super::wayland_frame::CONTROL_WIDTH),
+                leading,
+                trailing,
                 frame_inset: super::wayland_frame::horizontal_inset(window),
                 controls: Some(controls),
             })

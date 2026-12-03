@@ -189,6 +189,7 @@ impl Client {
                     status: WindowPlatform::notification_permission,
                     request: WindowPlatform::request_notification_permission,
                     open_settings: WindowPlatform::open_notification_settings,
+                    control_insets: WindowHeader::control_insets,
                 },
                 initial_focus.clone(),
                 cx,
@@ -1588,6 +1589,7 @@ mod tests {
                             counter.set(counter.get() + 1);
                             false
                         },
+                        control_insets: |_, _| (px(0.), px(0.)),
                     },
                     focus,
                     cx,
