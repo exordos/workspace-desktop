@@ -44,6 +44,22 @@ div()
     .child(first_line_label(palette, TextRole::Body, text))
 ```
 
+### Пикер эмодзи
+
+`EmojiPicker::new(language, cx)` создаёт сетку с локальным поиском, виртуальными рядами, категориями и выбором оттенка. При запуске самостоятельного окна вызови `EmojiPicker::bind_keys(app)` и подключи `WorkspaceAssets` для локальных изображений. `EmojiSelection` сообщает исходную Unicode-последовательность и способ выбора. Экран применяет её в своём редакторе и после успешной вставки вызывает `record_selection`, чтобы сетка обновила недавние. В рабочем композере история дополнительно сохраняется в настройках владельца.
+
+```rust
+let picker = cx.new(|cx| EmojiPicker::new(language, cx));
+cx.subscribe(&picker, |view, picker, selection: &EmojiSelection, cx| {
+    view.text.push_str(selection.glyph);
+    picker.update(cx, |picker, cx| picker.record_selection(selection, cx));
+    cx.notify();
+})
+.detach();
+```
+
+[Компонент](../../../crates/workspace-desktop/src/gpui_client/ui/emoji_picker.rs) · [Пример в галерее](../../../crates/workspace-desktop/examples/emoji_gallery/mod.rs)
+
 ## Галерея компонентов
 
 Из корня проекта запускаем `cargo run -p workspace-desktop --example ui_gallery`. Галерея открывает отдельное окно, использует те же компоненты, что и экраны, и хранит состояние примеров локально. Для неё достаточно демонстрационных данных. Разработка UI-кита идёт параллельно с `workspace-core` и продуктовыми сценариями.
@@ -51,6 +67,8 @@ div()
 Для автопересборки на macOS запусти `cargo dev --gallery` из корня общего worktree. Достаточно одного процесса на worktree. При сохранении правок наблюдатель пересобирает пример `ui_gallery` в том же `target` и перезапускает окно. После перезапуска состояние примеров сбрасывается. Галерея открывается без входа в аккаунт. `Ctrl+C` останавливает наблюдатель и закрывает окно.
 
 Команда `cargo run -p workspace-desktop --example ui_gallery -- --pickers` открывает календарь `DatePicker`, часы `TimePicker` и общую карточку `DateTimePicker` в обеих темах. Календарь принимает включительные границы по дням, часы по времени внутри суток. В общей карточке выбор одного поля сразу обновляет значение даты и времени. Вызывающая форма получает событие `DateTimePickerChanged` и решает, как применить выбранное местное время. Компоновка сверена по узлу Figma `15627:35230` в «Exordos Core (Copy)».
+
+Команда `cargo run -p workspace-desktop --example ui_gallery -- --emoji` открывает рабочую сетку эмодзи без аккаунта и сети. Выбранный символ виден под сеткой. Пример использует тему текущего окна.
 
 ## Скругление углов
 

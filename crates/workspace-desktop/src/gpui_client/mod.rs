@@ -8,6 +8,7 @@ pub mod composer;
 pub mod contracts;
 pub mod conversation;
 mod dictation;
+mod emoji_data;
 mod i18n;
 pub mod mail;
 mod message_preview;

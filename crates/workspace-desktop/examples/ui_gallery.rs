@@ -1,12 +1,17 @@
-//! Показывает галерею компонентов или демонстрационный экран почты.
+//! Запускает общую галерею компонентов, экран почты или выбор эмодзи.
 
+mod emoji_gallery;
 #[cfg(target_os = "macos")]
 mod gallery;
 #[path = "mail_gallery/mod.rs"]
 mod mail_gallery;
 
-/// Выбирает галерею почты по аргументу, иначе сохраняет прежний запуск.
+/// Запускает выбранную галерею по аргументу командной строки.
 fn main() {
+    if std::env::args().any(|argument| argument == "--emoji") {
+        emoji_gallery::run();
+        return;
+    }
     if std::env::args().any(|argument| argument == "--mail") {
         mail_gallery::run();
         return;

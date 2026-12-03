@@ -12,13 +12,14 @@ $ErrorActionPreference = 'Stop'
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
 $installerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Installer)
 $manifest = Join-Path $PSScriptRoot '../packaging/windows/workspace-desktop.wxs'
+$emojiLicenses = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/emoji')).Path
 $scratch = New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $installerPath) "workspace-msi-$([guid]::NewGuid())")
 
 try {
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
     $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
     & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
-        "-dPrerelease=$releaseChannel" -out $object $manifest
+        "-dPrerelease=$releaseChannel" "-dEmojiLicenses=$emojiLicenses" -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
@@ -35,6 +36,14 @@ try {
     if (@($installedExe).Count -ne 1 -or
         (Get-FileHash -LiteralPath $installedExe.FullName).Hash -ne (Get-FileHash -LiteralPath $executablePath).Hash) {
         throw 'The Windows installer does not contain the expected executable'
+    }
+    $installedLicenses = Join-Path $installedExe.DirectoryName 'licenses/emoji'
+    foreach ($license in Get-ChildItem -LiteralPath $emojiLicenses -File -Filter '*.txt') {
+        $installedLicense = Join-Path $installedLicenses $license.Name
+        if (!(Test-Path -LiteralPath $installedLicense -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $installedLicense).Hash -ne (Get-FileHash -LiteralPath $license.FullName).Hash) {
+            throw "The Windows installer does not contain the expected emoji license $($license.Name)"
+        }
     }
 
     $stream = [IO.File]::OpenRead($installedExe.FullName)

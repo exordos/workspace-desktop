@@ -6,6 +6,7 @@ pub mod calls;
 pub mod catalog;
 pub mod creation;
 pub mod details;
+pub mod emoji_shortcodes;
 pub mod encrypted_send;
 pub mod encryption;
 pub mod external_accounts;

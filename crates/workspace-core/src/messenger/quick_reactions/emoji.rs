@@ -59,6 +59,19 @@ pub(super) fn known_glyph(value: &str) -> Option<&'static str> {
     lookup(value).map(|emoji| emoji.glyph)
 }
 
+/// Перечисляет имена со знаком, который даёт тот же поиск по имени реакции.
+pub(in crate::messenger) fn catalog_names() -> impl Iterator<Item = (&'static str, &'static str)> {
+    CATALOG.iter().filter_map(|(key, emoji)| match key {
+        Cow::Borrowed(name) if *name != emoji.glyph => Some((*name, emoji.glyph)),
+        _ => None,
+    })
+}
+
+/// Ищет только записанное в каталоге имя, сохраняя различие между `+1` и `-1`.
+pub(in crate::messenger) fn shortcode_glyph(name: &str) -> Option<&'static str> {
+    CATALOG.get(name).map(|emoji| emoji.glyph)
+}
+
 /// Сравнивает отображаемые эмодзи в порядке каталога. Неизвестные ключи идут по имени.
 pub(super) fn compare(left: &str, right: &str) -> Ordering {
     match (lookup(left), lookup(right)) {

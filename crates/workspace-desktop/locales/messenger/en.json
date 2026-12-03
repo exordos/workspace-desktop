@@ -200,5 +200,21 @@
   "desktop.messenger.stickers.tooMany": "Too many results. Refine your search.",
   "desktop.messenger.stickers.openPicker": "Open stickers",
   "desktop.messenger.stickers.manageError": "Could not change the catalog.",
-  "desktop.messenger.stickers.cancelEdits": "Cancel edits"
+  "desktop.messenger.stickers.cancelEdits": "Cancel edits",
+  "desktop.messenger.emoji.openPicker": "Open emoji and stickers",
+  "desktop.messenger.emoji.tab": "Emoji",
+  "desktop.messenger.emoji.search": "Search emoji",
+  "desktop.messenger.emoji.empty": "No emoji found",
+  "desktop.messenger.emoji.tones": "Skin tones",
+  "desktop.messenger.emoji.recent": "Recent",
+  "desktop.messenger.emoji.all": "All",
+  "desktop.messenger.emoji.smileys": "Smileys",
+  "desktop.messenger.emoji.people": "People",
+  "desktop.messenger.emoji.animals": "Animals",
+  "desktop.messenger.emoji.food": "Food",
+  "desktop.messenger.emoji.travel": "Travel",
+  "desktop.messenger.emoji.activities": "Activities",
+  "desktop.messenger.emoji.objects": "Objects",
+  "desktop.messenger.emoji.symbols": "Symbols",
+  "desktop.messenger.emoji.flags": "Flags"
 }
