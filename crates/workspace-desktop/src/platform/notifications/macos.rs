@@ -25,6 +25,7 @@ use super::{NotificationClick, NotificationError, NotificationPermission};
 
 const RECENT_NOTIFICATIONS: usize = 128;
 const CLICK_BUFFER: usize = 32;
+const UPDATE_NOTICE_ID: &str = "desktop-update-policy";
 
 /// Соединение с центром уведомлений и обработчик, который живёт вместе с ним.
 pub(super) struct Center {
@@ -33,6 +34,7 @@ pub(super) struct Center {
     prefix: String, // Случайный префикс идентификаторов этой копии приложения.
     clicks: Arc<Mutex<ClickQueue>>, // Цели баннеров и канал к оболочке, общие с обработчиком.
     click_receiver: Mutex<Option<mpsc::Receiver<NotificationClick>>>, // Поток, который оболочка забирает один раз.
+    update_receiver: Mutex<Option<mpsc::Receiver<()>>>, // Нажатия, которые только поднимают окно.
 }
 
 impl Center {
@@ -47,9 +49,11 @@ impl Center {
         }
         let center = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
         let (sender, receiver) = mpsc::channel(CLICK_BUFFER);
+        let (update_sender, update_receiver) = mpsc::channel(1);
         let clicks = Arc::new(Mutex::new(ClickQueue {
             targets: VecDeque::new(),
             sender,
+            update_sender,
         }));
         let delegate = NotificationDelegate::new(Arc::clone(&clicks));
         unsafe { center.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
@@ -59,12 +63,27 @@ impl Center {
             prefix: NSUUID::UUID().UUIDString().to_string(),
             clicks,
             click_receiver: Mutex::new(Some(receiver)),
+            update_receiver: Mutex::new(Some(update_receiver)),
         })
     }
 
     /// Передаёт оболочке очередь, которая уже принимает нажатия от macOS.
     pub(super) fn take_clicks(&self) -> Option<mpsc::Receiver<NotificationClick>> {
         self.click_receiver.lock().ok()?.take()
+    }
+
+    /// Передаёт нажатия, не связанные с аккаунтом и разговором.
+    pub(super) fn take_update_clicks(&self) -> Option<mpsc::Receiver<()>> {
+        self.update_receiver.lock().ok()?.take()
+    }
+
+    /// Показывает уведомление об обновлении с действием открытия окна.
+    pub(super) fn show_update(
+        &self,
+        title: &str,
+        body: &str,
+    ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static {
+        self.show(UPDATE_NOTICE_ID, title, body, None)
     }
 
     /// Возвращает текущие настройки баннеров без запроса разрешения.
@@ -96,7 +115,7 @@ impl Center {
         id: &str,
         title: &str,
         body: &str,
-        target: NotificationClick,
+        target: Option<NotificationClick>,
     ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static {
         let (sender, receiver) = oneshot::channel();
         let id = format!("{}/{id}", self.prefix);
@@ -120,7 +139,9 @@ impl Center {
                 )
             };
             // Цель должна появиться до отправки запроса: macOS может показать баннер сразу.
-            if let Ok(mut queue) = clicks.lock() {
+            if let Some(target) = target
+                && let Ok(mut queue) = clicks.lock()
+            {
                 queue.remember(id.clone(), target);
             }
             let callback = RcBlock::new(once(move |error: *mut NSError| {
@@ -177,6 +198,7 @@ pub(super) fn open_settings() -> bool {
 struct ClickQueue {
     targets: VecDeque<(String, NotificationClick)>, // Цели по идентификатору запроса, от старой к новой.
     sender: mpsc::Sender<NotificationClick>, // Канал к подписке оболочки, допускает отправку до запуска окна.
+    update_sender: mpsc::Sender<()>, // Канал для открытия окна из уведомления об обновлении.
 }
 
 impl ClickQueue {
@@ -196,6 +218,13 @@ impl ClickQueue {
 
     /// Передаёт цель один раз. Неизвестные идентификаторы игнорирует.
     fn dispatch(&mut self, id: &str) {
+        if id
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == UPDATE_NOTICE_ID)
+        {
+            let _ = self.update_sender.try_send(());
+            return;
+        }
         let Some(position) = self.targets.iter().position(|(key, _)| key == id) else {
             return;
         };
@@ -346,9 +375,11 @@ mod tests {
     #[test]
     fn registers_activation_and_buffers_the_exact_target_once() {
         let (sender, mut receiver) = mpsc::channel(CLICK_BUFFER);
+        let (update_sender, mut update_receiver) = mpsc::channel(1);
         let clicks = Arc::new(Mutex::new(ClickQueue {
             targets: VecDeque::new(),
             sender,
+            update_sender,
         }));
         let delegate = NotificationDelegate::new(Arc::clone(&clicks));
         assert!(delegate.respondsToSelector(objc2::sel!(
@@ -375,9 +406,11 @@ mod tests {
             queue.dispatch("previous-process/banner");
             queue.dispatch("current-process/banner");
             queue.dispatch("current-process/banner");
+            queue.dispatch("current-process/desktop-update-policy");
         }
         drop(delegate);
         drop(clicks);
+        assert_eq!(block_on(update_receiver.next()), Some(()));
 
         assert_eq!(block_on(receiver.next()), Some(click));
         assert_eq!(block_on(receiver.next()), None);

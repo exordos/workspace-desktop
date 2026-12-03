@@ -116,6 +116,8 @@ pub struct WindowPlatform {
     #[cfg(target_os = "macos")]
     _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.
+    #[cfg(target_os = "macos")]
+    _update_click_task: Option<Task<()>>, // Поднимает окно по нажатию на баннер обновления.
 }
 
 impl Global for WindowPlatform {}
@@ -233,6 +235,16 @@ impl WindowPlatform {
         #[cfg(target_os = "macos")]
         let wake = WakeObserver::subscribe(main_thread, runtime.wake_sender());
         let notifications = Notifications::new();
+        #[cfg(target_os = "macos")]
+        let update_click_task = notifications.take_update_clicks().map(|mut clicks| {
+            app.spawn(async move |app| {
+                while clicks.next().await.is_some() {
+                    if app.update(Self::show_window).is_err() {
+                        break;
+                    }
+                }
+            })
+        });
         let click_task = notifications.take_clicks().map(|mut clicks| {
             app.spawn(async move |app| {
                 while let Some(click) = clicks.next().await {
@@ -268,6 +280,8 @@ impl WindowPlatform {
             #[cfg(target_os = "macos")]
             _menu_task: menu_task,
             _click_task: click_task,
+            #[cfg(target_os = "macos")]
+            _update_click_task: update_click_task,
         });
         // Первая отрисовка могла пройти до подключения оконной панели.
         window.update(app, |_, window, _| window.refresh())?;
@@ -427,6 +441,26 @@ impl WindowPlatform {
             Self::notification_finished(op_id, result);
         })
         .detach();
+    }
+
+    /// Поручает системному адаптеру показать баннер обновления, если он доступен.
+    pub(super) fn update_notification(
+        app: &App,
+        title: &str,
+        body: &str,
+    ) -> Option<impl std::future::Future<Output = Result<(), NotificationError>> + Send + 'static>
+    {
+        #[cfg(target_os = "macos")]
+        return app
+            .try_global::<Self>()
+            .filter(|platform| !platform.quitting)?
+            .notifications
+            .show_update(title, body);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (app, title, body);
+            None::<std::future::Ready<Result<(), NotificationError>>>
+        }
     }
 
     /// Останавливает Bootstrap и дожидается записи размера до завершения GPUI.

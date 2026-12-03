@@ -46,6 +46,7 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install stable --profile minimal
       - run: cargo test --locked --workspace --no-default-features
+      - run: python3 -m unittest discover -s scripts/tests
 
   macos:
     name: macOS app (${{ matrix.arch }})
@@ -233,7 +234,16 @@ jobs:
         with:
           name: macos-release-packages
           path: release-assets
-      - name: Publish signed disk images and release packages
+      - name: Build stable update policy
+        if: ${{ !contains(github.ref_name, '-') }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          python3 scripts/build-update-policy.py \
+            --policy packaging/update-policy.json --packages release-assets --tag "$RELEASE_TAG" \
+            --output release-assets/update-policy.json
+      - name: Create or resume the GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -245,13 +255,38 @@ jobs:
           else
             options+=(--generate-notes)
           fi
+          assets=(
+            'release-assets/workspace-desktop-linux-x64.tar.gz#Linux x64'
+            'release-assets/workspace-desktop-windows-x64.msi#Windows x64 installer (MSI)'
+            'release-assets/workspace-desktop-macos-x86_64.dmg#macOS Intel (DMG)'
+            'release-assets/workspace-desktop-macos-arm64.dmg#macOS Apple Silicon (DMG)'
+            'release-assets/workspace-desktop-macos-x86_64.zip#macOS Intel (ZIP)'
+            'release-assets/workspace-desktop-macos-arm64.zip#macOS Apple Silicon (ZIP)'
+          )
           if [[ "$RELEASE_TAG" == *-* ]]; then
             options+=(--prerelease --latest=false)
+            gh release create "$RELEASE_TAG" "${options[@]}" "${assets[@]}"
+          else
+            if release_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft 2>/dev/null); then
+              if [[ "$release_draft" != true ]]; then
+                echo '::error::A published release already exists for this stable tag; refusing to modify it'
+                exit 1
+              fi
+            else
+              gh release create "$RELEASE_TAG" --draft "${options[@]}"
+            fi
+            ensure_draft_release() {
+              local is_draft
+              is_draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)
+              if [[ "$is_draft" != true ]]; then
+                echo '::error::A published release already exists for this stable tag; refusing to modify it'
+                exit 1
+              fi
+            }
+            # Recheck before each mutation; --clobber safely resumes an incomplete draft upload.
+            ensure_draft_release
+            gh release upload "$RELEASE_TAG" --clobber "${assets[@]}" \
+              release-assets/update-policy.json
+            ensure_draft_release
+            gh release edit "$RELEASE_TAG" --draft=false
           fi
-          gh release create "$RELEASE_TAG" "${options[@]}" \
-            'release-assets/workspace-desktop-linux-x64.tar.gz#Linux x64' \
-            'release-assets/workspace-desktop-windows-x64.msi#Windows x64 installer (MSI)' \
-            'release-assets/workspace-desktop-macos-x86_64.dmg#macOS Intel (DMG)' \
-            'release-assets/workspace-desktop-macos-arm64.dmg#macOS Apple Silicon (DMG)' \
-            'release-assets/workspace-desktop-macos-x86_64.zip#macOS Intel (ZIP)' \
-            'release-assets/workspace-desktop-macos-arm64.zip#macOS Apple Silicon (ZIP)'

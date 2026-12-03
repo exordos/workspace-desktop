@@ -75,6 +75,22 @@ impl Notifications {
         None
     }
 
+    /// Передаёт оболочке нажатия на системный баннер обновления.
+    #[cfg(target_os = "macos")]
+    pub fn take_update_clicks(&self) -> Option<mpsc::Receiver<()>> {
+        self.macos.as_ref()?.take_update_clicks()
+    }
+
+    /// Показывает обновление без привязки к сообщению или аккаунту.
+    #[cfg(target_os = "macos")]
+    pub fn show_update(
+        &self,
+        title: &str,
+        body: &str,
+    ) -> Option<impl Future<Output = Result<(), NotificationError>> + Send + 'static> {
+        Some(self.macos.as_ref()?.show_update(title, body))
+    }
+
     /// Получает настройки ОС без системного диалога.
     pub fn permission(
         &self,
@@ -131,10 +147,10 @@ impl Notifications {
                 id,
                 title,
                 body,
-                NotificationClick {
+                Some(NotificationClick {
                     target: target.clone(),
                     generation,
-                },
+                }),
             )
         });
         #[cfg(not(target_os = "macos"))]

@@ -385,7 +385,20 @@
     "download": "Download",
     "failed": "Couldn't check for updates. Try again.",
     "idle": "Check whether a new version is available",
+    "incompatible": "Version %{version} has no compatible package for this system",
     "later": "Later",
-    "title": "Application update"
+    "quit": "Quit",
+    "reasonCompatibility": "This update is required for compatibility with Workspace.",
+    "reasonOther": "To continue, use a supported version of Workspace Desktop.",
+    "reasonSecurity": "This update contains an important security fix.",
+    "reasonStability": "This update fixes an application stability issue.",
+    "recommended": "We recommend updating Workspace Desktop to version %{version}",
+    "releasePage": "Open release page",
+    "requiredTitle": "Update required",
+    "requiredVersion": "Install Workspace Desktop %{version} to continue.",
+    "retry": "Check again",
+    "skip": "Skip this version",
+    "title": "Application update",
+    "upcoming": "Update Workspace Desktop to version %{version} by %{deadline}"
   }
 }

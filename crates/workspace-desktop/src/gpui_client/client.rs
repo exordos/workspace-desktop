@@ -10,8 +10,9 @@ mod message_navigation;
 mod new_chats;
 mod notification_banner;
 mod preference_runtime;
-mod updates;
+pub(super) mod updates;
 
+use std::borrow::BorrowMut;
 use std::collections::HashMap;
 
 use gpui::{
@@ -105,6 +106,40 @@ const SIDEBAR_MIN_WIDTH: f32 = 240.;
 const SIDEBAR_MAX_WIDTH: f32 = 720.;
 const PANEL_GAP: f32 = 4.;
 
+/// Действие после снятия блокировки с учётом того, открыт ли уже профиль.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PolicyUnlockAction {
+    None,           // Рабочий режим ещё остановливается или политики пока нет.
+    ReleaseStartup, // Первичная проверка разрешила открыть профиль.
+    Restart,        // Уже запущенный worker остановлен и окно можно перезапустить.
+}
+
+/// Выбирает безопасный путь возврата в рабочий режим после разрешающего решения.
+fn policy_unlock_action(
+    was_blocked: bool,
+    initial_released: bool,
+    runtime_stopped: bool,
+) -> PolicyUnlockAction {
+    if !initial_released {
+        PolicyUnlockAction::ReleaseStartup
+    } else if was_blocked && runtime_stopped {
+        PolicyUnlockAction::Restart
+    } else {
+        PolicyUnlockAction::None
+    }
+}
+
+/// Разрешает команды оболочки только после допуска рабочего режима.
+fn policy_allows_workspace(startup_pending: bool, blocked: bool) -> bool {
+    !startup_pending && !blocked
+}
+
+/// Перезапускает GPUI через App, доступный из контекста сущности.
+fn restart_app(cx: &mut Context<Client>) {
+    let app: &mut gpui::App = cx.borrow_mut();
+    app.restart();
+}
+
 /// Ограничивает ширину каталога долей от окна, оставляя место открытому разговору.
 fn sidebar_width(width: gpui::Pixels) -> gpui::Pixels {
     let maximum = (f32::from(width) * 0.4)
@@ -118,6 +153,11 @@ pub(super) struct Client {
     section: TopBarSection, // Видимый раздел окна, сохраняющий маршрут чатов при переходе.
     shell: Shell,           // Выбор, адрес разговора и фильтр событий по входам.
     runtime: RuntimeClient, // Очередь команд рабочего потока этого профиля.
+    policy_was_blocked: bool, // Нужен перезапуск, если правило сняли после остановки рабочего потока.
+    policy_current_blocked: bool, // Текущее решение политики для обработки завершения остановки.
+    policy_shutdown_started: bool, // Не запускаем несколько процедур штатной остановки.
+    policy_initial_released: bool, // Начальная проверка уже разрешила чтение профиля.
+    policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
@@ -163,18 +203,94 @@ pub(super) struct Client {
 }
 
 impl Client {
+    /// Сообщает, можно ли выполнять пользовательские команды рабочего окна.
+    fn workspace_allowed(&self, cx: &gpui::App) -> bool {
+        policy_allows_workspace(
+            self.updates.read(cx).startup_pending(),
+            self.updates.read(cx).is_blocked(),
+        )
+    }
+
     /// Создаёт оболочку и связывает события каталога с тем же маршрутом, что у баннеров.
+    #[cfg(all(test, feature = "gpui-test"))]
     pub(super) fn new(options: Options, runtime: RuntimeClient, cx: &mut Context<Self>) -> Self {
+        Self::new_for_profile(options, runtime, None, cx)
+    }
+
+    /// Создаёт окно с путём профиля для загрузки локального снимка политики.
+    pub(super) fn new_with_profile(
+        options: Options,
+        runtime: RuntimeClient,
+        profile: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_for_profile(options, runtime, Some(profile), cx)
+    }
+
+    /// Собирает оболочку с проверкой политики, если профиль задан.
+    fn new_for_profile(
+        options: Options,
+        runtime: RuntimeClient,
+        profile: Option<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let sidebar = cx.new(|cx| Sidebar::with_runtime(runtime.clone(), cx));
         cx.observe(&sidebar, |_, _, cx| cx.notify()).detach();
         new_chats::subscribe(&sidebar, cx);
         cx.subscribe(&sidebar, |client, _, intent: &FolderIntent, cx| {
+            if !client.workspace_allowed(cx) {
+                return;
+            }
             client.handle_folder_intent(intent.clone(), cx);
         })
         .detach();
         let top_bar = cx.new(TopBar::new);
-        let updates = cx.new(updates::UpdateCheck::new);
-        cx.observe(&updates, |_, _, cx| cx.notify()).detach();
+        let initially_gated = profile.is_some() && updates::UpdateCheck::policy_enabled();
+        let updates = cx.new(|cx| updates::UpdateCheck::new(profile, cx));
+        cx.observe(&updates, |client, updates, cx| {
+            let pending = updates.read(cx).startup_pending();
+            let blocked = updates.read(cx).is_blocked();
+            client.policy_current_blocked = blocked;
+            if pending {
+                cx.notify();
+                return;
+            }
+            if blocked {
+                client.policy_was_blocked = true;
+                if client.policy_initial_released && !client.policy_shutdown_started {
+                    client.policy_shutdown_started = true;
+                    let runtime = client.runtime.clone();
+                    cx.spawn(async move |client, cx| {
+                        runtime.shutdown().await;
+                        let _ = client.update(cx, |client, cx| {
+                            client.policy_runtime_stopped = true;
+                            if !client.policy_current_blocked {
+                                restart_app(cx);
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            } else {
+                match policy_unlock_action(
+                    client.policy_was_blocked,
+                    client.policy_initial_released,
+                    client.policy_runtime_stopped,
+                ) {
+                    PolicyUnlockAction::ReleaseStartup => {
+                        client.runtime.release_startup();
+                        client.policy_initial_released = true;
+                        client.policy_was_blocked = false;
+                        client.restore_focus = Some(ReturnFocus::Workspace);
+                    }
+                    PolicyUnlockAction::Restart => restart_app(cx),
+                    PolicyUnlockAction::None => {}
+                }
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
             client.sync_mail(cx);
@@ -202,6 +318,9 @@ impl Client {
         cx.observe(&folder_dialog, |_, _, cx| cx.notify()).detach();
         let activity_drafts = cx.new(|_| ActivityDrafts::new(runtime.clone()));
         cx.subscribe(&activity_drafts, |client, _, draft: &OpenDraft, cx| {
+            if !client.workspace_allowed(cx) {
+                return;
+            }
             if client.visible_activity() != Some(&draft.address) {
                 return;
             }
@@ -219,6 +338,9 @@ impl Client {
         cx.subscribe(
             &activity_messages,
             |client, _, event: &ActivityMessageEvent, cx| {
+                if !client.workspace_allowed(cx) {
+                    return;
+                }
                 let ActivityMessageEvent::Open { address, message } = event;
                 if client.visible_activity() != Some(address) {
                     return;
@@ -229,22 +351,29 @@ impl Client {
         )
         .detach();
         let selection = cx.subscribe(&top_bar, |client, _, selection: &TopBarSelection, cx| {
+            if !client.workspace_allowed(cx) {
+                return;
+            }
             client.open_section(TopBarSection::Chats, cx);
             client.handle_action(ShellAction::SelectAccount(selection.0.clone()), cx);
         });
-        let top_bar_action =
-            cx.subscribe(
-                &top_bar,
-                |client, _, action: &TopBarAction, cx| match action {
-                    TopBarAction::AddAccount => client.open_add_account(cx),
-                    TopBarAction::OpenProfile => {
-                        client.profile_requested = client.shell.selected().cloned();
-                        cx.notify();
-                    }
-                    TopBarAction::OpenSection(section) => client.open_section(*section, cx),
-                },
-            );
+        let top_bar_action = cx.subscribe(&top_bar, |client, _, action: &TopBarAction, cx| {
+            if !client.workspace_allowed(cx) {
+                return;
+            }
+            match action {
+                TopBarAction::AddAccount => client.open_add_account(cx),
+                TopBarAction::OpenProfile => {
+                    client.profile_requested = client.shell.selected().cloned();
+                    cx.notify();
+                }
+                TopBarAction::OpenSection(section) => client.open_section(*section, cx),
+            }
+        });
         let subscription = cx.subscribe(&sidebar, |client, _, action: &SidebarAction, cx| {
+            if !client.workspace_allowed(cx) {
+                return;
+            }
             if matches!(action, SidebarAction::OpenActivity { .. })
                 && (client.section != TopBarSection::Chats
                     || !client.sidebar_visible
@@ -279,6 +408,11 @@ impl Client {
             section: TopBarSection::default(),
             shell: Shell::new(options.active),
             runtime,
+            policy_was_blocked: false,
+            policy_current_blocked: false,
+            policy_shutdown_started: false,
+            policy_initial_released: !initially_gated,
+            policy_runtime_stopped: false,
             sidebar,
             mail: None,
             mail_background,
@@ -354,6 +488,9 @@ impl Client {
 
     /// Применяет действие каталога, переключателя или системного окна.
     pub(super) fn handle_action(&mut self, action: ShellAction, cx: &mut Context<Self>) {
+        if !self.workspace_allowed(cx) {
+            return;
+        }
         if let Some(add_account) = &mut self.add_account
             && matches!(
                 &action,
@@ -482,6 +619,9 @@ impl Client {
 
     /// Передаёт запрос папок рабочему потоку и возвращает результат исходному показу.
     fn handle_folder_intent(&mut self, intent: FolderIntent, cx: &mut Context<Self>) {
+        if !self.workspace_allowed(cx) {
+            return;
+        }
         let runtime = self.runtime.clone();
         let sidebar = self.sidebar.downgrade();
         match intent {
@@ -689,14 +829,21 @@ impl Client {
             view.set_favorites_presentation(favorites);
             view
         });
-        self.details_navigation = Some(
-            cx.subscribe(&conversation, |client, _, target: &OpenDetailsTopic, cx| {
+        self.details_navigation = Some(cx.subscribe(
+            &conversation,
+            |client, _, target: &OpenDetailsTopic, cx| {
+                if !client.workspace_allowed(cx) {
+                    return;
+                }
                 client.open_details_topic(target, cx)
-            }),
-        );
+            },
+        ));
         cx.subscribe(
             &conversation,
             |client, sender, target: &OpenMessageTarget, cx| {
+                if !client.workspace_allowed(cx) {
+                    return;
+                }
                 client.open_message_target(&sender, target, cx);
             },
         )
@@ -714,6 +861,9 @@ impl Client {
         cx.subscribe(
             &conversation,
             |client, _, reference: &OpenConversationReference, cx| {
+                if !client.workspace_allowed(cx) {
+                    return;
+                }
                 if client.section == TopBarSection::Chats {
                     let effect = client
                         .shell
@@ -726,6 +876,9 @@ impl Client {
         cx.subscribe(
             &conversation,
             |client, _, intent: &DetailsProfileIntent, cx| {
+                if !client.workspace_allowed(cx) {
+                    return;
+                }
                 client.details_profile_requested = Some(intent.clone());
                 cx.notify();
             },
@@ -1252,6 +1405,23 @@ impl Client {
 impl Render for Client {
     /// Показывает форму входа или рабочую область с выбранным аккаунтом.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.workspace_allowed(cx) {
+            let palette = Palette::for_window(window, cx);
+            let locale = super::preferences::Preferences::read(cx).language;
+            if let Some(blocking) =
+                updates::UpdateCheck::blocking_view(&self.updates, palette, locale, window, cx)
+            {
+                return div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(super::ui::track_focus_input(cx))
+                    .bg(palette.background)
+                    .text_color(palette.text)
+                    .track_focus(&self.initial_focus)
+                    .child(blocking);
+            }
+        }
         self.focus_workspace(window, cx);
         self.sync_profile_avatar(cx);
         self.sync_profile_details(cx);
@@ -1517,7 +1687,59 @@ mod tests {
     use crate::gpui_client::{
         bind_keys,
         contracts::{AccountSession, AccountSnapshot},
+        preferences::Preferences,
     };
+
+    /// Снятие стартовой блокировки открывает профиль, который worker ещё не читал.
+    #[test]
+    fn unlocking_initial_policy_releases_startup_gate() {
+        assert_eq!(
+            policy_unlock_action(true, false, false),
+            PolicyUnlockAction::ReleaseStartup
+        );
+    }
+
+    /// Позднее снятие блокировки разрешает перезапуск только после штатной остановки.
+    #[test]
+    fn unlocking_runtime_policy_waits_for_shutdown_before_restart() {
+        assert_eq!(
+            policy_unlock_action(true, true, false),
+            PolicyUnlockAction::None
+        );
+        assert_eq!(
+            policy_unlock_action(true, true, true),
+            PolicyUnlockAction::Restart
+        );
+    }
+
+    /// Команды оболочки закрыты до решения политики и при обязательном обновлении.
+    #[test]
+    fn policy_gate_rejects_shell_actions_until_workspace_is_allowed() {
+        assert!(!policy_allows_workspace(true, false));
+        assert!(!policy_allows_workspace(false, true));
+        assert!(policy_allows_workspace(false, false));
+    }
+
+    /// Проверка политики без профиля оставляет обычный тестовый worker доступным.
+    #[gpui::test]
+    fn update_observer_preserves_test_entry_without_profile(cx: &mut TestAppContext) {
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|app| Preferences::install(directory.path(), app));
+        let (runtime, _events) = RuntimeClient::start_in(directory.path().into()).unwrap();
+        let (client, ui) =
+            cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+        ui.update(|_, app| {
+            client.update(app, |view, cx| {
+                view.updates.update(cx, |updates, cx| {
+                    updates.status = updates::Status::Current;
+                    cx.notify();
+                });
+            });
+        });
+        ui.run_until_parked();
+        assert!(ui.read(|app| client.read(app).policy_initial_released));
+        futures::executor::block_on(runtime.shutdown());
+    }
 
     /// Готовит один временный вход, который показывается в новом окне.
     fn account(name: &str) -> AccountSnapshot {

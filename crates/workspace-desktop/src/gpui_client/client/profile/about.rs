@@ -54,7 +54,7 @@ impl Render for About {
             Status::Available(update) => {
                 let url = update.url.clone();
                 let mut download =
-                    Button::new("profile-update-download", language.tr("update.download"));
+                    Button::new("profile-update-download", update.action_label(language));
                 download.appearance = ButtonAppearance::Primary;
                 Some(
                     download.render(palette, Some(&self.update_focus), move |_, app| {

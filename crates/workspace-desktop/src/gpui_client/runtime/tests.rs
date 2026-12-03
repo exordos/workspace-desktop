@@ -26,6 +26,63 @@ use crate::gpui_client::contracts::{FolderCommand, FolderCommandError, FolderRai
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE_SERVER: &str = "https://127.0.0.1:1";
 
+/// Gate не завершает ожидание, пока политика не разрешила открыть профиль.
+#[test]
+fn startup_gate_waits_until_released() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (gate_tx, mut gate_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let wait =
+            tokio::spawn(async move { wait_for_startup_gate(&mut gate_rx, &mut stop_rx).await });
+        tokio::task::yield_now().await;
+        assert!(!wait.is_finished());
+        gate_tx.send_replace(true);
+        assert!(wait.await.unwrap().unwrap());
+        drop(stop_tx);
+    });
+}
+
+/// Gate пропускает worker после решения, разрешающего рабочий режим.
+#[test]
+fn startup_gate_opens_when_released() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (gate_tx, mut gate_rx) = watch::channel(false);
+        let (_stop_tx, mut stop_rx) = watch::channel(false);
+        gate_tx.send_replace(true);
+        assert!(
+            wait_for_startup_gate(&mut gate_rx, &mut stop_rx)
+                .await
+                .unwrap()
+        );
+    });
+}
+
+/// Штатное закрытие отменяет gate и не даёт worker открыть профиль.
+#[test]
+fn startup_gate_cancels_before_profile_open() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (_gate_tx, mut gate_rx) = watch::channel(false);
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let wait =
+            tokio::spawn(async move { wait_for_startup_gate(&mut gate_rx, &mut stop_rx).await });
+        tokio::task::yield_now().await;
+        stop_tx.send_replace(true);
+        assert!(!wait.await.unwrap().unwrap());
+    });
+}
+
 /// Задерживает только восстановление A; токены и учётные данные синтетические.
 struct TestIam {
     release_a: Mutex<blocking::Receiver<()>>, // Продолжить первый запрос для A.

@@ -24,7 +24,10 @@ pub(super) fn subscribe(sidebar: &Entity<Sidebar>, cx: &mut Context<Client>) {
 impl Client {
     /// Открывает тот же экран истории, что использует основной сайдбар.
     fn open_new_chat(&mut self, target: &Navigation, cx: &mut Context<Self>) {
-        if self.section != TopBarSection::Chats || self.status().is_some() {
+        if !self.workspace_allowed(cx)
+            || self.section != TopBarSection::Chats
+            || self.status().is_some()
+        {
             return;
         }
         let Some(effect) =

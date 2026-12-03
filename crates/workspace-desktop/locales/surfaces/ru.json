@@ -385,7 +385,20 @@
     "download": "Скачать",
     "failed": "Не удалось проверить обновления. Попробуйте ещё раз.",
     "idle": "Проверьте, доступна ли новая версия",
+    "incompatible": "Для этой системы нет подходящего пакета версии %{version}",
     "later": "Позже",
-    "title": "Обновление приложения"
+    "quit": "Выйти",
+    "reasonCompatibility": "Обновление требуется для совместимости с Workspace.",
+    "reasonOther": "Для работы нужна поддерживаемая версия Workspace Desktop.",
+    "reasonSecurity": "Обновление содержит важное исправление безопасности.",
+    "reasonStability": "Обновление устраняет проблему стабильности приложения.",
+    "recommended": "Рекомендуем обновить Workspace Desktop до версии %{version}",
+    "releasePage": "Открыть страницу выпуска",
+    "requiredTitle": "Обновление обязательно",
+    "requiredVersion": "Установите Workspace Desktop %{version}, чтобы продолжить работу.",
+    "retry": "Проверить ещё раз",
+    "skip": "Пропустить версию",
+    "title": "Обновление приложения",
+    "upcoming": "Обновите Workspace Desktop до версии %{version} к %{deadline}"
   }
 }

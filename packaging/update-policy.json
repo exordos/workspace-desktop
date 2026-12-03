@@ -1,0 +1,11 @@
+{
+  "schemaVersion": 1,
+  "defaults": {
+    "offer": {
+      "priority": "optional",
+      "systemNotice": "off"
+    },
+    "requiredUpdate": null
+  },
+  "overrides": {}
+}

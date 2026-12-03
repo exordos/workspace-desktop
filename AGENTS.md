@@ -11,6 +11,10 @@
 
 Для поэтапного переноса фичи из Electron используй [шаблон промпта и маршрут переноса](docs/agents/workspace-desktop-feature-port.md). Веди карточку фичи в плане блока и обновляй её по итогам итерации.
 
+## Выпуск Workspace Desktop
+
+При подготовке, публикации или проверке выпуска используй [Workspace Desktop Release](skills/workspace-desktop-release/SKILL.md). Настройки обновления и правила платформ описаны в [контракте политики обновлений](docs/plans/features/foundation/update-policy.md).
+
 ## Ревью
 
 При ревью изменений или отдельного этапа используй [Workspace Desktop Review](skills/workspace-desktop-review/SKILL.md). Если делегируешь ревью, передай субагенту путь к этому скиллу, задачу, критерии этапа и точный diff.

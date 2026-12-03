@@ -57,8 +57,12 @@ pub struct Options {
 /// Открывает обычное окно с существующим профилем Workspace.
 pub fn run(options: Options) -> io::Result<()> {
     let profile = state_directory().map_err(|_| io::Error::other(StartupError::Profile))?;
-    let (runtime, events) = RuntimeClient::start_in(profile.clone())
-        .map_err(|_| io::Error::other(StartupError::Worker))?;
+    let runtime_start = if client::updates::UpdateCheck::policy_enabled() {
+        RuntimeClient::start_waiting_in(profile.clone())
+    } else {
+        RuntimeClient::start_in(profile.clone())
+    };
+    let (runtime, events) = runtime_start.map_err(|_| io::Error::other(StartupError::Worker))?;
     run_in(options, profile, runtime, events)
 }
 
@@ -108,7 +112,7 @@ fn run_in(
             }
             platform_window::install_app_icon(window, app);
             refresh_on_appearance(window);
-            app.new(|cx| Client::new(options, runtime.clone(), cx))
+            app.new(|cx| Client::new_with_profile(options, runtime.clone(), profile.clone(), cx))
         });
         let Ok(window) = window else {
             startup_failure.set(true);

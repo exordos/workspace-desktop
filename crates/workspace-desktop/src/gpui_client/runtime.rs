@@ -76,6 +76,30 @@ static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 type JobFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Job = Box<dyn FnOnce(WorkerServices) -> JobFuture + Send>;
 
+/// Ждёт решения политики или штатного запроса остановки до чтения профиля.
+async fn wait_for_startup_gate(
+    gate: &mut watch::Receiver<bool>,
+    stopping: &mut watch::Receiver<bool>,
+) -> Result<bool, StartupError> {
+    loop {
+        if *stopping.borrow_and_update() {
+            return Ok(false);
+        }
+        if *gate.borrow_and_update() {
+            return Ok(true);
+        }
+        tokio::select! {
+            biased;
+            changed = stopping.changed() => {
+                changed.map_err(|_| StartupError::Worker)?;
+            }
+            changed = gate.changed() => {
+                changed.map_err(|_| StartupError::Worker)?;
+            }
+        }
+    }
+}
+
 /// Безопасное описание этапа, на котором остановился запуск.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StartupError {
@@ -130,6 +154,7 @@ pub struct RuntimeClient {
     mail_changes: broadcast::Sender<MailChange>, // Итог уже начатых команд, в том числе после закрытия страницы.
     wake: mpsc::Sender<()>,                      // Несколько сигналов пробуждения можно объединить.
     stop: watch::Sender<bool>, // Истина запрещает новые запросы и будит цикл остановки.
+    startup_gate: Option<watch::Sender<bool>>, // Закрывает чтение профиля до решения начальной политики.
     started: watch::Receiver<Option<Result<(), StartupError>>>, // Итог инициализации; None, пока она идёт.
     ended: watch::Receiver<Option<RuntimeExit>>, // Итог остановки; None, пока исполнитель работает.
     clear_cache: Arc<AtomicBool>, // После остановки убрать данные мессенджера под блокировкой профиля.
@@ -195,6 +220,11 @@ impl RuntimeClient {
         Self::start_using(move || WorkerParts::open(directory, None))
     }
 
+    /// Открывает рабочий поток, но ждёт разрешения до чтения профиля.
+    pub(super) fn start_waiting_in(directory: PathBuf) -> io::Result<(Self, RuntimeEvents)> {
+        Self::start_using_gated(move || WorkerParts::open(directory, None), true)
+    }
+
     /// Запускает обычное окно после входа на стенд с секретами в памяти процесса.
     pub(super) fn start_test_profile(
         directory: PathBuf,
@@ -254,6 +284,16 @@ impl RuntimeClient {
         + Send
         + 'static,
     ) -> io::Result<(Self, RuntimeEvents)> {
+        Self::start_using_gated(setup, false)
+    }
+
+    /// Запускает рабочий поток с необязательным ожиданием до чтения профиля.
+    fn start_using_gated(
+        setup: impl FnOnce() -> Result<(WorkerParts, oneshot::Receiver<()>), StartupError>
+        + Send
+        + 'static,
+        gated: bool,
+    ) -> io::Result<(Self, RuntimeEvents)> {
         let (commands, requests) = mpsc::channel(REQUEST_QUEUE);
         let (mail_changes, _) = broadcast::channel(32);
         let (events, incoming) = mpsc::channel(EVENT_QUEUE);
@@ -261,6 +301,7 @@ impl RuntimeClient {
         let (stop, stopping) = watch::channel(false);
         let (publish_start, started) = watch::channel(None);
         let (publish_exit, ended) = watch::channel(None);
+        let (startup_gate, mut worker_gate) = gated.then(|| watch::channel(false)).unzip();
 
         let drafts = Arc::new(super::composer::DraftBuffer::default());
         let worker_drafts = drafts.clone();
@@ -268,6 +309,7 @@ impl RuntimeClient {
         let worker_clear_cache = clear_cache.clone();
         let encryption = Arc::new(OnceLock::new());
         let worker_encryption = Arc::clone(&encryption);
+        let mut startup_stopping = stopping.clone();
         thread::Builder::new()
             .name("workspace-gpui-sync".into())
             .spawn(move || {
@@ -276,6 +318,14 @@ impl RuntimeClient {
                         .enable_all()
                         .build()
                         .map_err(|_| StartupError::Worker)?;
+                    if let Some(gate) = &mut worker_gate {
+                        let proceed = executor
+                            .block_on(wait_for_startup_gate(gate, &mut startup_stopping))?;
+                        if !proceed {
+                            publish_start.send_replace(Some(Err(StartupError::Worker)));
+                            return Ok(RuntimeExit::Clean);
+                        }
+                    }
                     let (mut parts, profile_released) = setup()?;
                     if let Some(profile) = parts.encryption.take() {
                         let _ = worker_encryption.set(profile);
@@ -325,6 +375,7 @@ impl RuntimeClient {
                 mail_changes,
                 wake,
                 stop,
+                startup_gate,
                 started,
                 ended: ended.clone(),
                 clear_cache,
@@ -382,6 +433,13 @@ impl RuntimeClient {
         self.select_encryption_session(None);
         self.stop.send_replace(true);
         wait_for_exit(&mut self.ended.clone()).await
+    }
+
+    /// Разрешает открыть профиль после успешной начальной проверки политики.
+    pub(super) fn release_startup(&self) {
+        if let Some(gate) = &self.startup_gate {
+            gate.send_replace(true);
+        }
     }
 
     /// Останавливает фоновые задачи и стирает только кэш и вид папок в закрытом профиле.
