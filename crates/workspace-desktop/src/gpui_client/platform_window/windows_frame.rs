@@ -2,7 +2,8 @@
 //! Их hit-test области GPUI передаёт оконной системе, сохраняя системные действия и Snap Layouts.
 
 use gpui::{
-    ClickEvent, Div, SharedString, Stateful, Window, WindowControlArea, div, prelude::*, px,
+    ClickEvent, Div, MouseButton, SharedString, Stateful, Window, WindowControlArea, div,
+    prelude::*, px,
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -22,7 +23,7 @@ const BUTTON_WIDTH: f32 = 46.;
 const BUTTON_HEIGHT: f32 = 32.;
 
 /// Рисует кнопки сворачивания, разворачивания и закрытия в системном порядке Windows.
-/// Мышь обрабатывает нативная область GPUI, Enter и пробел передают ОС ту же команду.
+/// Нажатие мышью, Enter и пробел передают Windows одну и ту же команду.
 pub(in crate::gpui_client) fn controls(
     palette: Palette,
     language: Language,
@@ -107,13 +108,19 @@ fn control_button(
         })
         .child(glyph.render(palette.text));
     activate_click(button, None, palette, move |event, window, _| {
-        if matches!(event, ClickEvent::Keyboard(_)) {
+        // GPUI переносит фокус при нажатии и считает системное событие мыши обработанным.
+        // Область кнопки нужна Windows для Snap Layouts, а команду отправляет этот обработчик.
+        let activate = match event {
+            ClickEvent::Mouse(click) => visible && click.up.button == MouseButton::Left,
+            ClickEvent::Keyboard(_) => true,
+        };
+        if activate {
             send_window_command(window, area);
         }
     })
 }
 
-/// Передаёт клавиатурное действие системному обработчику, включая восстановление размера.
+/// Передаёт действие Windows, включая восстановление размера и штатное закрытие.
 fn send_window_command(window: &Window, area: WindowControlArea) {
     let command = match area {
         WindowControlArea::Min => SC_MINIMIZE,
@@ -126,8 +133,11 @@ fn send_window_command(window: &Window, area: WindowControlArea) {
         return;
     };
     if let RawWindowHandle::Win32(handle) = handle.as_raw() {
-        // HWND принадлежит текущему окну. Сообщение обработается после события клавиатуры.
-        unsafe { PostMessageW(handle.hwnd.get() as _, WM_SYSCOMMAND, command as usize, 0) };
+        // HWND принадлежит текущему окну. Windows обработает команду после текущего события ввода.
+        let posted =
+            unsafe { PostMessageW(handle.hwnd.get() as _, WM_SYSCOMMAND, command as usize, 0) }
+                != 0;
+        log::debug!("event=workspace_window_command command={command:#x} posted={posted}");
     }
 }
 
@@ -179,5 +189,8 @@ impl ControlGlyph {
 
 /// Возвращает свободную область шапки, которую Windows считает системной строкой заголовка.
 pub(in crate::gpui_client) fn drag_area() -> Div {
-    div().window_control_area(WindowControlArea::Drag)
+    // Фокус элементов под шапкой не должен перехватывать системное перетаскивание и двойной клик.
+    div()
+        .block_mouse_except_scroll()
+        .window_control_area(WindowControlArea::Drag)
 }
