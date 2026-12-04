@@ -94,6 +94,8 @@ pub(super) struct PreferenceValues {
     #[serde(skip_serializing_if = "Option::is_none")]
     animations_enabled: Option<bool>, // Читается из общей записи профиля. None — включено.
     #[serde(skip_serializing_if = "Option::is_none")]
+    automatic_updates: Option<bool>, // Общий выбор установки при выходе. None — выключена.
+    #[serde(skip_serializing_if = "Option::is_none")]
     workspace_direct: Option<bool>, // Прямой маршрут для всего профиля. None — выключен.
 }
 
@@ -117,6 +119,7 @@ impl Default for PreferenceValues {
             dictation_button_hold_to_record: false,
             emoji_usage: super::ui::EmojiUsage::default(),
             animations_enabled: None,
+            automatic_updates: None,
             workspace_direct: None,
         }
     }
@@ -208,6 +211,28 @@ impl Preferences {
             .map(|store| store.values.clone())
             .unwrap_or_default();
         values.entry(None).or_default().animations_enabled = Some(enabled);
+        Self::save(app, values)?;
+        app.refresh_windows();
+        Ok(())
+    }
+
+    /// Читает общий выбор фоновой установки. Старые профили начинают с выключенной настройкой.
+    #[cfg(target_os = "macos")]
+    pub(super) fn automatic_updates(app: &App) -> bool {
+        app.try_global::<Self>()
+            .and_then(|store| store.values.get(&None))
+            .and_then(|values| values.automatic_updates)
+            .unwrap_or(false)
+    }
+
+    /// Сохраняет выбор фоновой установки для всего профиля.
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_automatic_updates(app: &mut App, enabled: bool) -> io::Result<()> {
+        let mut values = app
+            .try_global::<Self>()
+            .map(|store| store.values.clone())
+            .unwrap_or_default();
+        values.entry(None).or_default().automatic_updates = Some(enabled);
         Self::save(app, values)?;
         app.refresh_windows();
         Ok(())

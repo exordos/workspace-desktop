@@ -129,6 +129,8 @@ fn run_in(
         };
 
         let target = client.downgrade();
+        #[cfg(target_os = "macos")]
+        let update_target = target.clone();
         let _ = window.update(app, |_, window, cx| {
             cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
@@ -181,6 +183,12 @@ fn run_in(
             move |click, _, app| {
                 let _ = target.update(app, |client, cx| {
                     client.handle_action(ShellAction::NotificationClicked(click), cx);
+                });
+            },
+            #[cfg(target_os = "macos")]
+            move |tag, app| {
+                let _ = update_target.update(app, |client, cx| {
+                    client.update_notification_clicked(tag, cx);
                 });
             },
         )

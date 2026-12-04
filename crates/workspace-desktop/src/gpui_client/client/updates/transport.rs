@@ -11,7 +11,7 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use workspace_core::update_policy::{UpdatePolicy, parse_policy};
 
-use super::{Update, parse_tag};
+use super::{Update, package::Package, parse_tag};
 
 const LATEST_URL: &str = "https://api.github.com/repos/exordos/workspace-desktop/releases/latest";
 const RELEASE_ROOT: &str = "https://github.com/exordos/workspace-desktop/releases";
@@ -76,6 +76,22 @@ struct GitHubAsset {
     digest: Option<String>,               // SHA-256, если его вернул GitHub.
 }
 
+impl GitHubAsset {
+    /// Берёт размер и SHA-256 из метаданных старого релиза, если GitHub их предоставляет.
+    fn package(&self) -> Option<Package> {
+        let size = self.size.filter(|size| *size > 0)?;
+        let sha256 = self.digest.as_deref()?.strip_prefix("sha256:")?;
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some(Package {
+            name: self.name.clone(),
+            size,
+            sha256: sha256.to_ascii_lowercase(),
+        })
+    }
+}
+
 impl GitHubRelease {
     /// Возвращает стабильную версию без предварительного суффикса.
     fn version(&self) -> Option<Version> {
@@ -94,8 +110,14 @@ impl GitHubRelease {
     /// Сохраняет обычную загрузку для релиза, выпущенного до поддержки политики.
     fn legacy_update(&self, current: &Version, package: &str) -> Option<Update> {
         let version = self.version()?;
-        (version.cmp_precedence(current).is_gt() && self.asset(package).is_some())
-            .then(|| Update::legacy(self.tag_name.clone(), download_url(&self.tag_name, package)))
+        let asset = self.asset(package)?;
+        version.cmp_precedence(current).is_gt().then(|| {
+            let url = download_url(&self.tag_name, package);
+            let verified = (asset.browser_download_url.as_deref() == Some(url.as_str()))
+                .then(|| asset.package())
+                .flatten();
+            Update::legacy(self.tag_name.clone(), verified)
+        })
     }
 }
 
@@ -283,12 +305,32 @@ mod tests {
         }
     }
 
-    /// Старые выпуски доступны по прежней ссылке, а черновики и другие платформы исключены.
+    /// Без хеша остаётся страница релиза, а черновики и другие платформы исключены.
     #[test]
     fn legacy_download_only_targets_newer_stable_matching_packages() {
         let current = parse_tag("v0.1.9").unwrap();
         let update = release("v0.1.10").legacy_update(&current, MSI).unwrap();
-        assert_eq!(update.url, download_url("v0.1.10", MSI));
+        assert!(update.package.is_none());
+
+        let mut verified = release("v0.1.10");
+        verified.assets[0].browser_download_url = Some(download_url("v0.1.10", MSI));
+        verified.assets[0].size = Some(42);
+        verified.assets[0].digest = Some(format!("sha256:{}", "a".repeat(64)));
+        let package = verified
+            .legacy_update(&current, MSI)
+            .unwrap()
+            .package
+            .unwrap();
+        assert_eq!(package.size, 42);
+
+        verified.assets[0].browser_download_url = Some("https://example.org/setup.msi".into());
+        assert!(
+            verified
+                .legacy_update(&current, MSI)
+                .unwrap()
+                .package
+                .is_none()
+        );
         for tag in ["v0.1.9", "v0.1.8", "v0.1.10-rc.2", "latest"] {
             assert!(release(tag).legacy_update(&current, MSI).is_none());
         }

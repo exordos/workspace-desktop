@@ -12,6 +12,12 @@ use crate::gpui_client::ui::{
     ellipsized_label, label,
 };
 
+#[cfg(target_os = "macos")]
+use crate::gpui_client::{
+    i18n::Language,
+    ui::{animation::Motion, checkbox::Checkbox},
+};
+
 const LICENSES: &str = include_str!("../../../../assets/open-source-licenses.tsv");
 
 /// Боковая страница версии и действий, доступных для этой сборки.
@@ -19,6 +25,8 @@ pub(super) struct About {
     client: WeakEntity<Client>,   // Окно для перехода к списку лицензий.
     updates: Entity<UpdateCheck>, // Состояние проверки, которое также показывает оболочка.
     update_focus: FocusHandle,    // Клавиатурный фокус проверки и скачивания.
+    #[cfg(target_os = "macos")]
+    automatic_focus: FocusHandle, // Клавиатурный фокус фонового обновления.
 }
 
 impl About {
@@ -33,7 +41,40 @@ impl About {
             client,
             updates,
             update_focus: cx.focus_handle().tab_stop(true),
+            #[cfg(target_os = "macos")]
+            automatic_focus: cx.focus_handle().tab_stop(true),
         }
+    }
+
+    /// Рисует общий флаг профиля рядом с ручными действиями обновления.
+    #[cfg(target_os = "macos")]
+    fn automatic_row(
+        &self,
+        palette: Palette,
+        language: Language,
+        app: &App,
+    ) -> gpui::Stateful<Div> {
+        let enabled = Preferences::automatic_updates(app);
+        let updates = self.updates.downgrade();
+        let row = div()
+            .id("profile-automatic-updates")
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(Checkbox::square(
+                "automatic-updates-checkbox",
+                enabled,
+                palette,
+                Motion::from_preference(Preferences::animations_enabled(app)),
+            ))
+            .child(label(
+                palette,
+                TextRole::Body,
+                language.tr("update.automatic"),
+            ));
+        activate(row, Some(&self.automatic_focus), palette, move |_, app| {
+            let _ = updates.update(app, |state, cx| state.set_automatic(!enabled, cx));
+        })
     }
 }
 
@@ -51,17 +92,15 @@ impl Render for About {
         );
         let status = &self.updates.read(cx).status;
         let action = match status {
-            Status::Available(update) => {
-                let url = update.url.clone();
-                let mut download =
-                    Button::new("profile-update-download", update.action_label(language));
-                download.appearance = ButtonAppearance::Primary;
-                Some(
-                    download.render(palette, Some(&self.update_focus), move |_, app| {
-                        app.open_url(&url)
-                    }),
-                )
-            }
+            Status::Available(update) => Some(UpdateCheck::download_button(
+                &self.updates,
+                update,
+                &self.update_focus,
+                palette,
+                language,
+                "profile-update-download",
+                cx,
+            )),
             Status::Unsupported => None,
             _ => {
                 let updates = self.updates.downgrade();
@@ -75,6 +114,21 @@ impl Render for About {
                 )
             }
         };
+        let updates_card = card(palette)
+            .gap_3()
+            .child(summary(
+                palette,
+                Icon::Download,
+                language.tr("update.title"),
+                &self.updates.read(cx).description(language),
+                true,
+            ))
+            .children(action.map(|button| button.w_full()));
+        #[cfg(target_os = "macos")]
+        let updates_card = updates_card.children(
+            (!matches!(status, Status::Unsupported))
+                .then(|| self.automatic_row(palette, language, cx)),
+        );
         let licenses = card(palette)
             .id("profile-licenses")
             .debug_selector(|| "profile-licenses".into())
@@ -114,18 +168,7 @@ impl Render for About {
                         &version,
                         false,
                     )))
-                    .child(
-                        card(palette)
-                            .gap_3()
-                            .child(summary(
-                                palette,
-                                Icon::Download,
-                                language.tr("update.title"),
-                                &status.description(language),
-                                true,
-                            ))
-                            .children(action.map(|button| button.w_full())),
-                    )
+                    .child(updates_card)
                     .child(activate(licenses, None, palette, move |window, app| {
                         let _ = client.update(app, |client, cx| client.open_licenses(window, cx));
                     })),

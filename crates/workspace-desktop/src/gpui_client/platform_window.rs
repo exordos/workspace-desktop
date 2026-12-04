@@ -94,6 +94,10 @@ pub(super) const WINDOW_TITLE: &str = "Workspace Desktop";
 
 static NEXT_OPERATION: AtomicU64 = AtomicU64::new(1);
 
+/// Действие, которое устанавливает готовое обновление после остановки фоновой работы.
+#[cfg(target_os = "macos")]
+type UpdateOnQuit = Box<dyn FnOnce(bool, &mut App)>;
+
 /// Держит адаптеры одного рабочего окна до штатного выхода приложения.
 pub struct WindowPlatform {
     window: AnyWindowHandle, // Окно, которое поднимается при системном действии.
@@ -117,7 +121,9 @@ pub struct WindowPlatform {
     _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.
     #[cfg(target_os = "macos")]
-    _update_click_task: Option<Task<()>>, // Поднимает окно по нажатию на баннер обновления.
+    _update_click_task: Option<Task<()>>, // Передаёт тег по нажатию на баннер обновления.
+    #[cfg(target_os = "macos")]
+    update_on_quit: Option<UpdateOnQuit>, // Применяет подготовленную замену при обычном выходе.
 }
 
 impl Global for WindowPlatform {}
@@ -153,6 +159,7 @@ impl WindowPlatform {
         profile: &Path,
         runtime: RuntimeClient,
         mut on_click: impl FnMut(NotificationClick, &mut Window, &mut App) + 'static,
+        #[cfg(target_os = "macos")] on_update_click: impl Fn(String, &mut App) + 'static,
     ) -> gpui::Result<()> {
         if app.try_global::<Self>().is_some() {
             return Err(std::io::Error::other("Адаптеры окна уже подключены").into());
@@ -238,8 +245,14 @@ impl WindowPlatform {
         #[cfg(target_os = "macos")]
         let update_click_task = notifications.take_update_clicks().map(|mut clicks| {
             app.spawn(async move |app| {
-                while clicks.next().await.is_some() {
-                    if app.update(Self::show_window).is_err() {
+                while let Some(tag) = clicks.next().await {
+                    if app
+                        .update(|app| {
+                            Self::show_window(app);
+                            on_update_click(tag, app);
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -282,6 +295,8 @@ impl WindowPlatform {
             _click_task: click_task,
             #[cfg(target_os = "macos")]
             _update_click_task: update_click_task,
+            #[cfg(target_os = "macos")]
+            update_on_quit: None,
         });
         // Первая отрисовка могла пройти до подключения оконной панели.
         window.update(app, |_, window, _| window.refresh())?;
@@ -446,6 +461,7 @@ impl WindowPlatform {
     /// Поручает системному адаптеру показать баннер обновления, если он доступен.
     pub(super) fn update_notification(
         app: &App,
+        tag: &str,
         title: &str,
         body: &str,
     ) -> Option<impl std::future::Future<Output = Result<(), NotificationError>> + Send + 'static>
@@ -455,16 +471,49 @@ impl WindowPlatform {
             .try_global::<Self>()
             .filter(|platform| !platform.quitting)?
             .notifications
-            .show_update(title, body);
+            .show_update(tag, title, body);
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = (app, title, body);
+            let _ = (app, tag, title, body);
             None::<std::future::Ready<Result<(), NotificationError>>>
         }
     }
 
     /// Останавливает Bootstrap и дожидается записи размера до завершения GPUI.
     pub fn request_quit(app: &mut App) {
+        Self::request_shutdown(app, |result, app| {
+            #[cfg(target_os = "macos")]
+            if let Some(install) = app.global_mut::<Self>().update_on_quit.take() {
+                install(result == RuntimeExit::Clean, app);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = result;
+            app.quit();
+        });
+    }
+
+    /// Запоминает, как найти отложенную установку при обычном выходе.
+    #[cfg(target_os = "macos")]
+    pub(super) fn set_update_on_quit(
+        app: &mut App,
+        install: impl FnOnce(bool, &mut App) + 'static,
+    ) {
+        if app.try_global::<Self>().is_some() {
+            app.global_mut::<Self>().update_on_quit = Some(Box::new(install));
+        }
+    }
+
+    /// Применяет подготовленную замену после сохранения данных и перезапускает клиент.
+    #[cfg(target_os = "macos")]
+    pub(super) fn restart_for_update(app: &mut App, install: impl FnOnce(bool) + 'static) {
+        Self::request_shutdown(app, move |result, app| {
+            install(result == RuntimeExit::Clean);
+            app.restart();
+        });
+    }
+
+    /// Выполняет один штатный выход и передаёт вызывающему результат сохранения.
+    fn request_shutdown(app: &mut App, complete: impl FnOnce(RuntimeExit, &mut App) + 'static) {
         if !app
             .try_global::<Self>()
             .is_some_and(|platform| !platform.quitting)
@@ -494,7 +543,7 @@ impl WindowPlatform {
             } else {
                 log::error!("op_id={op_id} event=workspace_shutdown_finished result=failed");
             }
-            let _ = app.update(|app| app.quit());
+            let _ = app.update(|app| complete(result, app));
         })
         .detach();
     }

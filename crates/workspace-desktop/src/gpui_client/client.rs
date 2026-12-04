@@ -486,6 +486,13 @@ impl Client {
         self.apply(None, cx);
     }
 
+    /// Передаёт тег из системного баннера той же модели, что обслуживает кнопку скачивания.
+    #[cfg(target_os = "macos")]
+    pub(super) fn update_notification_clicked(&self, tag: String, cx: &mut Context<Self>) {
+        self.updates
+            .update(cx, |updates, cx| updates.notification_clicked(tag, cx));
+    }
+
     /// Применяет действие каталога, переключателя или системного окна.
     pub(super) fn handle_action(&mut self, action: ShellAction, cx: &mut Context<Self>) {
         if !self.workspace_allowed(cx) {
