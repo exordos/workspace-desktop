@@ -41,6 +41,8 @@
   "desktop.messenger.composer.dictationShowTranscript": "Показать распознанный текст",
   "desktop.messenger.composer.dictationHideTranscript": "Свернуть распознанный текст",
   "desktop.messenger.composer.dictationStop": "Остановить голосовой ввод",
+  "desktop.messenger.composer.dictationProcessing": "Распознаём речь",
+  "desktop.messenger.composer.dictationCancelRecognition": "Отменить расшифровку",
   "desktop.messenger.stickers.search": "Поиск стикеров",
   "desktop.messenger.stickers.searchAria": "Поиск по названию, тегам и описанию",
   "desktop.messenger.stickers.all": "Все",

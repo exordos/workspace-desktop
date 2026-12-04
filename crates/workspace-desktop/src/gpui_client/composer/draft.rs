@@ -569,6 +569,20 @@ pub(super) struct DraftSession {
 }
 
 impl Composer {
+    /// Возвращает точный UUID, если фоновую диктовку открыли из списка черновиков.
+    pub(in crate::gpui_client) fn dictation_draft_id(&self) -> Option<Uuid> {
+        self.draft_session
+            .as_ref()
+            .map(|draft| draft.id)
+            .or_else(|| self.local_draft_id.map(|(id, _)| id))
+            .or(self.early_draft_id)
+    }
+
+    /// Возвращает точную тему, уже подтверждённую для черновика.
+    pub(in crate::gpui_client) fn dictation_draft_topic(&self) -> Option<Uuid> {
+        self.draft_topic
+    }
+
     /// Показывает локальный черновик только если поле не изменилось с начала чтения.
     pub(in crate::gpui_client) fn show_local_draft(
         &mut self,
@@ -578,6 +592,7 @@ impl Composer {
     ) {
         let editor = self.editor.read(cx);
         if self.draft_session.is_some()
+            || self.has_active_dictation()
             || (editor.version(), self.replies.revision) != stamp
             || editor.composing()
             || !editor.text().is_empty()
@@ -674,6 +689,24 @@ impl Composer {
         }
     }
 
+    /// Сохраняет точный UUID и версию ввода, если его доступ пережил смену экрана.
+    pub(super) fn keep_dictation_draft(
+        &mut self,
+        access: &DraftAccess,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(session) = &self.draft_session else {
+            return false;
+        };
+        if session.access != *access {
+            // За время фоновой работы могла смениться тема по умолчанию или версия доступа.
+            self.revoke_draft(cx);
+            return false;
+        }
+        self.persist_draft(cx);
+        true
+    }
+
     /// Закрепляет отправляемую версию черновика до освобождения поля.
     pub(super) fn hydrate_draft(
         &mut self,
@@ -684,7 +717,8 @@ impl Composer {
         cx: &mut Context<Self>,
     ) {
         let editor = self.editor.read(cx);
-        let can_restore = (editor.version(), self.replies.revision) == stamp_at_start
+        let can_restore = !self.has_active_dictation()
+            && (editor.version(), self.replies.revision) == stamp_at_start
             && !editor.composing()
             && editor.text().is_empty()
             && self.replies.sources().is_empty();
@@ -889,6 +923,7 @@ impl Composer {
 
     /// Убирает ввод и подтверждение сохранения при явном отзыве доступа.
     pub(in crate::gpui_client) fn revoke_draft(&mut self, cx: &mut Context<Self>) {
+        self.cancel_dictation(cx);
         if let Some(writing) = &mut self.writing {
             writing.draft = None;
         }

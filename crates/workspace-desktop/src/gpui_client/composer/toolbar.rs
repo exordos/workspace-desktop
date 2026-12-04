@@ -7,7 +7,9 @@ use gpui::{
     px,
 };
 
-use super::{COMPOSER_INSET, Composer, ToolbarPreferences, editor::Format};
+use super::{
+    COMPOSER_ACTION_ICON_SIZE, COMPOSER_INSET, Composer, ToolbarPreferences, editor::Format,
+};
 use crate::gpui_client::{
     preferences::Language,
     ui::{Button, ButtonAppearance, Icon, Palette, popup},
@@ -172,7 +174,7 @@ impl Toolbar {
         icon_button(
             "composer-toolbar-toggle",
             language.tr(key),
-            (icon, [21.333; 2]),
+            (icon, [COMPOSER_ACTION_ICON_SIZE; 2]),
             palette,
             &self.toggle,
             false,

@@ -37,6 +37,8 @@
   "desktop.messenger.composer.dictationShowTranscript": "Show live transcript",
   "desktop.messenger.composer.dictationHideTranscript": "Hide live transcript",
   "desktop.messenger.composer.dictationStop": "Stop voice dictation",
+  "desktop.messenger.composer.dictationProcessing": "Transcribing audio",
+  "desktop.messenger.composer.dictationCancelRecognition": "Cancel transcription",
   "composer.createSecretKey": "Create a new key",
   "composer.cut": "Cut",
   "composer.expandToolbar": "Show formatting tools",

@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 use workspace_core::messenger::files::UploadedAttachment;
 
-use super::{Composer, Destination, toolbar::icon_button};
+use super::{COMPOSER_ACTION_ICON_SIZE, Composer, Destination, toolbar::icon_button};
 use crate::gpui_client::{
     preferences::Language,
     runtime::RuntimeClient,
@@ -265,20 +265,14 @@ impl Composer {
         palette: Palette,
         language: Language,
         focus: &FocusHandle,
-        compact: bool,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         self.attachment_target()?;
         let composer = cx.entity().downgrade();
-        let glyph = if compact {
-            (Icon::Attach, [14., 24.])
-        } else {
-            (Icon::Attach, [14.35, 24.])
-        };
         Some(icon_button(
             "composer-attach-file",
             language.tr("desktop.messenger.composer.attachFile"),
-            glyph,
+            (Icon::Attach, [COMPOSER_ACTION_ICON_SIZE; 2]),
             palette,
             focus,
             self.writing.is_some() || self.attachment_upload.picker.is_some(),

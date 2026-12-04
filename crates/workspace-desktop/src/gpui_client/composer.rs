@@ -70,6 +70,8 @@ pub(super) fn install_toolbar_preferences(profile: &std::path::Path, app: &mut A
 
 const MAX_MESSAGE_CHARS: usize = 40_000;
 const SEND_SIZE: Pixels = px(40.);
+// Иконки основных действий используют общую сетку SVG 24 × 24.
+const COMPOSER_ACTION_ICON_SIZE: f32 = 24.;
 const FIELD_ACTION_GAP: Pixels = px(20.);
 const ACTION_GAP: Pixels = px(8.);
 const COMPOSER_INSET: Pixels = px(8.);
@@ -222,6 +224,7 @@ pub(super) struct Composer {
     editor: Entity<Editor>,       // Многострочный ввод, выделение и версия текста.
     right_panel: Option<Entity<RightPanel>>, // Общий хост диалога подтверждения загрузки модели.
     dictation: dictation::DictationState, // Модель, запись и волновая дорожка композера.
+    dictation_cancel_focus: FocusHandle, // Клавиатурный доступ к отмене активной диктовки.
     dictation_disclosure_focus: FocusHandle, // Клавиатурный доступ к раскрытию и сворачиванию записи.
     dictation_focus_scope: FocusHandle,      // Граница фокуса для горячих клавиш этого композера.
     _dictation_keystrokes: Option<Subscription>, // Перехватывает назначенные клавиши, если диктовка доступна.
@@ -237,6 +240,7 @@ pub(super) struct Composer {
     early_draft_id: Option<Uuid>, // Явный UUID раннего открытия, если он задан.
     early_claim: Option<Uuid>, // Владелец временного снимка этого маршрута.
     local_draft_id: Option<(Uuid, u64)>, // UUID и версия локально показанного черновика.
+    revalidate_dictation_draft: bool, // Вернувшийся редактор перепроверяет подтверждённый черновик.
     draft_topic: Option<Uuid>, // Последняя точная тема, к которой относился показанный ввод.
     plain_target: Option<PlainSendTarget>, // Проверенный тип провайдера открытого Markdown.
     destination: Destination, // Состояние проверки возможности отправки.
@@ -371,6 +375,7 @@ impl Composer {
             editor,
             right_panel,
             dictation: dictation::DictationState::default(),
+            dictation_cancel_focus: cx.focus_handle(),
             dictation_disclosure_focus: cx.focus_handle(),
             dictation_focus_scope: cx.focus_handle(),
             _dictation_keystrokes: dictation_keystrokes,
@@ -386,6 +391,7 @@ impl Composer {
             early_draft_id: None,
             early_claim: None,
             local_draft_id: None,
+            revalidate_dictation_draft: false,
             draft_topic: None,
             plain_target: None,
             destination: Destination::Unchecked,
@@ -626,6 +632,22 @@ impl Composer {
         cx.notify();
     }
 
+    /// Перепривязывает редактор к новому открытию того же чата, сохраняя ввод и обработку.
+    pub(super) fn reopen_for_dictation(
+        &mut self,
+        address: ConversationAddress,
+        cx: &mut Context<Self>,
+    ) {
+        self.address = address;
+        self.destination = Destination::Unchecked;
+        self.revalidate_dictation_draft = true;
+        self.resume_dictation();
+        self.media_popup = None;
+        self.time_insert = None;
+        self.editor
+            .update(cx, |editor, cx| editor.set_reference_suggestions(false, cx));
+    }
+
     /// Запрашивает тему после подтверждения доступа к истории. Повторные кадры не запускают запрос.
     pub fn check_destination(&mut self, source: &SendSource, cx: &mut Context<Self>) {
         if !matches!(self.destination, Destination::Unchecked) {
@@ -675,8 +697,12 @@ impl Composer {
                     self.revoke_draft(cx);
                 }
                 if let Some((access, saved)) = resolved.draft {
+                    if !std::mem::take(&mut self.revalidate_dictation_draft)
+                        || !self.keep_dictation_draft(&access, cx)
+                    {
+                        self.hydrate_draft(access, saved, resolved.restored_protected, stamp, cx);
+                    }
                     self.draft_topic = Some(topic);
-                    self.hydrate_draft(access, saved, resolved.restored_protected, stamp, cx);
                 }
                 if resolved.closed {
                     Destination::Unavailable(DestinationError::TopicClosed)
@@ -1061,7 +1087,7 @@ impl Render for Composer {
             Icon::Pending.element(px(20.), palette.text_secondary)
         } else {
             Icon::Send.element(
-                px(24.),
+                px(COMPOSER_ACTION_ICON_SIZE),
                 if send_disabled {
                     palette.disabled
                 } else {
@@ -1081,6 +1107,8 @@ impl Render for Composer {
                 cx,
             )
         });
+        let dictation_cancel = (dictation_enabled && self.has_active_dictation())
+            .then(|| self.dictation_cancel_button(palette, locale, cx));
         let media_button = (!compact_recording && self.draft_runtime.is_some())
             .then(|| self.media_button(palette, locale, cx));
         // Панель форматирования заканчивается у поля, поэтому учитываем только видимые кнопки.
@@ -1088,12 +1116,15 @@ impl Render for Composer {
             + dictation_button
                 .as_ref()
                 .map_or(px(0.), |_| SEND_SIZE + ACTION_GAP)
+            + dictation_cancel
+                .as_ref()
+                .map_or(px(0.), |_| SEND_SIZE + ACTION_GAP)
             + media_button
                 .as_ref()
                 .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP);
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
-                file: self.attachment_button(palette, locale, &file, false, cx),
+                file: self.attachment_button(palette, locale, &file, cx),
                 time: self.time_button(palette, locale, can_format, &time, cx),
                 fragment: self.fragment_toolbar(palette, locale, can_format, &fragment, cx),
             };
@@ -1101,7 +1132,7 @@ impl Render for Composer {
                 .row(palette, can_format, locale, extras, window, cx)
         });
         let compact_attachment = (!expanded && !compact_recording)
-            .then(|| self.attachment_button(palette, locale, &file, true, cx))
+            .then(|| self.attachment_button(palette, locale, &file, cx))
             .flatten();
         let waveform = self
             .dictation
@@ -1244,6 +1275,7 @@ impl Render for Composer {
                             .gap(ACTION_GAP)
                             .flex_none()
                             .children(media_button)
+                            .children(dictation_cancel)
                             .children(dictation_button)
                             .child(
                                 send.render(send_palette, None, move |window, app| {

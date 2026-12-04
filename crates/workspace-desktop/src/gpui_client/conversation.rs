@@ -460,17 +460,6 @@ impl Conversation {
         Attachments::bind_keys(app);
     }
 
-    /// Создаёт экран и сразу запрашивает историю в адресе, переданном оболочкой.
-    pub(super) fn open(
-        address: ConversationAddress,
-        runtime: RuntimeClient,
-        right_panel: Entity<RightPanel>,
-        restore: Option<ReadingAnchor>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        Self::open_with_draft(address, runtime, right_panel, restore, None, cx)
-    }
-
     /// Открывает тот же разговор и передаёт редактору выбранный UUID черновика.
     pub(super) fn open_with_draft(
         address: ConversationAddress,
@@ -478,9 +467,18 @@ impl Conversation {
         right_panel: Entity<RightPanel>,
         restore: Option<ReadingAnchor>,
         draft_id: Option<Uuid>,
+        composer: Option<Entity<Composer>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::configured(address, runtime, right_panel, restore, draft_id, cx);
+        let mut view = Self::configured(
+            address,
+            runtime,
+            right_panel,
+            restore,
+            draft_id,
+            composer,
+            cx,
+        );
         view.start(view.opening_load(), cx);
         view
     }
@@ -491,9 +489,10 @@ impl Conversation {
         runtime: RuntimeClient,
         right_panel: Entity<RightPanel>,
         prepared: PreparedMessageHistory,
+        composer: Option<Entity<Composer>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::configured(address, runtime, right_panel, None, None, cx);
+        let mut view = Self::configured(address, runtime, right_panel, None, None, composer, cx);
         if view.address == prepared.address {
             view.show_prepared_message(prepared, cx);
         } else {
@@ -509,9 +508,11 @@ impl Conversation {
         right_panel: Entity<RightPanel>,
         restore: Option<ReadingAnchor>,
         draft_id: Option<Uuid>,
+        composer: Option<Entity<Composer>>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut view = Self::configured(address, runtime, right_panel, None, draft_id, cx);
+        let mut view =
+            Self::configured(address, runtime, right_panel, None, draft_id, composer, cx);
         if !view.is_archived() {
             view.entry = ChatEntry::Latest;
             view.restore = restore;
@@ -527,6 +528,7 @@ impl Conversation {
         right_panel: Entity<RightPanel>,
         restore: Option<ReadingAnchor>,
         draft_id: Option<Uuid>,
+        composer: Option<Entity<Composer>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let account = AccountSession {
@@ -546,10 +548,12 @@ impl Conversation {
             cx,
         );
         view.opening_draft_id = draft_id;
+        let reuse_composer = composer.is_some();
         if !view.is_archived() {
             view.attach_composer(
                 SendSource::runtime(runtime.clone(), draft_id, activation),
                 Some(right_panel.clone()),
+                composer,
                 cx,
             );
             view.details = Some(Panel::new(
@@ -564,7 +568,7 @@ impl Conversation {
         view.reading.runtime = Some(runtime.clone());
         view.calls.set_runtime(runtime.clone());
         view.load_reaction_usage(cx);
-        if let Some(sending) = &view.sending {
+        if !reuse_composer && let Some(sending) = &view.sending {
             sending.view.update(cx, |composer, cx| {
                 composer.attach_drafts(runtime.clone());
                 composer.attach_early_draft(draft_id, cx);
@@ -813,20 +817,39 @@ impl Conversation {
         }
     }
 
+    /// Передаёт редактор с активной диктовкой окну и отключает подписки прежнего экрана.
+    pub(super) fn take_dictation_composer(
+        &mut self,
+        cx: &Context<Self>,
+    ) -> Option<(Entity<Composer>, Option<Uuid>)> {
+        if !self.sending.as_ref()?.view.read(cx).has_active_dictation() {
+            return None;
+        }
+        let sending = self.sending.take()?;
+        Some((sending.view, self.opening_draft_id))
+    }
+
     /// Подключает редактор после создания экрана, пока первое окно истории ещё загружается.
     fn attach_composer(
         &mut self,
         source: SendSource,
         right_panel: Option<Entity<RightPanel>>,
+        composer: Option<Entity<Composer>>,
         cx: &mut Context<Self>,
     ) {
+        let view = if let Some(composer) = composer {
+            composer.update(cx, |composer, cx| {
+                composer.reopen_for_dictation(self.address.clone(), cx)
+            });
+            composer
+        } else {
+            cx.new(|cx| Composer::new_with_panel(self.address.clone(), right_panel, cx))
+        };
         let target = cx.entity().downgrade();
-        let view = cx.new(|cx| {
-            let mut composer = Composer::new_with_panel(self.address.clone(), right_panel, cx);
+        view.update(cx, |composer, _| {
             composer.set_reply_thumbnail(move |id, protected, palette, app| {
                 Self::composer_quote_thumbnail(&target, id, protected, palette, app)
             });
-            composer
         });
         let intents =
             cx.subscribe(
@@ -1157,6 +1180,10 @@ impl Conversation {
                 .await;
             let _ = view.update(cx, |view, cx| {
                 if view.local_draft_request != Some(request)
+                    || view
+                        .sending
+                        .as_ref()
+                        .is_none_or(|sending| sending.view != editor)
                     || view.heading.encrypted != Some(false)
                     || matches!(view.state, State::Failed(Failure::AccessLost))
                 {

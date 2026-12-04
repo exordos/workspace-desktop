@@ -8,12 +8,15 @@ use std::{
     fs::File,
     io::{self, Read},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use ort::{
     environment::Environment,
-    session::{Session, SessionInputValue},
+    session::{RunOptions, Session, SessionInputValue},
     value::{DynValue, Tensor, TensorRef},
 };
 use rustfft::{Fft, FftPlanner, num_complex::Complex};
@@ -30,6 +33,42 @@ const ENCODER_CHANNELS: usize = 768;
 const PREDICTOR_CHANNELS: usize = 320;
 const VOCABULARY_SIZE: usize = 1_024;
 const MAX_TOKENS_PER_FRAME: usize = 10;
+
+/// Даёт UI прервать ONNX-вызов одной записи, не блокируя общие графы модели.
+#[derive(Default)]
+pub(super) struct InferenceCancellation {
+    options: Mutex<Option<Arc<RunOptions>>>, // Настройки всех вызовов только этой записи.
+}
+
+impl InferenceCancellation {
+    /// Готовит настройки после загрузки ONNX Runtime и проверяет гонку с отменой.
+    pub(super) fn prepare(&self, cancelled: &AtomicBool) -> EngineResult<Arc<RunOptions>> {
+        let options = Arc::new(RunOptions::new()?);
+        let mut current = self
+            .options
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+        }
+        *current = Some(options.clone());
+        Ok(options)
+    }
+
+    /// Прерывает текущий граф и запрещает дальнейшие вызовы с этими настройками.
+    pub(super) fn terminate(&self) {
+        let options = self
+            .options
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .take();
+        if let Some(options) = options
+            && let Err(error) = options.terminate()
+        {
+            tracing::warn!(event = "dictation_inference_terminate_failed", reason = %error);
+        }
+    }
+}
 
 /// Загруженные графы, словарь и параметры подготовки аудио, общие для всех записей.
 pub(super) struct GigaAmModel {
@@ -67,7 +106,7 @@ impl GigaAmModel {
     }
 
     /// Начинает новую запись с пустым состоянием распознавания поверх загруженных графов.
-    pub(super) fn start(self: &Arc<Self>) -> EngineResult<GigaAmStream> {
+    pub(super) fn start(self: &Arc<Self>, options: Arc<RunOptions>) -> EngineResult<GigaAmStream> {
         let mut graphs = self
             .graphs
             .lock()
@@ -77,8 +116,15 @@ impl GigaAmModel {
             vec![0.0_f32; PREDICTOR_CHANNELS],
         ))?
         .into_dyn();
-        let prediction = Prediction::run(&mut graphs.predictor, VOCABULARY_SIZE, &hidden, &hidden)?;
+        let prediction = Prediction::run(
+            &mut graphs.predictor,
+            VOCABULARY_SIZE,
+            &hidden,
+            &hidden,
+            &options,
+        )?;
         Ok(GigaAmStream {
+            options,
             model: self.clone(),
             frontend_state: zero_state(&graphs.frontend, 2)?,
             encoder_state: zero_state(&graphs.encoder, 5)?,
@@ -97,13 +143,14 @@ impl GigaAmModel {
 
 /// Состояние одной записи, которое продолжает распознавание со следующего аудиоблока.
 pub(super) struct GigaAmStream {
-    model: Arc<GigaAmModel>, // Удерживает графы в памяти до завершения записи.
-    frontend_state: Vec<DynValue>, // Буферы входной свёртки, возвращённые последним проходом.
-    encoder_state: Vec<DynValue>, // История внимания и свёртки для следующего шага энкодера.
-    position: DynValue,      // Позиция энкодера в фрагментах по 40 мс.
-    cache_valid: DynValue,   // Длина заполненной истории энкодера в тех же фрагментах.
-    prediction: Prediction,  // Последний языковой прогноз и состояние после распознанных токенов.
-    wave: Vec<f32>,          // Остаток моноаудио 16 кГц, меньше одного окна преобразования.
+    options: Arc<RunOptions>,       // Флаг прерывания графов текущей записи.
+    model: Arc<GigaAmModel>,        // Удерживает графы в памяти до завершения записи.
+    frontend_state: Vec<DynValue>,  // Буферы входной свёртки, возвращённые последним проходом.
+    encoder_state: Vec<DynValue>,   // История внимания и свёртки для следующего шага энкодера.
+    position: DynValue,             // Позиция энкодера в фрагментах по 40 мс.
+    cache_valid: DynValue,          // Длина заполненной истории энкодера в тех же фрагментах.
+    prediction: Prediction, // Последний языковой прогноз и состояние после распознанных токенов.
+    wave: Vec<f32>,         // Остаток моноаудио 16 кГц, меньше одного окна преобразования.
     fft_buffer: Vec<Complex<f32>>, // Вход и выход преобразования одного аудиоокна.
     fft_scratch: Vec<Complex<f32>>, // Рабочая память преобразования, переиспользуемая на каждом кадре.
     features: [[f32; MEL_CONTEXT]; MEL_BINS], // Спектрограммы текущего шага, по полосам частот.
@@ -175,7 +222,10 @@ impl GigaAmStream {
             ))?;
             let mut inputs = Vec::from(ort::inputs![features, integer(self.feature_count as i64)?]);
             inputs.extend(self.frontend_state.iter().map(SessionInputValue::from));
-            let mut outputs = graphs.frontend.run(inputs.as_slice())?.into_iter();
+            let mut outputs = graphs
+                .frontend
+                .run_with_options(inputs.as_slice(), &self.options)?
+                .into_iter();
             let pre_encoded = next_output(&mut outputs)?;
             let lengths = next_output(&mut outputs)?;
             let state = outputs.map(|(_, value)| value).collect();
@@ -190,7 +240,10 @@ impl GigaAmStream {
             &self.cache_valid
         ]);
         inputs.extend(self.encoder_state.iter().map(SessionInputValue::from));
-        let mut outputs = graphs.encoder.run(inputs.as_slice())?.into_iter();
+        let mut outputs = graphs
+            .encoder
+            .run_with_options(inputs.as_slice(), &self.options)?
+            .into_iter();
         let encoded = next_output(&mut outputs)?;
         let valid = next_output(&mut outputs)?;
         let position = next_output(&mut outputs)?;
@@ -245,7 +298,7 @@ impl GigaAmStream {
                     TensorRef::from_array_view(([1, PREDICTOR_CHANNELS, 1], prediction))?;
                 let mut outputs = graphs
                     .joiner
-                    .run(ort::inputs![&*frame, prediction])?
+                    .run_with_options(ort::inputs![&*frame, prediction], &self.options)?
                     .into_iter();
                 let logits = next_output(&mut outputs)?;
                 let scores = logits.try_extract_tensor::<f32>()?.1;
@@ -268,6 +321,7 @@ impl GigaAmStream {
                 token,
                 &self.prediction.hidden,
                 &self.prediction.cell,
+                &self.options,
             )?;
         }
         Ok(())
@@ -296,9 +350,12 @@ impl Prediction {
         label: usize,
         hidden: &DynValue,
         cell: &DynValue,
+        options: &RunOptions,
     ) -> EngineResult<Self> {
         let label = Tensor::from_array(([1, 1], vec![label as i64]))?;
-        let mut outputs = graph.run(ort::inputs![label, hidden, cell])?.into_iter();
+        let mut outputs = graph
+            .run_with_options(ort::inputs![label, hidden, cell], options)?
+            .into_iter();
         Ok(Self {
             embedding: next_output(&mut outputs)?,
             hidden: next_output(&mut outputs)?,
@@ -490,7 +547,7 @@ mod tests {
             .map(|&bytes| f32::from(i16::from_le_bytes(bytes)) / 32768.0)
             .collect();
 
-        let mut stream = model.start()?;
+        let mut stream = model.start(Arc::new(RunOptions::new()?))?;
         let mut first = None;
         for (index, chunk) in samples.chunks(SAMPLE_RATE / 10).enumerate() {
             let text = stream.push(chunk)?;
@@ -503,7 +560,15 @@ mod tests {
         assert!(first.is_some());
         assert!(text.to_lowercase().contains("русского текста"));
 
-        let mut next = model.start()?;
+        let cancellation = InferenceCancellation::default();
+        let cancelled = AtomicBool::new(false);
+        let mut interrupted = model.start(cancellation.prepare(&cancelled)?)?;
+        cancelled.store(true, Ordering::Release);
+        cancellation.terminate();
+        assert!(interrupted.push(&samples).is_err());
+        assert!(cancellation.prepare(&cancelled).is_err());
+
+        let mut next = model.start(Arc::new(RunOptions::new()?))?;
         assert!(next.push(&vec![0.0; 2 * SAMPLE_RATE])?.is_empty());
         assert!(next.finish()?.is_empty());
         Ok(())

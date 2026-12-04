@@ -179,6 +179,7 @@ fn conversation_with_panel(
             save: Arc::new(move |submission| send_request(&save, submission)),
         },
         panel,
+        None,
         cx,
     );
     (
