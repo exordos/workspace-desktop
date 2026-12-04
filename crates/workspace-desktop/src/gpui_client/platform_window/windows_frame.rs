@@ -17,10 +17,11 @@ use crate::gpui_client::{
 };
 
 /// Ширина трёх стандартных кнопок окна Windows: по 46 пикселей на каждую.
-pub(in crate::gpui_client) const CONTROL_WIDTH: f32 = 138.;
+const CONTROL_WIDTH: f32 = 138.;
 
 const BUTTON_WIDTH: f32 = 46.;
-const BUTTON_HEIGHT: f32 = 32.;
+/// Высота кнопок и системной полосы Windows.
+pub(super) const BUTTON_HEIGHT: f32 = 32.;
 
 /// Рисует кнопки сворачивания, разворачивания и закрытия в системном порядке Windows.
 /// Нажатие мышью, Enter и пробел передают Windows одну и ту же команду.
@@ -28,7 +29,6 @@ pub(in crate::gpui_client) fn controls(
     palette: Palette,
     language: Language,
     maximized: bool,
-    visible: bool,
 ) -> Div {
     div()
         .flex_none()
@@ -41,7 +41,6 @@ pub(in crate::gpui_client) fn controls(
             WindowControlArea::Min,
             language.tr("desktop.window.minimize"),
             palette,
-            visible,
             ControlGlyph::Minimize,
         ))
         .child(control_button(
@@ -53,7 +52,6 @@ pub(in crate::gpui_client) fn controls(
                 "desktop.window.maximize"
             }),
             palette,
-            visible,
             if maximized {
                 ControlGlyph::Restore
             } else {
@@ -65,7 +63,6 @@ pub(in crate::gpui_client) fn controls(
             WindowControlArea::Close,
             language.tr("desktop.window.close"),
             palette,
-            visible,
             ControlGlyph::Close,
         ))
 }
@@ -76,13 +73,12 @@ fn control_button(
     area: WindowControlArea,
     label: &'static str,
     palette: Palette,
-    visible: bool,
     glyph: ControlGlyph,
 ) -> Stateful<Div> {
     let close = area == WindowControlArea::Close;
     let button = div()
         .id(id)
-        .when(visible, |button| button.window_control_area(area))
+        .window_control_area(area)
         .flex_none()
         .w(px(BUTTON_WIDTH))
         .h(px(BUTTON_HEIGHT))
@@ -101,17 +97,15 @@ fn control_button(
                 style.bg(palette.card_hover)
             }
         })
-        .when(visible, |button| {
-            button.tooltip(move |_, app| {
-                crate::gpui_client::ui::popup::tooltip(palette, SharedString::from(label), app)
-            })
+        .tooltip(move |_, app| {
+            crate::gpui_client::ui::popup::tooltip(palette, SharedString::from(label), app)
         })
         .child(glyph.render(palette.text));
     activate_click(button, None, palette, move |event, window, _| {
         // GPUI переносит фокус при нажатии и считает системное событие мыши обработанным.
         // Область кнопки нужна Windows для Snap Layouts, а команду отправляет этот обработчик.
         let activate = match event {
-            ClickEvent::Mouse(click) => visible && click.up.button == MouseButton::Left,
+            ClickEvent::Mouse(click) => click.up.button == MouseButton::Left,
             ClickEvent::Keyboard(_) => true,
         };
         if activate {

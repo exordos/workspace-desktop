@@ -15,7 +15,8 @@ use std::{
 };
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Pixels, Point, ScrollHandle, Task, point, px,
+    AppContext, Context, Entity, EventEmitter, FocusHandle, Pixels, Point, ScrollHandle,
+    SharedString, Task, point, px,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -37,6 +38,13 @@ use super::reader::{MailReader, ReaderEvent};
 use write::Changes;
 
 const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(30).unwrap();
+
+/// Подтверждённая отправка письма, готовая для показа в оболочке окна.
+pub(in crate::gpui_client) struct LiveMailSendFeedback {
+    pub message: SharedString, // Локализованное сообщение без данных письма или аккаунта.
+}
+
+impl EventEmitter<LiveMailSendFeedback> for LiveMail {}
 
 /// Описывает состояние чтения каталога, страницы или отдельного письма.
 #[derive(Clone, Copy)]

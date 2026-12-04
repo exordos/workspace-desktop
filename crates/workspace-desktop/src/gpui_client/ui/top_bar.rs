@@ -4,8 +4,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    App, Context, Div, EventEmitter, FocusHandle, ImageSource, RenderImage, Resource, ScrollHandle,
-    SharedString, Stateful, Window, div, img, point, prelude::*, px,
+    App, Context, Deferred, Div, EventEmitter, FocusHandle, ImageSource, RenderImage, Resource,
+    ScrollHandle, SharedString, Stateful, Window, anchored, deferred, div, img, point, prelude::*,
+    px,
 };
 use workspace_core::directory::{ProfilePresence, UserProfile};
 
@@ -15,11 +16,17 @@ use super::{
     controls::activate,
     icons::ORGANIZATION_LOGO,
     label,
-    popup::{MenuInput, bind_menu_keys, menu_layer, menu_navigation, menu_surface, tooltip},
+    popup::{
+        HoverMenu, HoverRegion, MenuInput, bind_menu_keys, menu_layer, menu_navigation,
+        menu_surface, popup_layer, tooltip,
+    },
     theme::{ellipsized_label, label_width},
     unread_badge,
 };
 use crate::gpui_client::{contracts::AccountSession, platform_window::header::WindowHeader};
+
+#[cfg(all(test, feature = "gpui-test"))]
+mod tests;
 
 const SECTION_SIZE: f32 = 48.;
 const SECTION_GAP: f32 = 12.;
@@ -30,6 +37,22 @@ const GAP: f32 = 6.;
 const OVERFLOW_SIZE: f32 = 34.;
 const START_INSET: f32 = 28.;
 const END_INSET: f32 = 12.;
+const NOTIFICATION_WIDTH: f32 = 360.;
+
+/// Одно уведомление, которое оболочка передаёт в верхнюю панель.
+#[derive(Clone, PartialEq)]
+pub struct TopBarNotification {
+    pub id: SharedString,           // Стабильный идентификатор строки и действия.
+    pub icon: Icon,                 // Иконка раздела, которому принадлежит уведомление.
+    pub title: SharedString,        // Короткое название причины уведомления.
+    pub description: SharedString,  // Пояснение к требуемому действию.
+    pub action_label: SharedString, // Подпись кнопки действия.
+    pub action_disabled: bool,      // Действие уже нельзя выполнить.
+}
+
+/// Сообщает оболочке об активации действия в уведомлении.
+#[derive(Clone, PartialEq)]
+pub struct TopBarNotificationAction(pub SharedString); // Идентификатор уведомления.
 
 /// Строка аккаунта, подготовленная оболочкой для отображения.
 pub struct TopBarAccount {
@@ -126,13 +149,19 @@ pub struct TopBar {
     menu_focus: FocusHandle, // Одна точка клавиатурного ввода для всего меню.
     menu_scroll: ScrollHandle, // Удерживает активную строку в видимой части меню.
     highlight: Option<MenuRow>, // Подсвеченная строка. None означает закрытое меню.
+    notifications: Vec<TopBarNotification>, // Актуальные уведомления выбранного аккаунта.
+    notifications_menu: HoverMenu, // Предпросмотр и закрепление списка уведомлений.
+    notification_highlight: usize, // Строка для клавиатурной активации.
+    notification_highlight_id: Option<SharedString>, // ID выбранной строки для стабильности при перестановке.
+    notifications_focus: FocusHandle,                // Кнопка колокольчика и точка возврата фокуса.
 }
 
 impl EventEmitter<TopBarSelection> for TopBar {}
 impl EventEmitter<TopBarAction> for TopBar {}
+impl EventEmitter<TopBarNotificationAction> for TopBar {}
 
 impl TopBar {
-    /// Общая высота панели разделов и компактного баннера уведомлений в логических пикселях.
+    /// Высота панели разделов в логических пикселях.
     pub(in crate::gpui_client) const HEIGHT: f32 = 77.;
 
     /// Создаёт закрытое меню и независимые точки фокуса.
@@ -150,6 +179,11 @@ impl TopBar {
             menu_focus: cx.focus_handle(),
             menu_scroll: ScrollHandle::new(),
             highlight: None,
+            notifications: Vec::new(),
+            notifications_menu: HoverMenu::default(),
+            notification_highlight: 0,
+            notification_highlight_id: None,
+            notifications_focus: cx.focus_handle(),
         }
     }
 
@@ -230,6 +264,322 @@ impl TopBar {
         cx.notify();
     }
 
+    /// Обновляет снимок уведомлений и не перерисовывает панель без изменений.
+    pub fn set_notifications(
+        &mut self,
+        notifications: Vec<TopBarNotification>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.notifications != notifications {
+            if notifications.is_empty() {
+                self.hide_notifications(window, cx);
+            }
+            let selected_id = self
+                .notification_highlight_id
+                .as_ref()
+                .filter(|id| notifications.iter().any(|item| &item.id == *id))
+                .cloned();
+            self.notifications = notifications;
+            self.notification_highlight = selected_id
+                .as_ref()
+                .and_then(|id| self.notifications.iter().position(|item| &item.id == id))
+                .unwrap_or(0)
+                .min(self.notifications.len().saturating_sub(1));
+            self.notification_highlight_id = self
+                .notifications
+                .get(self.notification_highlight)
+                .map(|item| item.id.clone());
+            cx.notify();
+        }
+    }
+
+    /// Закрывает пустой список и переводит фокус с исчезнувшей кнопки или меню.
+    fn hide_notifications(&mut self, window: &mut Window, cx: &Context<Self>) {
+        if self.notifications_focus.is_focused(window)
+            || (self.notifications_menu.is_open() && self.menu_focus.contains_focused(window, cx))
+        {
+            if self.accounts.iter().any(|account| account.selected) {
+                window.focus(&self.profile_focus);
+            } else if !self.accounts.is_empty() {
+                window.focus(&self.trigger_focus);
+            } else {
+                window.blur();
+            }
+        }
+        self.notifications_menu.dismiss();
+    }
+
+    /// Закрепляет список и переводит фокус в него либо закрывает закреплённый список.
+    fn toggle_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.notifications.is_empty() {
+            return;
+        }
+        if self.highlight.is_some() {
+            self.highlight = None;
+        }
+        self.notifications_menu.toggle_pin();
+        if self.notifications_menu.is_pinned() {
+            if self.notification_highlight_id.is_none() {
+                self.notification_highlight_id =
+                    self.notifications.first().map(|item| item.id.clone());
+            }
+            window.focus(&self.menu_focus);
+        } else {
+            window.focus(&self.notifications_focus);
+        }
+        cx.notify();
+    }
+
+    /// Закрывает список и возвращает фокус колокольчику.
+    fn dismiss_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.notifications_menu.dismiss();
+        window.focus(&self.notifications_focus);
+        cx.notify();
+    }
+
+    /// Перемещает выбор по строкам или передаёт действие оболочке.
+    fn notification_input(
+        &mut self,
+        input: MenuInput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match input {
+            MenuInput::Previous if !self.notifications.is_empty() => {
+                self.notification_highlight = self.notification_highlight.saturating_sub(1);
+                self.notification_highlight_id = self
+                    .notifications
+                    .get(self.notification_highlight)
+                    .map(|item| item.id.clone());
+                cx.notify();
+            }
+            MenuInput::Next if !self.notifications.is_empty() => {
+                self.notification_highlight =
+                    (self.notification_highlight + 1).min(self.notifications.len() - 1);
+                self.notification_highlight_id = self
+                    .notifications
+                    .get(self.notification_highlight)
+                    .map(|item| item.id.clone());
+                cx.notify();
+            }
+            MenuInput::First if !self.notifications.is_empty() => {
+                self.notification_highlight = 0;
+                self.notification_highlight_id =
+                    self.notifications.first().map(|item| item.id.clone());
+                cx.notify();
+            }
+            MenuInput::Last if !self.notifications.is_empty() => {
+                self.notification_highlight = self.notifications.len() - 1;
+                self.notification_highlight_id =
+                    self.notifications.last().map(|item| item.id.clone());
+                cx.notify();
+            }
+            MenuInput::Select => self.activate_highlighted_notification(cx),
+            MenuInput::Close => self.dismiss_notifications(window, cx),
+            _ => {}
+        }
+    }
+
+    /// Передаёт оболочке действие выбранной строки, если оно доступно.
+    fn activate_highlighted_notification(&mut self, cx: &mut Context<Self>) {
+        let Some(notification) = self
+            .notification_highlight_id
+            .as_ref()
+            .and_then(|id| self.notifications.iter().find(|item| &item.id == id))
+        else {
+            return;
+        };
+        if notification.action_disabled {
+            return;
+        }
+        let id = notification.id.clone();
+        cx.emit(TopBarNotificationAction(id));
+        cx.notify();
+    }
+
+    /// Показывает колокольчик, пока в списке есть хотя бы одна запись.
+    fn notifications_trigger(&self, palette: Palette, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        if self.notifications.is_empty() {
+            return None;
+        }
+        let target = cx.entity().downgrade();
+        let mut button = Button::new("workspace-notifications-trigger", "");
+        button.icon = Some(Icon::Bell);
+        button.appearance = ButtonAppearance::Ghost;
+        Some(
+            button
+                .render_with_icon_size(
+                    palette,
+                    Some(&self.notifications_focus),
+                    px(30.),
+                    move |window, app| {
+                        let _ =
+                            target.update(app, |view, cx| view.toggle_notifications(window, cx));
+                    },
+                )
+                .size(px(36.))
+                .px_0()
+                .relative()
+                .flex_none()
+                .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                    if view.highlight.is_none() && !view.notifications.is_empty() {
+                        HoverMenu::hover_changed(
+                            view,
+                            cx,
+                            |view| &mut view.notifications_menu,
+                            HoverRegion::Trigger,
+                            *hovered,
+                        );
+                    }
+                }))
+                .children(
+                    unread_badge(palette, self.notifications.len() as u64, BadgeTone::Accent).map(
+                        |badge| {
+                            div()
+                                .id("workspace-notifications-count")
+                                .debug_selector(|| "workspace-notifications-count".into())
+                                .absolute()
+                                .top(px(-5.))
+                                .right(px(-5.))
+                                .child(badge)
+                        },
+                    ),
+                )
+                .tooltip(move |_, app| {
+                    let locale = crate::gpui_client::preferences::Preferences::read(app).language;
+                    tooltip(palette, locale.tr("notificationInbox.title").into(), app)
+                })
+                .debug_selector(|| "workspace-notifications-trigger".into()),
+        )
+    }
+
+    /// Рисует список уведомлений без дополнительной шапки.
+    fn notification_surface(
+        &self,
+        palette: Palette,
+        viewport: gpui::Size<gpui::Pixels>,
+        max_height: gpui::Pixels,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        menu_surface(
+            "workspace-notifications-popover",
+            palette,
+            viewport,
+            px(NOTIFICATION_WIDTH),
+            max_height,
+        )
+        .overflow_y_scroll()
+        .map(|surface| {
+            if self.notifications_menu.is_pinned() {
+                menu_navigation(surface, &self.menu_focus, cx, Self::notification_input)
+            } else {
+                surface.track_focus(&self.menu_focus)
+            }
+        })
+        .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+            HoverMenu::hover_changed(
+                view,
+                cx,
+                |view| &mut view.notifications_menu,
+                HoverRegion::Surface,
+                *hovered,
+            );
+        }))
+        .debug_selector(|| "workspace-notifications-popover".into())
+        .children(self.notifications.iter().enumerate().map(|(index, item)| {
+            let highlighted = self.notifications_menu.is_pinned()
+                && palette.keyboard_focus_visible()
+                && self.notification_highlight == index;
+            let id = item.id.clone();
+            let row_selector = id.clone();
+            let action_selector = id.clone();
+            let action_id = id.clone();
+            let target = cx.entity().downgrade();
+            let mut action = Button::new(
+                SharedString::from(format!("workspace-notification-action-{id}")),
+                item.action_label.clone(),
+            );
+            action.disabled = item.action_disabled;
+            div()
+                .id(SharedString::from(format!(
+                    "workspace-notification-row-{id}"
+                )))
+                .debug_selector(move || format!("workspace-notification-row-{row_selector}"))
+                .w_full()
+                .flex_none()
+                .flex()
+                .items_start()
+                .gap_2()
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if highlighted {
+                    palette.accent
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(highlighted, |row| row.bg(palette.card_selected))
+                .child(item.icon.element(px(20.), palette.icon))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .child(label(palette, TextRole::Label, item.title.clone()))
+                        .child(label(palette, TextRole::Caption, item.description.clone()))
+                        .child(
+                            action
+                                .render(palette, None, move |_window, app| {
+                                    let _ = target.update(app, |view, cx| {
+                                        // Снимок мог обновиться после отрисовки кнопки.
+                                        let Some(current_index) = view
+                                            .notifications
+                                            .iter()
+                                            .position(|current| current.id == action_id)
+                                        else {
+                                            return;
+                                        };
+                                        view.notification_highlight = current_index;
+                                        view.notification_highlight_id = Some(action_id.clone());
+                                        view.activate_highlighted_notification(cx);
+                                    });
+                                })
+                                .debug_selector(move || {
+                                    format!("workspace-notification-action-{action_selector}")
+                                }),
+                        ),
+                )
+        }))
+    }
+
+    /// Размещает всплывающий список под правой частью верхней панели.
+    fn notifications_layer(
+        &self,
+        viewport: gpui::Size<gpui::Pixels>,
+        anchor: gpui::Point<gpui::Pixels>,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> impl IntoIterator<Item = Deferred> {
+        let backdrop = self.notifications_menu.is_pinned().then(|| {
+            let backdrop = div()
+                .id("workspace-notifications-backdrop")
+                .w(viewport.width)
+                .h(viewport.height)
+                .occlude()
+                .on_click(
+                    cx.listener(|view, _, window, cx| view.dismiss_notifications(window, cx)),
+                );
+            deferred(anchored().position(point(px(0.), px(0.))).child(backdrop)).with_priority(1)
+        });
+        let surface = self.notification_surface(
+            palette,
+            viewport,
+            (viewport.height - anchor.y - px(4.)).max(px(0.)),
+            cx,
+        );
+        backdrop.into_iter().chain([popup_layer(anchor, surface)])
+    }
+
     /// Возвращает состояние меню тесту, не полагаясь на геометрию прошлых кадров GPUI.
     #[cfg(all(test, feature = "gpui-test"))]
     pub(crate) fn menu_is_open(&self) -> bool {
@@ -257,6 +607,7 @@ impl TopBar {
             self.dismiss_menu(window, cx);
             return;
         }
+        self.notifications_menu.dismiss();
         self.highlight = Self::first_account(&self.accounts);
         if let Some(index) = self.highlight_index() {
             self.menu_scroll.scroll_to_item(index);
@@ -685,6 +1036,8 @@ impl TopBar {
             .flex()
             .items_center()
             .justify_end()
+            .gap_2()
+            .children(self.notifications_trigger(palette, cx))
             .child(
                 activate(
                     div()
@@ -733,13 +1086,7 @@ impl Render for TopBar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window, cx);
         let viewport = window.viewport_size();
-        let header = WindowHeader::for_window(window, cx, palette);
-        let (leading, trailing, frame_inset) = header
-            .as_ref()
-            .map(|header| (header.leading, header.trailing, header.frame_inset))
-            .unwrap_or_default();
-        // На macOS ряд организаций проходит под нативными кнопками окна.
-        let account_drop = if leading > px(0.) { px(8.) } else { px(0.) };
+        let frame_inset = WindowHeader::horizontal_frame_inset(window, cx);
         let width = f32::from(viewport.width - frame_inset);
         let sections: &[TopBarSection] = if self.mail_preview {
             &TopBarSection::ALL[..3]
@@ -747,13 +1094,7 @@ impl Render for TopBar {
             &TopBarSection::ALL
         };
         let count = sections.len() as f32;
-        // Резервируем край под оконные кнопки, удерживая разделы в центре.
-        let side_min = if trailing > px(0.) {
-            f32::from(trailing) + SECTION_SIZE
-        } else {
-            TRIGGER_SIZE
-        };
-        let available = (width - 2. * side_min).max(0.);
+        let available = (width - 2. * TRIGGER_SIZE).max(0.);
         let section_gap =
             (if self.mail_preview { 20. } else { SECTION_GAP }).min(available / (count * 2.));
         let gaps = (count - 1.) * section_gap;
@@ -794,7 +1135,6 @@ impl Render for TopBar {
                 div()
                     .w(px(side))
                     .pl(px(inset))
-                    .pt(account_drop * 2.)
                     .flex_none()
                     .flex()
                     .items_center()
@@ -862,39 +1202,54 @@ impl Render for TopBar {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .children(self.accounts.iter().find(|account| account.selected).map(
-                        |account| {
-                            self.active_identity(
+                    .map(|right| {
+                        if let Some(account) = self.accounts.iter().find(|account| account.selected)
+                        {
+                            right.child(self.active_identity(
                                 account,
-                                (px(side) - trailing).max(px(0.)),
+                                px(side),
                                 palette,
                                 window,
                                 cx,
-                            )
-                        },
-                    ))
-                    .children(header.and_then(|header| header.controls)),
+                            ))
+                        } else {
+                            right
+                                .pr(px(END_INSET))
+                                .children(self.notifications_trigger(palette, cx))
+                        }
+                    }),
             )
-            .when(leading > px(0.) || trailing > px(0.), |bar| {
-                bar.child(
-                    WindowHeader::drag_area()
-                        .absolute()
-                        .top_0()
-                        .left(leading)
-                        .right(trailing)
-                        .h(px(14.)),
-                )
-            })
             .when(self.highlight.is_some(), |bar| {
+                // Меню использует координаты окна, включая полосу над шапкой Workspace.
+                let title_bar_height = WindowHeader::height(window, cx).unwrap_or_default();
                 let origin = point(
-                    trigger_x,
-                    px((Self::HEIGHT + TRIGGER_SIZE) / 2. + 6.) + account_drop,
+                    trigger_x + frame_inset / 2.,
+                    title_bar_height
+                        + frame_inset / 2.
+                        + px((Self::HEIGHT + TRIGGER_SIZE) / 2. + 6.),
                 );
                 menu_navigation(bar, &self.menu_focus, cx, Self::menu_input).children(menu_layer(
                     viewport,
                     origin,
                     self.menu(palette, viewport, cx),
                 ))
+            })
+            .when(
+                self.notifications_menu.is_open() && !self.notifications_menu.is_pinned(),
+                |bar| {
+                    bar.child(HoverMenu::watch_window_exit(cx, |view| {
+                        &mut view.notifications_menu
+                    }))
+                },
+            )
+            .when(self.notifications_menu.is_open(), |bar| {
+                // Колокольчик стоит перед профилем, поэтому список выравнивается по правому краю.
+                let title_bar_height = WindowHeader::height(window, cx).unwrap_or_default();
+                let origin = point(
+                    (viewport.width - frame_inset / 2. - px(NOTIFICATION_WIDTH)).max(px(4.)),
+                    title_bar_height + frame_inset / 2. + px(Self::HEIGHT + 6.),
+                );
+                bar.children(self.notifications_layer(viewport, origin, palette, cx))
             })
     }
 }

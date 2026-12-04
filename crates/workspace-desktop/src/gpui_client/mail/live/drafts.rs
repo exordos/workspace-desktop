@@ -18,6 +18,18 @@ use super::{
 };
 use worker::{DraftWriter, Intent, Job, Reply};
 
+/// Разрешает уведомление только для нового подтверждённого результата отправки.
+fn should_emit_send_feedback(
+    intent: Intent,
+    revision: u64,
+    previous_feedback: Option<u64>,
+    reply: &Reply,
+) -> bool {
+    intent == Intent::Send
+        && matches!(reply, Reply::Delivery(DeliveryStatus::Sent))
+        && previous_feedback != Some(revision)
+}
+
 /// Неизменяемая связь черновика с отправителем и физической папкой.
 #[derive(Clone)]
 struct DraftBinding {
@@ -40,15 +52,16 @@ enum Phase {
 
 /// Отслеживает очередную версию ввода и состояние открытого черновика.
 struct EditingDraft {
-    binding: DraftBinding,        // Точное назначение и серверный UUID.
-    incarnation: Uuid,            // Отличает повторное открытие того же черновика.
-    jobs: UnboundedSender<Job>,   // Последовательно обрабатывает изменения.
-    latest: DraftFields,          // Поля последнего отправленного намерения.
-    revision: u64,                // Идентификатор последнего намерения.
-    stored: bool,                 // На сервере подтверждено существование черновика.
-    stored_once: bool,            // Редактор уже передавал поля рабочему потоку.
-    phase: Phase,                 // Текущий этап работы.
-    status: Option<&'static str>, // Подпись результата или ожидания.
+    binding: DraftBinding,          // Точное назначение и серверный UUID.
+    incarnation: Uuid,              // Отличает повторное открытие того же черновика.
+    jobs: UnboundedSender<Job>,     // Последовательно обрабатывает изменения.
+    latest: DraftFields,            // Поля последнего отправленного намерения.
+    revision: u64,                  // Идентификатор последнего намерения.
+    stored: bool,                   // На сервере подтверждено существование черновика.
+    stored_once: bool,              // Редактор уже передавал поля рабочему потоку.
+    phase: Phase,                   // Текущий этап работы.
+    status: Option<&'static str>,   // Подпись результата или ожидания.
+    feedback_revision: Option<u64>, // Версия отправки, для которой уже выдано событие.
 }
 
 /// Показывает черновики выбранного ящика отдельно от физических почтовых папок.
@@ -376,6 +389,7 @@ impl LiveMail {
             stored_once: stored,
             phase: Phase::Editing,
             status,
+            feedback_revision: None,
         });
         self.drafts.problem = None;
         self.drafts.confirm_delete = false;
@@ -537,6 +551,11 @@ impl LiveMail {
             self.sync_editor_status(cx);
             return;
         }
+        let send_feedback =
+            should_emit_send_feedback(job.intent, job.revision, active.feedback_revision, &reply);
+        if send_feedback {
+            active.feedback_revision = Some(job.revision);
+        }
         match reply {
             Reply::Closed | Reply::Deleted => {
                 self.hide_editor(cx);
@@ -574,6 +593,11 @@ impl LiveMail {
             }
         }
         self.sync_editor_status(cx);
+        if send_feedback {
+            cx.emit(super::LiveMailSendFeedback {
+                message: self.language.tr("mail.page.deliverySent").into(),
+            });
+        }
     }
 
     /// Обновляет подписи и доступность команд обычного диалога.
@@ -727,6 +751,37 @@ impl LiveMail {
             window.focus(&focus);
         }
         self.drafts.modal = modal;
+    }
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    #[test]
+    fn feedback_requires_a_new_send_confirmed_as_sent() {
+        let sent = Reply::Delivery(DeliveryStatus::Sent);
+        assert!(should_emit_send_feedback(Intent::Send, 4, None, &sent));
+        assert!(!should_emit_send_feedback(Intent::Send, 4, Some(4), &sent));
+        assert!(!should_emit_send_feedback(Intent::Check, 4, None, &sent));
+        assert!(!should_emit_send_feedback(
+            Intent::Send,
+            4,
+            None,
+            &Reply::Delivery(DeliveryStatus::Queued),
+        ));
+        assert!(!should_emit_send_feedback(
+            Intent::Send,
+            4,
+            None,
+            &Reply::Delivery(DeliveryStatus::Failed),
+        ));
+        assert!(!should_emit_send_feedback(
+            Intent::Send,
+            4,
+            None,
+            &Reply::Unverified(Problem::Unknown),
+        ));
     }
 }
 

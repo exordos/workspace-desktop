@@ -11,13 +11,14 @@ use super::super::{
     ui::{Icon, Palette, activate_click, popup::tooltip},
 };
 
-/// Ширина трёх кнопок окна с промежутками, зарезервированная верхней панелью.
-pub(in crate::gpui_client) const CONTROL_WIDTH: f32 = 108.;
-
 const CONTROL_SIZE: f32 = 32.;
 const CONTROL_GAP: f32 = 4.;
-const EDGE: f32 = 5.;
-const CORNER: f32 = 9.;
+/// Толщина края для изменения размера окна.
+pub(super) const EDGE: f32 = 5.;
+/// Размер угловой зоны, которую полоса оставляет свободной по бокам.
+pub(super) const CORNER: f32 = 9.;
+/// Высота кнопок и зоны захвата вдоль верхнего края.
+pub(super) const HEADER_HEIGHT: f32 = CONTROL_SIZE + EDGE;
 
 /// Возвращает суммарную ширину левой и правой линий рамки.
 pub(in crate::gpui_client) fn horizontal_inset(window: &Window) -> Pixels {
@@ -149,10 +150,8 @@ pub(in crate::gpui_client) fn controls(
     language: Language,
     supported: WindowControls,
     maximized: bool,
-    visible: bool,
 ) -> Div {
     let mut row = div()
-        .w(px(CONTROL_WIDTH))
         .h(px(CONTROL_SIZE))
         .flex_none()
         .flex()
@@ -163,16 +162,9 @@ pub(in crate::gpui_client) fn controls(
     if supported.minimize {
         let label = language.tr("desktop.window.minimize");
         row = row.child(
-            control_button(
-                "window-minimize",
-                label,
-                palette,
-                false,
-                visible,
-                |window, _| {
-                    window.minimize_window();
-                },
-            )
+            control_button("window-minimize", label, palette, false, |window, _| {
+                window.minimize_window();
+            })
             .child(minimize_glyph(palette)),
         );
     }
@@ -183,22 +175,15 @@ pub(in crate::gpui_client) fn controls(
             "desktop.window.maximize"
         });
         row = row.child(
-            control_button(
-                "window-maximize",
-                label,
-                palette,
-                false,
-                visible,
-                |window, _| {
-                    window.zoom_window();
-                },
-            )
+            control_button("window-maximize", label, palette, false, |window, _| {
+                window.zoom_window();
+            })
             .child(maximize_glyph(palette, maximized)),
         );
     }
     let close = language.tr("desktop.window.close");
     row.child(
-        control_button("window-close", close, palette, true, visible, |_, app| {
+        control_button("window-close", close, palette, true, |_, app| {
             app.defer(super::WindowPlatform::request_quit);
         })
         .child(Icon::Close.element(px(14.), palette.icon)),
@@ -220,7 +205,6 @@ fn control_button(
     label: &'static str,
     palette: Palette,
     danger: bool,
-    visible: bool,
     action: impl Fn(&mut Window, &mut gpui::App) + 'static,
 ) -> gpui::Stateful<Div> {
     let button = div()
@@ -247,13 +231,9 @@ fn control_button(
                     palette.icon_hover
                 })
         })
-        .when(visible, |button| {
-            button.tooltip(move |_, app| tooltip(palette, label.into(), app))
-        });
-    activate_click(button, None, palette, move |event, window, app| {
-        if visible || matches!(event, gpui::ClickEvent::Keyboard(_)) {
-            action(window, app);
-        }
+        .tooltip(move |_, app| tooltip(palette, label.into(), app));
+    activate_click(button, None, palette, move |_, window, app| {
+        action(window, app)
     })
 }
 
