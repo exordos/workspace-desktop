@@ -8,7 +8,7 @@ mod key_inbox;
 mod mail_background;
 mod message_navigation;
 mod new_chats;
-mod notification_banner;
+mod notifications;
 mod preference_runtime;
 pub(super) mod updates;
 
@@ -29,7 +29,7 @@ use activity::FavoritesLoad;
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
-use notification_banner::{NotificationBanner, NotificationBannerActions};
+use notifications::NotificationInbox;
 
 use super::{
     Options,
@@ -47,7 +47,7 @@ use super::{
         OpenConversationReference, OpenDetailsTopic, OpenMessageTarget, PreparedMessageHistory,
         ReadingAnchor,
     },
-    mail::LiveMail,
+    mail::{LiveMail, LiveMailSendFeedback},
     next_control,
     platform_window::{WindowPlatform, header::WindowHeader},
     previous_control,
@@ -57,8 +57,8 @@ use super::{
     sidebar::{FolderIntent, Sidebar},
     sign_in::{SignIn, SignInAction},
     ui::{
-        Palette, TextRole, TopBar, TopBarAccount, TopBarAction, TopBarSection, TopBarSelection,
-        label,
+        Palette, TextRole, Toast, ToastHost, ToastPosition, TopBar, TopBarAccount, TopBarAction,
+        TopBarNotificationAction, TopBarSection, TopBarSelection, label,
     },
 };
 
@@ -160,6 +160,7 @@ pub(super) struct Client {
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
+    mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
@@ -186,9 +187,10 @@ pub(super) struct Client {
     profile_details: Option<UserProfile>,     // Подтверждённое имя и статус шапки.
     labels: HashMap<AccountId, String>,       // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
-    notification_banner: Entity<NotificationBanner>, // Планка разрешения поверх рабочей области.
+    notification_inbox: NotificationInbox, // Действия, которые ожидают решения в боксе.
+    toasts: Entity<ToastHost>, // Краткие сообщения поверх рабочей области.
     updates: Entity<updates::UpdateCheck>, // Проверка версии общая для всех аккаунтов окна.
-    _top_bar_subscriptions: [Subscription; 2], // Выбор аккаунта и открытие экранов из шапки.
+    _top_bar_subscriptions: [Subscription; 3], // Действия аккаунтов, разделов и уведомлений.
     initial_focus: FocusHandle, // Корневая точка обхода до выбора первого элемента.
     top_zone: FocusHandle,   // Общий фокус шапки для обхода клавишей F6.
     sidebar_zone: FocusHandle, // Общий фокус каталога и папок.
@@ -299,18 +301,7 @@ impl Client {
         })
         .detach();
         let initial_focus = cx.focus_handle();
-        let notification_banner = cx.new(|cx| {
-            NotificationBanner::new(
-                NotificationBannerActions {
-                    status: WindowPlatform::notification_permission,
-                    request: WindowPlatform::request_notification_permission,
-                    open_settings: WindowPlatform::open_notification_settings,
-                    control_insets: WindowHeader::control_insets,
-                },
-                initial_focus.clone(),
-                cx,
-            )
-        });
+        let toasts = cx.new(ToastHost::new);
         let right_panel = cx.new(|cx| RightPanel::new(initial_focus.clone(), cx));
         cx.observe(&right_panel, |_, _, cx| cx.notify()).detach();
         sidebar.update(cx, |sidebar, _| sidebar.set_action_panel(&right_panel));
@@ -370,6 +361,12 @@ impl Client {
                 TopBarAction::OpenSection(section) => client.open_section(*section, cx),
             }
         });
+        let notification_action = cx.subscribe(
+            &top_bar,
+            |client, _, action: &TopBarNotificationAction, cx| {
+                client.activate_notification(action, cx);
+            },
+        );
         let subscription = cx.subscribe(&sidebar, |client, _, action: &SidebarAction, cx| {
             if !client.workspace_allowed(cx) {
                 return;
@@ -415,6 +412,7 @@ impl Client {
             policy_runtime_stopped: false,
             sidebar,
             mail: None,
+            mail_feedback: None,
             mail_background,
             sidebar_visible: true,
             search_return: None,
@@ -441,9 +439,10 @@ impl Client {
             profile_details: None,
             labels: options.labels,
             top_bar,
-            notification_banner,
+            notification_inbox: NotificationInbox::default(),
+            toasts,
             updates,
-            _top_bar_subscriptions: [selection, top_bar_action],
+            _top_bar_subscriptions: [selection, top_bar_action, notification_action],
             initial_focus,
             top_zone: cx.focus_handle(),
             sidebar_zone: cx.focus_handle(),
@@ -964,6 +963,7 @@ impl Client {
             && self.status().is_none()
             && self.mail_session_status() == Some(SessionStatus::Active);
         let Some(session) = self.shell.selected().filter(|_| visible) else {
+            self.mail_feedback = None;
             self.mail = None;
             return;
         };
@@ -979,7 +979,22 @@ impl Client {
         let session = session.clone();
         let runtime = self.runtime.clone();
         // Новое представление имеет свои задачи и не принимает ответы прежнего входа.
-        self.mail = Some(cx.new(|cx| LiveMail::new(runtime, session, language, cx)));
+        let mail = cx.new(|cx| LiveMail::new(runtime, session, language, cx));
+        self.mail_feedback = Some(cx.subscribe(
+            &mail,
+            |client, source, feedback: &LiveMailSendFeedback, cx| {
+                if client.mail.as_ref() != Some(&source) || !client.workspace_allowed(cx) {
+                    return;
+                }
+                client.toasts.update(cx, |host, cx| {
+                    host.show(
+                        Toast::new(feedback.message.clone(), ToastPosition::BottomRight),
+                        cx,
+                    );
+                });
+            },
+        ));
+        self.mail = Some(mail);
     }
 
     /// Проверяет состояние выбранного входа по текущему, полному снимку оболочки.
@@ -1418,7 +1433,7 @@ impl Render for Client {
             if let Some(blocking) =
                 updates::UpdateCheck::blocking_view(&self.updates, palette, locale, window, cx)
             {
-                return div()
+                let root = div()
                     .size_full()
                     .flex()
                     .flex_col()
@@ -1426,7 +1441,11 @@ impl Render for Client {
                     .bg(palette.background)
                     .text_color(palette.text)
                     .track_focus(&self.initial_focus)
-                    .child(blocking);
+                    .on_action(next_control)
+                    .on_action(previous_control)
+                    .children(WindowHeader::render(window, cx, palette))
+                    .child(blocking.flex_1().min_h_0());
+                return WindowHeader::frame(root, window, cx);
             }
         }
         self.focus_workspace(window, cx);
@@ -1446,7 +1465,7 @@ impl Render for Client {
 }
 
 impl Client {
-    /// Раскладывает экран внутри окна и подключает панель к экранам без разделов.
+    /// Раскладывает экран внутри окна под системной полосой.
     fn render_content(
         &mut self,
         palette: Palette,
@@ -1482,10 +1501,10 @@ impl Client {
                 client
                     .right_panel
                     .update(cx, |panel, cx| panel.close_all(window, cx));
-            }));
+            }))
+            .children(WindowHeader::render(window, cx, palette));
         if let Some(sign_in) = &self.sign_in {
             return root
-                .children(WindowHeader::standalone(window, cx, palette))
                 .children(updates::UpdateCheck::notice(
                     &self.updates,
                     palette,
@@ -1496,14 +1515,12 @@ impl Client {
         }
 
         if let Some(licenses) = &self.licenses {
-            return root
-                .children(WindowHeader::standalone(window, cx, palette))
-                .child(div().flex().flex_1().min_h_0().child(licenses.clone()));
+            return root.child(div().flex().flex_1().min_h_0().child(licenses.clone()));
         }
 
         let route_error = self.shell.route_error();
         let status = self.status();
-        let show_notifications = status.is_none() && self.shell.selected().is_some();
+        self.sync_notification_inbox(window, cx);
         let content = if let Some(status) = status {
             div()
                 .size_full()
@@ -1670,9 +1687,11 @@ impl Client {
                 .pt(px(PANEL_GAP))
                 .child(content),
         )
-        .when(show_notifications, |root| {
-            root.child(gpui::deferred(self.notification_banner.clone()).with_priority(3))
-        })
+        .child(ToastHost::frame(
+            self.toasts.clone(),
+            WindowHeader::height(window, cx).unwrap_or_default() + px(TopBar::HEIGHT + 8.),
+            px(12.),
+        ))
         .child(self.sidebar.read(cx).folder_dialog())
         .children(RightPanel::modal_frame(&self.right_panel, window, cx))
     }
@@ -1766,7 +1785,7 @@ mod tests {
         }
     }
 
-    /// Подменяет ответы системы для проверки планки в рабочей оболочке.
+    /// Подменяет ответы системы для проверки списка в рабочем окне.
     struct MockNotificationPermission {
         status: crate::platform::notifications::NotificationPermission, // Текущий ответ macOS.
         requesting: bool,               // Ждём ответа в системном диалоге.
@@ -1776,13 +1795,13 @@ mod tests {
 
     impl gpui::Global for MockNotificationPermission {}
 
-    /// Проверяет сворачивание, предпросмотр, клавиатуру и действия для разных статусов.
+    /// Открывает действия по кнопке, проверяет смену статуса и сохранение раскладки чатов.
     #[gpui::test]
-    fn notification_permission_banner_overlays_the_chat_and_waits_for_explicit_action(
+    fn notification_permission_inbox_keeps_actions_until_the_system_enables_them(
         cx: &mut TestAppContext,
     ) {
+        use super::notifications::NotificationPermissionActions;
         use crate::platform::notifications::NotificationPermission;
-        use std::time::Duration;
 
         cx.update(|app| {
             bind_keys(app);
@@ -1793,87 +1812,53 @@ mod tests {
                 settings: Default::default(),
             });
         });
-        let clock = cx.executor();
         let profile = tempfile::tempdir().unwrap();
         let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
         let saved = account("A");
         let (client, ui) = cx.add_window_view(|_, cx| {
             let mut client = Client::new(Options::default(), runtime.clone(), cx);
-            let focus = client.initial_focus.clone();
-            client.notification_banner = cx.new(|cx| {
-                NotificationBanner::new(
-                    NotificationBannerActions {
-                        status: |app| {
-                            let state = app.global::<MockNotificationPermission>();
-                            (Some(state.status), state.requesting)
-                        },
-                        request: |app| {
-                            let state = app.global_mut::<MockNotificationPermission>();
-                            state.requests += 1;
-                            state.requesting = true;
-                            app.refresh_windows();
-                        },
-                        open_settings: |app| {
-                            let counter = &app.global::<MockNotificationPermission>().settings;
-                            counter.set(counter.get() + 1);
-                            false
-                        },
-                        control_insets: |_, _| (px(0.), px(0.)),
-                    },
-                    focus,
-                    cx,
-                )
-            });
+            client.notification_inbox.permission = NotificationPermissionActions {
+                status: |app| {
+                    let state = app.global::<MockNotificationPermission>();
+                    (Some(state.status), state.requesting)
+                },
+                request: |app| {
+                    let state = app.global_mut::<MockNotificationPermission>();
+                    state.requests += 1;
+                    state.requesting = true;
+                    app.refresh_windows();
+                },
+                open_settings: |app| {
+                    let counter = &app.global::<MockNotificationPermission>().settings;
+                    counter.set(counter.get() + 1);
+                    false
+                },
+            };
             client.ready = true;
             client.handle_runtime(RuntimeEvent::Accounts(vec![saved]), cx);
             client
         });
         ui.simulate_resize(size(px(700.), px(600.)));
-        let finish_slide = |ui: &mut gpui::VisualTestContext| {
-            ui.run_until_parked();
-            clock.advance_clock(Duration::from_millis(175));
-            ui.update(|window, _| window.refresh());
-            ui.run_until_parked();
-        };
-        let banner = "notification-permission-banner";
-        let strip = "notification-permission-strip";
-        let primary = "notification-permission-primary";
-        finish_slide(ui);
+        ui.run_until_parked();
+        let bell = ui.debug_bounds("workspace-notifications-trigger").unwrap();
+        let profile_button = ui.debug_bounds("workspace-profile-trigger").unwrap();
+        let gap = profile_button.left() - bell.right();
+        assert!((px(0.)..=px(12.)).contains(&gap));
         let sidebar = ui.debug_bounds("workspace-sidebar-panel").unwrap();
-        let expanded = ui.debug_bounds(banner).unwrap();
-        let top_bar = ui.debug_bounds("workspace-top-bar").unwrap();
-        assert!(expanded.top() <= top_bar.top());
-        let later = ui.debug_bounds("notification-permission-later").unwrap();
-        assert_eq!(
-            ui.read(|app| app.global::<MockNotificationPermission>().requests),
-            0
-        );
-
-        ui.simulate_mouse_move(later.center(), None, Modifiers::none());
-        ui.simulate_click(later.center(), Modifiers::none());
-        finish_slide(ui);
-        let collapsed = ui.debug_bounds(banner).unwrap();
-        assert!(collapsed.size.height < expanded.size.height);
+        let action = "workspace-notification-action-desktop-permission";
+        assert!(ui.debug_bounds("workspace-notifications-count").is_some());
+        assert!(ui.debug_bounds(action).is_none());
+        ui.simulate_click(bell.center(), Modifiers::none());
+        ui.run_until_parked();
         assert_eq!(ui.debug_bounds("workspace-sidebar-panel"), Some(sidebar));
-        let outside = gpui::point(sidebar.center().x, sidebar.bottom() - px(24.));
-        ui.simulate_mouse_move(outside, None, Modifiers::none());
-        let strip_bounds = ui.debug_bounds(strip).unwrap();
-        ui.simulate_mouse_move(strip_bounds.center(), None, Modifiers::none());
-        finish_slide(ui);
-        ui.simulate_mouse_move(later.center(), None, Modifiers::none());
-        assert_eq!(ui.debug_bounds(banner), Some(expanded));
-        ui.simulate_mouse_move(outside, None, Modifiers::none());
-        finish_slide(ui);
-        assert_eq!(ui.debug_bounds(banner), Some(collapsed));
         assert_eq!(
             ui.read(|app| app.global::<MockNotificationPermission>().requests),
             0
         );
 
-        press_key(ui, "enter");
-        finish_slide(ui);
-        assert_eq!(ui.debug_bounds(banner), Some(expanded));
-        let button = ui.debug_bounds(primary).unwrap();
+        let button = ui.debug_bounds(action).unwrap();
+        let popover = ui.debug_bounds("workspace-notifications-popover").unwrap();
+        assert!(popover.top() < button.top() && button.bottom() < popover.bottom());
         ui.simulate_click(button.center(), Modifiers::none());
         ui.run_until_parked();
         ui.simulate_click(button.center(), Modifiers::none());
@@ -1888,29 +1873,33 @@ mod tests {
             state.requesting = false;
             app.refresh_windows();
         });
-        finish_slide(ui);
-        let button = ui.debug_bounds(primary).unwrap();
+        ui.run_until_parked();
+        let button = ui.debug_bounds(action).unwrap();
         ui.simulate_click(button.center(), Modifiers::none());
+        ui.run_until_parked();
         assert_eq!(
             ui.read(|app| app.global::<MockNotificationPermission>().settings.get()),
             1
         );
-        ui.update(|_, app| {
+
+        ui.update(|window, app| {
             app.global_mut::<MockNotificationPermission>().status = NotificationPermission::Enabled;
-            app.refresh_windows();
+            window.refresh();
+            window.draw(app).clear();
         });
-        finish_slide(ui);
+        ui.run_until_parked();
+        assert!(ui.update(|window, app| {
+            client
+                .read(app)
+                .top_bar
+                .read(app)
+                .profile_focus()
+                .is_focused(window)
+        }));
         assert_eq!(ui.debug_bounds("workspace-sidebar-panel"), Some(sidebar));
-        assert!(ui.update(|window, app| client.read(app).initial_focus.is_focused(window)));
-        // GPUI сохраняет последние debug_bounds даже после удаления элемента. Проверяем ввод.
-        ui.simulate_click(button.center(), Modifiers::none());
-        assert_eq!(
-            ui.read(|app| app.global::<MockNotificationPermission>().settings.get()),
-            1
-        );
         assert_eq!(
             futures::executor::block_on(runtime.shutdown()),
-            RuntimeExit::Clean,
+            RuntimeExit::Clean
         );
     }
 

@@ -136,12 +136,13 @@
     },
     "notifications": {
       "accountLabel": "Аккаунт %{account}",
-      "collapse": "Свернуть планку",
       "disabledTitle": "Системные уведомления выключены",
-      "expand": "Показать планку уведомлений",
       "inactiveAccount": "Аккаунт из уведомления недоступен",
       "openFailed": "Не удалось открыть уведомление",
       "openSettings": "Открыть настройки уведомлений",
+      "permissionTitle": "Включить уведомления на рабочем столе?",
+      "permissionEnable": "Включить уведомления",
+      "permissionEnabled": "Уведомления на рабочем столе включены",
       "permissionBody": "Workspace сообщит о новых сообщениях, когда вы заняты другим.",
       "settingsHint": "Включите баннеры Workspace Desktop в настройках macOS.",
       "settingsPath": "Системные настройки → Уведомления → Workspace Desktop",
@@ -311,10 +312,7 @@
     "mail": "Почта"
   },
   "notifications": {
-    "newMessage": "Новое сообщение",
-    "permissionBannerDismiss": "Не сейчас",
-    "permissionBannerEnable": "Включить уведомления",
-    "permissionBannerTitle": "Включить уведомления на рабочем столе?"
+    "newMessage": "Новое сообщение"
   },
   "presence": {
     "doNotDisturb": "Не беспокоить",

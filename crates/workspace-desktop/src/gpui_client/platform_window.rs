@@ -112,11 +112,9 @@ pub struct WindowPlatform {
     tray: Option<Tray>, // Меню Workspace живёт вместе с оконным циклом.
     #[cfg(target_os = "macos")]
     _wake: WakeObserver, // Передаёт пробуждение macOS фоновой работе.
-    #[cfg(target_os = "macos")]
-    _traffic_light_hover: Option<macos::TrafficLightHoverMonitor>, // Следит за наведением на нативные кнопки.
     _bounds: Entity<SizeObserver>, // Подписка на размеры главного окна.
     size_writer: Option<SizeWriter>, // Ждёт последнюю запись при выходе.
-    _closed: Subscription,         // Обычное закрытие окна тоже завершает фон.
+    _closed: Subscription,   // Обычное закрытие окна тоже завершает фон.
     #[cfg(target_os = "macos")]
     _menu_task: Task<()>, // Получает действия из меню трея.
     _click_task: Option<Task<()>>, // Передаёт нажатие по баннеру в оболочку.
@@ -171,10 +169,6 @@ impl WindowPlatform {
         let native = window.update(app, |_, window, _| {
             macos::NativeWindow::find(&window.window_title(), main_thread)
         })?;
-        #[cfg(target_os = "macos")]
-        let traffic_light_hover = native
-            .as_ref()
-            .and_then(NativeWindow::observe_traffic_light_hover);
         #[cfg(not(target_os = "macos"))]
         let native: Option<NativeWindow> = None;
         log::debug!(
@@ -285,8 +279,6 @@ impl WindowPlatform {
             tray,
             #[cfg(target_os = "macos")]
             _wake: wake,
-            #[cfg(target_os = "macos")]
-            _traffic_light_hover: traffic_light_hover,
             _bounds: bounds,
             size_writer: Some(size_writer),
             _closed: closed,
@@ -318,7 +310,7 @@ impl WindowPlatform {
         Ok(())
     }
 
-    /// Возвращает статус для планки и признак незавершённого системного запроса.
+    /// Возвращает разрешение и признак незавершённого системного запроса.
     pub(super) fn notification_permission(app: &App) -> (Option<NotificationPermission>, bool) {
         app.try_global::<Self>()
             .map(|platform| (platform.permission, platform.requesting_permission))

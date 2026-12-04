@@ -22,7 +22,7 @@
 
 Общая настройка относится к эффектам интерфейса GPUI. Воспроизведением медиа и системными эффектами macOS управляют их владельцы. Обновления интерфейса, данные и фокус работают в обоих режимах.
 
-Оба пути используют `Motion::from_preference`. Пульсация при фоновой загрузке истории передаёт `Motion::animate` ленивую фабрику и статичный прогресс. Раскрытие баннера разрешений проверяет `Motion::allows` перед началом перехода и перед запросом кадра. [UI-кит](../../../crates/workspace-desktop/src/gpui_client/ui/animation.rs) · [История](../../../crates/workspace-desktop/src/gpui_client/conversation.rs) · [Баннер](../../../crates/workspace-desktop/src/gpui_client/client/notification_banner.rs) · [Настройки](../../../crates/workspace-desktop/src/gpui_client/preferences.rs)
+Оба пути используют `Motion::from_preference`. Пульсация при фоновой загрузке истории передаёт `Motion::animate` ленивую фабрику и статичный прогресс. [UI-кит](../../../crates/workspace-desktop/src/gpui_client/ui/animation.rs) · [История](../../../crates/workspace-desktop/src/gpui_client/conversation.rs) · [Настройки](../../../crates/workspace-desktop/src/gpui_client/preferences.rs)
 
 ## Этапы
 

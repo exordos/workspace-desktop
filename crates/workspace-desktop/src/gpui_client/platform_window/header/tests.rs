@@ -1,8 +1,8 @@
-//! Проверяет наведение и обход оконных кнопок с клавиатуры.
+//! Проверяет раскладку системной полосы, клик без наведения и доступ с клавиатуры.
 
 use gpui::{
-    ClickEvent, Context, FocusHandle, KeyBinding, KeyUpEvent, Keystroke, Modifiers, Render,
-    TestAppContext, VisualTestContext, Window, div, point, prelude::*, px,
+    Context, FocusHandle, KeyBinding, KeyUpEvent, Keystroke, Modifiers, Render, TestAppContext,
+    Window, deferred, div, point, prelude::*, px, size,
 };
 
 use crate::gpui_client::{
@@ -12,130 +12,85 @@ use crate::gpui_client::{
 
 use super::WindowHeader;
 
-/// Тестовая панель хранит число кликов по появляющейся кнопке.
-struct HoverControls {
-    clicks: usize,          // Число указательных и клавиатурных нажатий.
-    button: FocusHandle,    // Фокус оконной кнопки.
-    elsewhere: FocusHandle, // Следующая остановка Tab за пределами группы.
+/// Собирает системную полосу с безопасным тестовым действием.
+struct TitleBarView {
+    clicks: usize,       // Число указательных и клавиатурных нажатий.
+    button: FocusHandle, // Фокус кнопки в системной полосе.
+    body: FocusHandle,   // Фокус содержимого окна под полосой.
 }
 
-impl Render for HoverControls {
-    /// Показывает одну кнопку в той же постоянной правой зоне, что и оконные контролы.
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Render for TitleBarView {
+    /// Показывает полосу над содержимым и перекрывающим его слоем приложения.
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let target = cx.entity().downgrade();
         let palette = Palette::for_mode(ThemeMode::Dark);
+        let button = div()
+            .id("test-window-button")
+            .debug_selector(|| "test-window-button".into())
+            .w(px(46.))
+            .h(px(32.));
+        let button = activate_click(button, Some(&self.button), palette, move |_, _, app| {
+            let _ = target.update(app, |view, _| view.clicks += 1);
+        });
         div()
-            .w(px(240.))
-            .h(px(60.))
+            .size_full()
             .flex()
-            .justify_end()
+            .flex_col()
             .on_action(next_control)
-            .child(WindowHeader::hover_controls(
-                px(48.),
-                window,
-                cx,
-                |visible| {
-                    let indicator_width = if visible { 1. } else { 0. };
-                    let button = div()
-                        .id("hover-test-control")
-                        .debug_selector(|| "hover-test-control".into())
-                        .size(px(32.))
-                        .flex_none()
-                        .child(
-                            div()
-                                .debug_selector(|| "hover-test-visibility".into())
-                                .w(px(indicator_width)),
-                        );
-                    div().child(activate_click(
-                        button,
-                        Some(&self.button),
-                        palette,
-                        move |event, _, app| {
-                            if visible || matches!(event, ClickEvent::Keyboard(_)) {
-                                let _ = target.update(app, |view, _| view.clicks += 1);
-                            }
-                        },
-                    ))
-                },
+            .child(WindowHeader::row(
+                px(32.),
+                palette,
+                div().debug_selector(|| "test-window-drag-area".into()),
+                Some(div().flex_none().child(button)),
             ))
-            .child(div().track_focus(&self.elsewhere.clone().tab_stop(true)))
+            .child(
+                div()
+                    .id("test-window-body")
+                    .debug_selector(|| "test-window-body".into())
+                    .track_focus(&self.body.clone().tab_stop(true))
+                    .flex_1(),
+            )
+            .child(deferred(div().absolute().inset_0().occlude()).with_priority(5))
     }
 }
 
-/// Считывает ширину индикатора, который отражает видимость группы в текущем кадре.
-fn controls_visible(ui: &mut VisualTestContext) -> bool {
-    ui.debug_bounds("hover-test-visibility").unwrap().size.width == px(1.)
-}
-
-/// Проверяет, что мышь показывает кнопки только при наведении и не нажимает скрытую кнопку.
+/// Проверяет, что кнопка находится над содержимым и работает сразу, даже с открытым оверлеем.
 #[gpui::test]
-fn hidden_window_controls_show_and_receive_click_on_hover(cx: &mut TestAppContext) {
-    let (root, ui) = cx.add_window_view(|_, cx| HoverControls {
-        clicks: 0,
-        button: cx.focus_handle(),
-        elsewhere: cx.focus_handle(),
-    });
-    ui.run_until_parked();
-    assert!(!controls_visible(ui));
-
-    let control = ui.debug_bounds("hover-test-control").unwrap();
-    ui.simulate_click(control.center(), Modifiers::none());
-    ui.read(|app| assert_eq!(root.read(app).clicks, 0));
-    assert!(!controls_visible(ui));
-
-    let hover_region = ui.debug_bounds("window-control-hover-region").unwrap();
-    assert_eq!(hover_region.size.width, px(48.));
-    ui.simulate_mouse_move(point(px(100.), px(30.)), None, Modifiers::none());
-    ui.run_until_parked();
-    assert!(!controls_visible(ui));
-    ui.simulate_mouse_move(hover_region.center(), None, Modifiers::none());
-    ui.run_until_parked();
-    assert!(controls_visible(ui));
-
-    ui.simulate_click(control.center(), Modifiers::none());
-    ui.read(|app| assert_eq!(root.read(app).clicks, 1));
-}
-
-/// Проверяет, что Tab показывает кнопку без мыши, а уход указателя не мешает Enter и пробелу.
-#[gpui::test]
-fn window_controls_stay_visible_and_work_while_focused(cx: &mut TestAppContext) {
+fn title_bar_reserves_only_control_height_and_accepts_input_without_hover(cx: &mut TestAppContext) {
     cx.update(|app| app.bind_keys([KeyBinding::new("tab", NextControl, None)]));
     let (root, ui) = cx.add_window_view(|window, cx| {
-        let elsewhere = cx.focus_handle();
-        window.focus(&elsewhere);
-        HoverControls {
+        let body = cx.focus_handle();
+        window.focus(&body);
+        TitleBarView {
             clicks: 0,
             button: cx.focus_handle(),
-            elsewhere,
+            body,
         }
     });
+    ui.simulate_resize(size(px(700.), px(600.)));
+    ui.simulate_mouse_move(point(px(300.), px(200.)), None, Modifiers::none());
     ui.run_until_parked();
-    assert!(!controls_visible(ui));
 
+    let bar = ui.debug_bounds("workspace-window-titlebar").unwrap();
+    let drag = ui.debug_bounds("test-window-drag-area").unwrap();
+    let button = ui.debug_bounds("test-window-button").unwrap();
+    let body = ui.debug_bounds("test-window-body").unwrap();
+    assert_eq!(bar.size, size(px(700.), px(32.)));
+    assert_eq!(body.top(), bar.bottom());
+    assert_eq!(button.right(), bar.right());
+    assert_eq!(button.top(), bar.top());
+    assert_eq!(drag.right(), button.left());
+
+    ui.simulate_click(button.center(), Modifiers::none());
+    ui.read(|app| assert_eq!(root.read(app).clicks, 1));
+    ui.update(|window, app| window.focus(&root.read(app).body));
     ui.simulate_keystrokes("tab");
     ui.run_until_parked();
     assert!(ui.update(|window, app| root.read(app).button.is_focused(window)));
-    assert!(controls_visible(ui));
-
-    let hover_region = ui.debug_bounds("window-control-hover-region").unwrap();
-    ui.simulate_mouse_move(hover_region.center(), None, Modifiers::none());
-    ui.run_until_parked();
-    ui.simulate_mouse_move(point(px(100.), px(30.)), None, Modifiers::none());
-    ui.run_until_parked();
-    assert!(ui.update(|window, app| root.read(app).button.is_focused(window)));
-    assert!(controls_visible(ui));
     for key in ["enter", "space"] {
         ui.simulate_event(KeyUpEvent {
             keystroke: Keystroke::parse(key).unwrap(),
         });
     }
-    ui.read(|app| assert_eq!(root.read(app).clicks, 2));
-
-    ui.simulate_keystrokes("tab");
-    ui.run_until_parked();
-    assert!(ui.update(|window, app| root.read(app).elsewhere.is_focused(window)));
-    assert!(!controls_visible(ui));
-    let control = ui.debug_bounds("hover-test-control").unwrap();
-    ui.simulate_click(control.center(), Modifiers::none());
-    ui.read(|app| assert_eq!(root.read(app).clicks, 2));
+    ui.read(|app| assert_eq!(root.read(app).clicks, 3));
 }

@@ -136,12 +136,13 @@
     },
     "notifications": {
       "accountLabel": "Account %{account}",
-      "collapse": "Collapse the banner",
       "disabledTitle": "System notifications are off",
-      "expand": "Show the notifications banner",
       "inactiveAccount": "The account from the notification is unavailable",
       "openFailed": "Could not open the notification",
       "openSettings": "Open notification settings",
+      "permissionTitle": "Enable desktop notifications?",
+      "permissionEnable": "Enable notifications",
+      "permissionEnabled": "Desktop notifications are enabled",
       "permissionBody": "Workspace will alert you to new messages while you are working elsewhere.",
       "settingsHint": "Enable Workspace Desktop banners in macOS settings.",
       "settingsPath": "System Settings → Notifications → Workspace Desktop",
@@ -311,10 +312,7 @@
     "mail": "Mail"
   },
   "notifications": {
-    "newMessage": "New message",
-    "permissionBannerDismiss": "Not now",
-    "permissionBannerEnable": "Enable notifications",
-    "permissionBannerTitle": "Enable desktop notifications?"
+    "newMessage": "New message"
   },
   "presence": {
     "doNotDisturb": "do not disturb",

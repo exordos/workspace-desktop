@@ -19,6 +19,7 @@ pub(super) mod popup;
 mod quote;
 mod text_input;
 mod theme;
+mod toast;
 mod top_bar;
 
 #[cfg(all(test, feature = "gpui-test"))]
@@ -59,4 +60,8 @@ pub use theme::{Palette, TextRole, ThemeMode, label};
 pub(in crate::gpui_client) use theme::{
     ellipsized_label, ellipsized_text, fit_first_text_line, label_width, text_role,
 };
-pub use top_bar::{TopBar, TopBarAccount, TopBarAction, TopBarSection, TopBarSelection};
+pub use toast::{Toast, ToastAction, ToastHost, ToastPosition};
+pub use top_bar::{
+    TopBar, TopBarAccount, TopBarAction, TopBarNotification, TopBarNotificationAction,
+    TopBarSection, TopBarSelection,
+};

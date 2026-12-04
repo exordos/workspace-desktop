@@ -22,6 +22,7 @@ struct Records {
 #[derive(Default)]
 pub(super) struct Fixture {
     records: Mutex<Records>, // Изменения, общие между запросами REST.
+    confirm_sent: bool,      // Подтверждает обычный успех отправки вместо потерянного ответа.
 }
 
 /// Выделяет коллекцию черновиков и чтение одного подключённого ящика.
@@ -135,9 +136,12 @@ impl Fixture {
             message["draft"] = json!(false);
             message["read"] = json!(true);
             message["starred"] = json!(false);
-            message["delivery_status"] = json!("queued");
+            message["delivery_status"] = json!(if self.confirm_sent { "sent" } else { "queued" });
             records.outbound = Some(message);
             records.sends += 1;
+            if self.confirm_sent {
+                return json_response(StatusCode::OK, records.outbound.clone().unwrap());
+            }
             return json_response(StatusCode::SERVICE_UNAVAILABLE, Value::Null);
         }
         let id: Uuid = path
@@ -465,6 +469,64 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean
     );
+}
+
+/// Показывает нижний toast только после обычного подтверждённого ответа Sent.
+#[gpui::test]
+fn mail_compose_shows_bottom_toast_after_confirmed_sent(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        mail: Some(super::Fixture {
+            compose: Some(Fixture {
+                confirm_sent: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let clock = cx.background_executor.clone();
+    let (runtime, client, ui) = open_window(cx, &server, profile.path());
+    click(ui, "mail-compose");
+    until(ui, "открыт рабочий редактор", |ui| {
+        ui.debug_bounds("mail-compose-dialog").is_some()
+    });
+    paste(ui, "mail-compose-recipient-box-0", "test@fixture.test");
+    press_enter(ui);
+    paste(ui, "workspace-composer-editor", "Body");
+    click(ui, "mail-compose-send-part");
+    until(
+        ui,
+        "подтверждены отправка и нижний toast",
+        |ui| {
+            clock.advance_clock(Duration::from_millis(350));
+            compose_state(&client, ui)
+                .is_some_and(|(_, _, status)| status == Some("mail.page.deliverySent"))
+                && ui.debug_bounds("workspace-toast").is_some()
+        },
+    );
+    let toast = ui.debug_bounds("workspace-toast").unwrap();
+    assert!(
+        toast.left() > px(720.) && toast.top() > px(450.),
+        "Toast должен находиться в нижней правой части окна: {toast:?}",
+    );
+    assert_eq!(
+        server
+            .state
+            .mail
+            .as_ref()
+            .unwrap()
+            .compose
+            .as_ref()
+            .unwrap()
+            .records
+            .lock()
+            .unwrap()
+            .sends,
+        1,
+        "подтверждение должно соответствовать единственной реальной отправке",
+    );
+    drop(runtime);
 }
 
 /// Проверяет заполнение всех вариантов ответа и удаление черновика из серверной коллекции.

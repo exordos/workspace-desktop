@@ -1,5 +1,7 @@
 //! Рисует всплывающие меню и подсказки. Экран решает, какие действия доступны.
 
+mod hover;
+
 use gpui::{
     AnyView, App, AppContext, Context, Deferred, Div, FocusHandle, KeyBinding, KeyUpEvent, Pixels,
     Point, Render, SharedString, Size, Stateful, Window, actions, anchored, deferred, div, point,
@@ -7,6 +9,7 @@ use gpui::{
 };
 
 use super::{PANEL_RADIUS, Palette, SURFACE_RADIUS, TextRole, label};
+pub(super) use hover::{HoverMenu, HoverRegion};
 
 actions!(
     workspace_popup,
@@ -110,14 +113,19 @@ pub(in crate::gpui_client) fn menu_layer(
     let backdrop = div().w(viewport.width).h(viewport.height).occlude();
     [
         deferred(anchored().position(point(px(0.), px(0.))).child(backdrop)).with_priority(1),
-        deferred(
-            anchored()
-                .position(anchor)
-                .snap_to_window_with_margin(MARGIN)
-                .child(surface),
-        )
-        .with_priority(2),
+        popup_layer(anchor, surface),
     ]
+}
+
+/// Размещает панель поверх содержимого, оставляя блокировку окна вызывающему экрану.
+pub(super) fn popup_layer(anchor: Point<Pixels>, surface: Stateful<Div>) -> Deferred {
+    deferred(
+        anchored()
+            .position(anchor)
+            .snap_to_window_with_margin(MARGIN)
+            .child(surface),
+    )
+    .with_priority(2)
 }
 
 /// Размещает вложенное меню поверх основного без второго блокирующего слоя.

@@ -1,200 +1,117 @@
-//! Подключает оформление ОС к верхней панели главного окна и отдельным экранам.
+//! Рисует системную полосу над содержимым главного окна и подключает рамку Linux.
 
-use gpui::{App, Div, Pixels, Window, div, prelude::*, px};
+use gpui::{App, Div, Pixels, Window, deferred, div, prelude::*, px};
 
-use super::{WINDOW_TITLE, WindowPlatform};
-use crate::gpui_client::ui::{Palette, TextRole, label};
+use super::WindowPlatform;
+use crate::gpui_client::ui::Palette;
 
 #[cfg(all(test, feature = "gpui-test"))]
 #[path = "header/tests.rs"]
 mod tests;
 
-/// Место для оконных кнопок и нарисованные приложением кнопки, если они нужны.
-pub(in crate::gpui_client) struct WindowHeader {
-    pub leading: Pixels,       // Ширина слева под нативные кнопки macOS.
-    pub trailing: Pixels,      // Ширина справа под кнопки Windows или Linux.
-    pub frame_inset: Pixels,   // Суммарная ширина краёв, занятая ручками ресайза.
-    pub controls: Option<Div>, // Кнопки Windows или Linux, нарисованные GPUI.
-}
-
-/// Хранит указатель и область фокуса группы оконных кнопок.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "windows",
-    all(test, feature = "gpui-test")
-))]
-struct WindowControlFocus {
-    hovered: bool,            // Указатель находится над правой зоной.
-    group: gpui::FocusHandle, // Содержит фокус любой из оконных кнопок.
-}
+/// Связывает полосу главного окна с оформлением и действиями оконной системы.
+pub(in crate::gpui_client) struct WindowHeader;
 
 impl WindowHeader {
-    /// Возвращает место, которое нужно оставить под кнопки окна слева и справа.
-    pub(in crate::gpui_client) fn control_insets(window: &Window, app: &App) -> (Pixels, Pixels) {
+    /// Возвращает высоту полосы внутри окна, с учётом полноэкранного режима и рамки Linux.
+    pub(in crate::gpui_client) fn height(window: &Window, app: &App) -> Option<Pixels> {
         if !is_main_window(window, app) || window.is_fullscreen() {
-            return (px(0.), px(0.));
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            (px(76.), px(0.))
-        }
-        #[cfg(target_os = "windows")]
-        {
-            (px(0.), px(super::windows_frame::CONTROL_WIDTH))
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let trailing = if matches!(
-                window.window_decorations(),
-                gpui::Decorations::Client { .. }
-            ) {
-                super::wayland_frame::CONTROL_WIDTH
-            } else {
-                0.
-            };
-            (px(0.), px(trailing))
-        }
-    }
-
-    /// Подключает оформление только к рабочему окну вне полноэкранного режима.
-    pub(in crate::gpui_client) fn for_window(
-        window: &mut Window,
-        app: &mut App,
-        palette: Palette,
-    ) -> Option<Self> {
-        let (leading, trailing) = Self::control_insets(window, app);
-        if leading == px(0.) && trailing == px(0.) {
             return None;
         }
 
         #[cfg(target_os = "macos")]
         {
-            let _ = palette;
-            Some(Self {
-                leading,
-                trailing,
-                frame_inset: px(0.),
-                controls: None,
-            })
+            Some(px(28.))
         }
+        #[cfg(target_os = "windows")]
+        {
+            Some(px(super::windows_frame::BUTTON_HEIGHT))
+        }
+        #[cfg(target_os = "linux")]
+        {
+            matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            )
+            .then(|| px(super::wayland_frame::HEADER_HEIGHT))
+        }
+    }
+
+    /// Показывает полосу системного заголовка над любым экраном главного окна.
+    pub(in crate::gpui_client) fn render(
+        window: &Window,
+        app: &App,
+        palette: Palette,
+    ) -> Option<Div> {
+        let height = Self::height(window, app)?;
+
+        #[cfg(target_os = "macos")]
+        let row = Self::row(height, palette, div(), None);
 
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         let language = crate::gpui_client::preferences::Preferences::read(app).language;
 
         #[cfg(target_os = "windows")]
-        {
-            let maximized = window.is_maximized();
-            Some(Self {
-                leading,
-                trailing,
-                frame_inset: px(0.),
-                controls: Some(Self::hover_controls(trailing, window, app, |visible| {
-                    super::windows_frame::controls(palette, language, maximized, visible)
-                })),
-            })
-        }
+        let row = Self::row(
+            height,
+            palette,
+            super::windows_frame::drag_area(),
+            Some(super::windows_frame::controls(
+                palette,
+                language,
+                window.is_maximized(),
+            )),
+        );
 
         #[cfg(target_os = "linux")]
-        {
-            let supported = window.window_controls();
-            let maximized = window.is_maximized();
-            Some(Self {
-                leading,
-                trailing,
-                frame_inset: super::wayland_frame::horizontal_inset(window),
-                controls: Some(Self::hover_controls(trailing, window, app, |visible| {
-                    super::wayland_frame::controls(palette, language, supported, maximized, visible)
-                })),
-            })
-        }
-    }
-
-    /// Показывает оконные кнопки, пока над группой указатель или внутри неё фокус.
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "windows",
-        all(test, feature = "gpui-test")
-    ))]
-    fn hover_controls(
-        width: Pixels,
-        window: &mut Window,
-        app: &mut App,
-        controls: impl FnOnce(bool) -> Div,
-    ) -> Div {
-        let state =
-            window.use_keyed_state("window-control-hover", app, |_, cx| WindowControlFocus {
-                hovered: false,
-                group: cx.focus_handle().tab_stop(false),
-            });
-        let focus = state.read(app).group.clone();
-        let show = state.read(app).hovered || focus.contains_focused(window, app);
-        div().w(width).h_full().flex_none().child(
-            div()
-                .id("window-control-hover-region")
-                .debug_selector(|| "window-control-hover-region".into())
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_end()
-                .track_focus(&focus)
-                .on_hover(move |inside, _, app| {
-                    state.update(app, |state, cx| {
-                        state.hovered = *inside;
-                        cx.notify();
-                    });
-                })
-                // Прозрачные кнопки остаются в обходе Tab. Клик в скрытой зоне не переносит фокус.
-                .when(!show, |region| {
-                    region.capture_any_mouse_down(|_, window, _| window.prevent_default())
-                })
-                .child(controls(show).when(!show, |controls| controls.opacity(0.))),
+        let row = Self::row(
+            height,
+            palette,
+            super::wayland_frame::drag_area(),
+            Some(super::wayland_frame::controls(
+                palette,
+                language,
+                window.window_controls(),
+                window.is_maximized(),
+            )),
         )
+        .pt(px(super::wayland_frame::EDGE))
+        .px(px(super::wayland_frame::CORNER));
+
+        Some(row)
     }
 
-    /// Показывает заголовок и оконные кнопки на экранах без панели разделов.
-    pub(in crate::gpui_client) fn standalone(
-        window: &mut Window,
-        app: &mut App,
-        palette: Palette,
-    ) -> Option<Div> {
-        let header = Self::for_window(window, app, palette)?;
-        Some(
-            div()
-                .w_full()
-                .h(px(36.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .pl(header.leading)
-                .bg(palette.surface)
-                .child(
-                    Self::drag_area()
-                        .flex_1()
-                        .h_full()
+    /// Размещает кнопки и область перетаскивания рядом, поверх внутренних оверлеев.
+    fn row(height: Pixels, palette: Palette, drag_area: Div, controls: Option<Div>) -> Div {
+        div()
+            .debug_selector(|| "workspace-window-titlebar".into())
+            .w_full()
+            .h(height)
+            .flex_none()
+            .bg(palette.surface)
+            .child(
+                deferred(
+                    div()
+                        .size_full()
                         .flex()
                         .items_center()
-                        .px_3()
-                        .child(label(palette, TextRole::Caption, WINDOW_TITLE)),
+                        .occlude()
+                        .bg(palette.surface)
+                        .child(drag_area.flex_1().h_full())
+                        .children(controls),
                 )
-                .children(header.controls),
-        )
+                .with_priority(6),
+            )
     }
 
-    /// Выделяет свободную область, за которую система может перемещать окно.
-    pub(in crate::gpui_client) fn drag_area() -> Div {
-        #[cfg(target_os = "macos")]
-        {
-            div()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            super::windows_frame::drag_area()
-        }
+    /// Возвращает ширину, занятую линиями клиентской рамки по краям окна.
+    pub(in crate::gpui_client) fn horizontal_frame_inset(window: &Window, app: &App) -> Pixels {
         #[cfg(target_os = "linux")]
-        {
-            super::wayland_frame::drag_area()
+        if is_main_window(window, app) {
+            return super::wayland_frame::horizontal_inset(window);
         }
+        let _ = (window, app);
+        px(0.)
     }
 
     /// Добавляет ручки изменения размера, когда рамку окна рисует Workspace.
