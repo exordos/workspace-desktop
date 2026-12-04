@@ -77,7 +77,7 @@ impl Notifications {
 
     /// Передаёт оболочке нажатия на системный баннер обновления.
     #[cfg(target_os = "macos")]
-    pub fn take_update_clicks(&self) -> Option<mpsc::Receiver<()>> {
+    pub fn take_update_clicks(&self) -> Option<mpsc::Receiver<String>> {
         self.macos.as_ref()?.take_update_clicks()
     }
 
@@ -85,10 +85,11 @@ impl Notifications {
     #[cfg(target_os = "macos")]
     pub fn show_update(
         &self,
+        tag: &str,
         title: &str,
         body: &str,
     ) -> Option<impl Future<Output = Result<(), NotificationError>> + Send + 'static> {
-        Some(self.macos.as_ref()?.show_update(title, body))
+        Some(self.macos.as_ref()?.show_update(tag, title, body))
     }
 
     /// Получает настройки ОС без системного диалога.
