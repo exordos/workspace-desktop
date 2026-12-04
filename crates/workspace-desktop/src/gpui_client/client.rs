@@ -2,6 +2,7 @@
 //! Здесь также собирается основная разметка окна из готовых компонентов.
 
 mod activity;
+mod dictation;
 mod encrypted_channel;
 mod history_positions;
 mod key_inbox;
@@ -168,7 +169,8 @@ pub(super) struct Client {
     search_return: Option<FocusHandle>,  // Куда вернуться после завершения поиска сочетанием.
     idle: Option<preference_runtime::IdleSession>, // Таймер автовыхода для выбранного входа.
     places: preference_runtime::Places,  // Маршруты навигации назад и вперёд выбранного входа.
-    conversation: Option<Entity<Conversation>>, // Экран актуального адреса, если он открыт.
+    parked_dictations: Vec<dictation::ParkedDictation>, // Композеры с фоновым распознаванием по чатам.
+    conversation: Option<Entity<Conversation>>,         // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
     favorites_load: Option<FavoritesLoad>, // Запрос или ошибка ещё не открытого чата с собой.
@@ -418,6 +420,7 @@ impl Client {
             search_return: None,
             idle: None,
             places: preference_runtime::Places::default(),
+            parked_dictations: Vec::new(),
             conversation: None,
             pending_sidebar_details: None,
             encrypted_channel: None,
@@ -534,6 +537,10 @@ impl Client {
                     |owner: &OwnerContext, generation| keeps_session(accounts, owner, generation);
                 self.runtime.drafts.keep_sessions(keep);
                 self.history_positions.keep_sessions(keep);
+                self.retain_dictations(
+                    |address, _| keep(&address.route.owner, address.generation),
+                    cx,
+                );
                 self.received_accounts = true;
                 let active = accounts
                     .iter()
@@ -561,6 +568,10 @@ impl Client {
                 self.note_message_navigation_change(Some(update));
                 if let SyncChange::HistoryAccessRevoked(revoked) = update.change {
                     self.places.revoke_reading(update, revoked);
+                    self.revoke_dictations(update, Some(revoked), cx);
+                }
+                if matches!(update.change, SyncChange::MessengerReset) {
+                    self.revoke_dictations(update, None, cx);
                 }
                 if let Some((activation, incoming)) = self.runtime.incoming_key(update) {
                     self.queue_key_response(activation, incoming, cx);
@@ -699,6 +710,7 @@ impl Client {
             Some(ShellEffect::CloseConversation) => {
                 self.save_history_position(cx);
                 self.release_old_conversation_avatars(cx);
+                self.park_current_dictation(cx);
                 self.details_navigation = None;
                 self.conversation = None;
             }
@@ -798,6 +810,8 @@ impl Client {
     ) {
         self.save_history_position(cx);
         self.release_old_conversation_avatars(cx);
+        self.park_current_dictation(cx);
+        let composer = self.resume_parked_dictation(&address, draft, cx);
         self.open_section(TopBarSection::Chats, cx);
         let runtime = self.runtime.clone();
         let panel = self.right_panel.clone();
@@ -815,22 +829,14 @@ impl Client {
         let conversation = cx.new(|cx| {
             let mut view = match opening {
                 ConversationOpening::Prepared(prepared) => {
-                    Conversation::open_prepared(address, runtime, panel, *prepared, cx)
+                    Conversation::open_prepared(address, runtime, panel, *prepared, composer, cx)
                 }
                 ConversationOpening::Reading(restore) => Conversation::open_at_reading_position(
-                    address, runtime, panel, restore, draft, cx,
+                    address, runtime, panel, restore, draft, composer, cx,
                 ),
-                ConversationOpening::Standard => match draft {
-                    Some(id) => Conversation::open_with_draft(
-                        address,
-                        runtime,
-                        panel,
-                        restore,
-                        Some(id),
-                        cx,
-                    ),
-                    None => Conversation::open(address, runtime, panel, restore, cx),
-                },
+                ConversationOpening::Standard => Conversation::open_with_draft(
+                    address, runtime, panel, restore, draft, composer, cx,
+                ),
             };
             view.set_favorites_presentation(favorites);
             view

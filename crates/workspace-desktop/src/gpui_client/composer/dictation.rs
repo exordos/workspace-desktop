@@ -13,7 +13,7 @@ use self::waveform::Waveform;
 use futures::{StreamExt, channel::mpsc};
 use gpui::{
     Context, Entity, FocusHandle, Focusable, IntoElement, Modifiers, MouseButton, Render,
-    SharedString, Stateful, Window, div, prelude::*, px, rgb, svg,
+    SharedString, Stateful, Window, div, prelude::*, px, rgb,
 };
 use uuid::Uuid;
 
@@ -35,7 +35,7 @@ use crate::gpui_client::{
     },
 };
 
-use super::{Composer, SEND_SIZE, composer_field_palette};
+use super::{COMPOSER_ACTION_ICON_SIZE, Composer, SEND_SIZE, composer_field_palette};
 use crate::gpui_client::ui::CONTROL_BORDER;
 
 const HOLD_THRESHOLD_MS: u64 = 300;
@@ -103,6 +103,7 @@ fn no_other_modifiers(modifiers: Modifiers) -> bool {
 pub(super) struct DictationState {
     phase: Phase,                                    // Текущий этап загрузки или записи.
     waveform: Waveform,        // Последние уровни микрофона для волновой дорожки.
+    background: bool,          // Скрытый композер принимает текст без возврата фокуса.
     transcript_expanded: bool, // Истина показывает редактор над дорожкой текущей записи.
     session: Option<RecognitionSession>, // Активная запись, если микрофон открыт.
     received: u64,             // Полученные байты модели.
@@ -197,19 +198,7 @@ impl DictationState {
         cx: &mut Context<Composer>,
     ) {
         match self.phase {
-            Phase::Starting(session_id) => {
-                self.hold_owner = None;
-                if let Some(session) = &self.session {
-                    session.cancel();
-                }
-                let _ = editor.update(cx, |editor, cx| {
-                    editor.cancel_dictation(session_id, true, cx)
-                });
-                self.session = None;
-                self.phase = Phase::Idle;
-                self.waveform.clear();
-                tracing::info!(event = "dictation_start_cancelled", session_id = %session_id);
-            }
+            Phase::Starting(_) => self.cancel_recording(editor, cx),
             Phase::Recording(session_id) => {
                 self.hold_owner = None;
                 if let Some(session) = &self.session {
@@ -221,6 +210,27 @@ impl DictationState {
             }
             _ => {}
         }
+    }
+
+    /// Прерывает обработку и оставляет текст, уже показанный в редакторе.
+    fn cancel_recording(&mut self, editor: Entity<super::Editor>, cx: &mut Context<Composer>) {
+        let (Phase::Starting(session_id)
+        | Phase::Recording(session_id)
+        | Phase::Stopping(session_id)) = self.phase
+        else {
+            return;
+        };
+        self.phase = Phase::Idle;
+        if let Some(session) = self.session.take() {
+            session.cancel();
+        }
+        editor.update(cx, |editor, cx| editor.finish_dictation(session_id, cx));
+        self.hold_owner = None;
+        self.transcript_expanded = false;
+        self.waveform.clear();
+        self.error_key = None;
+        tracing::info!(event = "dictation_cancelled", session_id = %session_id);
+        cx.notify();
     }
 
     /// Включает fake-захват только для проверки пользовательского действия в UI-тесте.
@@ -290,7 +300,8 @@ impl DictationState {
         match self.phase {
             Phase::Starting(_) => "desktop.messenger.composer.dictationStarting",
             Phase::Downloading => "desktop.messenger.composer.dictationDownloading",
-            Phase::Recording(_) | Phase::Stopping(_) => "desktop.messenger.composer.dictationStop",
+            Phase::Recording(_) => "desktop.messenger.composer.dictationStop",
+            Phase::Stopping(_) => "desktop.messenger.composer.dictationProcessing",
             Phase::Idle | Phase::Failed => "desktop.messenger.composer.dictationStart",
         }
     }
@@ -368,11 +379,8 @@ impl DictationState {
         let status = dictation::model_status(cx);
         let (icon, color, disabled) = match self.phase {
             Phase::Downloading => (Icon::Microphone, palette.accent, true),
-            Phase::Starting(_) | Phase::Recording(_) | Phase::Stopping(_) => (
-                Icon::Stop,
-                palette.danger,
-                matches!(self.phase, Phase::Stopping(_)),
-            ),
+            Phase::Starting(_) | Phase::Recording(_) => (Icon::Stop, palette.danger, false),
+            Phase::Stopping(_) => (Icon::Pending, palette.text_secondary, true),
             _ => (
                 Icon::Microphone,
                 if matches!(status, ModelStatus::Ready(_)) {
@@ -410,16 +418,9 @@ impl DictationState {
         let tooltip_text = title.clone();
         let target = cx.entity().downgrade();
         let icon_element = if icon == Icon::Microphone {
-            // У точного вектора Figma собственный размер 18×20; сохраняем его пропорции.
-            svg()
-                .path(icon.path())
-                .w(px(18.))
-                .h(px(20.))
-                .flex_none()
-                .text_color(rgb(0xffffff))
-                .into_any_element()
+            icon.element(px(COMPOSER_ACTION_ICON_SIZE), rgb(0xffffff).into())
         } else {
-            icon.element(px(20.), color).into_any_element()
+            icon.element(px(20.), color)
         };
         let mut button = Button::new("composer-dictation-toggle", "");
         button.appearance = ButtonAppearance::Neutral;
@@ -505,28 +506,7 @@ impl DictationState {
         cx: &mut Context<Composer>,
     ) {
         match self.phase {
-            Phase::Starting(session_id) => {
-                if let Some(session) = &self.session {
-                    session.cancel();
-                }
-                let _ = editor.update(cx, |editor, cx| {
-                    editor.cancel_dictation(session_id, true, cx)
-                });
-                self.session = None;
-                self.hold_owner = None;
-                self.phase = Phase::Idle;
-                self.waveform.clear();
-                tracing::info!(event = "dictation_start_cancelled", session_id = %session_id);
-            }
-            Phase::Recording(session_id) => {
-                self.hold_owner = None;
-                if let Some(session) = &self.session {
-                    session.stop();
-                    self.phase = Phase::Stopping(session_id);
-                    self.waveform.freeze(Instant::now());
-                    tracing::info!(event = "dictation_stop_requested", session_id = %session_id);
-                }
-            }
+            Phase::Starting(_) | Phase::Recording(_) => self.stop_or_cancel_recording(editor, cx),
             Phase::Downloading | Phase::Stopping(_) => {}
             _ => match dictation::model_status(cx) {
                 ModelStatus::Ready(_) => self.start_recording(editor, window, cx),
@@ -695,41 +675,8 @@ impl DictationState {
         #[cfg(not(all(test, feature = "gpui-test")))]
         let started_session = RecognitionSession::start(dictation::model_store(cx), session_id);
         match started_session {
-            Ok((session, mut events)) => {
-                self.session = Some(session);
-                self.phase = Phase::Starting(session_id);
-                self.waveform.clear();
-                tracing::info!(event = "dictation_starting", session_id = %session_id);
-                cx.spawn_in(window, async move |composer, cx| {
-                    while let Some(event) = events.next().await {
-                        let updated = cx.update(|window, app| {
-                            composer.update(app, |composer, cx| {
-                                let editor = composer.editor.clone();
-                                let previous_focus = composer.editor_focus(cx);
-                                let is_level = matches!(event, RecognitionEvent::Level(_));
-                                composer
-                                    .dictation
-                                    .handle_recognition_event(session_id, event, editor, cx);
-                                let focus = composer.editor_focus(cx);
-                                let disclosure_removed = !composer.dictation.shows_waveform()
-                                    && composer.dictation_disclosure_focus.is_focused(window);
-                                if disclosure_removed
-                                    || (focus != previous_focus
-                                        && previous_focus.is_focused(window))
-                                {
-                                    window.focus(&focus);
-                                }
-                                if !is_level || Preferences::animations_enabled(cx) {
-                                    cx.notify();
-                                }
-                            })
-                        });
-                        if !matches!(updated, Ok(Ok(()))) {
-                            break;
-                        }
-                    }
-                })
-                .detach();
+            Ok((session, events)) => {
+                self.receive_recognition(session_id, session, events, window, cx)
             }
             Err(error) => {
                 tracing::warn!(event = "dictation_recording_start_failed", reason = %error);
@@ -740,6 +687,53 @@ impl DictationState {
                 self.error_key = Some("desktop.messenger.composer.dictationStartFailed");
             }
         }
+    }
+
+    /// Привязывает поток распознавания к редактору, создавшему запись.
+    fn receive_recognition(
+        &mut self,
+        session_id: Uuid,
+        session: RecognitionSession,
+        mut events: futures::channel::mpsc::UnboundedReceiver<RecognitionEvent>,
+        window: &Window,
+        cx: &mut Context<Composer>,
+    ) {
+        self.session = Some(session);
+        self.phase = Phase::Starting(session_id);
+        self.waveform.clear();
+        tracing::info!(event = "dictation_starting", session_id = %session_id);
+        cx.spawn_in(window, async move |composer, cx| {
+            while let Some(event) = events.next().await {
+                let updated = cx.update(|window, app| {
+                    composer.update(app, |composer, cx| {
+                        let editor = composer.editor.clone();
+                        let previous_focus = composer.editor_focus(cx);
+                        let is_level = matches!(event, RecognitionEvent::Level(_));
+                        composer
+                            .dictation
+                            .handle_recognition_event(session_id, event, editor, cx);
+                        let focus = composer.editor_focus(cx);
+                        let disclosure_removed = !composer.dictation.shows_waveform()
+                            && composer.dictation_disclosure_focus.is_focused(window);
+                        if !composer.dictation.background
+                            && (disclosure_removed
+                                || (focus != previous_focus && previous_focus.is_focused(window))
+                                || (!composer.dictation.blocks_submission()
+                                    && composer.dictation_cancel_focus.is_focused(window)))
+                        {
+                            window.focus(&focus);
+                        }
+                        if !is_level || Preferences::animations_enabled(cx) {
+                            cx.notify();
+                        }
+                    })
+                });
+                if !matches!(updated, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 
     /// Применяет только события текущей записи и завершает её без отправки сообщения.
@@ -816,7 +810,10 @@ impl DictationState {
     /// Отменяет незавершённый хвост и оставляет последний показанный текст перед ручной правкой.
     pub(super) fn editor_changed(&mut self) {
         if let Some(session) = &self.session {
-            let (Phase::Starting(session_id) | Phase::Recording(session_id)) = self.phase else {
+            let (Phase::Starting(session_id)
+            | Phase::Recording(session_id)
+            | Phase::Stopping(session_id)) = self.phase
+            else {
                 return;
             };
             session.cancel();
@@ -846,6 +843,60 @@ impl DictationState {
 }
 
 impl Composer {
+    /// Сообщает, нужно ли держать композер после перехода в другой разговор.
+    pub(in crate::gpui_client) fn has_active_dictation(&self) -> bool {
+        self.dictation.blocks_submission()
+    }
+
+    /// Отпускает микрофон при уходе из чата, чтобы модель дописала принятый звук в фоне.
+    pub(in crate::gpui_client) fn park_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation.background = true;
+        self.cancel_held_dictation(cx);
+        self.dictation
+            .stop_or_cancel_recording(self.editor.clone(), cx);
+    }
+
+    /// Возвращает управление записью после повторного открытия её чата.
+    pub(super) fn resume_dictation(&mut self) {
+        self.dictation.background = false;
+    }
+
+    /// Прерывает распознавание при явной отмене или отзыве доступа к разговору.
+    pub(in crate::gpui_client) fn cancel_dictation(&mut self, cx: &mut Context<Self>) {
+        self.dictation.cancel_recording(self.editor.clone(), cx);
+    }
+
+    /// Показывает отдельную кнопку отмены рядом с обычной остановкой.
+    pub(super) fn dictation_cancel_button(
+        &self,
+        palette: Palette,
+        locale: Language,
+        cx: &Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let id = "composer-dictation-cancel";
+        let target = cx.entity().downgrade();
+        let title: SharedString = locale
+            .tr("desktop.messenger.composer.dictationCancelRecognition")
+            .into();
+        Button::new(id, "")
+            .with_custom_icon(Icon::Close.element(px(20.), palette.danger), px(20.))
+            .render(
+                palette,
+                Some(&self.dictation_cancel_focus),
+                move |window, app| {
+                    let _ = target.update(app, |composer, cx| {
+                        composer.cancel_dictation(cx);
+                        window.focus(&composer.editor_focus(cx));
+                    });
+                },
+            )
+            .size(SEND_SIZE)
+            .p(px(0.))
+            .bg(rgb(0x4b4b4b))
+            .debug_selector(move || id.into())
+            .tooltip(move |_, app| popup::tooltip(palette, title.clone(), app))
+    }
+
     /// Сбрасывает незавершённые жесты и останавливает запись, принадлежащую удержанию.
     pub(super) fn cancel_held_dictation(&mut self, cx: &mut Context<Self>) {
         self.dictation.hold_arm_generation = self.dictation.hold_arm_generation.wrapping_add(1);
@@ -1448,6 +1499,33 @@ impl Composer {
             .child(icon.element(px(16.), rgb(0x9a9a9c).into()).flex_none())
             .tooltip(move |_, app| popup::tooltip(palette, title.into(), app))
             .debug_selector(move || id.into())
+    }
+
+    /// Подключает те же подписки, позволяя тесту управлять временем результата модели.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn start_controlled_dictation_for_test(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (
+        Uuid,
+        futures::channel::mpsc::UnboundedSender<RecognitionEvent>,
+    ) {
+        let session_id = Uuid::new_v4();
+        assert!(
+            self.editor
+                .update(cx, |editor, cx| editor.begin_dictation(session_id, cx))
+        );
+        let (sender, events) = futures::channel::mpsc::unbounded();
+        self.dictation.receive_recognition(
+            session_id,
+            RecognitionSession::controlled_for_ui_test(),
+            events,
+            window,
+            cx,
+        );
+        cx.notify();
+        (session_id, sender)
     }
 
     /// Подменяет запуск записи на fake-захват только внутри UI-теста.

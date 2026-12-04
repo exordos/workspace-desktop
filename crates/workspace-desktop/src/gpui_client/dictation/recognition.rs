@@ -14,7 +14,7 @@ use std::{
 use futures::channel::mpsc::UnboundedSender;
 use uuid::Uuid;
 
-use super::gigaam::{GigaAmModel, GigaAmStream};
+use super::gigaam::{GigaAmModel, GigaAmStream, InferenceCancellation};
 use super::{
     LocalModelStore,
     audio::{AudioRing, AudioWindow, SAMPLE_RATE},
@@ -92,6 +92,7 @@ impl CaptureBuffer {
 pub struct RecognitionSession {
     commands: Sender<SessionCommand>, // Канал неблокирующих команд для worker-потока.
     worker: Option<JoinHandle<()>>,   // Поток живёт столько же, сколько сессия или запись.
+    inference: Arc<InferenceCancellation>, // Прерывает текущий вызов модели.
     cancelled: Arc<AtomicBool>,       // Отмечает уничтожение сессии до завершения модели.
     capture_enabled: Arc<AtomicBool>, // Останавливает системный callback сразу по команде UI.
     buffer: Arc<Mutex<CaptureBuffer>>, // Буфер позволяет зафиксировать точный cutoff аудио.
@@ -761,6 +762,8 @@ impl RecognitionSession {
         let capture_enabled = Arc::new(AtomicBool::new(true));
         let buffer = Arc::new(Mutex::new(CaptureBuffer::new()));
         let worker_cancelled = cancelled.clone();
+        let inference = Arc::new(InferenceCancellation::default());
+        let worker_inference = inference.clone();
         let worker_capture_enabled = capture_enabled.clone();
         let worker_buffer = buffer.clone();
         let worker_events = events_tx.clone();
@@ -770,7 +773,10 @@ impl RecognitionSession {
             .name("workspace-local-dictation".to_owned())
             .spawn(move || {
                 let capture_factory = SystemCaptureFactory;
-                let model_loader = CachedModelLoader;
+                let model_loader = CachedModelLoader {
+                    inference: worker_inference,
+                    cancelled: worker_cancelled.clone(),
+                };
                 run_session(
                     store,
                     session_id,
@@ -789,6 +795,7 @@ impl RecognitionSession {
             Self {
                 commands,
                 worker: Some(worker),
+                inference,
                 cancelled,
                 capture_enabled,
                 buffer,
@@ -835,12 +842,27 @@ impl RecognitionSession {
             Self {
                 commands,
                 worker: Some(worker),
+                inference: Arc::default(),
                 cancelled,
                 capture_enabled,
                 buffer,
             },
             events_rx,
         ))
+    }
+
+    /// Даёт UI-тесту управлять событиями распознавания без микрофона и модели.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn controlled_for_ui_test() -> Self {
+        let (commands, _) = mpsc::channel();
+        Self {
+            commands,
+            worker: None,
+            inference: Arc::default(),
+            cancelled: Arc::default(),
+            capture_enabled: Arc::new(AtomicBool::new(true)),
+            buffer: Arc::new(Mutex::new(CaptureBuffer::new())),
+        }
     }
 
     /// Просит рабочий поток закрыть микрофон и выдать финальный снимок.
@@ -856,9 +878,11 @@ impl RecognitionSession {
 
     /// Прерывает запись без финального распознавания; текущий текст остаётся у композера.
     pub fn cancel(&self) {
-        self.close_capture();
-        self.cancelled.store(true, Ordering::Release);
-        let _ = self.commands.send(SessionCommand::Cancel);
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            self.close_capture();
+            self.inference.terminate();
+            let _ = self.commands.send(SessionCommand::Cancel);
+        }
     }
 
     /// Запирает аудиобуфер в точке команды, чтобы следующий decode видел только прежние samples.
@@ -948,9 +972,7 @@ fn close_capture(buffer: &Mutex<CaptureBuffer>, capture_enabled: &AtomicBool) {
 impl Drop for RecognitionSession {
     /// Отправляет отмену без ожидания модели и без блокировки интерфейса.
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.close_capture();
-        let _ = self.commands.send(SessionCommand::Cancel);
+        self.cancel();
         // Не присоединяем поток здесь: завершение модели не должно задерживать GPUI.
         drop(self.worker.take());
     }
@@ -1597,7 +1619,10 @@ trait ModelLoader {
 }
 
 /// Использует проверенный контекст, который переиспользуется между записями.
-struct CachedModelLoader;
+struct CachedModelLoader {
+    inference: Arc<InferenceCancellation>, // Настройки остановки графов текущей записи.
+    cancelled: Arc<AtomicBool>, // Пропускает запуск графов после отмены во время загрузки.
+}
 
 impl ModelLoader for CachedModelLoader {
     /// Получает сохранённый контекст и создаёт лёгкую сессию распознавания.
@@ -1608,7 +1633,13 @@ impl ModelLoader for CachedModelLoader {
         session_started: Instant,
     ) -> Result<Box<dyn StreamingTranscriber>, RecognitionError> {
         let (context, lease) = load_model_context(store, session_id, session_started)?;
-        let stream = context.start().map_err(|_| RecognitionError::ModelLoad)?;
+        let options = self
+            .inference
+            .prepare(&self.cancelled)
+            .map_err(|_| RecognitionError::ModelLoad)?;
+        let stream = context
+            .start(options)
+            .map_err(|_| RecognitionError::ModelLoad)?;
         Ok(Box::new(GigaAmTranscriber {
             stream,
             _lease: lease,
@@ -1738,6 +1769,10 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = cancelled.clone();
         let worker = thread::spawn(move || {
+            let model_loader = CachedModelLoader {
+                inference: Arc::default(),
+                cancelled: worker_cancelled.clone(),
+            };
             run_session(
                 LocalModelStore::new(profile),
                 session_id,
@@ -1748,7 +1783,7 @@ mod tests {
                 Arc::new(Mutex::new(CaptureBuffer::new())),
                 Instant::now(),
                 &capture,
-                &CachedModelLoader,
+                &model_loader,
             );
         });
         let runtime = tokio::runtime::Builder::new_current_thread()

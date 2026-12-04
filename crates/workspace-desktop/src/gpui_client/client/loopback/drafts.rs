@@ -801,3 +801,166 @@ fn early_input_is_restored_after_restart_with_older_draft(cx: &mut TestAppContex
         RuntimeExit::Clean
     );
 }
+
+/// Переключает чат во время распознавания и проверяет отмену после возврата.
+#[gpui::test]
+fn dictation_finishes_in_its_chat_and_cancel_keeps_only_existing_text(cx: &mut TestAppContext) {
+    use crate::gpui_client::dictation::{self, RecognitionEvent, TranscriptSnapshot};
+
+    cx.update(|app| {
+        bind_keys(app);
+        app.set_global(dictation::EnableDictationUi);
+    });
+    let server = Server::serve(Received {
+        topic: Some(TopicAcceptance::default()),
+        drafting: Some(Fixture::default()),
+        ..Received::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let account = saved_account(&server, USER, Uuid::nil());
+    let (runtime, events) = start_runtime(profile.path(), account);
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    attach(&client, events, ui);
+    click(ui, CHAT_ROW);
+    let topic = TOPIC.parse().unwrap();
+    let other_topic = CHANNEL_TOPIC.parse().unwrap();
+    ready_text(&client, ui, topic, "", "открылся исходный чат");
+    enter(ui, "Начало");
+    let composer = |ui: &VisualTestContext| {
+        ui.read(|app| {
+            client
+                .read(app)
+                .conversation
+                .as_ref()
+                .unwrap()
+                .read(app)
+                .tested_composer()
+                .unwrap()
+                .clone()
+        })
+    };
+    let active = |ui: &VisualTestContext| {
+        let composer = composer(ui);
+        ui.read(|app| composer.read(app).has_active_dictation())
+    };
+    let start = |ui: &mut VisualTestContext| {
+        let composer = composer(ui);
+        let (session, events) = ui.update(|window, app| {
+            composer.update(app, |composer, cx| {
+                composer.start_controlled_dictation_for_test(window, cx)
+            })
+        });
+        events.unbounded_send(RecognitionEvent::Listening).unwrap();
+        ui.run_until_parked();
+        let snapshot = move |revision, text: &str, is_final| {
+            RecognitionEvent::Snapshot(TranscriptSnapshot {
+                session_id: session,
+                revision,
+                text: text.to_owned(),
+                is_final,
+            })
+        };
+        (events, snapshot)
+    };
+
+    let (events, snapshot) = start(ui);
+    switch_topic(ui);
+    ready_text(&client, ui, other_topic, "", "открылась соседняя тема");
+    assert!(!active(ui));
+    enter(ui, "Соседний черновик");
+    click(ui, CHAT_ROW);
+    ready_text(
+        &client,
+        ui,
+        topic,
+        "Начало",
+        "исходный композер восстановился",
+    );
+    assert!(active(ui));
+    assert!(ui.debug_bounds("composer-dictation-cancel").is_some());
+
+    switch_topic(ui);
+    ready_text(
+        &client,
+        ui,
+        other_topic,
+        "Соседний черновик",
+        "соседний черновик на месте",
+    );
+    events
+        .unbounded_send(snapshot(1, "результат", true))
+        .unwrap();
+    events.unbounded_send(RecognitionEvent::Stopped).unwrap();
+    ui.run_until_parked();
+    ready_text(
+        &client,
+        ui,
+        other_topic,
+        "Соседний черновик",
+        "фоновый результат не изменил соседний текст",
+    );
+    click(ui, CHAT_ROW);
+    ready_text(
+        &client,
+        ui,
+        topic,
+        "Начало результат",
+        "фоновый текст добавлен только в исходный чат",
+    );
+    assert!(!active(ui));
+
+    // Отменяем следующий проход после остановки записи, пока модель ещё работает.
+    let (events, snapshot) = start(ui);
+    events
+        .unbounded_send(snapshot(1, "уже видимый текст", false))
+        .unwrap();
+    ready_text(
+        &client,
+        ui,
+        topic,
+        "Начало результат уже видимый текст",
+        "появился промежуточный текст",
+    );
+    click(ui, "composer-dictation-toggle");
+    ui.run_until_parked();
+    click(ui, "composer-dictation-cancel");
+    ui.run_until_parked();
+    assert!(!active(ui));
+    events
+        .unbounded_send(snapshot(2, "запоздавший результат", true))
+        .unwrap();
+    events.unbounded_send(RecognitionEvent::Stopped).unwrap();
+    ui.run_until_parked();
+    ready_text(
+        &client,
+        ui,
+        topic,
+        "Начало результат уже видимый текст",
+        "отмена сохранила показанный текст и отклонила поздний результат",
+    );
+    switch_topic(ui);
+    click(ui, CHAT_ROW);
+    ready_text(
+        &client,
+        ui,
+        topic,
+        "Начало результат уже видимый текст",
+        "финальный черновик пережил повторное открытие",
+    );
+    assert!(
+        server
+            .state
+            .drafting
+            .as_ref()
+            .unwrap()
+            .sent
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
