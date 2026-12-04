@@ -8,11 +8,11 @@
 
 | ОС | x86-64 | ARM64 | Что проверяем |
 | --- | --- | --- | --- |
-| macOS | `macos-15-intel` | `macos-15` | Release-сборка приложения, проверка архитектуры и подписи пакета, запуск бинарника с `--help`. |
+| macOS | — | `macos-15` | Release-сборка приложения, проверка архитектуры и подписи пакета, запуск бинарника с `--help`. |
 | Linux | `ubuntu-24.04` | — | Переносимые тесты, release-сборка приложения и `tar.gz`. |
 | Windows | `windows-2025` | — | Release-сборка, упаковка в MSI, проверка запуска без консоли. |
 
-В успешном прогоне на странице Actions доступны два ZIP с `Workspace Desktop.app`, установщик `workspace-desktop-windows-x64.msi` и архив `workspace-desktop-linux-x64.tar.gz`. Скрипт упаковки macOS использует ad hoc подпись. Срок хранения — 14 дней. Команда `--help` проверяет запуск процесса. Команда `--check-dictation-runtime` проверяет загрузку ONNX Runtime из каждого из четырёх пакетов. Проверка окна, входа и системных уведомлений описана в [критериях выпуска](gpui-ui-parity-release.md).
+В успешном прогоне на странице Actions доступны ZIP с `Workspace Desktop.app` для Apple Silicon, установщик `workspace-desktop-windows-x64.msi` и архив `workspace-desktop-linux-x64.tar.gz`. Скрипт упаковки macOS использует ad hoc подпись. Срок хранения — 14 дней. Команда `--help` проверяет запуск процесса. Команда `--check-dictation-runtime` проверяет загрузку ONNX Runtime из каждого пакета клиента. Проверка окна, входа и системных уведомлений описана в [критериях выпуска](gpui-ui-parity-release.md).
 
 В [Workspace UI](https://github.com/exordos/workspace_ui/blob/d2935e8a42cfc3d6c29527eb4da1f6274d604c89/.github/workflows/ci.yml) проверки отделены от сборок, а артефакты хранятся 14 дней. Конфигурация Electron задаёт обе архитектуры на трёх ОС. В опубликованном релизе `0.9.13` пакет Linux есть для x86-64. [Цели Electron](https://github.com/exordos/workspace_ui/blob/d2935e8a42cfc3d6c29527eb4da1f6274d604c89/packages/electron/electron-builder.yml) · [Релиз](https://github.com/exordos/workspace_ui/releases/tag/0.9.13)
 
@@ -71,11 +71,11 @@ git push origin refs/tags/v0.1.0
 
 Стабильный MSI может обновить предварительную сборку с тем же номером. После установки стабильной версии MSI предварительной сборки с тем же номером отклоняется.
 
-По новому тегу CI собирает и проверяет четыре пакета. Для публикации macOS-архивов нужны все пять секретов окружения `macos-release`: `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_API_PRIVATE_KEY_P8_BASE64`, `APPLE_API_KEY_ID` и `APPLE_API_ISSUER_ID`. Их формат совпадает с Workspace UI. GitHub предоставляет их только заданию релизного тега.
+По новому тегу CI собирает пакеты macOS для Apple Silicon, Linux x64 и Windows x64. Для публикации macOS нужны все пять секретов окружения `macos-release`: `MACOS_CERTIFICATE_P12_BASE64`, `MACOS_CERTIFICATE_PASSWORD`, `APPLE_API_PRIVATE_KEY_P8_BASE64`, `APPLE_API_KEY_ID` и `APPLE_API_ISSUER_ID`. Их формат совпадает с Workspace UI. GitHub предоставляет их только заданию релизного тега.
 
-CI подписывает обе `.app` сертификатом Developer ID Application с Hardened Runtime и защищённой меткой времени, отправляет ZIP на нотариализацию Apple и прикрепляет полученный билет к `.app`. Из финальных ZIP CI проверяет архитектуру, подпись, билет и допуск Gatekeeper. Отсутствие любого секрета или ошибка любой из проверок останавливает публикацию. [Нотариализация ZIP](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
+CI подписывает `.app` сертификатом Developer ID Application с Hardened Runtime и защищённой меткой времени, отправляет ZIP на нотариализацию Apple и прикрепляет полученный билет к `.app`. Из финального ZIP CI проверяет архитектуру, подпись, билет и допуск Gatekeeper. Отсутствие любого секрета или ошибка любой из проверок останавливает публикацию. [Нотариализация ZIP](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow)
 
-GitHub публикует для Intel и Apple Silicon подписанные DMG и ZIP. Для установки откройте DMG и перетащите Workspace Desktop в Applications. CI отдельно нотариализирует образ и проверяет его подпись, билет Apple и содержимое после монтирования. В выпуск также входят архив для Linux и MSI для Windows. [Последний стабильный выпуск](https://github.com/exordos/workspace-desktop/releases/latest)
+GitHub публикует подписанные DMG и ZIP для Apple Silicon. Для установки откройте DMG и перетащите Workspace Desktop в Applications. CI отдельно нотариализирует образ и проверяет его подпись, билет Apple и содержимое после монтирования. В выпуск также входят архив для Linux и MSI для Windows. [Последний стабильный выпуск](https://github.com/exordos/workspace-desktop/releases/latest)
 
 ### Получение обновлений в клиенте
 

@@ -5,16 +5,16 @@ import argparse
 import datetime as dt
 import hashlib
 import json
+import pathlib
 import plistlib
 import re
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+
 
 PAYLOAD_TYPE = "application/vnd.workspace-desktop.update-policy.v1+json"
 PLATFORMS = {
-    "macos-x86_64": "workspace-desktop-macos-x86_64.zip",
     "macos-aarch64": "workspace-desktop-macos-arm64.zip",
     "windows-x86_64": "workspace-desktop-windows-x64.msi",
     "linux-x86_64": "workspace-desktop-linux-x64.tar.gz",
@@ -131,7 +131,7 @@ def minimum_macos_version(archive):
         if len(matches) != 1:
             fail(f"{archive}: expected exactly one app Info.plist")
         with tempfile.TemporaryDirectory() as td:
-            plist = Path(td) / "Info.plist"
+            plist = pathlib.Path(td) / "Info.plist"
             plist.write_bytes(zf.read(matches[0]))
             info = plistlib.loads(plist.read_bytes())
             value = info.get("LSMinimumSystemVersion")
@@ -162,10 +162,10 @@ def package_records(directory):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--policy", type=Path, default=Path("packaging/update-policy.json"))
-    parser.add_argument("--packages", type=Path, required=True)
+    parser.add_argument("--policy", type=pathlib.Path, default=pathlib.Path("packaging/update-policy.json"))
+    parser.add_argument("--packages", type=pathlib.Path, required=True)
     parser.add_argument("--tag", required=True)
-    parser.add_argument("--output", type=Path, default=Path("update-policy.json"))
+    parser.add_argument("--output", type=pathlib.Path, default=pathlib.Path("update-policy.json"))
     args = parser.parse_args()
     if not re.fullmatch(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", args.tag):
         fail("tag must be a stable vMAJOR.MINOR.PATCH tag")

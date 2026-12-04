@@ -9,12 +9,7 @@ use serde::Deserialize;
 use thiserror::Error;
 
 const PRODUCT: &str = "workspace-desktop";
-const RELEASE_TARGETS: [&str; 4] = [
-    "macos-x86_64",
-    "macos-aarch64",
-    "windows-x86_64",
-    "linux-x86_64",
-];
+const REQUIRED_RELEASE_TARGETS: [&str; 3] = ["macos-aarch64", "windows-x86_64", "linux-x86_64"];
 
 /// Ошибки формата или несовместимой политики.
 #[derive(Debug, Error)]
@@ -448,17 +443,16 @@ fn validate_policy(policy: &PolicyPayload, tag: &Version) -> Result<(), PolicyEr
     if policy.packages.is_empty() {
         return Err(PolicyError::Invalid("packages must not be empty".into()));
     }
-    if policy.packages.len() != RELEASE_TARGETS.len()
-        || RELEASE_TARGETS
-            .iter()
-            .any(|target| !policy.packages.contains_key(*target))
+    if REQUIRED_RELEASE_TARGETS
+        .iter()
+        .any(|target| !policy.packages.contains_key(*target))
     {
         return Err(PolicyError::Invalid(
-            "packages must contain every supported release target".into(),
+            "packages must contain every required release target".into(),
         ));
     }
     for target in policy.packages.keys().chain(policy.overrides.keys()) {
-        if !valid_target(target) {
+        if expected_asset_name(target).is_none() {
             return Err(PolicyError::Invalid(format!("unsupported target {target}")));
         }
     }
@@ -511,12 +505,7 @@ fn validate_requirement(req: &RequiredUpdate, release: &Version) -> Result<(), P
     }
     Ok(())
 }
-/// Проверяет, что ключ платформы входит в v1.
-fn valid_target(s: &str) -> bool {
-    RELEASE_TARGETS.contains(&s)
-}
-
-/// Возвращает имя пакета, закреплённое за платформой в CI.
+/// Возвращает имя пакета платформы, включая Intel Mac для старых выпусков.
 fn expected_asset_name(target: &str) -> Option<&'static str> {
     match target {
         "macos-x86_64" => Some("workspace-desktop-macos-x86_64.zip"),
@@ -615,6 +604,32 @@ mod tests {
                 .as_deref(),
             Some("12.0")
         );
+    }
+
+    #[test]
+    /// Принимает выпуск для Apple Silicon и сообщает об отсутствии пакета на Intel.
+    fn resolves_policy_without_legacy_macos_intel_package() {
+        let mut payload: serde_json::Value =
+            serde_json::from_slice(include_bytes!("testdata/update-policy.json"))
+                .expect("fixture is JSON");
+        let packages = payload["packages"].as_object_mut().expect("packages map");
+        packages.remove("macos-x86_64");
+        let json = serde_json::to_vec(&payload).expect("policy serializes");
+        let policy = parse_policy(&json, "v1.2.3").expect("Intel package is optional");
+        let intel = policy
+            .resolve_target("macos-x86_64", "1.0.0", 0, Some("14.0"))
+            .expect("Intel target resolves");
+        assert_eq!(intel.decision, UpdateDecision::MissingPackage);
+        assert!(intel.package.is_none());
+        let apple_silicon = policy
+            .resolve_target("macos-aarch64", "1.0.0", 0, Some("14.0"))
+            .expect("Apple Silicon target resolves");
+        assert_eq!(apple_silicon.decision, UpdateDecision::Offer);
+
+        let packages = payload["packages"].as_object_mut().expect("packages map");
+        packages.remove("macos-aarch64");
+        let json = serde_json::to_vec(&payload).expect("policy serializes");
+        assert!(parse_policy(&json, "v1.2.3").is_err());
     }
 
     #[test]

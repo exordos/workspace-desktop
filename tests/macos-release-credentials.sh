@@ -6,7 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 repo_dir=$(cd "$(dirname "$0")/.." && pwd)
 cd "$tmp"
 mkdir macos-builds
-touch macos-builds/workspace-desktop-macos-{x86_64,arm64}.zip
+touch macos-builds/workspace-desktop-macos-arm64.zip
 
 sign_release() {
   bash "$repo_dir/scripts/sign-workspace-desktop-macos.sh" macos-builds release-macos v0.1.5
