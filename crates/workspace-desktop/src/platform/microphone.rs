@@ -585,3 +585,24 @@ mod tests {
         );
     }
 }
+
+/// Определяет доступность штатной диктовки для текущей системы.
+pub(crate) fn supports_dictation() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo};
+
+        // В обеих архитектурах поставляемая dylib собрана для macOS 13.3.
+        let minimum = NSOperatingSystemVersion {
+            majorVersion: 13,
+            minorVersion: 3,
+            patchVersion: 0,
+        };
+        // NSProcessInfo доступен из любого потока и не требует разрешений.
+        unsafe { NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(minimum) }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}

@@ -2,7 +2,6 @@
 //! Сначала доступны модель и события для GPUI, затем идут отдельные части захвата и распознавания.
 
 mod audio;
-#[cfg(feature = "gigaam-dictation")]
 mod gigaam;
 mod model;
 mod recognition;
@@ -20,24 +19,26 @@ use std::path::Path;
 use crate::gpui_client::preferences::Preferences;
 use gpui::App;
 
-/// Включает диктовку на macOS и в экспериментальной сборке Windows с GigaAM.
+/// Показывает диктовку на системах, где работает поставляемый ONNX Runtime.
 pub(super) fn ui_enabled(_app: &App) -> bool {
     #[cfg(all(test, feature = "gpui-test"))]
     if _app.has_global::<EnableDictationUi>() {
         return true;
     }
-    cfg!(any(
-        target_os = "macos",
-        all(target_os = "windows", feature = "gigaam-dictation")
-    ))
+    crate::platform::microphone::supports_dictation()
 }
 
-/// Включает интерфейс в одном тестовом приложении на любой платформе.
+/// Включает интерфейс в тестовом приложении независимо от версии macOS.
 #[cfg(all(test, feature = "gpui-test"))]
 pub(super) struct EnableDictationUi;
 
 #[cfg(all(test, feature = "gpui-test"))]
 impl gpui::Global for EnableDictationUi {}
+
+/// Проверяет, что приложение может загрузить библиотеку из своего пакета.
+pub(super) fn check_runtime() -> std::io::Result<()> {
+    gigaam::check_runtime()
+}
 
 /// Регистрирует путь модели в профиле и проверяет её наличие без чтения всего файла.
 pub(super) fn install(profile: &Path, app: &mut App) {

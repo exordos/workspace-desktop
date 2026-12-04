@@ -65,9 +65,12 @@ ditto -x -k "$builds/$archive" "$signing_dir/$arch"
 info="$app/Contents/Info.plist"
 plutil -replace CFBundleShortVersionString -string "$release_version" "$info"
 plutil -replace CFBundleVersion -string "$release_version" "$info"
+# Hardened Runtime требует ту же подпись разработчика у клиента и библиотеки.
+codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp \
+  "$app/Contents/Frameworks/libonnxruntime.dylib"
 codesign --force --keychain "$keychain" --sign "$identity" --options runtime --timestamp \
   --entitlements "$entitlements" "$app"
-codesign --verify --strict "$app"
+codesign --verify --deep --strict "$app"
 ditto -c -k --keepParent "$app" "$signing_dir/$archive"
 notarize "$signing_dir/$archive"
 xcrun stapler staple "$app"
@@ -91,6 +94,7 @@ grep -Eq '^CodeDirectory .*flags=.*runtime' <<< "$signature"
 grep -q '^Timestamp=' <<< "$signature"
 xcrun stapler validate "$verified_app"
 spctl --assess --type execute --verbose=4 "$verified_app"
+"$executable" --check-dictation-runtime
 
 image_source="$signing_dir/image-$arch"
 mkdir "$image_source"

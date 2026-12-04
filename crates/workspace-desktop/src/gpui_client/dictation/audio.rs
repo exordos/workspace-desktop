@@ -1,4 +1,4 @@
-//! Хранит ограниченный фрагмент аудио для прогрева модели и повторного распознавания.
+//! Хранит ограниченный фрагмент аудио для прогрева модели и потокового распознавания.
 //! Сначала приведены типы окна и кольцевого буфера, затем потоковый пересчёт частоты и тесты.
 
 use std::collections::VecDeque;
@@ -40,17 +40,7 @@ impl AudioRing {
         }
     }
 
-    /// Копирует последний отрезок, чтобы распознавание не блокировало микрофон.
-    pub(super) fn snapshot(&self, max_samples: usize) -> AudioWindow {
-        let skip = self.samples.len().saturating_sub(max_samples);
-        AudioWindow {
-            start_sample: self.start_sample.saturating_add(skip as u64),
-            samples: self.samples.iter().skip(skip).copied().collect(),
-        }
-    }
-
     /// Копирует только новые образцы. При потере звука возвращает индекс начала буфера.
-    #[cfg(feature = "gigaam-dictation")]
     pub(super) fn snapshot_since(&self, position: u64) -> Result<AudioWindow, u64> {
         let skip = position
             .checked_sub(self.start_sample)
@@ -140,7 +130,6 @@ mod tests {
     }
 
     /// Последовательные чтения получают только новые образцы и сообщают потерю старых.
-    #[cfg(feature = "gigaam-dictation")]
     #[test]
     fn ring_snapshot_since_reads_only_new_audio_and_detects_loss() {
         let mut ring = AudioRing::new(SAMPLE_RATE);
@@ -165,7 +154,6 @@ mod tests {
     }
 
     /// По мере записи можно вытеснить больше минуты старого звука без потерь новых блоков.
-    #[cfg(feature = "gigaam-dictation")]
     #[test]
     fn ring_streaming_cursor_continues_after_capacity_wraps() {
         let mut ring = AudioRing::new(SAMPLE_RATE);
@@ -192,7 +180,7 @@ mod tests {
         ring.push_mono(&[1., 2., 3.]);
         ring.push_mono(&[4., 5., 6.]);
 
-        let window = ring.snapshot(3);
+        let window = ring.snapshot_since(3).unwrap();
         assert_eq!(window.start_sample, 3);
         assert_eq!(window.samples, vec![4., 5., 6.]);
         assert_eq!(ring.len(), 4);

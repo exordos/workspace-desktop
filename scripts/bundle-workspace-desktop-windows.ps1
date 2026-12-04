@@ -5,8 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$Version,
     [switch]$Prerelease,
-    [string]$WixBin = (Join-Path $env:WIX 'bin'),
-    [string]$OpenBlasDll
+    [string]$WixBin = (Join-Path $env:WIX 'bin')
 )
 
 # Проверяет, что список установленных приложений получит ожидаемый значок из MSI.
@@ -63,25 +62,42 @@ public static extern bool FreeLibrary(IntPtr module);
     }
 }
 
+# На чистой Windows ONNX Runtime нужен redistributable Visual C++ рядом с EXE.
+function Copy-OnnxRuntimeCrt([string]$Destination) {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    $visualStudio = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if (!$visualStudio) { throw 'Visual Studio with the x64 C++ redistributable was not found' }
+    $redist = Join-Path $visualStudio 'VC/Redist/MSVC'
+    $version = Get-ChildItem -LiteralPath $redist -Directory |
+        Where-Object Name -Match '^\d+\.\d+\.\d+$' |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    if (!$version) { throw 'Visual C++ redistributable directory was not found' }
+    $crt = Get-ChildItem -LiteralPath (Join-Path $version.FullName 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+        Select-Object -First 1
+    if (!$crt) { throw 'Visual C++ x64 CRT directory was not found' }
+    foreach ($dll in @('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')) {
+        Copy-Item -LiteralPath (Join-Path $crt.FullName $dll) -Destination $Destination
+    }
+}
+
 $ErrorActionPreference = 'Stop'
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
 $installerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Installer)
 $manifest = Join-Path $PSScriptRoot '../packaging/windows/workspace-desktop.wxs'
 $appIcon = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/branding/app-icon.ico')).Path
-$openBlasDefinitions = @()
-if ($OpenBlasDll) {
-    $openBlasDllPath = (Resolve-Path -LiteralPath $OpenBlasDll).Path
-    $openBlasLicensePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../packaging/windows/OpenBLAS-LICENSE.txt')).Path
-    $openBlasDefinitions = @("-dOpenBlasDll=$openBlasDllPath", "-dOpenBlasLicense=$openBlasLicensePath")
-}
 $emojiLicenses = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/emoji')).Path
 $scratch = New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $installerPath) "workspace-msi-$([guid]::NewGuid())")
 
 try {
+    $runtimePath = Join-Path $scratch.FullName 'onnxruntime'
+    python (Join-Path $PSScriptRoot 'prepare-dictation-runtime.py') $runtimePath
+    if ($LASTEXITCODE -ne 0) { throw 'ONNX Runtime preparation failed' }
+    Copy-OnnxRuntimeCrt $runtimePath
+
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
     $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
     & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
-        "-dPrerelease=$releaseChannel" "-dAppIcon=$appIcon" "-dEmojiLicenses=$emojiLicenses" @openBlasDefinitions -out $object $manifest
+        "-dPrerelease=$releaseChannel" "-dAppIcon=$appIcon" "-dEmojiLicenses=$emojiLicenses" "-dOnnxRuntime=$runtimePath" -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
@@ -99,18 +115,20 @@ try {
         (Get-FileHash -LiteralPath $installedExe.FullName).Hash -ne (Get-FileHash -LiteralPath $executablePath).Hash) {
         throw 'The Windows installer does not contain the expected executable'
     }
-    if ($OpenBlasDll) {
-        $openBlasFiles = @{
-            'libopenblas.dll' = $openBlasDllPath
-            'OpenBLAS-LICENSE.txt' = $openBlasLicensePath
+    foreach ($runtimeFile in Get-ChildItem -LiteralPath $runtimePath -File) {
+        $installedFile = Join-Path $installedExe.DirectoryName $runtimeFile.Name
+        if (!(Test-Path -LiteralPath $installedFile -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $runtimeFile.FullName).Hash) {
+            throw "The Windows installer does not contain the expected ONNX Runtime file $($runtimeFile.Name)"
         }
-        foreach ($name in $openBlasFiles.Keys) {
-            $installedFile = Join-Path $installedExe.DirectoryName $name
-            if (!(Test-Path -LiteralPath $installedFile -PathType Leaf) -or
-                (Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $openBlasFiles[$name]).Hash) {
-                throw "The Windows installer does not contain the expected OpenBLAS file $name"
-            }
-        }
+    }
+
+    $runtimeLog = Join-Path $scratch.FullName 'onnxruntime.log'
+    $process = Start-Process -FilePath $installedExe.FullName -ArgumentList '--check-dictation-runtime' `
+        -RedirectStandardError $runtimeLog -Wait -PassThru
+    if ($process.ExitCode -ne 0) {
+        Get-Content -LiteralPath $runtimeLog
+        throw 'ONNX Runtime could not load from the unpacked MSI'
     }
     $installedLicenses = Join-Path $installedExe.DirectoryName 'licenses/emoji'
     foreach ($license in Get-ChildItem -LiteralPath $emojiLicenses -File -Filter '*.txt') {

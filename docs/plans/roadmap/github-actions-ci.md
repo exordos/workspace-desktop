@@ -12,7 +12,7 @@
 | Linux | `ubuntu-24.04` | — | Переносимые тесты, release-сборка приложения и `tar.gz`. |
 | Windows | `windows-2025` | — | Release-сборка, упаковка в MSI, проверка запуска без консоли. |
 
-В успешном прогоне на странице Actions доступны ZIP с `Workspace Desktop.app` для Apple Silicon, установщик `workspace-desktop-windows-x64.msi` и архив `workspace-desktop-linux-x64.tar.gz`. Скрипт упаковки macOS использует ad hoc подпись. Срок хранения — 14 дней. Команда `--help` проверяет запуск процесса. Проверка окна, входа и системных уведомлений описана в [критериях выпуска](gpui-ui-parity-release.md).
+В успешном прогоне на странице Actions доступны ZIP с `Workspace Desktop.app` для Apple Silicon, установщик `workspace-desktop-windows-x64.msi` и архив `workspace-desktop-linux-x64.tar.gz`. Скрипт упаковки macOS использует ad hoc подпись. Срок хранения — 14 дней. Команда `--help` проверяет запуск процесса. Команда `--check-dictation-runtime` проверяет загрузку ONNX Runtime из каждого пакета клиента. Проверка окна, входа и системных уведомлений описана в [критериях выпуска](gpui-ui-parity-release.md).
 
 В [Workspace UI](https://github.com/exordos/workspace_ui/blob/d2935e8a42cfc3d6c29527eb4da1f6274d604c89/.github/workflows/ci.yml) проверки отделены от сборок, а артефакты хранятся 14 дней. Конфигурация Electron задаёт обе архитектуры на трёх ОС. В опубликованном релизе `0.9.13` пакет Linux есть для x86-64. [Цели Electron](https://github.com/exordos/workspace_ui/blob/d2935e8a42cfc3d6c29527eb4da1f6274d604c89/packages/electron/electron-builder.yml) · [Релиз](https://github.com/exordos/workspace_ui/releases/tag/0.9.13)
 

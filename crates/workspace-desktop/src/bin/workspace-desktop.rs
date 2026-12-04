@@ -12,7 +12,7 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     use workspace_desktop::gpui_client;
 
-    const USAGE: &str = "Usage: workspace-desktop [--active ACCOUNT_ID] [--label ACCOUNT_ID NAME]… | --test-profile";
+    const USAGE: &str = "Usage: workspace-desktop [--active ACCOUNT_ID] [--label ACCOUNT_ID NAME]… | --test-profile | --check-dictation-runtime";
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if matches!(arguments.as_slice(), [help] if help == "--help" || help == "-h") {
         println!("{USAGE}");
@@ -29,6 +29,8 @@ fn main() -> std::process::ExitCode {
     }
     let result = if matches!(arguments.as_slice(), [flag] if flag == "--test-profile") {
         gpui_client::run_test_profile()
+    } else if matches!(arguments.as_slice(), [flag] if flag == "--check-dictation-runtime") {
+        gpui_client::check_dictation_runtime()
     } else if let Some(options) = parse_options(&arguments) {
         gpui_client::run(options)
     } else {

@@ -1,5 +1,5 @@
-//! Выбирает модель при запуске, проверяет локальный файл и скачивает его после подтверждения.
-//! Сначала описаны доступные модели и хранилище, затем работа с сетью и тесты.
+//! Проверяет локальный файл и скачивает его после подтверждения.
+//! Сначала описаны модель и хранилище, затем работа с сетью и тесты.
 
 use std::{
     fs,
@@ -23,14 +23,6 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CANCEL_CHECK_INTERVAL: Duration = Duration::from_millis(50);
 const PROGRESS_LOG_STEP: u64 = 10;
 
-/// Определяет файл модели и движок, который его открывает.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum ModelKind {
-    Whisper, // Мультиязычная Whisper Small Q5.1.
-    #[cfg(feature = "gigaam-dictation")]
-    GigaAm, // Потоковая GigaAM v4 RNN-T INT8.
-}
-
 /// Описывает один конкретный файл и его представление в окне подтверждения.
 struct ModelDescriptor {
     name: &'static str,      // Имя модели для пользователя.
@@ -41,21 +33,6 @@ struct ModelDescriptor {
     size: u64,               // Точный размер файла в байтах.
 }
 
-const WHISPER: ModelDescriptor = ModelDescriptor {
-    name: "Whisper Small Q5.1",
-    directory: "whisper",
-    file: "ggml-small-q5_1.bin",
-    url: match option_env!("WORKSPACE_DICTATION_MODEL_URL") {
-        Some(url) if !url.is_empty() => url,
-        _ => {
-            "https://huggingface.co/ggerganov/whisper.cpp/resolve/87cd18b47b941d2f65d09981dad23bb7d0481c77/ggml-small-q5_1.bin"
-        }
-    },
-    sha256: "ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb",
-    size: 190_085_487,
-};
-
-#[cfg(feature = "gigaam-dictation")]
 const GIGAAM: ModelDescriptor = ModelDescriptor {
     name: "GigaAM v4",
     directory: "gigaam",
@@ -65,30 +42,9 @@ const GIGAAM: ModelDescriptor = ModelDescriptor {
     size: 250_695_680,
 };
 
-impl ModelKind {
-    /// Возвращает общие данные для загрузки, проверки и показа выбранной модели.
-    fn descriptor(self) -> &'static ModelDescriptor {
-        match self {
-            Self::Whisper => &WHISPER,
-            #[cfg(feature = "gigaam-dictation")]
-            Self::GigaAm => &GIGAAM,
-        }
-    }
-}
-
-/// Выбирает модель для экспериментальной сборки и разрешает сравнение с Whisper.
-#[cfg(feature = "gigaam-dictation")]
-fn configured_model(override_name: Option<&std::ffi::OsStr>) -> ModelKind {
-    match override_name {
-        Some(name) if name == "whisper" => ModelKind::Whisper,
-        _ => ModelKind::GigaAm,
-    }
-}
-
 /// Управляет одним файлом модели внутри каталога пользовательских данных.
 #[derive(Clone, Debug)]
 pub(in crate::gpui_client) struct LocalModelStore {
-    kind: ModelKind,    // Выбранная при запуске модель для всех действий с хранилищем.
     directory: PathBuf, // Закрытый каталог, в который загружается модель.
     verification_failed: Arc<AtomicBool>, // Общий флаг: контрольная сумма файла не совпала.
     verification_succeeded: Arc<AtomicBool>, // Контрольная сумма уже подтверждена в этом процессе.
@@ -103,17 +59,13 @@ impl Global for ModelStoreGlobal {}
 
 /// Регистрирует хранилище модели и проверяет её наличие до появления окна.
 pub(super) fn install(profile_directory: &Path, app: &mut App) {
-    #[cfg(feature = "gigaam-dictation")]
-    let kind = configured_model(std::env::var_os("WORKSPACE_DICTATION_MODEL").as_deref());
-    #[cfg(not(feature = "gigaam-dictation"))]
-    let kind = ModelKind::Whisper;
-    let store = LocalModelStore::for_kind(profile_directory, kind);
+    let store = LocalModelStore::new(profile_directory);
     #[cfg(all(target_os = "macos", debug_assertions, not(test)))]
     let store = store.with_dev_directory(
         std::env::var_os("WORKSPACE_DEV_DICTATION_MODELS_DIR").map(PathBuf::from),
     );
     log::info!(
-        "event=workspace_dictation_model_selected model={kind:?} size_bytes={} available={}",
+        "event=workspace_dictation_model_selected model=GigaAm size_bytes={} available={}",
         store.download_size(),
         matches!(store.status(), ModelStatus::Ready(_))
     );
@@ -144,20 +96,13 @@ pub(super) fn refresh(app: &mut App) -> ModelStatus {
 }
 
 impl LocalModelStore {
-    /// Подключает Whisper для тестов, которые передают свой профиль.
-    #[cfg(test)]
+    /// Открывает хранилище модели GigaAM внутри каталога профиля.
     pub(super) fn new(profile_directory: impl Into<PathBuf>) -> Self {
-        Self::for_kind(profile_directory, ModelKind::Whisper)
-    }
-
-    /// Создаёт доступ к выбранной модели в отдельном подкаталоге пользовательских данных.
-    pub(super) fn for_kind(profile_directory: impl Into<PathBuf>, kind: ModelKind) -> Self {
         Self {
-            kind,
             directory: profile_directory
                 .into()
                 .join("models")
-                .join(kind.descriptor().directory),
+                .join(GIGAAM.directory),
             verification_failed: Arc::new(AtomicBool::new(false)),
             verification_succeeded: Arc::new(AtomicBool::new(false)),
         }
@@ -168,29 +113,24 @@ impl LocalModelStore {
     fn with_dev_directory(mut self, directory: Option<PathBuf>) -> Self {
         if let Some(directory) = directory.filter(|path| path.is_absolute()) {
             // Разные ветки могут использовать разные версии модели с одним именем файла.
-            self.directory = directory.join(self.kind().descriptor().sha256);
+            self.directory = directory.join(GIGAAM.sha256);
         }
         self
     }
 
-    /// Возвращает выбранную модель, чтобы рабочий поток мог открыть нужный движок.
-    pub(super) fn kind(&self) -> ModelKind {
-        self.kind
-    }
-
     /// Возвращает имя выбранной модели для окна подтверждения загрузки.
     pub(in crate::gpui_client) fn display_name(&self) -> &'static str {
-        self.kind().descriptor().name
+        GIGAAM.name
     }
 
     /// Возвращает точное число байтов, которое будет скачано после подтверждения.
     pub(in crate::gpui_client) fn download_size(&self) -> u64 {
-        self.kind().descriptor().size
+        GIGAAM.size
     }
 
     /// Возвращает путь, который передаётся локальному распознавателю.
     pub(in crate::gpui_client) fn model_path(&self) -> PathBuf {
-        self.directory.join(self.kind().descriptor().file)
+        self.directory.join(GIGAAM.file)
     }
 
     /// Быстро проверяет наличие файла и ожидаемый размер без чтения всего содержимого.
@@ -216,7 +156,7 @@ impl LocalModelStore {
 
     /// Один раз проверяет SHA-256 в текущем процессе; повторно использует подтверждённый файл.
     pub(in crate::gpui_client) fn verify_installed(&self) -> Result<PathBuf, ModelError> {
-        let model = self.kind().descriptor();
+        let model = GIGAAM;
         if self.verification_succeeded.load(Ordering::Acquire) {
             let path = self.model_path();
             if fs::metadata(&path)
@@ -258,10 +198,9 @@ impl LocalModelStore {
         cancelled: &AtomicBool,
         mut on_progress: impl FnMut(DownloadProgress),
     ) -> Result<PathBuf, ModelError> {
-        let model = self.kind().descriptor();
+        let model = GIGAAM;
         log::info!(
-            "event=workspace_dictation_model_download action=user_started model={:?} size_bytes={}",
-            self.kind(),
+            "event=workspace_dictation_model_download action=user_started model=GigaAm size_bytes={}",
             model.size
         );
         let destination = self.model_path();
@@ -636,52 +575,30 @@ mod tests {
         time::Instant,
     };
 
-    /// Предлагает GigaAM в экспериментальной сборке и учитывает явный выбор Whisper при запуске.
-    #[cfg(feature = "gigaam-dictation")]
+    /// Старый файл Whisper не мешает предложить загрузку GigaAM.
     #[test]
-    fn experimental_startup_defaults_to_gigaam() {
-        use std::ffi::OsStr;
-
-        assert_eq!(configured_model(None), ModelKind::GigaAm);
-        assert_eq!(
-            configured_model(Some(OsStr::new("whisper"))),
-            ModelKind::Whisper
-        );
-    }
-
-    /// Готовый файл Whisper в профиле не заменяет выбранный для скачивания GigaAM.
-    #[cfg(feature = "gigaam-dictation")]
-    #[test]
-    fn selected_model_has_its_own_download_details_and_file() {
+    fn legacy_whisper_file_does_not_count_as_gigaam() {
         let profile = tempfile::tempdir().unwrap();
-        let whisper = LocalModelStore::new(profile.path());
-        let gigaam = LocalModelStore::for_kind(profile.path(), ModelKind::GigaAm);
-        let whisper_path = whisper.model_path();
+        let whisper_path = profile.path().join("models/whisper/ggml-small-q5_1.bin");
         fs::create_dir_all(whisper_path.parent().unwrap()).unwrap();
-        fs::File::create(&whisper_path)
-            .unwrap()
-            .set_len(whisper.download_size())
-            .unwrap();
+        fs::write(whisper_path, b"legacy model").unwrap();
 
-        assert_eq!(whisper.status(), ModelStatus::Ready(whisper_path));
-        assert_eq!(gigaam.display_name(), "GigaAM v4");
-        assert_eq!(gigaam.download_size(), 250_695_680);
+        let store = LocalModelStore::new(profile.path());
+        assert_eq!(store.display_name(), "GigaAM v4");
+        assert_eq!(store.download_size(), 250_695_680);
         assert_eq!(
-            gigaam.model_path(),
-            profile
-                .path()
-                .join("models/gigaam/gigaam-v4-rnnt-stream-int8.tar")
+            store.model_path(),
+            profile.path().join("models/gigaam").join(GIGAAM.file)
         );
-        assert_eq!(gigaam.status(), ModelStatus::Missing);
+        assert_eq!(store.status(), ModelStatus::Missing);
     }
 
     /// Скачивает выбранный архив из чистого профиля и заново проверяет его при следующем запуске.
-    #[cfg(feature = "gigaam-dictation")]
     #[test]
     #[ignore = "скачивает около 239 МиБ с Hugging Face"]
     fn gigaam_downloads_verified_package() {
         let profile = tempfile::tempdir().unwrap();
-        let store = LocalModelStore::for_kind(profile.path(), ModelKind::GigaAm);
+        let store = LocalModelStore::new(profile.path());
         assert_eq!(store.status(), ModelStatus::Missing);
 
         let mut received = 0;
@@ -693,7 +610,7 @@ mod tests {
         assert_eq!(path, store.model_path());
         assert_eq!(received, store.download_size());
 
-        let reopened = LocalModelStore::for_kind(profile.path(), ModelKind::GigaAm);
+        let reopened = LocalModelStore::new(profile.path());
         assert_eq!(reopened.verify_installed(), Ok(path));
     }
 
@@ -705,7 +622,7 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let store = LocalModelStore::new(profile.path())
             .with_dev_directory(Some(dev_directory.path().to_owned()));
-        let path = dev_directory.path().join(WHISPER.sha256).join(WHISPER.file);
+        let path = dev_directory.path().join(GIGAAM.sha256).join(GIGAAM.file);
         let bytes = b"test model";
         let size = bytes.len() as u64;
         assert_eq!(store.model_path(), path);
@@ -717,7 +634,7 @@ mod tests {
         let ordinary_store = LocalModelStore::new(new_profile.path()).with_dev_directory(None);
         assert_eq!(
             ordinary_store.model_path(),
-            new_profile.path().join("models/whisper").join(WHISPER.file)
+            new_profile.path().join("models/gigaam").join(GIGAAM.file)
         );
         assert_eq!(ordinary_store.status_for_size(size), ModelStatus::Missing);
 
@@ -1025,7 +942,6 @@ mod tests {
     fn checksum_failure_marks_same_size_model_unavailable_across_store_clones() {
         let directory = tempfile::tempdir().unwrap();
         let store = LocalModelStore {
-            kind: ModelKind::Whisper,
             directory: directory.path().to_owned(),
             verification_failed: Arc::new(AtomicBool::new(false)),
             verification_succeeded: Arc::new(AtomicBool::new(false)),

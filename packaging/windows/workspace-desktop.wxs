@@ -25,14 +25,17 @@
       <Directory Id="LocalAppDataFolder">
         <Directory Id="LocalPrograms" Name="Programs">
           <Directory Id="INSTALLFOLDER" Name="Workspace Desktop">
-            <?ifdef OpenBlasDll ?>
-              <Component Id="OpenBlasRuntime" Guid="13D1FEF8-C48E-4BC2-B787-300EF32B43AB" Win64="yes">
-                <File Id="OpenBlasDll" Source="$(var.OpenBlasDll)" Name="libopenblas.dll" />
-                <File Id="OpenBlasLicense" Source="$(var.OpenBlasLicense)" Name="OpenBLAS-LICENSE.txt" />
-                <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
-                               Name="OpenBlasRuntime" Type="integer" Value="1" KeyPath="yes" />
-              </Component>
-            <?endif?>
+            <Component Id="OnnxRuntimeFiles" Guid="66D43112-B85F-4F8D-A86D-19CB5BD028EC" Win64="yes">
+              <File Id="OnnxRuntimeDll" Source="$(var.OnnxRuntime)\onnxruntime.dll" />
+              <File Id="OnnxRuntimeLicense" Source="$(var.OnnxRuntime)\ONNXRuntime-LICENSE" />
+              <File Id="OnnxRuntimeNotices" Source="$(var.OnnxRuntime)\ONNXRuntime-ThirdPartyNotices.txt" />
+              <File Id="MsvcStandardLibrary" Source="$(var.OnnxRuntime)\msvcp140.dll" />
+              <File Id="MsvcStandardLibraryExtension" Source="$(var.OnnxRuntime)\msvcp140_1.dll" />
+              <File Id="MsvcRuntime" Source="$(var.OnnxRuntime)\vcruntime140.dll" />
+              <File Id="MsvcRuntimeExtension" Source="$(var.OnnxRuntime)\vcruntime140_1.dll" />
+              <RegistryValue Root="HKCU" Key="Software\Exordos\Workspace Desktop"
+                             Name="OnnxRuntime" Type="integer" Value="1" KeyPath="yes" />
+            </Component>
             <Component Id="DesktopClient" Guid="03EA48E7-05FE-47E0-AB65-4F490EAB5199" Win64="yes">
               <File Id="DesktopExe" Source="$(var.Executable)" Name="workspace-desktop.exe">
                 <!-- Ярлык в меню «Пуск» берёт значок из DesktopExe. -->
@@ -71,9 +74,7 @@
     </Directory>
     <Feature Id="Desktop" Level="1">
       <ComponentRef Id="DesktopClient" />
-      <?ifdef OpenBlasDll ?>
-        <ComponentRef Id="OpenBlasRuntime" />
-      <?endif?>
+      <ComponentRef Id="OnnxRuntimeFiles" />
       <ComponentRef Id="EmojiLicenses" />
       <?if $(var.Prerelease) = no ?>
         <ComponentRef Id="StableChannel" />

@@ -354,7 +354,12 @@ impl FeaturePlan {
     }
 }
 
-/// Подключает библиотеку рядом со сборкой и отключает телеметрию ONNX Runtime.
+/// Проверяет загрузку ONNX Runtime без модели и микрофона.
+pub(super) fn check_runtime() -> io::Result<()> {
+    initialize_runtime().map(|_| ()).map_err(io::Error::other)
+}
+
+/// Подключает библиотеку из поставки и отключает телеметрию ONNX Runtime.
 fn initialize_runtime() -> EngineResult<Environment> {
     let executable = env::current_exe()?;
     let filename = format!(
@@ -362,7 +367,15 @@ fn initialize_runtime() -> EngineResult<Environment> {
         env::consts::DLL_PREFIX,
         env::consts::DLL_SUFFIX
     );
-    let library = executable.with_file_name(filename);
+    let library = executable.with_file_name(&filename);
+    #[cfg(target_os = "macos")]
+    let library = match executable.parent() {
+        Some(directory) if directory.ends_with("Contents/MacOS") => {
+            directory.join("../Frameworks").join(filename)
+        }
+        // cargo dev запускает исполняемый файл без .app.
+        _ => library,
+    };
     #[cfg(test)]
     let library = env::var_os("WORKSPACE_GIGAAM_TEST_RUNTIME")
         .map(std::path::PathBuf::from)
