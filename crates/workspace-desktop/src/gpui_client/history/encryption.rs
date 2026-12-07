@@ -69,6 +69,13 @@ struct PreparedMarkup {
     layout: Arc<ProtectedLayout>,  // Только диапазоны и ID.
 }
 
+/// Один явный повтор расшифровки, пока готовится ответ.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DecryptionRetry {
+    operation: Uuid, // Отличает повтор от позднего результата прежней попытки.
+    key_id: Uuid,    // Поколение, изменение которого отменяет этот повтор.
+}
+
 /// Отдельная задача принимает тело только для текущего открытого разговора.
 #[derive(Clone)]
 pub(super) struct PrepareEncrypted {
@@ -184,6 +191,7 @@ pub(super) struct HistoryEncryption {
     key_revisions: HashMap<Uuid, u64>,  // Ревизии изменений ключей, уже обработанных экраном.
     message_revisions: HashMap<Uuid, u64>, // Ревизии тела сообщений по событиям Sync.
     pending_messages: HashSet<Uuid>, // Пока следующее чтение истории не подтвердило тело, оно закрыто.
+    retrying: HashMap<Uuid, DecryptionRetry>, // Явные повторы по UUID видимой строки.
     default_revision: u64,           // Сменится при пропуске события подписки.
     revision: u64,                   // Счётчик наблюдённых изменений.
     _watch: Task<()>,                // Закрытие экрана отменяет ожидание ключей.
@@ -237,6 +245,7 @@ impl HistoryEncryption {
             key_revisions: HashMap::new(),
             message_revisions: HashMap::new(),
             pending_messages: HashSet::new(),
+            retrying: HashMap::new(),
             default_revision: 0,
             revision: 0,
             _watch: watch,
@@ -275,6 +284,11 @@ impl HistoryEncryption {
     /// Возвращает последнее состояние для строки снимка. Ожидание ключа отображается как блокировка.
     pub(super) fn presentation(&self, id: Uuid) -> Option<&EncryptedPresentation> {
         self.by_id.get(&id).map(|body| &body.state)
+    }
+
+    /// Возвращает строки, у которых повтор ещё ждёт результата.
+    pub(super) fn retrying(&self) -> HashSet<Uuid> {
+        self.retrying.keys().copied().collect()
     }
 
     /// Возвращает точную разметку представлений действующего окна.
@@ -356,6 +370,8 @@ impl HistoryEncryption {
                 *key == body.key_id && *ciphertext == body.ciphertext
             })
         });
+        self.retrying
+            .retain(|id, retry| current.get(id).is_some_and(|(key, _)| *key == retry.key_id));
     }
 
     /// Подтверждает результат только для совпадающего ключа, строки и поколения сессии.
@@ -423,10 +439,12 @@ impl HistoryEncryption {
         if let Some(key) = key {
             self.key_revisions.insert(key, self.revision);
             self.by_id.retain(|_, body| body.key_id != key);
+            self.retrying.retain(|_, retry| retry.key_id != key);
         } else {
             self.default_revision = self.revision;
             self.key_revisions.clear();
             self.by_id.clear();
+            self.retrying.clear();
         }
     }
 
@@ -436,6 +454,7 @@ impl HistoryEncryption {
         self.message_revisions.insert(id, self.revision);
         self.by_id.remove(&id);
         self.pending_messages.insert(id);
+        self.retrying.remove(&id);
     }
 }
 
@@ -620,7 +639,7 @@ impl Conversation {
                 .map(|(id, ..)| (*id, EncryptedPresentation::Locked)),
         );
         if event.is_none_or(|(_, available)| available) {
-            self.prepare_encrypted_rows(requests, cx);
+            self.prepare_encrypted_rows(requests, None, cx);
         }
         if changed || actions_changed || permissions_changed {
             cx.notify();
@@ -683,21 +702,28 @@ impl Conversation {
 
     /// Перечитывает конкретный шифротекст после нажатия «Повторить».
     pub(super) fn retry_encrypted(&mut self, id: Uuid, cx: &mut Context<Self>) {
-        if self
-            .encryption
-            .as_ref()
-            .is_some_and(|encryption| encryption.pending_messages.contains(&id))
-        {
-            return;
-        }
-        let State::Ready(window) = &self.state else {
+        let (State::Ready(window), Some(encryption)) = (&self.state, &mut self.encryption) else {
             return;
         };
-        if let Some((_, key, ciphertext)) =
-            ciphertexts(window, &self.outbox).find(|(current, _, _)| *current == id)
-        {
-            self.prepare_encrypted_rows(vec![(id, key, ciphertext.to_owned())], cx);
+        if encryption.pending_messages.contains(&id) || encryption.retrying.contains_key(&id) {
+            return;
         }
+        let Some((_, key, ciphertext)) =
+            ciphertexts(window, &self.outbox).find(|(current, _, _)| *current == id)
+        else {
+            return;
+        };
+        let retry = DecryptionRetry {
+            operation: Uuid::new_v4(),
+            key_id: key,
+        };
+        encryption.retrying.insert(id, retry);
+        self.prepare_encrypted_rows(
+            vec![(id, key, ciphertext.to_owned())],
+            Some((id, retry)),
+            cx,
+        );
+        cx.notify();
     }
 
     /// Ставит на подготовку только строки без актуального состояния после принятия страницы.
@@ -711,11 +737,16 @@ impl Conversation {
             })
             .map(|(id, key, ciphertext)| (id, key, ciphertext.to_owned()))
             .collect();
-        self.prepare_encrypted_rows(requests, cx);
+        self.prepare_encrypted_rows(requests, None, cx);
     }
 
     /// Принимает фоновый ответ только для открытого окна, без обновления композера и панели.
-    fn prepare_encrypted_rows(&self, requests: Vec<(Uuid, Uuid, String)>, cx: &mut Context<Self>) {
+    fn prepare_encrypted_rows(
+        &self,
+        requests: Vec<(Uuid, Uuid, String)>,
+        retry: Option<(Uuid, DecryptionRetry)>,
+        cx: &mut Context<Self>,
+    ) {
         if requests.is_empty() {
             return;
         }
@@ -723,16 +754,29 @@ impl Conversation {
             return;
         };
         let prepare = encryption.prepare();
+        let address = self.address.clone();
         let background = cx.background_executor().clone();
         cx.spawn(async move |target, cx| {
             let bodies = prepare.messages(requests, &background).await;
             let _ = target.update(cx, |view, cx| {
+                if view.address != address {
+                    return;
+                }
                 let (State::Ready(window), Some(encryption)) = (&view.state, &mut view.encryption)
                 else {
                     return;
                 };
+                let retry_finished = if let Some((id, retry)) = retry {
+                    if encryption.retrying.get(&id) != Some(&retry) {
+                        return;
+                    }
+                    encryption.retrying.remove(&id);
+                    true
+                } else {
+                    false
+                };
                 let changes = encryption.accept(window, &view.outbox, bodies);
-                if view.viewport.apply_encryption(changes) {
+                if view.viewport.apply_encryption(changes) || retry_finished {
                     cx.notify();
                 }
                 view.resolve_protected_quotes(cx);

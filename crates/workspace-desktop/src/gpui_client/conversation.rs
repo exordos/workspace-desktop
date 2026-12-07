@@ -36,6 +36,8 @@ mod message_navigation;
 pub(super) use message_navigation::{
     MessageNavigationSource, OpenMessageTarget, resolve_message_target,
 };
+#[path = "history/people.rs"]
+mod people;
 #[path = "history/protected_body.rs"]
 mod protected_body;
 #[path = "history/protected_quotes.rs"]
@@ -58,7 +60,7 @@ pub(super) use source::Failure as MessageHistoryError;
 mod viewport;
 pub(super) use viewport::GuardedText;
 
-use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
 
 use futures::channel::oneshot;
 use gpui::{
@@ -85,6 +87,7 @@ use self::{
     encryption::{HistoryEncryption, PrepareEncrypted, PreparedBody, ciphertexts},
     gallery_source::GalleryExport,
     message_menu::MessageMenu,
+    people::HistoryPeople,
     reactions::Reactions,
     reply::ReplyControls,
     source::{Failure, Load, LoadResult, Snapshot, Source, runtime_source},
@@ -433,6 +436,7 @@ pub struct Conversation {
     heading_avatars: AvatarImages,         // Подписка на фото собеседника, указанного в шапке.
     history_avatars: AvatarImages,         // Подписки на фото авторов в видимой части истории.
     history_avatar_users: Vec<Uuid>, // UUID из последнего размещения истории, в порядке сортировки.
+    history_people: HistoryPeople,   // Имена видимых авторов и участников реакций текущего входа.
     details: Option<Panel>,          // Панель штатного разговора с доступом к рабочему потоку.
 }
 
@@ -634,6 +638,7 @@ impl Conversation {
             heading_avatars: AvatarImages::default(),
             history_avatars: AvatarImages::default(),
             history_avatar_users: Vec::new(),
+            history_people: HistoryPeople::default(),
             details: None,
         }
     }
@@ -999,6 +1004,12 @@ impl Conversation {
         if heading != self.heading {
             self.heading = heading;
             self.refresh_heading_avatar(cx);
+            if self.avatars_visible
+                && self.has_access()
+                && let Some(runtime) = self.avatar_runtime.clone()
+            {
+                self.refresh_history_people(&runtime, cx);
+            }
             cx.notify();
         }
     }
@@ -1024,17 +1035,23 @@ impl Conversation {
     fn refresh_local_key(&mut self, keep_current: bool, cx: &mut Context<Self>) {
         self.local_key_revision = self.local_key_revision.wrapping_add(1);
         let revision = self.local_key_revision;
-        if !keep_current {
-            self.local_key = None;
+        if !keep_current && self.local_key.take().is_some() {
+            cx.notify();
         }
-        cx.notify();
         let Some(runtime) = &self.avatar_runtime else {
             return;
         };
         let Some((engine, activation)) = runtime.message_encryption(&self.avatar_session()) else {
-            self.local_key = Some(false);
+            if self.local_key != Some(false) {
+                self.local_key = Some(false);
+                cx.notify();
+            }
             return;
         };
+        let destination = self.sending.as_ref().and_then(|sending| {
+            let check = sending.view.read(cx).encrypted_destination_check()?;
+            Some((sending.view.downgrade(), check))
+        });
         let stream = self.address.route.scope.stream_id;
         let task = cx
             .background_executor()
@@ -1042,9 +1059,20 @@ impl Conversation {
         cx.spawn(async move |view, cx| {
             let available = task.await;
             let _ = view.update(cx, |view, cx| {
-                if view.local_key_revision == revision {
+                if view.local_key_revision != revision {
+                    return;
+                }
+                // Сбой чтения не подтверждает отзыв. Core всё равно сверяет ключ при записи.
+                if available.is_some() && view.local_key != available {
                     view.local_key = available;
                     cx.notify();
+                }
+                if let Some((composer, check)) = destination
+                    && available == Some(false)
+                {
+                    let _ = composer.update(cx, |composer, cx| {
+                        composer.lose_encrypted_destination(check, cx);
+                    });
                 }
             });
         })
@@ -1991,12 +2019,14 @@ impl Conversation {
             .when(
                 self.avatars_visible && self.avatar_runtime.is_some(),
                 |frame| {
-                    frame.child(
-                        self.viewport.track_visible_avatars(
-                            cx.entity().downgrade(),
-                            &self.history_avatar_users,
+                    frame.child(self.viewport.track_visible_avatars(
+                        cx.entity().downgrade(),
+                        &self.history_avatar_users,
+                        self.reaction_controls(
+                            Preferences::read_for(cx, &self.address.route.owner).language,
+                            cx,
                         ),
-                    )
+                    ))
                 },
             )
             .when(self.can_observe_read(), |frame| {
@@ -2055,9 +2085,9 @@ impl Conversation {
             .child(label(palette, TextRole::Caption, locale.tr("app.loading")))
     }
 
-    /// Подключает только авторов, чьи аватары нужны в видимой части подтверждённой истории.
+    /// Подключает авторов и участников раскрытых реакций только из видимой части истории.
     fn update_history_avatars(&mut self, users: Vec<Uuid>, cx: &mut Context<Self>) {
-        let Some(runtime) = self.avatar_runtime.as_ref() else {
+        let Some(runtime) = self.avatar_runtime.clone() else {
             return;
         };
         if !self.avatars_visible || self.history_avatar_users == users || !self.has_access() {
@@ -2065,8 +2095,10 @@ impl Conversation {
         }
         let session = self.avatar_session();
         self.history_avatars
-            .refresh(users.iter().copied(), runtime, &session, cx);
+            .refresh(users.iter().copied(), &runtime, &session, cx);
+        self.history_people.retain(&users);
         self.history_avatar_users = users;
+        self.refresh_history_people(&runtime, cx);
         cx.notify();
     }
 
@@ -2074,6 +2106,7 @@ impl Conversation {
     fn clear_history_avatars(&mut self) {
         self.history_avatars.clear();
         self.history_avatar_users.clear();
+        self.history_people = HistoryPeople::default();
     }
 }
 
@@ -2086,6 +2119,12 @@ impl Conversation {
     /// Выбирает независимые представления, когда окно показывает E2EE и обычные строки.
     pub(super) fn has_encrypted_history(&self) -> bool {
         self.viewport.has_encrypted_rows()
+    }
+
+    /// Показывает тесту, что экран обработал событие ключа из Core.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_key_event_revision(&self) -> Option<u64> {
+        self.encryption.as_ref().map(HistoryEncryption::revision)
     }
 
     /// Показывает доступный редактор или отдельное состояние отправки под историей.
@@ -2296,7 +2335,12 @@ impl Conversation {
 
 impl Conversation {
     /// Показывает шапку и историю, отделяя первые состояния от ошибок догрузки.
-    fn render_chat(&mut self, palette: Palette, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_chat(
+        &mut self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let locale = Preferences::read_for(cx, &self.address.route.owner).language;
         let root = div()
             .id("conversation-chat")
@@ -2308,7 +2352,7 @@ impl Conversation {
             .min_h_0()
             .min_w_0()
             .bg(palette.background)
-            .child(self.render_heading(palette, cx))
+            .child(self.render_heading(palette, window, cx))
             .children(self.call_error(palette, cx))
             .children(self.reaction_error(palette, locale));
         let centered = div()
@@ -2393,12 +2437,7 @@ impl Conversation {
                         .sending
                         .as_ref()
                         .is_some_and(|sending| sending.view.read(cx).reply_available());
-                    let images: HashMap<_, _> = self
-                        .history_avatar_users
-                        .iter()
-                        .copied()
-                        .filter_map(|id| Some((id, self.history_avatars.image(id, cx)?)))
-                        .collect();
+                    let images = self.history_avatar_images(cx);
                     let activation = self
                         .encryption
                         .as_ref()
@@ -2417,12 +2456,18 @@ impl Conversation {
                                 reply,
                                 quick_reply,
                                 reactions: self.reaction_controls(locale, cx),
+                                people: self.history_people.labels.clone(),
                                 quick_hidden: self.message_menu.is_open(),
                                 conversation: Some(cx.entity().downgrade()),
                                 protected: self
                                     .encryption
                                     .as_ref()
                                     .map(HistoryEncryption::layouts)
+                                    .unwrap_or_default(),
+                                retrying_encrypted: self
+                                    .encryption
+                                    .as_ref()
+                                    .map(HistoryEncryption::retrying)
                                     .unwrap_or_default(),
                                 quotes: self
                                     .encryption
@@ -2602,7 +2647,7 @@ impl Render for Conversation {
                     view.reply_hotkey(event, window, cx);
                 }
             }))
-            .child(self.render_chat(palette, cx))
+            .child(self.render_chat(palette, window, cx))
             .children(menu.into_iter().flatten())
             .children(time_reference.into_iter().flatten())
             .children(photo)

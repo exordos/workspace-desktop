@@ -40,6 +40,8 @@
   "mail.compose.code": "Блок кода",
   "mail.compose.insertUnavailable": "Действие пока недоступно",
   "mail.compose.recipientPlaceholder": "Имя или никнейм участника",
+  "mail.compose.recipientAddressPlaceholder": "Адрес электронной почты",
   "mail.compose.subjectPlaceholder": "Тема письма",
+  "mail.compose.bodyPlaceholder": "Напишите сообщение…",
   "mail.compose.sendAll": "Отправить всем"
 }

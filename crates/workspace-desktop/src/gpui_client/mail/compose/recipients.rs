@@ -1,6 +1,7 @@
 //! Отображает адресные поля, подтверждённые чипы и локальные подсказки.
 
 use super::*;
+use crate::gpui_client::ui::Avatar;
 
 impl MailCompose {
     /// Рисует один адресный ряд с удаляемыми чипами и подсказкой.
@@ -35,22 +36,21 @@ impl MailCompose {
                     });
                 })
                 .h(px(32.))
+                .max_w_full()
                 .rounded_full()
                 .pl(px(4.))
                 .pr(px(8.))
                 .gap(px(8.))
+                .child(Avatar::from_initials(initial).render_at(
+                    palette,
+                    px(24.),
+                    palette.accent_soft,
+                ))
                 .child(
-                    div()
-                        .size(px(24.))
-                        .rounded_full()
-                        .bg(palette.accent_soft)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(14.))
-                        .child(initial),
+                    label(palette, TextRole::Caption, address.clone())
+                        .min_w_0()
+                        .truncate(),
                 )
-                .child(label(palette, TextRole::Caption, address.clone()).text_color(palette.text))
                 .child(Icon::MailComposeClose.element(px(24.), palette.icon)),
             );
         }

@@ -2,7 +2,7 @@
 
 use gpui::{
     App, Context, Div, FocusHandle, FontWeight, HighlightStyle, Hsla, SharedString, Stateful,
-    StyledText, Window, div, prelude::*, px, rgb,
+    Window, div, prelude::*, px, rgb,
 };
 use workspace_core::{
     directory::ProfilePresence,
@@ -13,13 +13,19 @@ use super::Conversation;
 use crate::gpui_client::{
     preferences::{Language, Preferences},
     ui::{
-        Avatar, AvatarPresence, Icon, Palette, TextRole, activate, label, popup::tooltip, text_role,
+        Avatar, AvatarPresence, Icon, Palette, TextRole, activate, ellipsized_text, label,
+        popup::tooltip, text_role,
     },
 };
 
 impl Conversation {
     /// Собирает шапку из подтверждённых сведений о текущем разговоре.
-    pub(super) fn render_heading(&self, palette: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn render_heading(
+        &self,
+        palette: Palette,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> Div {
         let locale = Preferences::read_for(cx, &self.address.route.owner).language;
         let heading = div()
             .debug_selector(|| "conversation-heading".into())
@@ -59,7 +65,7 @@ impl Conversation {
         let title = if self.heading.direct {
             self.direct_heading(name, locale, palette, cx)
         } else {
-            self.channel_heading(name, channel, protected, locale, palette)
+            self.channel_heading(name, channel, protected, locale, palette, window)
         };
         let details = self.details.as_ref().filter(|_| self.can_open_details());
         heading
@@ -158,17 +164,24 @@ impl Conversation {
                     .min_w_0()
                     .flex_1()
                     .child(
-                        label(palette, TextRole::Label, name.to_owned())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .debug_selector(|| "conversation-title".into()),
+                        ellipsized_text(
+                            text_role(palette, TextRole::Label).font_weight(FontWeight::SEMIBOLD),
+                            name.to_owned(),
+                            px(20.),
+                            None,
+                            None,
+                        )
+                        .debug_selector(|| "conversation-title".into()),
                     )
                     .child(
-                        label(palette, TextRole::Caption, status)
-                            .line_height(px(16.))
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .debug_selector(|| "conversation-heading-presence".into()),
+                        ellipsized_text(
+                            text_role(palette, TextRole::Caption).text_color(palette.text_muted),
+                            status,
+                            px(16.),
+                            None,
+                            None,
+                        )
+                        .debug_selector(|| "conversation-heading-presence".into()),
                     ),
             )
     }
@@ -181,6 +194,7 @@ impl Conversation {
         protected: bool,
         locale: Language,
         palette: Palette,
+        window: &Window,
     ) -> Div {
         let topic = self
             .address
@@ -190,20 +204,21 @@ impl Conversation {
             .and_then(|id| channel?.topics.iter().find(|topic| topic.id == id))
             .map(|topic| topic.name.as_str())
             .or(self.heading.topic.as_deref());
-        let title = if let Some(topic) = topic {
+        let (title, trailing) = if let Some(topic) = topic {
             let separator = if protected { "  " } else { " · " };
-            let full = format!("{topic}{separator}{name}");
-            let length = full.len();
-            StyledText::new(full).with_highlights([(
-                topic.len()..length,
-                HighlightStyle {
-                    color: Some(palette.text_muted),
-                    font_weight: Some(FontWeight::NORMAL),
-                    ..Default::default()
-                },
-            )])
+            (
+                format!("{topic}{separator}{name}"),
+                Some((
+                    topic.len(),
+                    HighlightStyle {
+                        color: Some(palette.text_muted),
+                        font_weight: Some(FontWeight::NORMAL),
+                        ..Default::default()
+                    },
+                )),
+            )
         } else {
-            StyledText::new(name.to_owned())
+            (name.to_owned(), None)
         };
         let color: Hsla = self
             .heading
@@ -244,28 +259,30 @@ impl Conversation {
                     .min_w_0()
                     .flex_1()
                     .child(
-                        text_role(palette, TextRole::Label)
-                            .font_weight(if protected {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::SEMIBOLD
-                            })
-                            .when(protected, |title| title.text_size(px(16.)))
-                            .w_full()
-                            .truncate()
-                            .debug_selector(|| "conversation-title".into())
-                            .child(title),
+                        ellipsized_text(
+                            text_role(palette, TextRole::Label)
+                                .font_weight(if protected {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::SEMIBOLD
+                                })
+                                .when(protected, |title| title.text_size(px(16.))),
+                            title,
+                            px(20.),
+                            trailing,
+                            protected.then_some(window),
+                        )
+                        .debug_selector(|| "conversation-title".into()),
                     )
                     .child(
-                        label(
-                            palette,
-                            TextRole::Caption,
+                        ellipsized_text(
+                            text_role(palette, TextRole::Caption).text_color(palette.text_muted),
                             super::details::member_counts(locale, members, online),
+                            px(16.),
+                            None,
+                            protected.then_some(window),
                         )
                         .mt(px(2.))
-                        .line_height(px(16.))
-                        .text_color(palette.text_muted)
-                        .truncate()
                         .debug_selector(|| "conversation-heading-members".into()),
                     ),
             )

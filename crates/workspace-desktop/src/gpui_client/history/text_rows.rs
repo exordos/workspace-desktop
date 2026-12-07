@@ -10,11 +10,13 @@ use std::{
 
 use gpui::{
     AnyElement, AnyView, App, Context, Entity, ImageSource, Pixels, Render, StyleRefinement,
-    TextLayout, Window, canvas, prelude::*,
+    Window, canvas, prelude::*,
 };
 use uuid::Uuid;
 
-use super::{HistoryControls, PeerLabel, Row, RowBodyExtras, message_row};
+use super::{
+    BubbleTextLayout, HistoryControls, PeerLabel, ReactionAvatars, Row, RowBodyExtras, message_row,
+};
 use crate::gpui_client::ui::Palette;
 
 /// Видимое обычное сообщение с размером последнего кадра.
@@ -23,10 +25,11 @@ struct Bubble {
     palette: Palette,                               // Тема и видимость рамок фокуса.
     peer: Option<PeerLabel>,                        // Имя автора и подпись запасного аватара.
     photo: Option<ImageSource>,                     // Снимок аватара собственной группы.
-    controls: Rc<HistoryControls>,                  // Действия того же экрана истории.
+    reaction_avatars: ReactionAvatars, // Только изображения видимых кнопок этой строки.
+    controls: Rc<HistoryControls>,     // Действия того же экрана истории.
     dimensions: Rc<Cell<Option<(Pixels, Pixels)>>>, // Ширина списка и измеренная высота бабла.
-    layout: Rc<RefCell<Option<TextLayout>>>,        // Текстовая геометрия последнего прохода.
-    width: Rc<Cell<Pixels>>,                        // Актуальная ширина списка перед отрисовкой.
+    layout: Rc<RefCell<Option<BubbleTextLayout>>>, // Текстовая геометрия последнего прохода.
+    width: Rc<Cell<Pixels>>,           // Актуальная ширина списка перед отрисовкой.
     #[cfg(all(test, feature = "gpui-test"))]
     renders: Rc<Cell<usize>>, // Вызовы настоящего Render бабла в тесте.
 }
@@ -48,6 +51,7 @@ impl Render for Bubble {
                 media: None,
                 accessory: None,
                 fragments: None,
+                reaction_avatars: &self.reaction_avatars,
                 app: None,
             },
         );
@@ -69,18 +73,19 @@ impl Render for Bubble {
 
 /// Входы обычного бабла, которые могут поменять представление и размер.
 pub(super) struct BubbleInput<'a> {
-    pub row: &'a Row,                  // Снимок строки рабочего списка.
-    pub palette: Palette,              // Тема окна.
-    pub peer: Option<&'a PeerLabel>,   // Подпись автора.
-    pub photo: Option<ImageSource>,    // Новый аватар меняет представление.
-    pub controls: Rc<HistoryControls>, // Действия открытого экрана.
-    pub width: Rc<Cell<Pixels>>,       // Ширина после расчёта родительской раскладки.
+    pub row: &'a Row,                      // Снимок строки рабочего списка.
+    pub palette: Palette,                  // Тема окна.
+    pub peer: Option<&'a PeerLabel>,       // Подпись автора.
+    pub photo: Option<ImageSource>,        // Новый аватар меняет представление.
+    pub reaction_avatars: ReactionAvatars, // Изображения только тех групп, которые будут видны.
+    pub controls: Rc<HistoryControls>,     // Действия открытого экрана.
+    pub width: Rc<Cell<Pixels>>,           // Ширина после расчёта родительской раскладки.
 }
 
 /// Готовый элемент и геометрия текста, которой пользуется внешняя опора списка.
 pub(super) struct CachedBubble {
     pub element: AnyElement, // Собрано или переиспользовано средствами GPUI.
-    pub layout: Rc<RefCell<Option<TextLayout>>>, // Обновляется перед paint, если требовался Render.
+    pub layout: Rc<RefCell<Option<BubbleTextLayout>>>, // Обновляется перед paint, если требовался Render.
 }
 
 /// Держит представления недавно показанных обычных сообщений по стабильным UUID.
@@ -102,7 +107,10 @@ impl TextRows {
             view.row == *input.row
                 && view.palette == input.palette
                 && view.peer.as_ref() == input.peer
+                && view.row.author_profile(view.peer.as_ref(), &view.controls)
+                    == input.row.author_profile(input.peer, &input.controls)
                 && same_photo(view.photo.as_ref(), input.photo.as_ref())
+                && view.reaction_avatars == input.reaction_avatars
                 && view.controls.locale == input.controls.locale
                 && view.controls.reply.is_some() == input.controls.reply.is_some()
                 && view.controls.quick_reply == input.controls.quick_reply
@@ -123,6 +131,7 @@ impl TextRows {
                 palette: input.palette,
                 peer: input.peer.cloned(),
                 photo: input.photo,
+                reaction_avatars: input.reaction_avatars,
                 controls: input.controls,
                 dimensions: Rc::default(),
                 layout: Rc::default(),

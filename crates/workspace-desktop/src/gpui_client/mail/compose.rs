@@ -1,9 +1,12 @@
 //! Общий редактор письма. Рабочий режим передаёт команды почтовой странице, галерея хранит свои данные.
 
 pub(super) mod attachments_live;
+mod footer;
+mod form;
 mod live;
 mod recipients;
 mod schedule;
+mod toolbars;
 
 pub(super) use live::ComposeState;
 
@@ -70,6 +73,7 @@ pub(crate) struct MailCompose {
     maximized: bool,                          // Расширенный редактор занимает доступное окно.
     minimized: bool,                          // Свёрнутый редактор сохраняет поля.
     expanded: bool,                           // Дополнительные поля копии раскрыты.
+    show_sender: bool,                        // Показывать адрес отправителя под темой.
     options: bool,                            // Открыто меню дополнительных способов отправки.
     invalid: bool, // Последняя проверка адреса или письма обнаружила ошибку.
     sent: bool,    // Тестовая отправка завершена, повтор недоступен.
@@ -84,6 +88,8 @@ pub(crate) struct MailCompose {
     scheduled: Option<chrono::NaiveDateTime>, // Подтверждённое местное время без отправки.
     region: FocusHandle, // Граница обхода фокуса внутри диалога.
     close_focus: FocusHandle, // Запасная цель обратного обхода.
+    options_focus: FocusHandle, // Кнопка, открывающая меню отправки.
+    save_focus: FocusHandle, // Команда сохранения в открытом меню.
     first_frame: bool, // При открытии фокус переходит к первому получателю.
     live: Option<live::Presentation>, // Подтверждённый отправитель и состояние серверного редактора.
     attachment_urns: Vec<String>,     // Подтверждённые вложения рабочего черновика.
@@ -124,7 +130,8 @@ impl MailCompose {
             )
             .unframed()
         });
-        let body = cx.new(Editor::for_conversation);
+        let body =
+            cx.new(|cx| Editor::for_plain_text(language.tr("mail.compose.bodyPlaceholder"), cx));
         cx.subscribe(&subject, |view, _, _: &TextInputChanged, cx| {
             view.edited(cx)
         })
@@ -137,6 +144,7 @@ impl MailCompose {
             maximized: false,
             minimized: false,
             expanded: false,
+            show_sender: false,
             options: false,
             invalid: false,
             sent: false,
@@ -151,6 +159,8 @@ impl MailCompose {
             scheduled: None,
             region: cx.focus_handle(),
             close_focus: cx.focus_handle(),
+            options_focus: cx.focus_handle(),
+            save_focus: cx.focus_handle(),
             first_frame: true,
             live: None,
             attachment_urns: Vec::new(),
@@ -181,6 +191,7 @@ impl MailCompose {
         self.minimized = false;
         self.maximized = false;
         self.expanded = !draft.cc.is_empty() || !draft.bcc.is_empty();
+        self.show_sender = false;
         self.options = false;
         self.invalid = false;
         self.sent = false;
@@ -196,8 +207,10 @@ impl MailCompose {
         }
         self.subject
             .update(cx, |input, cx| input.set_text(&draft.subject, cx));
-        self.body
-            .update(cx, |body, cx| body.show_reply(&draft.body, cx));
+        self.body.update(cx, |body, cx| {
+            body.set_plain_text_placeholder(language.tr("mail.compose.bodyPlaceholder"), cx);
+            body.show_plain_text(&draft.body, cx);
+        });
         cx.notify();
     }
 
@@ -334,7 +347,7 @@ impl Render for MailCompose {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Palette::for_window(window, cx);
         if !self.visible {
-            return div();
+            return div().into_any_element();
         }
         if std::mem::take(&mut self.first_frame) {
             self.inputs[0].read(cx).focus(window);
@@ -372,6 +385,7 @@ impl Render for MailCompose {
                         move |_, app| {
                             let _ = toggle.update(app, |view, cx| {
                                 view.minimized = !view.minimized;
+                                view.options = false;
                                 cx.emit(ComposeEvent::Minimized);
                                 cx.notify();
                             });
@@ -423,7 +437,7 @@ impl Render for MailCompose {
                     .debug_selector(|| "mail-compose-close".into()),
                 ),
         );
-        let mut frame = div()
+        let frame = div()
             .id("mail-compose-dialog")
             .debug_selector(|| "mail-compose-dialog".into())
             .track_focus(&self.region)
@@ -435,6 +449,11 @@ impl Render for MailCompose {
                     && !event.keystroke.modifiers.platform
                 {
                     cx.stop_propagation();
+                    if view.options && view.live.is_some() {
+                        view.options = false;
+                        view.options_focus.focus(window);
+                        cx.notify();
+                    }
                     if event.keystroke.modifiers.shift {
                         window.focus_prev();
                         if !view.region.contains_focused(window, cx) {
@@ -456,6 +475,9 @@ impl Render for MailCompose {
                         view.inputs[0].read(cx).focus(window);
                     } else if view.options {
                         view.options = false;
+                        if view.live.is_some() {
+                            view.options_focus.focus(window);
+                        }
                     } else {
                         view.request_close(cx);
                     }
@@ -470,13 +492,14 @@ impl Render for MailCompose {
             } else {
                 px(762.)
             })
+            // Размеры ограничивает область почты под верхней панелью.
             .max_w_full()
+            .max_h_full()
             .h(if self.maximized {
                 (window.viewport_size().height - px(24.)).max(px(0.))
             } else {
                 (window.viewport_size().height - px(24.)).min(px(700.))
             })
-            .overflow_y_scroll()
             .p(px(20.))
             .flex()
             .flex_col()
@@ -488,412 +511,18 @@ impl Render for MailCompose {
             .rounded(px(12.))
             .child(header.h(px(28.)).flex_none().mb(px(8.)));
         if self.minimized {
-            return div().child(frame.h_auto());
-        }
-        if self.live.is_some() {
-            return div().child(self.live_form(frame, palette, cx));
+            return frame.h_auto().into_any_element();
         }
         if self.picker.is_some() {
-            return div().child(frame.child(self.render_schedule(palette, cx)));
+            return frame
+                .overflow_y_scroll()
+                .child(self.render_schedule(palette, cx))
+                .into_any_element();
         }
-        frame = frame.child(self.recipient_row(0, palette, cx));
-        if self.expanded {
-            frame = frame
-                .child(self.recipient_row(1, palette, cx))
-                .child(self.recipient_row(2, palette, cx));
-        }
-        let expand = target.clone();
-        let sender = target.clone();
-        let recipient = self.inputs[0].clone();
-        let sender_address = ["workspace@example.com", "team@example.com"][self.sender_index];
-        frame = frame.child(
-            div()
-                .id("mail-compose-subject-row")
-                .debug_selector(|| "mail-compose-subject-row".into())
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .h(px(19.))
-                .overflow_hidden()
-                .child(
-                    label(
-                        palette,
-                        TextRole::Body,
-                        self.language.tr("mail.compose.subject"),
-                    )
-                    .text_color(palette.icon),
-                )
-                .child(div().flex_1().child(self.subject.clone()))
-                .child(text_action(
-                    "mail-compose-expand-addresses",
-                    self.language.tr(if self.expanded {
-                        "mail.compose.hideCopies"
-                    } else {
-                        "mail.compose.showCopies"
-                    }),
-                    palette,
-                    move |_, app| {
-                        let _ = expand.update(app, |view, cx| {
-                            view.expanded = !view.expanded;
-                            cx.notify();
-                        });
-                    },
-                ))
-                .child(
-                    text_action(
-                        "mail-compose-from",
-                        self.language.tr("mail.compose.from"),
-                        palette,
-                        move |_, app| {
-                            let _ = sender.update(app, |view, cx| {
-                                view.sender_index = 1 - view.sender_index;
-                                cx.notify();
-                            });
-                        },
-                    )
-                    .tooltip(move |_, cx| {
-                        crate::gpui_client::ui::popup::tooltip(palette, sender_address.into(), cx)
-                    })
-                    .debug_selector(|| "mail-compose-from".into()),
-                )
-                .child(text_action(
-                    "mail-compose-focus-to",
-                    self.language.tr("mail.compose.to"),
-                    palette,
-                    move |window, app| {
-                        recipient.read(app).focus(window);
-                    },
-                )),
-        );
-        let add = target.clone();
-        let editor = self.body.clone();
-        let mut insert = div()
-            .id("mail-compose-insert-row")
-            .debug_selector(|| "mail-compose-insert-row".into())
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .child(icon_button(
-                "mail-compose-add-attachment",
-                Icon::MailComposeAttach,
-                self.language.tr("mail.compose.addTestFile"),
-                true,
-                palette,
-                move |_, app| {
-                    let _ = add.update(app, |view, cx| {
-                        let id = view.next_attachment;
-                        view.next_attachment += 1;
-                        view.attachments.push(Attachment {
-                            id,
-                            name: format!("document-{id}.pdf"),
-                            failed: id % 2 == 0,
-                        });
-                        cx.notify();
-                    });
-                },
-            ))
-            .child(icon_button(
-                "mail-compose-insert-link",
-                Icon::MailComposeLink,
-                self.language.tr("mail.compose.link"),
-                true,
-                palette,
-                move |_, app| {
-                    editor.update(app, |editor, cx| editor.apply_format(Format::Link, cx));
-                },
-            ));
-        for (index, icon) in [
-            Icon::MailComposeDrive,
-            Icon::MailComposeCalendarAdd,
-            Icon::MailComposeEmoji,
-            Icon::MailComposeMention,
-            Icon::MailComposeImages,
-            Icon::MailComposeInkPen,
-            Icon::MailComposeSchedule,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            insert = insert.child(icon_button(
-                ("mail-compose-insert-unavailable", index),
-                icon,
-                self.language.tr("mail.compose.insertUnavailable"),
-                false,
-                palette,
-                |_, _| {},
-            ));
-        }
-        frame = frame.child(
-            div()
-                .border_t_1()
-                .border_color(palette.border)
-                .pt(px(11.))
-                .child(insert),
-        );
-        let mut files = div()
-            .id("mail-compose-files")
-            .debug_selector(|| "mail-compose-files".into())
-            .flex()
-            .flex_wrap()
-            .gap_2();
-        for (index, attachment) in self.attachments.iter().enumerate() {
-            let action = target.clone();
-            let failed = attachment.failed;
-            files = files.child(super::attachment::attachment_card(
-                ("mail-compose-file", attachment.id),
-                attachment.name.clone(),
-                self.language
-                    .tr(if failed {
-                        "mail.compose.fileFailed"
-                    } else {
-                        "mail.compose.fileReady"
-                    })
-                    .to_string(),
-                self.language.tr(if failed {
-                    "mail.compose.retry"
-                } else {
-                    "mail.compose.remove"
-                }),
-                false,
-                palette,
-                move |_, app| {
-                    let _ = action.update(app, |view, cx| {
-                        if failed {
-                            view.attachments[index].failed = false;
-                        } else {
-                            view.attachments.remove(index);
-                        }
-                        cx.notify();
-                    });
-                },
-            ));
-            if failed {
-                let remove = target.clone();
-                frame = frame.child(
-                    Button::new(
-                        ("mail-compose-remove-file", attachment.id),
-                        self.language.tr("mail.compose.remove"),
-                    )
-                    .render(palette, None, move |_, app| {
-                        let _ = remove.update(app, |view, cx| {
-                            view.attachments.remove(index);
-                            cx.notify();
-                        });
-                    }),
-                );
-            }
-        }
-        if !self.attachments.is_empty() {
-            frame = frame.child(files);
-        }
-        // Размеры и порядок групп повторяют панель письма в макете.
-        let mut formats = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .w_full()
-            .h(px(24.))
-            .flex_none();
-        for (index, (icon, format, group)) in [
-            (Some(Icon::MailComposeFormatSize), None, true),
-            (None, None, true),
-            (Some(Icon::MailComposeBold), Some(Format::Bold), false),
-            (Some(Icon::MailComposeItalic), Some(Format::Italic), false),
-            (Some(Icon::MailComposeUnderline), None, false),
-            (Some(Icon::MailComposeStrike), Some(Format::Strike), false),
-            (Some(Icon::MailComposeColor), None, true),
-            (None, None, false),
-            (Some(Icon::MailComposeAlignCenter), None, true),
-            (Some(Icon::MailComposeIndentDecrease), None, false),
-            (Some(Icon::MailComposeIndentIncrease), None, false),
-            (
-                Some(Icon::MailComposeNumbered),
-                Some(Format::NumberedList),
-                false,
-            ),
-            (
-                Some(Icon::MailComposeBulleted),
-                Some(Format::BulletedList),
-                false,
-            ),
-            (None, None, false),
-            (Some(Icon::MailComposeQuote), Some(Format::Quote), false),
-            (Some(Icon::MailComposeCode), Some(Format::CodeBlock), false),
-            (Some(Icon::MailComposeFunction), None, false),
-            (None, None, false),
-            (Some(Icon::MailComposePoll), None, false),
-            (Some(Icon::MailComposeChecklist), None, false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if icon.is_none() && !group {
-                formats = formats.child(div().w(px(1.)).h(px(24.)).bg(palette.border));
-                continue;
-            }
-            let editor = self.body.clone();
-            let title = self.language.tr(match format {
-                Some(Format::Bold) => "mail.compose.bold",
-                Some(Format::Italic) => "mail.compose.italic",
-                Some(Format::Strike) => "mail.compose.strike",
-                Some(Format::NumberedList) => "mail.compose.numbered",
-                Some(Format::BulletedList) => "mail.compose.bullets",
-                Some(Format::Quote) => "mail.compose.quote",
-                Some(Format::CodeBlock) => "mail.compose.code",
-                _ => "mail.compose.insertUnavailable",
-            });
-            let mut item = div().flex().items_center().h(px(24.));
-            if let Some(icon) = icon {
-                item = item.child(
-                    icon_button(
-                        ("mail-compose-format", index),
-                        icon,
-                        title,
-                        format.is_some(),
-                        palette,
-                        move |_, app| {
-                            if let Some(format) = format {
-                                editor.update(app, |editor, cx| editor.apply_format(format, cx));
-                            }
-                        },
-                    )
-                    .when(index == 2, |button| {
-                        button.debug_selector(|| "mail-compose-format-bold".into())
-                    }),
-                );
-            } else {
-                let title = self.language.tr("mail.compose.insertUnavailable");
-                item = item.child(
-                    div()
-                        .id("mail-compose-font-size-value")
-                        .w(px(24.))
-                        .text_size(px(14.))
-                        .text_color(palette.icon)
-                        .child("15")
-                        .tooltip(move |_, cx| {
-                            crate::gpui_client::ui::popup::tooltip(palette, title.into(), cx)
-                        }),
-                );
-            }
-            if group {
-                item = item.child(icon_button(
-                    ("mail-compose-format-menu", index),
-                    Icon::MailComposeArrowDown,
-                    self.language.tr("mail.compose.insertUnavailable"),
-                    false,
-                    palette,
-                    |_, _| {},
-                ));
-            }
-            formats = formats.child(item);
-        }
-        frame = frame.child(
-            div()
-                .border_t_1()
-                .border_color(palette.border)
-                .pt(px(11.))
-                .child(formats),
-        );
-        frame = frame.child(div().flex_1().min_h(px(80.)).child(self.body.clone()));
-        if self.invalid {
-            frame = frame.child(
-                label(
-                    palette,
-                    TextRole::Label,
-                    self.language.tr("mail.compose.invalid"),
-                )
-                .text_color(palette.danger),
-            );
-        }
-        if self.sent {
-            frame = frame.child(label(
-                palette,
-                TextRole::Label,
-                self.language.tr("mail.compose.sent"),
-            ));
-        }
-        frame = frame.child(self.render_schedule(palette, cx));
-        let send = target.clone();
-        let mut send_button = Button::new(
-            "mail-compose-send",
-            self.language.tr("mail.compose.sendAll"),
-        );
-        send_button.appearance = ButtonAppearance::Primary;
-        send_button.icon = Some(Icon::MailSend);
-        send_button.disabled = self.sent;
-        let options = target.clone();
-        let discard = target.clone();
-        let options_title = self.language.tr("mail.compose.options");
-        let mut options_button = Button::new("mail-compose-send-options", "");
-        options_button.icon = Some(Icon::MailComposeSplitArrow);
-        options_button.appearance = ButtonAppearance::Primary;
-        let mut discard_button = Button::new(
-            "mail-compose-discard",
-            self.language.tr("mail.compose.remove"),
-        );
-        discard_button.icon = Some(Icon::MailDelete);
-        let mut discard_palette = palette;
-        discard_palette.text = palette.danger;
-        frame = frame.child(
-            div()
-                .flex()
-                .items_center()
-                .child(
-                    div()
-                        .id("mail-compose-split")
-                        .debug_selector(|| "mail-compose-split".into())
-                        .flex()
-                        .gap(px(1.))
-                        .rounded(px(8.))
-                        .overflow_hidden()
-                        .child(
-                            send_button
-                                .render_with_icon_size(palette, None, px(28.), move |_, app| {
-                                    let _ = send.update(app, |view, cx| view.send(cx));
-                                })
-                                .w(px(179.))
-                                .h(px(40.))
-                                .debug_selector(|| "mail-compose-send-part".into())
-                                .rounded_none()
-                                .rounded_l(px(8.)),
-                        )
-                        .child(
-                            options_button
-                                .render_with_icon_size(palette, None, px(28.), move |_, app| {
-                                    let _ = options.update(app, |view, cx| {
-                                        view.options = !view.options;
-                                        cx.notify();
-                                    });
-                                })
-                                .w(px(44.))
-                                .h(px(40.))
-                                .debug_selector(|| "mail-compose-options-part".into())
-                                .rounded_none()
-                                .rounded_r(px(8.))
-                                .tooltip(move |_, cx| {
-                                    crate::gpui_client::ui::popup::tooltip(
-                                        palette,
-                                        options_title.into(),
-                                        cx,
-                                    )
-                                }),
-                        ),
-                )
-                .child(div().flex_1())
-                .child(
-                    discard_button
-                        .render_with_icon_size(discard_palette, None, px(28.), move |_, app| {
-                            let _ = discard.update(app, |view, cx| {
-                                view.visible = false;
-                                cx.emit(ComposeEvent::Closed);
-                                cx.notify();
-                            });
-                        })
-                        .w(px(123.))
-                        .h(px(40.)),
-                ),
-        );
-        div().child(frame)
+        frame
+            .child(self.compose_fields(palette, cx))
+            .child(self.compose_footer(palette, window, cx))
+            .into_any_element()
     }
 }
 
@@ -902,6 +531,78 @@ mod tests {
     use super::*;
     #[cfg(feature = "gpui-test")]
     use gpui::{Modifiers, TestAppContext};
+
+    /// Удерживает длинные адрес, имя вложения и текст в области формы при блокировке черновика.
+    #[cfg(feature = "gpui-test")]
+    #[gpui::test]
+    fn long_mail_compose_fields_keep_their_bounds(cx: &mut TestAppContext) {
+        use workspace_core::mail::{DraftBody, DraftFields};
+
+        let (compose, ui) =
+            cx.add_window_view(|_, cx| MailCompose::new(ComposeMode::New, Language::Ru, cx));
+        ui.simulate_resize(gpui::size(px(702.), px(700.)));
+        let state = ComposeState {
+            editable: true,
+            stored: true,
+            checking_delivery: false,
+            reload_draft: false,
+            status: None,
+        };
+        ui.update(|_, app| {
+            compose.update(app, |view, cx| {
+                view.open_live(
+                    ComposeMode::New,
+                    DraftFields {
+                        body: DraftBody {
+                            text: "Строка длинного письма.\n".repeat(16),
+                            html: None,
+                        },
+                        ..DraftFields::default()
+                    },
+                    format!("{}@{}.example.test", "a".repeat(60), "mail.".repeat(20)),
+                    true,
+                    state,
+                    cx,
+                );
+                view.attachments.push(Attachment {
+                    id: 1,
+                    name: format!("{}.pdf", "длинное-имя-".repeat(15)),
+                    failed: false,
+                });
+            });
+        });
+        ui.run_until_parked();
+        let from = ui.debug_bounds("mail-compose-from").unwrap();
+        ui.simulate_click(from.center(), Modifiers::none());
+        ui.run_until_parked();
+
+        let subject = ui.debug_bounds("mail-compose-subject-row").unwrap();
+        let sender = ui.debug_bounds("mail-compose-sender-address").unwrap();
+        assert!(sender.left() > subject.left());
+        assert!(sender.right() <= subject.right() + px(1.));
+        let files = ui.debug_bounds("mail-compose-files").unwrap();
+        let labels = ui.debug_bounds("mail-attachment-labels").unwrap();
+        assert!(labels.top() >= files.top());
+        assert!(labels.bottom() <= files.bottom());
+        let editor = ui.debug_bounds("workspace-composer-editor").unwrap();
+
+        ui.update(|_, app| {
+            compose.update(app, |view, cx| {
+                view.set_live_state(
+                    ComposeState {
+                        editable: false,
+                        ..state
+                    },
+                    cx,
+                );
+            });
+        });
+        ui.run_until_parked();
+        let read_only = ui.debug_bounds("mail-compose-read-only-body").unwrap();
+        assert_eq!(read_only.size.width, editor.size.width);
+        assert_eq!(read_only.size.height + px(14.), editor.size.height);
+    }
+
     /// Заполненный редактор сохраняет размеры макета и прямой шов кнопки отправки.
     #[cfg(feature = "gpui-test")]
     #[gpui::test]

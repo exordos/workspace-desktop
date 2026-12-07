@@ -660,6 +660,14 @@ fn bulk_key_grants_use_persisted_requests_from_other_topics(cx: &mut TestAppCont
         |ui| ui.debug_bounds("workspace-composer-editor").is_some(),
     );
     let inline = format!("grant-protected-key-{}", requests[0].0).leak();
+    let summary = format!("history-service-toggle-{}", requests[0].0).leak();
+    until(
+        ui,
+        "служебная история доступна через свёрнутый разделитель",
+        |ui| ui.debug_bounds(summary).is_some(),
+    );
+    assert!(ui.debug_bounds(inline).is_none());
+    click(ui, summary);
     until(
         ui,
         "неавторизованный отказ не скрывает выдачу рядом с запросом",
@@ -1306,6 +1314,20 @@ fn protected_preview_after_commit(cx: &mut TestAppContext, change: PreviewInvali
     }
     ui.update(|window, app| window.draw(app).clear());
     let tile = ui.debug_bounds(card).unwrap();
+    if card == QUOTED_CARD {
+        let quote_text_bounds = ui
+            .debug_bounds("history-protected-quote-00000000-0000-0000-0000-0000000000ba-0")
+            .expect("у миниатюры есть текст цитаты");
+        assert_eq!(tile.size.width, px(48.));
+        assert!(
+            tile.right() + px(7.) <= quote_text_bounds.left(),
+            "миниатюра должна стоять слева от текста цитаты"
+        );
+        assert!(
+            tile.top() <= quote_text_bounds.top() && tile.bottom() >= quote_text_bounds.top(),
+            "миниатюра и текст должны начинаться в одной строке"
+        );
+    }
     let history = ui.debug_bounds("conversation-history-focus").unwrap();
     assert!(tile.intersects(&history), "видна часть кадра для клика");
     let point = tile.intersect(&history).center();
@@ -1733,6 +1755,24 @@ fn encrypted_composer_and_key_exchange_use_authenticated_wire(cx: &mut TestAppCo
     click(ui, CHAT_ROW);
     let grant = format!("grant-protected-key-{first}").leak();
     let reject = format!("reject-protected-key-{second}").leak();
+    let summaries: [&'static str; 2] =
+        [first, second].map(|id| format!("history-service-toggle-{id}").leak() as &'static str);
+    until(
+        ui,
+        "показан разделитель исторических событий",
+        |ui| {
+            summaries
+                .iter()
+                .any(|selector| ui.debug_bounds(selector).is_some())
+        },
+    );
+    assert!(ui.debug_bounds(grant).is_none());
+    assert!(ui.debug_bounds(reject).is_none());
+    let summary = summaries
+        .into_iter()
+        .find(|selector| ui.debug_bounds(selector).is_some())
+        .unwrap();
+    click(ui, summary);
     until(
         ui,
         "обе служебные строки доступны владельцу чата",

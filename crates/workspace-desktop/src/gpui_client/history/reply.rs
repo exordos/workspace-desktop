@@ -8,7 +8,7 @@ use std::{
 
 use gpui::{
     Context, Div, FocusHandle, HighlightStyle, KeyDownEvent, MouseButton, Pixels, Point,
-    SharedString, Stateful, StyledText, TextLayout, WeakEntity, Window, div, prelude::*,
+    SharedString, Stateful, TextLayout, WeakEntity, Window, div, prelude::*,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
@@ -19,7 +19,11 @@ use workspace_core::messenger::{
     references::{WorkspaceReferenceTarget, external_link_references},
 };
 
-use super::{Conversation, State, inline_references::references, message_menu::MenuHit};
+use super::{
+    Conversation, State,
+    inline_references::{measure_styled_text, references},
+    message_menu::MenuHit,
+};
 use crate::gpui_client::{
     composer::{ReplyAction, ReplyQuote, ReplyText, short_reply_text},
     preferences::Language,
@@ -201,60 +205,29 @@ impl ReplyControls {
         }
     }
 
-    /// Показывает часть тела и сохраняет выделение в координатах исходного сообщения.
+    /// Показывает участок подписи с резервом времени и выделением по исходным байтам.
     pub(super) fn selectable_span(
         &self,
         id: Uuid,
         body: &SharedString,
         span: Range<usize>,
         visible: SharedString,
-        palette: Palette,
+        tail_suffix: Option<&str>,
+        (palette, window): (Palette, &Window),
     ) -> Stateful<Div> {
-        self.selectable_text(id, body, span, visible, None, palette)
-            .0
-    }
-
-    /// Добавляет резерв времени к последнему участку подписи, не меняя границы выделения.
-    pub(super) fn selectable_span_with_tail(
-        &self,
-        id: Uuid,
-        body: &SharedString,
-        span: Range<usize>,
-        visible: SharedString,
-        tail_suffix: &str,
-        palette: Palette,
-    ) -> Stateful<Div> {
-        let mut text = visible.to_string();
-        text.push_str(BUBBLE_TAIL_BREAK);
-        let tail_start = text.len();
-        text.push_str(tail_suffix);
-        self.selectable_text(
-            id,
-            body,
-            span,
-            text.into(),
-            Some(tail_start..tail_start + tail_suffix.len()),
-            palette,
-        )
-        .0
-    }
-
-    /// Возвращает текст и его фактическую разметку для выделения и фиксации позиции.
-    fn selectable_text(
-        &self,
-        id: Uuid,
-        body: &SharedString,
-        span: Range<usize>,
-        visible: SharedString,
-        tail_range: Option<Range<usize>>,
-        palette: Palette,
-    ) -> (Stateful<Div>, TextLayout) {
+        let displayed_body_end = visible.len();
+        let (visible, tail_range) = if let Some(suffix) = tail_suffix {
+            let mut text = visible.to_string();
+            text.push_str(BUBBLE_TAIL_BREAK);
+            let tail_start = text.len();
+            text.push_str(suffix);
+            (text.into(), Some(tail_start..tail_start + suffix.len()))
+        } else {
+            (visible, None)
+        };
         let body = body.clone();
         let start = span.start;
         let end = span.end;
-        let displayed_body_end = tail_range.as_ref().map_or(visible.len(), |range| {
-            range.start.saturating_sub(BUBBLE_TAIL_BREAK.len())
-        });
         let range = self.source_range(id, &body, span);
         let mut highlights = range
             .map(|range| {
@@ -271,12 +244,13 @@ impl ReplyControls {
             highlights.push((
                 tail_range,
                 HighlightStyle {
-                    color: Some(palette.text.opacity(0.)),
+                    fade_out: Some(1.),
                     ..HighlightStyle::default()
                 },
             ));
         }
-        let styled = StyledText::new(visible.clone()).with_highlights(highlights);
+        let mut text = text_role(palette, TextRole::Body);
+        let (styled, width) = measure_styled_text(visible.clone(), highlights, &mut text, window);
         let layout = styled.layout().clone();
         let drag_layout = layout.clone();
         let mouse_layout = layout.clone();
@@ -286,7 +260,9 @@ impl ReplyControls {
         let controls = self.clone();
         let drag = self.clone();
         let drag_visible = visible.clone();
-        let element = text_role(palette, TextRole::Body)
+        text.w(width)
+            .min_w_0()
+            .max_w_full()
             .id(SharedString::from(format!(
                 "selectable-history-{id}-{start}"
             )))
@@ -327,8 +303,7 @@ impl ReplyControls {
                     drag.extend_selection(id, start..=end, index, window);
                 }
             })
-            .child(styled);
-        (element, layout)
+            .child(styled)
     }
 
     /// Сохраняет выделение и передаёт правый клик в меню сообщения.
@@ -778,7 +753,7 @@ mod tests {
 
 #[cfg(all(test, feature = "gpui-test"))]
 mod tail_selection_gpui_tests {
-    use gpui::{Context, Render, TestAppContext, div, px, size};
+    use gpui::{Context, Render, StyledText, TestAppContext, div, px, size};
 
     use super::*;
     use crate::gpui_client::ui::{Palette, TextRole, text_role};

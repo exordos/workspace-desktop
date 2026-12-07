@@ -1,8 +1,8 @@
 //! Компоненты чатов: аватары, счётчики, строки каталога и пузыри сообщений.
 
 use gpui::{
-    AnyElement, App, Corners, Div, ElementId, FocusHandle, Hsla, ImageSource, ObjectFit, Pixels,
-    SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgba,
+    AnyElement, App, Corners, Div, ElementId, FocusHandle, FontWeight, Hsla, ImageSource,
+    ObjectFit, Pixels, SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -517,6 +517,7 @@ impl BubbleTailReserve {
         &self.suffix
     }
 
+    #[cfg(all(test, feature = "gpui-test"))]
     /// Добавляет резерв к отображаемому тексту, не меняя исходное тело.
     pub(in crate::gpui_client) fn append(&self, text: &str) -> SharedString {
         let mut visible =
@@ -529,6 +530,9 @@ impl BubbleTailReserve {
 }
 
 impl MessageBubble {
+    /// Горизонтальные поля подписи и карточек файлов под медиа.
+    pub(in crate::gpui_client) const MEDIA_CAPTION_PADDING_X: Pixels = px(12.);
+
     /// Рисует отдельный пузырь и переносит длинное сообщение по доступной ширине.
     pub fn render(self, palette: Palette) -> Div {
         self.render_with_content(palette, None, true, None, None, false)
@@ -570,13 +574,13 @@ impl MessageBubble {
         corners
     }
 
-    /// Прижимает медиа к краям пузыря, а одиночное фото позволяет ужать бабл до рамки.
+    /// Прижимает медиа к краям бабла и ограничивает подпись шириной поверхности.
     pub(in crate::gpui_client) fn render_with_media(
         self,
         palette: Palette,
         media: Div,
         caption: Option<BubbleContent>,
-        shrink_to_media: bool,
+        preferred_width: Option<Pixels>,
         ends_group: bool,
         accessory: Option<AnyElement>,
         overlay: Option<AnyElement>,
@@ -588,51 +592,57 @@ impl MessageBubble {
         } else {
             (None, metadata)
         };
-        let bubble = self
-            .surface(palette, ends_group)
-            .when(!shrink_to_media, |bubble| bubble.w_full())
-            .children(
-                self.author_label(palette)
-                    .map(|author| author.px(px(12.)).pt(px(8.)).pb_1()),
-            )
-            .child(media.relative().children(media_metadata.map(|time| {
-                time.absolute()
-                    .right_2()
-                    .bottom_2()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_full()
-                    .bg(rgba(0x000000a6))
-                    .debug_selector(|| "history-media-time".into())
-            })))
-            .children(caption.map(|caption| {
-                let has_tail = matches!(caption, BubbleContent::InlineTail(_));
-                let caption = match caption {
-                    // Интерактивный текст не задаёт ширину сам, поэтому отдаём ему свободное место.
-                    BubbleContent::Inline(content) => BubbleContent::Inline(
-                        div().flex_1().min_w_0().child(content).into_any_element(),
-                    ),
-                    BubbleContent::InlineTail(content) => BubbleContent::InlineTail(
-                        div().flex_1().min_w_0().child(content).into_any_element(),
-                    ),
-                    blocks => blocks,
-                };
-                let rendered = caption.render(caption_metadata);
-                if has_tail {
-                    div().px(px(12.)).py(px(8.)).child(rendered)
-                } else {
-                    rendered.px(px(12.)).py(px(8.))
-                }
-            }))
-            .children(accessory.map(|accessory| {
+        let surface = self.surface(palette, ends_group);
+        // История передаёт ширину фото с учётом соседних карточек файлов.
+        let bubble = match preferred_width {
+            Some(width) => surface.w(width),
+            None => surface.w_full(),
+        }
+        .children(
+            self.author_label(palette)
+                .map(|author| author.px(px(12.)).pt(px(8.)).pb_1()),
+        )
+        .child(media.relative().children(media_metadata.map(|time| {
+            time.absolute()
+                .right_2()
+                .bottom_2()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .bg(rgba(0x000000a6))
+                .debug_selector(|| "history-media-time".into())
+        })))
+        .children(caption.map(|caption| {
+            let has_tail = matches!(caption, BubbleContent::InlineTail(_));
+            let caption = match caption {
+                // Интерактивный текст не задаёт ширину сам, поэтому отдаём ему свободное место.
+                BubbleContent::Inline(content) => BubbleContent::Inline(
+                    div().flex_1().min_w_0().child(content).into_any_element(),
+                ),
+                BubbleContent::InlineTail(content) => BubbleContent::InlineTail(
+                    div().flex_1().min_w_0().child(content).into_any_element(),
+                ),
+                blocks => blocks,
+            };
+            let rendered = caption.render(caption_metadata);
+            if has_tail {
                 div()
-                    .px(px(12.))
-                    .pb(px(8.))
-                    .when(time_on_media, |footer| footer.pt(px(8.)))
-                    .child(accessory)
-            }))
-            .children(overlay)
-            .debug_selector(|| "history-media-bubble".into());
+                    .px(Self::MEDIA_CAPTION_PADDING_X)
+                    .py(px(8.))
+                    .child(rendered)
+            } else {
+                rendered.px(Self::MEDIA_CAPTION_PADDING_X).py(px(8.))
+            }
+        }))
+        .children(accessory.map(|accessory| {
+            div()
+                .px(px(12.))
+                .pb(px(8.))
+                .when(time_on_media, |footer| footer.pt(px(8.)))
+                .child(accessory)
+        }))
+        .children(overlay)
+        .debug_selector(|| "history-media-bubble".into());
         self.align(bubble)
     }
 
@@ -658,7 +668,7 @@ impl MessageBubble {
             .when(full_width, |bubble| bubble.w_full())
             .px(px(12.))
             .py(px(8.))
-            .children(self.author_label(palette))
+            .children(self.author_label(palette).map(|author| author.mb_1()))
             .child(body)
             .children(accessory)
             .children(overlay);
@@ -690,11 +700,11 @@ impl MessageBubble {
                 .flex_none()
                 .items_center()
                 .gap(px(4.))
-                .children(
-                    self.time
-                        .clone()
-                        .map(|time| label(palette, TextRole::Caption, time).text_color(color)),
-                )
+                .children(self.time.clone().map(|time| {
+                    label(palette, TextRole::Caption, time)
+                        .line_height(px(16.))
+                        .text_color(color)
+                }))
                 .children(status)
                 .debug_selector(|| "message-meta".into())
         })
@@ -756,6 +766,7 @@ impl MessageBubble {
             .relative()
             .max_w(relative(0.88))
             .min_w_0()
+            .shadow_sm()
             .debug_selector(|| "message-bubble-surface".into())
             .bg(if self.own {
                 palette.message_own
@@ -764,14 +775,22 @@ impl MessageBubble {
             })
     }
 
-    /// Показывает автора в начале группы сообщений.
+    /// Показывает автора внутри пузыря в начале обычной группы.
     pub(super) fn author_label(&self, palette: Palette) -> Option<Div> {
         self.author.as_ref().map(|author| {
-            label(palette, TextRole::Label, one_line(author))
-                .text_color(palette.accent)
-                .whitespace_nowrap()
-                .overflow_hidden()
+            message_author(palette, author).debug_selector(|| "message-bubble-author".into())
         })
+    }
+
+    /// Переносит подпись автора над пузырём входящего защищённого сообщения.
+    pub(in crate::gpui_client) fn take_author_header(&mut self, palette: Palette) -> Option<Div> {
+        let author = self.author.take()?;
+        Some(
+            message_author(palette, &author)
+                .max_w(relative(0.88))
+                .text_color(palette.text_secondary)
+                .debug_selector(|| "message-bubble-external-author".into()),
+        )
     }
 
     /// Оставляет входящие слева и исходящие справа в ширине той же строки.
@@ -783,6 +802,15 @@ impl MessageBubble {
             .when(self.own, |row| row.justify_end())
             .child(bubble)
     }
+}
+
+/// Рисует имя автора одной компактной строкой.
+fn message_author(palette: Palette, author: &str) -> Div {
+    label(palette, TextRole::Caption, one_line(author))
+        .line_height(px(16.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.accent)
+        .truncate()
 }
 
 /// Размещает подпись и время в одной строке, когда для них достаточно места.
@@ -822,12 +850,9 @@ fn message_blocks(content: AnyElement, reactions: Vec<AnyElement>, metadata: Opt
             }))
             .debug_selector(|| "message-block-footer".into())
     });
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .child(content)
-        .children(footer)
+    // У flex-колонки GPUI сначала измеряет текст в нулевой ширине. Блочная
+    // раскладка берёт естественную ширину текста до переноса по границе бабла.
+    div().min_w_0().child(content).children(footer)
 }
 
 /// Уменьшает радиус со стороны автора, чтобы соседние пузыри выглядели как группа.
@@ -895,7 +920,7 @@ mod radius_tests {
                             .h(px(100.))
                             .debug_selector(|| "wide-message-media".into()),
                         None,
-                        false,
+                        None,
                         true,
                         None,
                         None,
@@ -973,6 +998,79 @@ mod radius_tests {
     }
 
     #[cfg(feature = "gpui-test")]
+    /// Перенос автора над узким входящим пузырём сохраняет ширину тела и место времени.
+    #[gpui::test]
+    fn message_bubble_keeps_external_author_and_time_in_narrow_row(cx: &mut gpui::TestAppContext) {
+        /// Показывает короткое сообщение с именем, которое шире всей строки.
+        struct IncomingMessage {
+            external_author: bool, // Выбирает положение подписи в начале группы.
+        }
+
+        impl gpui::Render for IncomingMessage {
+            /// Использует тот же пузырь внутри и с вынесенной подписью.
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let palette = Palette::for_window(window, cx);
+                let mut message = MessageBubble {
+                    author: Some("Имя участника с длинной подписью ".repeat(4).into()),
+                    body: "Короткий текст".into(),
+                    time: Some("10:32".into()),
+                    own: false,
+                    delivery: None,
+                };
+                let author = self
+                    .external_author
+                    .then(|| message.take_author_header(palette))
+                    .flatten();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(author)
+                    .child(message.render(palette))
+                    .debug_selector(|| "narrow-message-row".into())
+            }
+        }
+
+        let (_, ui) = cx.add_window_view(|_, _| IncomingMessage {
+            external_author: false,
+        });
+        ui.simulate_resize(gpui::size(px(220.), px(360.)));
+        ui.run_until_parked();
+        let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
+        let inner_author = ui.debug_bounds("message-bubble-author").unwrap();
+        assert!(inner_author.top() >= bubble.top());
+        assert!(inner_author.bottom() <= bubble.bottom());
+        assert!(ui.debug_bounds("message-bubble-external-author").is_none());
+
+        // Новое окно исключает селекторы из старых кадров тестовой платформы.
+        let (_, ui) = cx.add_window_view(|_, _| IncomingMessage {
+            external_author: true,
+        });
+        ui.simulate_resize(gpui::size(px(220.), px(360.)));
+        ui.run_until_parked();
+        let row = ui.debug_bounds("narrow-message-row").unwrap();
+        let bubble = ui.debug_bounds("message-bubble-surface").unwrap();
+        let author = ui.debug_bounds("message-bubble-external-author").unwrap();
+        let time = ui.debug_bounds("message-meta").unwrap();
+        assert!(author.bottom() + px(4.) <= bubble.top());
+        assert_eq!(author.left(), bubble.left());
+        assert!(author.size.width <= row.size.width * 0.88 + px(1.));
+        assert!(bubble.size.width <= row.size.width * 0.88 + px(1.));
+        assert!(
+            bubble.size.height <= px(40.),
+            "время должно помещаться рядом с текстом"
+        );
+        assert!(time.top() >= bubble.top() && time.bottom() <= bubble.bottom());
+        assert!(time.right() <= bubble.right());
+        assert!(ui.debug_bounds("message-bubble-author").is_none());
+    }
+
+    #[cfg(feature = "gpui-test")]
     /// Время занимает зарезервированное место внизу последней строки текста.
     #[gpui::test]
     fn message_tail_reserve_keeps_metadata_on_the_last_text_line(cx: &mut gpui::TestAppContext) {
@@ -1008,7 +1106,7 @@ mod radius_tests {
                 let styled = gpui::StyledText::new(visible.clone()).with_highlights([(
                     body.len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
                     gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
+                        fade_out: Some(1.),
                         ..Default::default()
                     },
                 )]);
@@ -1125,11 +1223,13 @@ mod radius_tests {
     }
 
     #[cfg(feature = "gpui-test")]
-    /// Короткая подпись под широким медиа остаётся в одной строке рядом со временем.
+    /// Переносит подпись по ширине медиа, включая отдельную рамку узкого фото.
     #[gpui::test]
     fn media_caption_keeps_available_width(cx: &mut gpui::TestAppContext) {
-        /// Показывает пузырь с медиа и короткой подписью.
-        struct CaptionExample;
+        /// Показывает подпись под широким медиа или отдельным фото.
+        struct CaptionExample {
+            photo_width: Option<Pixels>, // Явная ширина отдельного фото.
+        }
         impl gpui::Render for CaptionExample {
             /// Собирает подпись тем же способом, что и история.
             fn render(
@@ -1146,11 +1246,16 @@ mod radius_tests {
                     delivery: None,
                 };
                 let reserve = message.tail_reserve(palette, window).unwrap();
-                let visible = reserve.append("Отец");
+                let text = if self.photo_width.is_some() {
+                    "Длинная подпись должна переноситься в пределах узкого кадра"
+                } else {
+                    "Отец"
+                };
+                let visible = reserve.append(text);
                 let caption_text = gpui::StyledText::new(visible.clone()).with_highlights([(
-                    "Отец".len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
+                    text.len() + BUBBLE_TAIL_BREAK.len()..visible.len(),
                     gpui::HighlightStyle {
-                        color: Some(palette.text.opacity(0.)),
+                        fade_out: Some(1.),
                         ..Default::default()
                     },
                 )]);
@@ -1162,6 +1267,7 @@ mod radius_tests {
                     .gap_1()
                     .child(
                         super::super::text_role(palette, TextRole::Body)
+                            .when(self.photo_width.is_some(), |text| text.w(px(480.)))
                             .min_w_0()
                             .max_w_full()
                             .child(caption_text)
@@ -1169,16 +1275,16 @@ mod radius_tests {
                     );
                 message.render_with_media(
                     palette,
-                    div().w(px(400.)).h(px(100.)),
+                    div().w(self.photo_width.unwrap_or(px(400.))).h(px(100.)),
                     Some(BubbleContent::InlineTail(caption.into_any_element())),
-                    false,
+                    self.photo_width,
                     true,
                     None,
                     None,
                 )
             }
         }
-        let (_, ui) = cx.add_window_view(|_, _| CaptionExample);
+        let (example, ui) = cx.add_window_view(|_, _| CaptionExample { photo_width: None });
         let text = ui.debug_bounds("caption-text").unwrap();
         let body = ui.debug_bounds("message-body").unwrap();
         let meta = ui.debug_bounds("message-meta").unwrap();
@@ -1188,6 +1294,20 @@ mod radius_tests {
         );
         assert_eq!(meta.bottom(), body.bottom());
         assert_eq!(meta.right(), body.right());
+
+        let photo_width = px(150.);
+        ui.update(|_, app| {
+            example.update(app, |example, cx| {
+                example.photo_width = Some(photo_width);
+                cx.notify();
+            });
+        });
+        ui.run_until_parked();
+        let photo = ui.debug_bounds("history-media-bubble").unwrap();
+        let caption = ui.debug_bounds("caption-text").unwrap();
+        assert_eq!(photo.size.width, photo_width);
+        assert!(caption.right() <= photo.right());
+        assert!(caption.size.height > px(20.));
     }
 
     /// Проверяет четыре формы пузыря по направлению и месту сообщения в группе.

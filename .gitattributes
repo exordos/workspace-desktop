@@ -1,0 +1,2 @@
+tools/workspace-stand/stand.sh text eol=lf
+tools/workspace-stand/backend.conf text eol=lf

@@ -2,7 +2,7 @@
 
 use crate::gpui_client::{
     Language,
-    ui::{Button, Icon, Palette, TextRole, label},
+    ui::{Button, Icon, Palette, TextRole, ellipsized_label},
 };
 use gpui::{App, Div, ElementId, FocusHandle, Stateful, Window, div, prelude::*, px};
 
@@ -57,6 +57,10 @@ pub(in crate::gpui_client) fn attachment_card_focused(
 ) -> Stateful<Div> {
     let mut action = Button::new(id, "");
     action.disabled = availability.0;
+    let detail_palette = Palette {
+        text: palette.text_secondary,
+        ..palette
+    };
     action
         .render(palette, availability.1, on_activate)
         .w(px(240.))
@@ -79,13 +83,20 @@ pub(in crate::gpui_client) fn attachment_card_focused(
             div()
                 .flex()
                 .flex_col()
+                .flex_1()
                 .min_w_0()
-                .child(label(palette, TextRole::Label, name).overflow_hidden())
-                .child(label(palette, TextRole::Label, detail).text_color(palette.text_secondary)),
+                .child(ellipsized_label(
+                    palette,
+                    TextRole::Label,
+                    name.replace(['\r', '\n'], " "),
+                ))
+                .child(
+                    ellipsized_label(detail_palette, TextRole::Label, detail),
+                )
+                .debug_selector(|| "mail-attachment-labels".into()),
         )
-        .child(div().flex_1())
         .when(availability.1.is_none(), |card| {
-            card.child(Icon::Close.element(px(28.), palette.icon))
+            card.child(Icon::Close.element(px(28.), palette.icon).flex_none())
         })
         .tooltip(move |_, app| {
             crate::gpui_client::ui::popup::tooltip(palette, action_label.into(), app)

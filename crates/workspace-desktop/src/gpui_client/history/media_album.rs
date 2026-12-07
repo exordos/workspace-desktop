@@ -41,13 +41,13 @@ struct SingleImageLayout {
     crop: bool,        // Крайние пропорции требуют обрезки исходника.
 }
 
-/// Делит подборку на группы или подбирает ограниченную рамку для одиночного фото.
+/// Делит подборку на группы и возвращает заданную ширину рамки для одиночного фото.
 pub(super) fn render(
     items: &[Item],
     corners: Corners<Pixels>,
     single_image: bool,
     mut card: impl FnMut(usize, Tile) -> Stateful<Div>,
-) -> Div {
+) -> (Div, Option<Pixels>) {
     if single_image && let [item] = items {
         let layout = single_image_layout(item.1);
         let tile = Tile {
@@ -56,7 +56,8 @@ pub(super) fn render(
             corners,
         };
         let frame = card(item.0, tile).absolute().inset_0();
-        return sized_single_image(layout, frame);
+        let width = layout.max_width;
+        return (sized_single_image(layout, frame), Some(width));
     }
 
     let mut album = div().w_full().flex().flex_col().gap(GAP);
@@ -123,7 +124,7 @@ pub(super) fn render(
         };
         album = album.child(group);
     }
-    album
+    (album, None)
 }
 
 /// Оставляет портрету место слева, остальные кадры складывает справа.

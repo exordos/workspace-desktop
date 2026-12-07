@@ -238,12 +238,33 @@ fn protected_call_waits_for_confirmation_and_replaces_join_on_key_removal(cx: &m
         "подтверждённое сообщение показывает кнопку входа",
         |ui| ui.debug_bounds(join).is_some(),
     );
+    let former_join = ui.debug_bounds(join).unwrap().center();
     engine.remove_key(&activation, stream, key).unwrap();
+    let locked: &'static str = format!("history-encrypted-{message_id}-locked").leak();
     until(
         ui,
-        "удаление ключа закрывает действие входа из истории",
-        |ui| ui.debug_bounds(join).is_none(),
+        "удаление ключа заменяет карточку звонка закрытым сообщением",
+        |ui| {
+            let closed = ui.read(|app| {
+                client
+                    .read(app)
+                    .conversation
+                    .as_ref()
+                    .and_then(|view| view.read(app).tested_history_encryption_state(message_id))
+                    == Some("locked")
+            });
+            closed && ui.debug_bounds(locked).is_some()
+        },
     );
+    // GPUI может сохранить координаты исчезнувшего селектора, но не его обработчик.
+    let marker = "https://workspace.test/test-revoked-call";
+    ui.update(|window, app| {
+        window.draw(app).clear();
+        app.open_url(marker);
+    });
+    ui.simulate_click(former_join, Modifiers::none());
+    ui.run_until_parked();
+    assert_eq!(ui.opened_url().as_deref(), Some(marker));
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

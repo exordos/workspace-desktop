@@ -39,15 +39,24 @@ impl MailReader {
         cx.notify();
     }
 
-    /// Показывает подтверждённые флаги и кнопку переноса, если есть назначения.
-    pub(super) fn live_toolbar(
+    /// Раскладывает доступные серверные действия по двум группам.
+    pub(super) fn live_actions(
         &self,
+        mut left: Div,
         palette: Palette,
         message: &ReaderMessage,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let mut bar = div().flex().flex_wrap().gap(px(8.));
+    ) -> (Div, Div) {
+        let restore = matches!(self.actions.trash, Some(MessageAction::Restore(_)));
+        let mut right = action_group();
         for (focus, id, key, icon, action) in [
+            (
+                16,
+                "reader-archive",
+                "mail.reader.archive",
+                Icon::MailInventory,
+                self.actions.archive.map(MessageAction::Move),
+            ),
             (
                 1,
                 "reader-read",
@@ -57,70 +66,7 @@ impl MailReader {
                     "mail.reader.read"
                 },
                 Icon::Envelope,
-                MessageAction::Read(!message.read),
-            ),
-            (
-                2,
-                "reader-star",
-                if message.starred {
-                    "mail.reader.unstar"
-                } else {
-                    "mail.reader.star"
-                },
-                if message.starred {
-                    Icon::Star
-                } else {
-                    Icon::MailStar
-                },
-                MessageAction::Star(!message.starred),
-            ),
-        ] {
-            let reader = cx.weak_entity();
-            let title = self.language.tr(key);
-            let mut button = Button::new(id, "");
-            button.icon = Some(icon);
-            button.disabled = self.actions.disabled;
-            bar = bar.child(
-                button
-                    .render_with_icon_size(
-                        palette,
-                        Some(&self.focus[focus]),
-                        px(28.),
-                        move |_, app| {
-                            let _ =
-                                reader.update(app, |_, cx| cx.emit(ReaderEvent::Change(action)));
-                        },
-                    )
-                    .size(px(40.))
-                    .debug_selector(move || id.into())
-                    .tooltip(move |_, app| tooltip(palette, title.into(), app)),
-            );
-        }
-        if !self.actions.folders.is_empty() {
-            let reader = cx.weak_entity();
-            let mut button = Button::new("reader-move", self.language.tr("mail.page.move"));
-            button.icon = Some(Icon::Folder);
-            button.disabled = self.actions.disabled;
-            bar = bar.child(
-                button
-                    .render(palette, Some(&self.focus[3]), move |_, app| {
-                        let _ = reader.update(app, |reader, cx| {
-                            reader.move_open = !reader.move_open;
-                            cx.notify();
-                        });
-                    })
-                    .debug_selector(|| "reader-move".into()),
-            );
-        }
-        let archive = self.actions.archive.map(MessageAction::Move);
-        let restore = matches!(self.actions.trash, Some(MessageAction::Restore(_)));
-        for (focus, id, key, icon, action) in [
-            (
-                16,
-                "reader-archive",
-                "mail.reader.archive",
-                Icon::MailInventory,
-                archive,
+                Some(MessageAction::Read(!message.read)),
             ),
             if restore {
                 (
@@ -139,18 +85,61 @@ impl MailReader {
                     self.actions.trash,
                 )
             },
+            (
+                2,
+                "reader-star",
+                if message.starred {
+                    "mail.reader.unstar"
+                } else {
+                    "mail.reader.star"
+                },
+                if message.starred {
+                    Icon::Star
+                } else {
+                    Icon::MailStar
+                },
+                Some(MessageAction::Star(!message.starred)),
+            ),
         ] {
             let Some(action) = action else { continue };
             let reader = cx.weak_entity();
-            let mut button = Button::new(id, self.language.tr(key));
-            button.icon = Some(icon);
-            button.disabled = self.actions.disabled;
-            bar = bar.child(
-                button
-                    .render(palette, Some(&self.focus[focus]), move |_, app| {
-                        let _ = reader.update(app, |_, cx| cx.emit(ReaderEvent::Change(action)));
-                    })
-                    .debug_selector(move || id.into()),
+            let button = action_button(
+                id,
+                palette,
+                icon,
+                self.language.tr(key),
+                Some(&self.focus[focus]),
+                (!self.actions.disabled).then_some(move |_: &mut Window, app: &mut App| {
+                    let _ = reader.update(app, |_, cx| cx.emit(ReaderEvent::Change(action)));
+                }),
+            )
+            .debug_selector(move || id.into())
+            .when(matches!(action, MessageAction::Read(false)), |button| {
+                with_unread_dot(button, palette, !self.actions.disabled)
+            });
+            if matches!(action, MessageAction::Star(_)) {
+                right = right.child(button);
+            } else {
+                left = left.child(button);
+            }
+        }
+        if !self.actions.folders.is_empty() {
+            let reader = cx.weak_entity();
+            left = left.child(
+                action_button(
+                    "reader-move",
+                    palette,
+                    Icon::Folder,
+                    self.language.tr("mail.page.move"),
+                    Some(&self.focus[3]),
+                    (!self.actions.disabled).then_some(move |_: &mut Window, app: &mut App| {
+                        let _ = reader.update(app, |reader, cx| {
+                            reader.move_open = !reader.move_open;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .debug_selector(|| "reader-move".into()),
             );
         }
         if self.actions.delete
@@ -162,23 +151,22 @@ impl MailReader {
             } else {
                 "mail.page.deleteForever"
             };
-            let mut button = Button::new("reader-delete-forever", self.language.tr(key));
-            button.icon = Some(Icon::MailDelete);
-            bar = bar.child(
-                button
-                    .render(palette, Some(&self.focus[18]), move |_, app| {
+            left = left.child(
+                action_button(
+                    "reader-delete-forever",
+                    palette,
+                    Icon::MailDelete,
+                    self.language.tr(key),
+                    Some(&self.focus[18]),
+                    Some(move |_: &mut Window, app: &mut App| {
                         let _ =
                             reader.update(app, |_, cx| cx.emit(ReaderEvent::PermanentDelete(id)));
-                    })
-                    .debug_selector(|| "reader-delete-forever".into()),
+                    }),
+                )
+                .debug_selector(|| "reader-delete-forever".into()),
             );
         }
-        bar.child(self.reply_actions(
-            palette,
-            ["reader-reply", "reader-reply-all", "reader-forward"],
-            7,
-            cx,
-        ))
+        (left, right)
     }
 
     /// Показывает список допустимых папок и отправляет UUID выбранной.
@@ -241,11 +229,14 @@ impl MailReader {
         let reader = cx.weak_entity();
         Some(
             div()
+                .flex_none()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(8.))
                 .child(
                     label(palette, TextRole::Label, self.language.tr(key))
+                        .min_w_0()
                         .debug_selector(|| "reader-change-status".into()),
                 )
                 .when(self.actions.retry, |row| {
