@@ -102,7 +102,7 @@ struct Request<T, U> {
 
 /// Три канала рабочего сценария: загрузка истории, проверка темы и запись очереди.
 struct Requests {
-    history: mpsc::Receiver<Request<(ConversationAddress, Load), ConversationReply<LoadResult>>>, // Открытие и обновление.
+    history: mpsc::Receiver<HistoryRequest>, // Открытие и обновление.
     resolve: mpsc::Receiver<
         Request<
             ConversationAddress,
@@ -113,6 +113,10 @@ struct Requests {
     >, // Проверка темы.
     save: mpsc::Receiver<Request<Submission, ConversationReply<QueueWriteOutcome>>>, // Сохранение снимка.
 }
+
+/// Запрос страницы вместе с UUID исходящих строк, которые уже мог видеть пользователь.
+type HistoryRequest =
+    Request<(ConversationAddress, Load, Vec<Uuid>), ConversationReply<LoadResult>>;
 
 /// Создаёт поток запросов с задержанным ответом.
 fn send_request<T: Send + 'static, U: Send + 'static>(
@@ -168,9 +172,9 @@ fn conversation_with_panel(
     let (history, history_rx) = mpsc::channel();
     let (resolve, resolve_rx) = mpsc::channel();
     let (save, save_rx) = mpsc::channel();
-    let source: Source = Arc::new(move |address, load, _, cache| {
+    let source: Source = Arc::new(move |address, load, outgoing, _, cache| {
         drop(cache);
-        send_request(&history, (address, load))
+        send_request(&history, (address, load, outgoing))
     });
     let mut view = Conversation::with_source(address, source, None, None, cx);
     view.attach_composer(
@@ -229,17 +233,38 @@ fn publish_with_older(
     older: HistoryEdge,
     ui: &mut VisualTestContext,
 ) {
+    publish_with_edges(
+        requests,
+        expected,
+        messages,
+        (outbox, Vec::new()),
+        (older, HistoryEdge::End),
+        ui,
+    );
+}
+
+/// Публикует снимок истории с заданными краями окна.
+fn publish_with_edges(
+    requests: &Requests,
+    expected: Load,
+    messages: Vec<HistoryMessage>,
+    (outbox, sent): (Vec<OutboxEntry>, Vec<HistoryMessage>),
+    (older, newer): (HistoryEdge, HistoryEdge),
+    ui: &mut VisualTestContext,
+) {
     let Request {
-        input: (address, load),
+        input: (address, load, outgoing),
         reply,
     } = next(&requests.history, "снимок истории");
     assert_eq!(load, expected);
+    assert!(sent.iter().all(|message| outgoing.contains(&message.id)));
     let scope = address.route.scope;
     assert!(
         reply
             .send(ConversationReply {
                 address,
                 value: Ok(Some(Snapshot {
+                    sent,
                     first_unread: None,
                     unread_checked: false,
                     media_access: None,
@@ -247,7 +272,7 @@ fn publish_with_older(
                         id: 7,
                         scope,
                         older,
-                        newer: HistoryEdge::End,
+                        newer,
                         needs_refresh: false,
                         messages
                     },

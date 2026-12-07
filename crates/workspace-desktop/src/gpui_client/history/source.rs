@@ -7,7 +7,9 @@ use uuid::Uuid;
 use workspace_core::{
     messenger::history::{MediaAccess, OpenHistoryError},
     notification_target::NotificationTarget,
-    storage::{HistoryDirection, HistoryScope, HistoryWindow, OutboxEntry},
+    storage::{
+        HistoryDirection, HistoryEdge, HistoryMessage, HistoryScope, HistoryWindow, OutboxEntry,
+    },
 };
 
 use crate::gpui_client::{
@@ -35,7 +37,8 @@ impl Load {
 /// Снимок для экрана, связанный с проверенным окном истории.
 pub(super) struct Snapshot {
     pub window: HistoryWindow,             // Подтверждённое окно с краями.
-    pub outbox: Option<Vec<OutboxEntry>>,  // None при ошибке чтения очереди.
+    pub sent: Vec<HistoryMessage>, // Подтверждённые отправки, которые ещё впереди границы окна.
+    pub outbox: Option<Vec<OutboxEntry>>, // None при ошибке чтения очереди.
     pub media_access: Option<MediaAccess>, // Допуск после открытия разговора, если профиль настроил кэш.
     pub first_unread: Option<Uuid>,        // UUID для начальной позиции обычного открытия.
     pub unread_checked: bool,              // Окно охватывает проверенную точку непрочитанных.
@@ -67,11 +70,17 @@ impl From<OpenHistoryError> for Failure {
 /// Результат открытия или обновления. None означает, что локальное окно больше нельзя показывать.
 pub(super) type LoadResult = Result<Option<Snapshot>, Failure>;
 
+/// Сохраняет видимые строки очереди, пока клиент ждёт страницу с принятой отправкой.
+pub(super) fn shows_outbox(window: &HistoryWindow, sent: &[HistoryMessage]) -> bool {
+    window.newer == HistoryEdge::End || !sent.is_empty()
+}
+
 /// Запускает один запрос. Сохранённый хвост может прийти по отдельному каналу до сети.
 pub(super) type Source = Arc<
     dyn Fn(
         ConversationAddress,
         Load,
+        Vec<Uuid>,
         Uuid,
         oneshot::Sender<Snapshot>,
     ) -> BoxFuture<'static, ConversationReply<LoadResult>>,
@@ -79,13 +88,13 @@ pub(super) type Source = Arc<
 
 /// Подключает рабочий поток к запросам разговора.
 pub(super) fn runtime_source(runtime: RuntimeClient) -> Source {
-    Arc::new(move |address, load, op_id, cached| {
+    Arc::new(move |address, load, outgoing, op_id, cached| {
         let runtime = runtime.clone();
         Box::pin(async move {
             let response = runtime
                 .conversation(address, move |services, address| async move {
                     log::debug!("gpui_history op_id={op_id} event=worker_started");
-                    let result = fetch(&services, &address, load, cached).await;
+                    let result = fetch(&services, &address, load, &outgoing, cached).await;
                     log::debug!(
                         "gpui_history op_id={op_id} event=worker_completed success={}",
                         result.is_ok()
@@ -106,6 +115,7 @@ async fn fetch(
     services: &WorkerServices,
     address: &ConversationAddress,
     load: Load,
+    outgoing: &[Uuid],
     cached: oneshot::Sender<Snapshot>,
 ) -> LoadResult {
     let route = &address.route;
@@ -130,7 +140,7 @@ async fn fetch(
             let id = boundary.target.message_id;
             match around(services, address, id).await {
                 Ok((window, media_access)) => {
-                    let Some(mut snapshot) = read(services, address, window.id)? else {
+                    let Some(mut snapshot) = read(services, address, window.id, outgoing)? else {
                         continue;
                     };
                     if snapshot.window.messages.iter().any(|row| {
@@ -159,7 +169,7 @@ async fn fetch(
                 .await?;
             let media_access = opening.media_access();
             if let Some(window) = opening.cached.take() {
-                if let Some(mut snapshot) = read(services, address, window.id)? {
+                if let Some(mut snapshot) = read(services, address, window.id, outgoing)? {
                     snapshot.media_access = media_access.clone();
                     let _ = cached.send(snapshot);
                 }
@@ -193,25 +203,27 @@ async fn fetch(
                 other => (other?, None),
             }
         }
-        Load::Read(id) => return read(services, address, id),
+        Load::Read(id) => return read(services, address, id, outgoing),
         Load::RevalidateRead(id, changed) => {
             source
                 .refresh_history_read(sync, owner, generation, scope, id, changed)
                 .await?;
-            return read(services, address, id);
+            return read(services, address, id, outgoing);
         }
     };
-    Ok(read(services, address, window.id)?.map(|mut snapshot| {
-        snapshot.media_access = media_access;
-        // При конкурентном новом сообщении в хвосте границу подтвердит следующий вход
-        // либо серверная проверка префикса перед отправкой отметки.
-        snapshot.unread_checked = unread_checked
-            && window
-                .messages
-                .iter()
-                .all(|message| message.read == Some(true));
-        snapshot
-    }))
+    Ok(
+        read(services, address, window.id, outgoing)?.map(|mut snapshot| {
+            snapshot.media_access = media_access;
+            // При конкурентном новом сообщении в хвосте границу подтвердит следующий вход
+            // либо серверная проверка префикса перед отправкой отметки.
+            snapshot.unread_checked = unread_checked
+                && window
+                    .messages
+                    .iter()
+                    .all(|message| message.read == Some(true));
+            snapshot
+        }),
+    )
 }
 
 /// Использует подтверждение каталога, прежде чем искать непрочитанное в нативном разговоре.
@@ -264,7 +276,12 @@ async fn around(
 }
 
 /// Читает очередь перед историей. Если подтверждение придёт между чтениями, UI сверит UUID.
-fn read(services: &WorkerServices, address: &ConversationAddress, id: i64) -> LoadResult {
+fn read(
+    services: &WorkerServices,
+    address: &ConversationAddress,
+    id: i64,
+    outgoing: &[Uuid],
+) -> LoadResult {
     let route = &address.route;
     let outbox = if route.entry == ChatEntry::Archived {
         None
@@ -278,7 +295,28 @@ fn read(services: &WorkerServices, address: &ConversationAddress, id: i64) -> Lo
         .sync
         .refresh_history_window(&route.owner, address.generation, route.scope, id)
         .map_err(|_| Failure::Unavailable)?;
-    Ok(window.map(|window| Snapshot {
+    let Some(window) = window else {
+        return Ok(None);
+    };
+    let mut sent = Vec::new();
+    if !outgoing.is_empty() && !matches!(window.newer, HistoryEdge::More(_)) {
+        sent = services
+            .sync
+            .confirmed_outgoing(&route.owner, address.generation, route.scope, outgoing)
+            .map_err(|_| Failure::Unavailable)?;
+        // Показываем только свои строки за новым краем. История сохраняет собственные границы.
+        sent.retain(|message| {
+            window.messages.last().is_none_or(|last| {
+                (last.metadata.created_at.as_str(), last.id)
+                    < (message.metadata.created_at.as_str(), message.id)
+            })
+        });
+        sent.sort_unstable_by(|a, b| {
+            (a.metadata.created_at.as_str(), a.id).cmp(&(b.metadata.created_at.as_str(), b.id))
+        });
+    }
+    Ok(Some(Snapshot {
+        sent,
         window,
         outbox,
         media_access: None,

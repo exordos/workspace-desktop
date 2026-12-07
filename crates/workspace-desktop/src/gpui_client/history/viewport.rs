@@ -22,8 +22,8 @@ use workspace_core::{
         sticker_reference::standalone_sticker_id,
     },
     storage::{
-        DeliveryStatus, HistoryWindow, KeyResponseTarget, KeyServicePayload, MessageBody,
-        OutboxEntry, SendBlock,
+        DeliveryStatus, HistoryMessage, HistoryWindow, KeyResponseTarget, KeyServicePayload,
+        MessageBody, OutboxEntry, SendBlock,
     },
 };
 
@@ -48,6 +48,7 @@ use super::{
     },
     reactions::ReactionControls,
     reply::{HistoryQuote, ReplyControls, Selection, byte_at, history_quote},
+    source::shows_outbox,
 };
 
 #[path = "body.rs"]
@@ -123,6 +124,7 @@ struct Row {
 #[derive(Clone, Eq, PartialEq)]
 enum RowTime {
     Sent(Option<String>), // Местное время принятого сообщения, если оно известно.
+    AwaitingPage(Option<String>), // Время принятой отправки до появления в окне истории.
     Pending(Option<&'static str>), // Пояснение сбоя или неопределённого исхода, если оно есть.
 }
 
@@ -130,7 +132,7 @@ impl RowTime {
     /// Подставляет текст очереди на языке видимой истории.
     fn caption(&self, language: Language) -> Option<SharedString> {
         match self {
-            Self::Sent(time) => time.clone().map(Into::into),
+            Self::Sent(time) | Self::AwaitingPage(time) => time.clone().map(Into::into),
             Self::Pending(key) => key.map(|key| language.tr(key).into()),
         }
     }
@@ -323,6 +325,7 @@ struct CachedBody {
 
 /// Снимок виртуального списка и реально нарисованные границы последнего кадра.
 pub(super) struct Viewport {
+    pub(super) sent: Vec<HistoryMessage>, // Серверные квитанции, пока их строки вне окна истории.
     rows: Rc<Vec<Row>>, // Состав списка для отложенного построения видимых элементов.
     index: Rc<HashMap<Uuid, usize>>, // Позиции источников для цитат в текущем окне.
     selection: Rc<RefCell<Selection>>, // Выделенный фрагмент в виртуальном списке.
@@ -351,6 +354,7 @@ impl Viewport {
     /// Задаёт, на сколько логических px за пределами окна список измеряет строки.
     fn with_overdraw(overdraw: Pixels) -> Self {
         Self {
+            sent: Vec::new(),
             rows: Rc::default(),
             index: Rc::default(),
             selection: Rc::default(),
@@ -516,6 +520,7 @@ impl Viewport {
     /// Сбрасывает позицию перед загрузкой того же разговора, оставляя сверяемый по телу кеш.
     pub(super) fn reset_for_reopen(&mut self) {
         self.selection_layout = false;
+        self.sent.clear();
         self.rows = Rc::default();
         self.index = Rc::default();
         *self.selection.borrow_mut() = Selection::default();
@@ -594,6 +599,7 @@ impl Viewport {
         let mut rows = build_rows(
             history,
             outbox,
+            &self.sent,
             user,
             encryption,
             &mut self.prepared_bodies,
@@ -4240,10 +4246,11 @@ fn clamp_utf8_boundary(text: &str, offset: usize) -> usize {
     offset
 }
 
-/// Готовит историю и добавляет уникальные строки очереди только после подтверждённого хвоста.
+/// Готовит историю, подтверждённые отправки за её краем и очередь у подтверждённого хвоста.
 fn build_rows(
     history: &HistoryWindow,
     outbox: &[OutboxEntry],
+    sent: &[HistoryMessage],
     user: Option<Uuid>,
     encryption: Option<&HistoryEncryption>,
     prepared: &mut HashMap<Uuid, CachedBody>,
@@ -4252,7 +4259,9 @@ fn build_rows(
     let mut rows: Vec<_> = history
         .messages
         .iter()
-        .map(|message| {
+        .map(|message| (message, true))
+        .chain(sent.iter().map(|message| (message, false)))
+        .map(|(message, in_history)| {
             let own = user.is_some() && message.metadata.author_id == user;
             let (encrypted, text) = match &message.body {
                 MessageBody::Markdown(text) => (None, text.as_str()),
@@ -4286,13 +4295,15 @@ fn build_rows(
             };
             let stamp = local.history_stamp(&message.metadata.created_at);
             let (body, media) =
-                prepare_row_body(prepared, message.id, text, true, encrypted.is_some());
+                prepare_row_body(prepared, message.id, text, in_history, encrypted.is_some());
             // Стикеру нужен доступ к загрузчику медиа, которого нет у кешированной строки текста.
-            let plain_text = encrypted.is_none()
+            let plain_text = in_history
+                && encrypted.is_none()
                 && service.is_none()
                 && media.is_empty()
                 && body.plain()
                 && standalone_sticker_id(text).is_none();
+            let time = stamp.as_ref().map(|local| local.short_time());
             Row {
                 id: message.id,
                 own,
@@ -4305,7 +4316,11 @@ fn build_rows(
                 retry_send: None,
                 plain_text,
                 media,
-                time: RowTime::Sent(stamp.map(|local| local.short_time())),
+                time: if in_history {
+                    RowTime::Sent(time)
+                } else {
+                    RowTime::AwaitingPage(time)
+                },
                 delivery: own.then_some(DeliveryMark::Sent),
                 starts_day: false,
                 unread_marker: false,
@@ -4314,7 +4329,7 @@ fn build_rows(
             }
         })
         .collect();
-    if history.newer == workspace_core::storage::HistoryEdge::End {
+    if shows_outbox(history, sent) {
         let mut seen: HashSet<_> = rows.iter().map(|row| row.id).collect();
         rows.extend(
             outbox
@@ -4533,7 +4548,7 @@ mod time_tests {
             needs_refresh: false,
         };
         let local = LocalTime::for_test("Europe/Moscow");
-        let rows = build_rows(&history, &[], None, None, &mut HashMap::new(), &local);
+        let rows = build_rows(&history, &[], &[], None, None, &mut HashMap::new(), &local);
         assert_eq!(
             rows.iter().map(|row| row.id).collect::<Vec<_>>(),
             [1, 2, 3].map(Uuid::from_u128)

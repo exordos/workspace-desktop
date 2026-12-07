@@ -92,7 +92,7 @@ use self::{
     people::HistoryPeople,
     reactions::Reactions,
     reply::ReplyControls,
-    source::{Failure, Load, LoadResult, Snapshot, Source, runtime_source},
+    source::{Failure, Load, LoadResult, Snapshot, Source, runtime_source, shows_outbox},
     viewport::{Position, Viewport},
 };
 use super::{
@@ -157,8 +157,12 @@ impl PreparedMessageHistory {
                 Ok(change) => {
                     if change.activation == keys.activation
                         && change.stream_id == window.scope.stream_id
-                        && ciphertexts(window, self.snapshot.outbox.as_deref().unwrap_or_default())
-                            .any(|(_, key, _)| key == change.key_id)
+                        && ciphertexts(
+                            window,
+                            self.snapshot.outbox.as_deref().unwrap_or_default(),
+                            &self.snapshot.sent,
+                        )
+                        .any(|(_, key, _)| key == change.key_id)
                     {
                         output = false;
                     }
@@ -207,7 +211,7 @@ pub(super) async fn prepare_message_history(
     };
     let source = runtime_source(runtime);
     let (cached, _) = oneshot::channel();
-    let response = source(address.clone(), flight.load, flight.id, cached).await;
+    let response = source(address.clone(), flight.load, Vec::new(), flight.id, cached).await;
     let snapshot = target_snapshot(response, &address, id)?;
     let checked = match preparation {
         Some(preparation) => {
@@ -215,6 +219,7 @@ pub(super) async fn prepare_message_history(
                 .window(
                     &snapshot.window,
                     snapshot.outbox.as_deref().unwrap_or_default(),
+                    &snapshot.sent,
                     &background,
                 )
                 .await
@@ -226,6 +231,7 @@ pub(super) async fn prepare_message_history(
     let response = source(
         address.clone(),
         Load::Read(snapshot.window.id),
+        Vec::new(),
         flight.id,
         cached,
     )
@@ -235,10 +241,12 @@ pub(super) async fn prepare_message_history(
         && !ciphertexts(
             &snapshot.window,
             snapshot.outbox.as_deref().unwrap_or_default(),
+            &snapshot.sent,
         )
         .eq(ciphertexts(
             &latest.window,
             latest.outbox.as_deref().unwrap_or_default(),
+            &latest.sent,
         ))
     {
         return Err(Failure::Changed);
@@ -1398,6 +1406,11 @@ impl Conversation {
             SyncChange::HistoryMessageChanged { message_id }
             | SyncChange::HistoryMessageReactionsChanged { message_id }
                 if self.active.is_some()
+                    || self
+                        .viewport
+                        .sent
+                        .iter()
+                        .any(|message| message.id == message_id)
                     || matches!(&self.state, State::Ready(window) if window.messages.iter().any(|message| message.id == message_id)) =>
             {
                 self.queue_read(cx)
@@ -1562,23 +1575,34 @@ impl Conversation {
             address.generation.0,
             address.revision.0
         );
+        let mut outgoing: Vec<_> = self
+            .outbox
+            .iter()
+            .map(|entry| entry.snapshot.public_id)
+            .chain(self.viewport.sent.iter().map(|message| message.id))
+            .collect();
+        outgoing.sort_unstable();
+        outgoing.dedup();
         let source = self.source.clone();
         let encryption = self.encryption.as_ref().map(HistoryEncryption::prepare);
         let background = cx.background_executor().clone();
         cx.spawn(async move |target, cx| {
             let (send_cache, receive_cache) = oneshot::channel();
-            let response = source(address.clone(), load, flight.id, send_cache);
+            let response = source(address.clone(), load, outgoing, flight.id, send_cache);
             let display_cache = async {
                 let Ok(snapshot) = receive_cache.await else {
                     return;
                 };
-                let shows_outbox = snapshot.window.newer == HistoryEdge::End
+                let has_visible_outbox = shows_outbox(&snapshot.window, &snapshot.sent)
                     && snapshot
                         .outbox
                         .as_ref()
                         .is_some_and(|rows| !rows.is_empty());
                 // Пустой кэш не подтверждает, что в разговоре пока нет сообщений.
-                if snapshot.window.messages.is_empty() && !shows_outbox {
+                if snapshot.window.messages.is_empty()
+                    && snapshot.sent.is_empty()
+                    && !has_visible_outbox
+                {
                     return;
                 }
                 let checked = match encryption.clone() {
@@ -1587,6 +1611,7 @@ impl Conversation {
                             .window(
                                 &snapshot.window,
                                 snapshot.outbox.as_deref().unwrap_or_default(),
+                                &snapshot.sent,
                                 &background,
                             )
                             .await
@@ -1606,6 +1631,7 @@ impl Conversation {
                         .window(
                             &snapshot.window,
                             snapshot.outbox.as_deref().unwrap_or_default(),
+                            &snapshot.sent,
                             &background,
                         )
                         .await
@@ -1646,8 +1672,10 @@ impl Conversation {
         }
         match result {
             Ok(Some(snapshot)) if self.needs_fresh_tail(flight, &snapshot.window) => {
-                // Подтверждённая запись может выйти за границу текущего окна. До свежей
-                // страницы сохраняем видимую очередь и не сдвигаем читаемую историю.
+                // Квитанцию уже можно показать, пока фоновая загрузка подтверждает новый край.
+                if !snapshot.sent.is_empty() {
+                    self.show(snapshot, checked, flight, false, cx);
+                }
                 log::debug!(
                     "gpui_history op_id={} event=tail_refresh_required",
                     flight.id
@@ -1733,6 +1761,7 @@ impl Conversation {
     ) {
         let Snapshot {
             window,
+            sent,
             outbox,
             media_access,
             first_unread,
@@ -1766,6 +1795,8 @@ impl Conversation {
         let unread_position = first_unread
             .filter(|_| !cached && self.entry == ChatEntry::Latest && self.restore.is_none())
             .map(Position::Unread);
+        let replacing_sent_rows = !matches!(flight.load, Load::Open(ChatEntry::Around(_)))
+            && (!sent.is_empty() || !self.viewport.sent.is_empty());
         let position = unread_position.unwrap_or_else(|| match &self.state {
             State::Ready(previous)
                 if cached
@@ -1776,9 +1807,9 @@ impl Conversation {
                 Position::Tail
             }
             State::Ready(previous)
-                if previous.newer == HistoryEdge::End
-                    && window.newer == HistoryEdge::End
-                    && self.viewport.at_tail() =>
+                if self.viewport.at_tail()
+                    && (previous.newer == HistoryEdge::End && window.newer == HistoryEdge::End
+                        || replacing_sent_rows) =>
             {
                 Position::Tail
             }
@@ -1792,18 +1823,20 @@ impl Conversation {
         if let Some(outbox) = outbox {
             self.outbox = outbox;
         }
+        self.viewport.sent = sent;
         if flight.load.opens() {
             self.attachments.access = media_access;
         }
         log::debug!(
-            "gpui_history op_id={} event=page_received window_id={} rows={} cached={cached}",
+            "gpui_history op_id={} event=page_received window_id={} rows={} sent_outside_window={} cached={cached}",
             flight.id,
             window.id,
-            window.messages.len()
+            window.messages.len(),
+            self.viewport.sent.len()
         );
         if let Some(encryption) = &mut self.encryption {
-            encryption.retain(&window, &self.outbox);
-            encryption.accept(&window, &self.outbox, checked);
+            encryption.retain(&window, &self.outbox, &self.viewport.sent);
+            encryption.accept(&window, &self.outbox, &self.viewport.sent, checked);
         }
         self.reconcile_key_responses(&window, cx);
         if flight.load.opens() {
@@ -1937,9 +1970,9 @@ impl Conversation {
         self.restore = None;
         self.scroll_direction = None;
         self.reading.clear_observations();
-        if self.entry == ChatEntry::Latest
-            && let State::Ready(window) = &self.state
-            && window.newer == HistoryEdge::End
+        if let State::Ready(window) = &self.state
+            && (self.entry == ChatEntry::Latest && window.newer == HistoryEdge::End
+                || !self.viewport.sent.is_empty())
         {
             let op_id = Uuid::new_v4();
             self.viewport.replace(
@@ -1950,6 +1983,10 @@ impl Conversation {
                 op_id,
                 self.encryption.as_ref(),
             );
+            if !self.viewport.sent.is_empty() {
+                self.entry = ChatEntry::Latest;
+                self.start(Load::Open(ChatEntry::Latest), cx);
+            }
             cx.notify();
         } else {
             self.entry = ChatEntry::Latest;
@@ -2460,8 +2497,10 @@ impl Conversation {
                     .for_chat(Some(route.scope));
                 let latest = self.entry != ChatEntry::Latest
                     || history.newer != HistoryEdge::End
+                    || !self.viewport.sent.is_empty()
                     || !self.viewport.at_tail();
                 let empty = history.messages.is_empty()
+                    && self.viewport.sent.is_empty()
                     && (history.newer != HistoryEdge::End || self.outbox.is_empty());
                 let background_loading = !empty && self.has_background_history_load();
                 let peer = self
