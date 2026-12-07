@@ -62,7 +62,7 @@ pub(super) use source::Failure as MessageHistoryError;
 mod viewport;
 pub(super) use viewport::GuardedText;
 
-use std::{cell::Cell, rc::Rc, sync::Arc, time::Duration};
+use std::{cell::Cell, collections::HashSet, rc::Rc, sync::Arc, time::Duration};
 
 use futures::channel::oneshot;
 use gpui::{
@@ -417,9 +417,11 @@ pub struct Conversation {
     reading: read::Reading,          // Видимость и ход серверных отметок для открытого окна.
     action_error: Option<Flight>,    // Запрос, который можно повторить, пока открыта история.
     outbox: Vec<OutboxEntry>,        // Последний снимок очереди в области разговора.
+    pending_confirmations: HashSet<Uuid>, // Успешные отправки до их появления в истории.
+    send_epoch: u64, // Номер попытки, который меняется после сброса или отзыва доступа.
     view_width: Cell<Option<Pixels>>, // Ширина рабочей области от владельца раскладки.
-    viewport: Viewport,              // Виртуальный список и его положение.
-    message_mark: Option<Task<()>>,  // Снимает отметку последнего перехода после показа цели.
+    viewport: Viewport, // Виртуальный список и его положение.
+    message_mark: Option<Task<()>>, // Снимает отметку последнего перехода после показа цели.
     encryption: Option<HistoryEncryption>, // Только живые представления текущего адреса.
     scroll_direction: Option<HistoryDirection>, // Последний жест, до него проверяем заполнение окна.
     attachments: Attachments, // Карточки и одиночный просмотр вложений этого разговора.
@@ -625,6 +627,8 @@ impl Conversation {
             reading: read::Reading::default(),
             action_error: None,
             outbox: Vec::new(),
+            pending_confirmations: HashSet::new(),
+            send_epoch: 0,
             view_width: Cell::new(None),
             viewport: Viewport::with_page_ahead(HISTORY_PAGE_AHEAD),
             message_mark: None,
@@ -953,6 +957,7 @@ impl Conversation {
         let save = sending.source.save.clone();
         let draft = submission.draft.clone();
         let address = submission.address.clone();
+        let send_epoch = self.send_epoch;
         let attempt = submission.attempt;
         let submission = submission.clone();
         cx.spawn(async move |conversation, cx| {
@@ -960,16 +965,22 @@ impl Conversation {
             let Some(outcome) = save(submission).await.for_current(Some(&address)) else {
                 return;
             };
-            let saved = matches!(outcome, QueueWriteOutcome::Saved(_));
+            let public_id = match outcome {
+                QueueWriteOutcome::Saved(id) => Some(id),
+                _ => None,
+            };
+            let saved = public_id.is_some();
             // Держим исходный композер до результата. При отказе он может сохранить ввод
             // даже после перехода. Повторное открытие читает черновик после этого шага.
             let _ = sender.update(cx, |editor, cx| editor.finish(attempt, outcome, cx));
             if let Some(draft) = draft {
                 draft.finish(saved);
             }
-            if saved {
+            if let Some(public_id) = public_id {
                 let _ = conversation.update(cx, |view, cx| {
-                    if view.address == address {
+                    // Сброс и отзыв доступа делают ранее начатую запись устаревшей.
+                    if view.address == address && view.send_epoch == send_epoch {
+                        view.pending_confirmations.insert(public_id);
                         view.refresh_outbox(cx);
                     }
                 });
@@ -1333,6 +1344,8 @@ impl Conversation {
         match update.change {
             SyncChange::MessengerReset => {
                 self.invalidate_send_destination(cx);
+                self.send_epoch = self.send_epoch.wrapping_add(1);
+                self.pending_confirmations.clear();
                 self.restart(cx);
             }
             SyncChange::MessengerSourceReady => {
@@ -1377,6 +1390,8 @@ impl Conversation {
                     self.reopen(cx);
                 }
                 None => {
+                    self.send_epoch = self.send_epoch.wrapping_add(1);
+                    self.pending_confirmations.clear();
                     if let Some(sending) = &self.sending {
                         sending
                             .view
@@ -1483,6 +1498,10 @@ impl Conversation {
                 composer.refresh_mention_members(true, cx);
             });
         }
+        if matches!(error, Failure::AccessLost) {
+            self.send_epoch = self.send_epoch.wrapping_add(1);
+            self.pending_confirmations.clear();
+        }
         self.invalidate_send_destination(cx);
         self.state = State::Failed(error);
         if matches!(error, Failure::AccessLost | Failure::MissingMessage) {
@@ -1580,6 +1599,7 @@ impl Conversation {
             .iter()
             .map(|entry| entry.snapshot.public_id)
             .chain(self.viewport.sent.iter().map(|message| message.id))
+            .chain(self.pending_confirmations.iter().copied())
             .collect();
         outgoing.sort_unstable();
         outgoing.dedup();
@@ -1778,6 +1798,9 @@ impl Conversation {
                 self.fail(Failure::MissingMessage, cx);
             }
             return;
+        }
+        for message in &window.messages {
+            self.pending_confirmations.remove(&message.id);
         }
         let stalled = match (&self.state, flight.load) {
             (State::Ready(previous), Load::Extend(_, HistoryDirection::Older)) => {
