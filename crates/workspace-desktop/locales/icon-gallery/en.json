@@ -1,0 +1,20 @@
+{
+  "icon_gallery": {
+    "title": "Icon gallery",
+    "help": "The 24 px slot is on the left and the enlarged viewBox is on the right. The copy button includes the number and filename.",
+    "count": "Showing %{visible} of %{total} icons",
+    "only_duplicates": "Exact duplicates only",
+    "show_all": "Show all",
+    "no_duplicates": "No exact duplicates",
+    "duplicate": "Exact duplicate of %{ids}",
+    "copy": "Copy",
+    "copied": "Copied",
+    "weight": "Weight",
+    "hide_weight": "Hide slider",
+    "reset_weight": "Reset",
+    "filled_width": "Fill · stroke-width —",
+    "unknown_width": "stroke-width —",
+    "silhouette_delta": "≈ %{delta} px at 24 px",
+    "missing_view_box": "No valid viewBox"
+  }
+}

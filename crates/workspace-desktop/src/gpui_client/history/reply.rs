@@ -380,6 +380,7 @@ impl Conversation {
             || matching(
                 &event.keystroke,
                 Preferences::read_for(cx, &self.address.route.owner),
+                crate::gpui_client::dictation::ui_enabled(cx),
             )
             .is_none_or(|shortcut| shortcut.id != "interface.quoteMessage")
         {

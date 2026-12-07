@@ -21,7 +21,7 @@ impl MailCompose {
             .child(
                 icon_button(
                     "mail-compose-add-attachment",
-                    Icon::MailComposeAttach,
+                    Icon::Attach,
                     self.language.tr(if demo {
                         "mail.compose.addTestFile"
                     } else {

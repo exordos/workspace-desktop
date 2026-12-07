@@ -151,7 +151,7 @@ impl MailCompose {
                     .render_with_icon_size(
                         palette,
                         Some(&self.options_focus),
-                        px(28.),
+                        px(17.),
                         move |window, app| {
                             let _ = options.update(app, |view, cx| {
                                 view.options = !view.options;

@@ -4,6 +4,61 @@ use super::*;
 
 use crate::gpui_client::preferences::{Preferences, shortcuts::DICTATION_HOLD_SHORTCUT};
 
+/// Открывает тот же композер с включённым интерфейсом для проверки диктовки.
+fn start_with_dictation(
+    cx: &mut TestAppContext,
+) -> (Entity<Conversation>, &mut VisualTestContext, Requests) {
+    cx.update(|app| app.set_global(crate::gpui_client::dictation::EnableDictationUi));
+    start(cx)
+}
+
+/// Скрытая диктовка не перехватывает сохранённую клавишу и жест модификаторов.
+#[cfg(not(target_os = "macos"))]
+#[gpui::test]
+fn hidden_dictation_leaves_typing_in_the_composer(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    install_ready_dictation_model(&profile);
+    cx.update(|app| {
+        crate::gpui_client::dictation::install(profile.path(), app);
+        Preferences::install(profile.path(), app);
+        Preferences::update(app, |settings| {
+            settings
+                .hotkeys
+                .insert(DICTATION_HOLD_SHORTCUT.id.into(), Some("a".into()));
+        })
+        .unwrap();
+    });
+
+    let (view, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+    let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
+    composer.update(ui, |composer, _| composer.use_fake_dictation_for_test());
+    ui.update(|window, _| window.activate_window());
+    paste(ui, "Черновик");
+
+    modifiers(
+        ui,
+        Modifiers {
+            alt: true,
+            shift: true,
+            ..Modifiers::none()
+        },
+    );
+    modifiers(ui, Modifiers::none());
+    press_key(ui, "a");
+    ui.run_until_parked();
+
+    assert!(ui.debug_bounds("composer-dictation-toggle").is_none());
+    assert!(ui.debug_bounds("composer-dictation-waveform").is_none());
+    assert!(ui.debug_bounds("conversation-send").is_some());
+    assert!(!ui.read(|app| composer.read(app).is_dictation_active_for_test()));
+    assert_eq!(
+        ui.read(|app| composer.read(app).editor().read(app).text().to_owned()),
+        "Черновикa"
+    );
+}
+
 /// Показывает проценты загрузки от нуля до завершения и блокирует повторное действие.
 #[gpui::test]
 fn model_download_button_shows_determinate_progress_and_ignores_activation(
@@ -12,7 +67,7 @@ fn model_download_button_shows_determinate_progress_and_ignores_activation(
     let profile = tempfile::tempdir().unwrap();
     cx.update(|app| crate::gpui_client::dictation::install(profile.path(), app));
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
@@ -65,7 +120,7 @@ fn model_download_without_total_uses_static_progress_when_animations_are_disable
     let profile = tempfile::tempdir().unwrap();
     cx.update(|app| crate::gpui_client::dictation::install(profile.path(), app));
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
@@ -115,7 +170,7 @@ fn live_dictation_expands_without_restarting_and_next_session_is_compact(cx: &mu
         .unwrap();
     cx.update(|app| crate::gpui_client::dictation::install(profile.path(), app));
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     paste(ui, "Оставить в черновике. ");
@@ -312,7 +367,7 @@ fn dictation_toggle_gesture_waits_for_release_and_respects_disabled_hotkeys(
         Preferences::update(app, |settings| settings.hotkeys_enabled = false).unwrap();
     });
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
@@ -395,7 +450,7 @@ fn hold_mode_releases_outside_and_custom_key_hold_is_independent(cx: &mut TestAp
         .unwrap();
     });
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
@@ -543,7 +598,7 @@ fn dictation_hold_printable_key_preserves_taps_and_cancels_on_next_character(
         .unwrap();
     });
 
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());
@@ -646,7 +701,7 @@ fn dictation_default_left_command_keeps_standard_shortcuts_and_ignores_right(
         crate::gpui_client::dictation::install(profile.path(), app);
         Preferences::install(profile.path(), app);
     });
-    let (view, ui, requests) = start(cx);
+    let (view, ui, requests) = start_with_dictation(cx);
     publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
     allow(&requests, Ok(TOPIC), ui);
     let composer = ui.update(|_, app| view.read(app).tested_composer().unwrap().clone());

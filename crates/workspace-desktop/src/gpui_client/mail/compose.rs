@@ -305,13 +305,11 @@ fn icon_button(
     let mut button_palette = palette;
     button_palette.text = palette.icon;
     button_palette.disabled = palette.icon;
-    let icon_size = if matches!(
-        icon,
-        Icon::MailComposeMinimize | Icon::MailComposePanZoom | Icon::MailComposeClose
-    ) {
-        px(28.)
-    } else {
-        px(24.)
+    let icon_size = match icon {
+        // Стрелка отмечает раскрытие соседнего инструмента и занимает меньший слот.
+        Icon::MailComposeArrowDown => px(8.),
+        Icon::MailComposeMinimize | Icon::MailComposePanZoom => px(28.),
+        _ => px(24.),
     };
     button
         .render_with_icon_size(button_palette, None, icon_size, action)
@@ -421,7 +419,7 @@ impl Render for MailCompose {
                 .child(
                     icon_button(
                         "mail-compose-close",
-                        Icon::MailComposeClose,
+                        Icon::Close,
                         self.language.tr("mail.compose.close"),
                         true,
                         palette,

@@ -361,7 +361,11 @@ impl Editor {
         if self.marked.is_some() || self.text_menu.is_open() {
             return;
         }
-        let Some(shortcut) = matching(&event.keystroke, Preferences::read(cx)) else {
+        let Some(shortcut) = matching(
+            &event.keystroke,
+            Preferences::read(cx),
+            crate::gpui_client::dictation::ui_enabled(cx),
+        ) else {
             return;
         };
         let format = match shortcut.id {

@@ -117,6 +117,8 @@ const STYLE_GROUP_END: usize = 4;
 const DIVIDERS: [usize; 2] = [STYLE_GROUP_END, 6];
 const TOOLBAR_GAP: Pixels = px(8.);
 const EXTRA_COMMANDS: usize = 4;
+/// Ширина и высота квадратной кнопки с иконкой.
+pub(super) const ICON_BUTTON_SIZE: Pixels = px(32.);
 
 /// Команды панели, которые используют состояние композера.
 pub(super) struct ToolbarExtras {
@@ -331,7 +333,7 @@ pub(super) fn icon_button(
         .render(toolbar_palette, Some(focus), activate)
         .debug_selector(move || id.into())
         .group(id)
-        .size(px(32.))
+        .size(ICON_BUTTON_SIZE)
         .flex_none()
         .p(px(0.))
         .child(

@@ -8,7 +8,7 @@ use gpui::{
 use std::time::Duration;
 
 use super::{
-    Icon, Palette, TextRole,
+    Icon, IconWeight, Palette, TextRole,
     animation::Motion,
     icons::BUTTON_ICON_SIZE,
     label,
@@ -30,6 +30,7 @@ pub struct Button {
     pub label: SharedString, // Текст на кнопке. Пустой текст оставляет только иконку.
     pub appearance: ButtonAppearance, // Роль кнопки в интерфейсе.
     pub icon: Option<Icon>,  // Декоративная иконка перед текстом.
+    icon_weight: IconWeight, // Толщина обводки встроенной контурной иконки.
     pub disabled: bool,      // Недоступная кнопка пропускает указатель и клавиатуру.
     pub progress: Option<ButtonProgress>, // Ход операции заменяет иконку или добавляется перед текстом.
     progress_animations_enabled: bool,    // Настройка движения для неопределённого прогресса.
@@ -199,6 +200,7 @@ impl Button {
             label: text.into(),
             appearance: ButtonAppearance::Neutral,
             icon: None,
+            icon_weight: IconWeight::Regular,
             disabled: false,
             progress: None,
             progress_animations_enabled: true,
@@ -206,6 +208,12 @@ impl Button {
             custom_icon_size: BUTTON_ICON_SIZE,
             progress_selector: None,
         }
+    }
+
+    /// Задаёт толщину встроенной контурной иконки, сохраняя цвет для состояний кнопки.
+    pub fn with_icon_weight(mut self, weight: IconWeight) -> Self {
+        self.icon_weight = weight;
+        self
     }
 
     /// Показывает ход операции; передайте настройку анимаций аккаунта.
@@ -420,9 +428,11 @@ impl Button {
             )
             .when_some(indicator, |button, indicator| button.child(indicator))
             .when(self.progress.is_none(), |button| {
-                button
-                    .children(self.custom_icon.take())
-                    .children(self.icon.map(|icon| icon.element(icon_size, icon_color)))
+                button.children(self.custom_icon.take()).children(
+                    self.icon.map(|icon| {
+                        icon.element_with_weight(icon_size, icon_color, self.icon_weight)
+                    }),
+                )
             })
             .when(!self.label.is_empty(), |button| {
                 button.child(

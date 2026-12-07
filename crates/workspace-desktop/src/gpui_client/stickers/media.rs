@@ -13,8 +13,8 @@ pub(in crate::gpui_client) const FRAME_SIDE: u32 = 160;
 const MAX_ENCODED_BYTES: usize = 10 * 1024 * 1024;
 const MAX_SOURCE_SIDE: u32 = 4096;
 const MAX_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ANIMATION_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ANIMATION_FRAMES: usize = 40;
+const MAX_ANIMATION_BYTES: usize = 16 * 1024 * 1024;
+const MAX_ANIMATION_FRAMES: usize = 160;
 
 /// Общий декодированный кадр или набор кадров для одной карточки каталога.
 #[derive(Clone)]
@@ -227,5 +227,22 @@ mod tests {
         assert_eq!(gpui::Element::id(&repainted), Some(playback_id));
         assert_eq!(gpui::Element::id(&paused), None);
         assert_eq!(gpui::Element::id(&single_frame), None);
+    }
+
+    /// Длинный стикер сохраняет все кадры, а при превышении нового предела остаётся первый.
+    #[test]
+    fn longer_sticker_animation_stays_within_frame_budget() {
+        let make_frames = |count| {
+            (0..count).map(|_| {
+                Ok(Frame::from_parts(
+                    RgbaImage::from_pixel(160, 160, image::Rgba([5, 30, 180, 255])),
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                ))
+            })
+        };
+        assert_eq!(render_frames(make_frames(80)).unwrap().frame_count(), 80);
+        assert_eq!(render_frames(make_frames(161)).unwrap().frame_count(), 1);
     }
 }

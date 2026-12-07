@@ -16,22 +16,55 @@ use crate::gpui_client::{
     right_panel::RightPanel,
     runtime::RuntimeClient,
     ui::{
-        Button, ButtonAppearance, Palette, TextInput, TextInputChanged, TextRole, activate,
+        Button, ButtonAppearance, Icon, Palette, TextInput, TextInputChanged, TextRole, activate,
         animation::Motion, checkbox::Checkbox, label,
     },
 };
 
 const PRESETS: [&str; 6] = ["💬", "🏠", "🌴", "🍽️", "⛑️", "🗓️"];
 const EMOJIS: &str = include_str!("../../../../assets/status-emojis.tsv");
-const CATEGORIES: [(&str, &str); 8] = [
-    ("smileys_people", "desktop.status.emoji.smileys"),
-    ("animals_nature", "desktop.status.emoji.animals"),
-    ("food_drink", "desktop.status.emoji.food"),
-    ("travel_places", "desktop.status.emoji.travel"),
-    ("activities", "desktop.status.emoji.activities"),
-    ("objects", "desktop.status.emoji.objects"),
-    ("symbols", "desktop.status.emoji.symbols"),
-    ("flags", "desktop.status.emoji.flags"),
+/// Связывает категорию эмодзи с её подписью и иконкой.
+const CATEGORIES: [(&str, &str, Icon); 8] = [
+    (
+        "smileys_people",
+        "desktop.status.emoji.smileys",
+        Icon::StatusEmojiSmileys,
+    ),
+    (
+        "animals_nature",
+        "desktop.status.emoji.animals",
+        Icon::StatusEmojiAnimals,
+    ),
+    (
+        "food_drink",
+        "desktop.status.emoji.food",
+        Icon::StatusEmojiFood,
+    ),
+    (
+        "travel_places",
+        "desktop.status.emoji.travel",
+        Icon::StatusEmojiTravel,
+    ),
+    (
+        "activities",
+        "desktop.status.emoji.activities",
+        Icon::StatusEmojiActivities,
+    ),
+    (
+        "objects",
+        "desktop.status.emoji.objects",
+        Icon::StatusEmojiObjects,
+    ),
+    (
+        "symbols",
+        "desktop.status.emoji.symbols",
+        Icon::StatusEmojiSymbols,
+    ),
+    (
+        "flags",
+        "desktop.status.emoji.flags",
+        Icon::StatusEmojiFlags,
+    ),
 ];
 
 /// До чтения прежнего статуса сохранять обнулённые поля нельзя.
@@ -321,7 +354,7 @@ impl Status {
         let query = self.search.read(cx).text().trim().to_lowercase();
         let (category, title) = CATEGORIES
             .get(self.category)
-            .copied()
+            .map(|&(category, title, _)| (category, title))
             .unwrap_or(("suggested", "desktop.status.emoji.recent"));
         let found = EMOJIS.lines().filter_map(|line| {
             let (group, value) = line.split_once('\t')?;
@@ -347,37 +380,46 @@ impl Status {
             .bg(palette.surface)
             .overflow_hidden()
             .child(div().px_3().pt_4().pb_3().child(self.search.clone()))
-            .child(div().flex().justify_between().px_3().pb_3().children(
-                std::iter::once(8).chain(0..CATEGORIES.len()).map(|index| {
-                    let selected = index == self.category;
-                    let icon = category_icon(
-                        index,
-                        if selected {
-                            palette.accent
-                        } else {
-                            palette.text_muted
-                        },
-                    );
-                    activate(
-                        div()
-                            .id(("profile-status-emoji-category", index))
-                            .size(px(32.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .hover(|style| style.bg(palette.card_hover))
-                            .child(icon),
-                        None,
-                        palette,
-                        Self::handler(cx, move |view, _, cx| {
-                            view.category = index;
-                            view.search.update(cx, TextInput::clear);
-                            cx.notify();
+            .child(
+                div().flex().justify_between().px_3().pb_3().children(
+                    std::iter::once((CATEGORIES.len(), Icon::StatusEmojiRecent))
+                        .chain(
+                            CATEGORIES
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &(_, _, icon))| (index, icon)),
+                        )
+                        .map(|(index, icon)| {
+                            let selected = index == self.category;
+                            let icon = icon.element(
+                                px(28.),
+                                if selected {
+                                    palette.accent
+                                } else {
+                                    palette.text_muted
+                                },
+                            );
+                            activate(
+                                div()
+                                    .id(("profile-status-emoji-category", index))
+                                    .size(px(32.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .hover(|style| style.bg(palette.card_hover))
+                                    .child(icon),
+                                None,
+                                palette,
+                                Self::handler(cx, move |view, _, cx| {
+                                    view.category = index;
+                                    view.search.update(cx, TextInput::clear);
+                                    cx.notify();
+                                }),
+                            )
                         }),
-                    )
-                }),
-            ))
+                ),
+            )
             .child(
                 div()
                     .id("profile-status-emoji-list")
@@ -441,21 +483,6 @@ impl Status {
                     ),
             )
     }
-}
-
-/// Показывает одну ячейку оригинального спрайта категорий размером 28 px.
-fn category_icon(index: usize, color: gpui::Hsla) -> Div {
-    let side = px(28.);
-    div().relative().size(side).overflow_hidden().child(
-        gpui::svg()
-            .path("icons/status-emoji-categories.svg")
-            .absolute()
-            .w(side * 10.)
-            .h(side * 4.)
-            .top_0()
-            .left(side * -(index as f32))
-            .text_color(color),
-    )
 }
 
 impl Render for Status {

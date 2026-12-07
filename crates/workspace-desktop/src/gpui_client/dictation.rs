@@ -18,6 +18,22 @@ use std::path::Path;
 use crate::gpui_client::preferences::Preferences;
 use gpui::App;
 
+/// Оставляет диктовку доступной в macOS, пока идёт отладка на других платформах.
+pub(super) fn ui_enabled(_app: &App) -> bool {
+    #[cfg(all(test, feature = "gpui-test"))]
+    if _app.has_global::<EnableDictationUi>() {
+        return true;
+    }
+    cfg!(target_os = "macos")
+}
+
+/// Включает интерфейс в одном тестовом приложении на любой платформе.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) struct EnableDictationUi;
+
+#[cfg(all(test, feature = "gpui-test"))]
+impl gpui::Global for EnableDictationUi {}
+
 /// Регистрирует путь модели в профиле и проверяет её наличие без чтения всего файла.
 pub(super) fn install(profile: &Path, app: &mut App) {
     model::install(profile, app);

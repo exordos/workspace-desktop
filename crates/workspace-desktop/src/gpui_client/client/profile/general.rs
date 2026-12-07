@@ -1,5 +1,5 @@
-//! Показывает общие настройки и раскрывает их варианты прямо в сайдбаре.
-//! Выбор сохраняется в профиле. Горячие клавиши открываются поверх окна.
+//! Показывает общие настройки и отдельную страницу диктовки в сайдбаре.
+//! Строки сохраняют выбор в профиле. Горячие клавиши открываются поверх окна.
 
 use std::collections::HashMap;
 
@@ -13,7 +13,6 @@ use crate::gpui_client::{
     contracts::AccountSession,
     preferences::{ChatClick, IdleTimeout, Language, PreferenceValues, Preferences},
     right_panel::RightPanel,
-    runtime::RuntimeClient,
     ui::{Icon, Palette, TextRole, activate, label, switch_indicator},
 };
 use crate::gpui_client::{
@@ -40,14 +39,22 @@ enum Section {
     Timeout,   // Автоматический выход.
 }
 
-/// Страница общих настроек для активного входа.
+/// Определяет, какой набор настроек открыт в сайдбаре.
+#[derive(Clone, Copy)]
+pub(super) enum SettingsPage {
+    General,   // Общие настройки приложения.
+    Dictation, // Микрофон, горячие клавиши и управление моделью речи.
+}
+
+/// Страница настроек для активного входа.
 pub(super) struct General {
-    host: WeakEntity<RightPanel>, // Стек, который показывает окно горячих клавиш.
-    session: AccountSession,      // Владелец страницы и её модалки.
-    expanded: [bool; 4],          // Видимость каждого списка вариантов.
+    page: SettingsPage,                        // Набор настроек текущей страницы.
+    host: WeakEntity<RightPanel>,              // Стек, который показывает окно горячих клавиш.
+    session: AccountSession,                   // Владелец страницы и её модалки.
+    expanded: [bool; 4],                       // Видимость каждого списка вариантов.
     focus: HashMap<SharedString, FocusHandle>, // Устойчивый фокус кнопок этого показа.
-    scroll: ScrollHandle,         // Положение страницы, пока открыта модалка.
-    storage_error: bool,          // Последнее изменение не удалось сохранить.
+    scroll: ScrollHandle,                      // Положение страницы, пока открыта модалка.
+    storage_error: bool,                       // Последнее изменение не удалось сохранить.
 }
 
 /// Текст и правая сторона строки рабочей панели.
@@ -71,14 +78,14 @@ struct OptionRow<Choose = fn(&mut PreferenceValues)> {
 }
 
 impl General {
-    /// Создаёт свёрнутую страницу настроек для выбранного аккаунта.
+    /// Создаёт страницу и подписывает её на состояние модели, если открыта диктовка.
     pub(super) fn new(
         host: WeakEntity<RightPanel>,
         session: AccountSession,
-        _runtime: RuntimeClient,
+        page: SettingsPage,
         cx: &mut Context<Self>,
     ) -> Self {
-        {
+        if matches!(page, SettingsPage::Dictation) {
             let mut cache_status_changes = dictation::subscribe_model_cache_status();
             cx.spawn(async move |view, cx| {
                 while cache_status_changes.next().await.is_some() {
@@ -90,6 +97,7 @@ impl General {
             .detach();
         }
         Self {
+            page,
             host,
             session,
             expanded: [false; 4],
@@ -491,46 +499,17 @@ impl General {
             .child(button)
     }
 
-    /// Открывает диалог над всем окном и возвращает фокус в эту строку при закрытии.
-    fn open_hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let opener = self.focus("profile-hotkeys", cx);
-        Self::open_dialog(self.host.clone(), &self.session, opener, window, cx);
-    }
-
-    /// Использует тот же диалог из кнопки страницы или из сочетания помощи.
-    pub(super) fn open_dialog(
-        host: WeakEntity<RightPanel>,
-        session: &AccountSession,
-        opener: FocusHandle,
-        window: &mut Window,
-        app: &mut gpui::App,
-    ) {
-        let modal_host = host.clone();
-        let _ = host.update(app, |panel, cx| {
-            panel.open_modal(session, opener, window, cx, |_, cx| {
-                cx.new(|cx| hotkeys::Hotkeys::new(modal_host, session.owner.clone(), cx))
-            });
-        });
-    }
-}
-
-impl Render for General {
-    /// Показывает настройки в порядке Electron и раскрывает только выбранные группы.
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::for_window(window, cx);
-        let settings = Preferences::read(cx);
-        let (lang, chat_click, separate_call_window, idle_timeout) = (
-            settings.language,
-            settings.chat_click,
-            settings.separate_call_window,
-            settings.idle_timeout,
-        );
-        // Берём значения до того, как построение строк запросит изменяемый контекст.
-        #[cfg(target_os = "macos")]
-        let (notification_sound, dock_bounce) = (settings.notification_sound, settings.dock_bounce);
-        let shortcuts = self.row(
+    /// Рисует переход в диалог сочетаний и возвращает фокус на строку после закрытия.
+    fn hotkeys_row(
+        &mut self,
+        id: &'static str,
+        lang: Language,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.row(
             Row {
-                id: "profile-hotkeys",
+                id,
                 label: lang.tr("hotkeys.title"),
                 subtitle: None,
                 icon: Icon::Command,
@@ -540,18 +519,63 @@ impl Render for General {
             },
             palette,
             cx,
-            Self::open_hotkeys,
+            move |view, window, cx| {
+                let opener = view.focus(id, cx);
+                Self::open_dialog(
+                    view.host.clone(),
+                    &view.session,
+                    opener,
+                    view.page,
+                    window,
+                    cx,
+                );
+            },
+        )
+    }
+
+    /// Использует тот же диалог из кнопки страницы или из сочетания помощи.
+    pub(super) fn open_dialog(
+        host: WeakEntity<RightPanel>,
+        session: &AccountSession,
+        opener: FocusHandle,
+        page: SettingsPage,
+        window: &mut Window,
+        app: &mut gpui::App,
+    ) {
+        let modal_host = host.clone();
+        let _ = host.update(app, |panel, cx| {
+            panel.open_modal(session, opener, window, cx, |_, cx| {
+                cx.new(|cx| {
+                    hotkeys::Hotkeys::new(
+                        modal_host,
+                        session.owner.clone(),
+                        matches!(page, SettingsPage::Dictation),
+                        cx,
+                    )
+                })
+            });
+        });
+    }
+
+    /// Собирает общие настройки в порядке Electron.
+    fn general_settings(
+        &mut self,
+        page: Stateful<Div>,
+        palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let settings = Preferences::read_for(cx, &self.session.owner);
+        let (lang, chat_click, separate_call_window, idle_timeout) = (
+            settings.language,
+            settings.chat_click,
+            settings.separate_call_window,
+            settings.idle_timeout,
         );
-        let page = div()
-            .id("profile-settings-page")
-            .debug_selector(|| "profile-settings-page".into())
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .pt(px(12.))
-            .pb(px(20.))
-            .text_color(palette.text)
+        // Берём значения до того, как построение строк запросит изменяемый контекст.
+        #[cfg(target_os = "macos")]
+        let (notification_sound, dock_bounce) = (settings.notification_sound, settings.dock_bounce);
+        let shortcuts = self.hotkeys_row("profile-hotkeys", lang, palette, cx);
+        let page = page
             .child(shortcuts)
             .child(self.section(
                 Section::ChatClick,
@@ -637,51 +661,76 @@ impl Render for General {
         );
         #[cfg(target_os = "macos")]
         let page = page.child(self.workspace_direct_row(lang, palette, cx));
-        let page = page
-            .child(self.section(
-                Section::Language,
-                "profile-language",
-                (lang.tr("settings.language"), None, Some(lang.name())),
-                Icon::Language,
-                palette,
-                cx,
-            ))
-            .children(self.options(
-                Section::Language,
-                Language::available().map(|language| OptionRow {
-                    id: format!("profile-language-{}", language.code()).into(),
-                    label: language.name(),
-                    subtitle: None,
-                    active: lang == language,
-                    choose: move |value: &mut PreferenceValues| value.language = language,
-                    #[cfg(target_os = "macos")]
-                    preview: None,
-                }),
-                palette,
-                cx,
-            ))
-            .child(self.section(
-                Section::Timeout,
-                "profile-timeout",
-                (
-                    lang.tr("settings.authIdleTimeout"),
-                    Some(lang.tr("settings.authIdleTimeoutHint")),
-                    Some(timeout_name(lang, idle_timeout)),
-                ),
-                Icon::DeleteHistory,
-                palette,
-                cx,
-            ))
-            .children(self.options(
-                Section::Timeout,
-                timeout_options(lang, idle_timeout),
-                palette,
-                cx,
-            ));
-        let page = page
-            .child(self.dictation_button_hold_row(lang, palette, cx))
-            .child(self.dictation_memory_saver_row(lang, palette, cx))
-            .child(self.dictation_cache_row(lang, palette));
+        page.child(self.section(
+            Section::Language,
+            "profile-language",
+            (lang.tr("settings.language"), None, Some(lang.name())),
+            Icon::Language,
+            palette,
+            cx,
+        ))
+        .children(self.options(
+            Section::Language,
+            Language::available().map(|language| OptionRow {
+                id: format!("profile-language-{}", language.code()).into(),
+                label: language.name(),
+                subtitle: None,
+                active: lang == language,
+                choose: move |value: &mut PreferenceValues| value.language = language,
+                #[cfg(target_os = "macos")]
+                preview: None,
+            }),
+            palette,
+            cx,
+        ))
+        .child(self.section(
+            Section::Timeout,
+            "profile-timeout",
+            (
+                lang.tr("settings.authIdleTimeout"),
+                Some(lang.tr("settings.authIdleTimeoutHint")),
+                Some(timeout_name(lang, idle_timeout)),
+            ),
+            Icon::DeleteHistory,
+            palette,
+            cx,
+        ))
+        .children(self.options(
+            Section::Timeout,
+            timeout_options(lang, idle_timeout),
+            palette,
+            cx,
+        ))
+    }
+}
+
+impl Render for General {
+    /// Показывает выбранную страницу и ошибку сохранения, если она возникла.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_window(window, cx);
+        let lang = Preferences::read_for(cx, &self.session.owner).language;
+        let id = match self.page {
+            SettingsPage::General => "profile-settings-page",
+            SettingsPage::Dictation => "profile-dictation-page",
+        };
+        let page = div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .pt(px(12.))
+            .pb(px(20.))
+            .text_color(palette.text);
+        let page = match self.page {
+            SettingsPage::General => self.general_settings(page, palette, cx),
+            SettingsPage::Dictation => page
+                .child(self.dictation_button_hold_row(lang, palette, cx))
+                .child(self.hotkeys_row("profile-dictation-hotkeys", lang, palette, cx))
+                .child(self.dictation_memory_saver_row(lang, palette, cx))
+                .child(self.dictation_cache_row(lang, palette)),
+        };
         page.when(self.storage_error, |body| {
             body.child(
                 div()

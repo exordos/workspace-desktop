@@ -271,9 +271,9 @@ impl Composer {
         self.attachment_target()?;
         let composer = cx.entity().downgrade();
         let glyph = if compact {
-            (Icon::ComposerAttachCompact, [14., 24.])
+            (Icon::Attach, [14., 24.])
         } else {
-            (Icon::ComposerAttach, [14.35, 24.])
+            (Icon::Attach, [14.35, 24.])
         };
         Some(icon_button(
             "composer-attach-file",

@@ -46,7 +46,7 @@ pub(super) use emoji_picker::EmojiUsage;
 pub use emoji_picker::{EmojiPicker, EmojiSelection};
 pub use filter_group::{FilterGroup, filter_button};
 pub use focus::track_focus_input;
-pub use icons::{Icon, SEARCH_ICON_SIZE, WorkspaceAssets};
+pub use icons::{Icon, IconWeight, SEARCH_ICON_SIZE, WorkspaceAssets};
 pub(in crate::gpui_client) use message_metadata::MessageMetadataSize;
 pub use person_row::PersonRow;
 pub use quote::{QuoteSurface, quote_frame, quote_preview};

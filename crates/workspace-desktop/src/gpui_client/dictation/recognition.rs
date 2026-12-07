@@ -1607,6 +1607,18 @@ struct WhisperTranscriber {
     _lease: ModelContextLease,    // Не даёт таймеру выгрузить активный контекст.
 }
 
+/// На Windows подбирает контекст под длину окна, оставляя модели запас после последнего звука.
+#[cfg(target_os = "windows")]
+fn windows_audio_context(samples: usize, model_limit: i32) -> i32 {
+    // Одна позиция энкодера покрывает 20 мс. Дополняем окно минимум 1,28 с тишины.
+    const SAMPLES_PER_POSITION: usize = SAMPLE_RATE as usize / 50;
+    const PADDING_POSITIONS: usize = 64;
+    let positions = samples.div_ceil(SAMPLES_PER_POSITION) + PADDING_POSITIONS;
+    positions
+        .next_multiple_of(PADDING_POSITIONS)
+        .min(model_limit as usize) as i32
+}
+
 impl Transcriber for WhisperTranscriber {
     /// Запускает русский режим Whisper и извлекает текст с временными метками.
     fn transcribe(&mut self, samples: &[f32]) -> Result<Vec<TimedSegment>, RecognitionError> {
@@ -1620,6 +1632,11 @@ impl Transcriber for WhisperTranscriber {
         params.set_no_context(true);
         params.set_suppress_blank(true);
         params.set_print_progress(false);
+        #[cfg(target_os = "windows")]
+        params.set_audio_ctx(windows_audio_context(
+            samples.len(),
+            self.context.n_audio_ctx(),
+        ));
         state
             .full(params, samples)
             .map_err(|_| RecognitionError::Transcription)?;
@@ -1767,6 +1784,18 @@ fn normalized_word(word: &str) -> String {
 mod tests {
     use super::*;
     use futures::StreamExt;
+
+    /// Короткие окна получают запас после речи, полные используют весь контекст модели.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_context_covers_short_windows_and_respects_model_limit() {
+        let rate = SAMPLE_RATE as usize;
+        assert_eq!(windows_audio_context(rate * 12 / 10, 1500), 128);
+        assert_eq!(windows_audio_context(rate * 12 / 10 + 1281, 1500), 192);
+        assert_eq!(windows_audio_context(rate * 10, 1500), 576);
+        assert_eq!(windows_audio_context(rate * 30, 1500), 1500);
+        assert_eq!(windows_audio_context(rate * 60, 1500), 1500);
+    }
 
     /// Проверяет настоящее распознавание короткого и полного фрагмента русской речи.
     #[test]

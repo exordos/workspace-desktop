@@ -5,13 +5,20 @@ param(
     [Parameter(Mandatory)][string]$Installer,
     [Parameter(Mandatory)][string]$Version,
     [switch]$Prerelease,
-    [string]$WixBin = (Join-Path $env:WIX 'bin')
+    [string]$WixBin = (Join-Path $env:WIX 'bin'),
+    [string]$OpenBlasDll
 )
 
 $ErrorActionPreference = 'Stop'
 $executablePath = (Resolve-Path -LiteralPath $Executable).Path
 $installerPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Installer)
 $manifest = Join-Path $PSScriptRoot '../packaging/windows/workspace-desktop.wxs'
+$openBlasDefinitions = @()
+if ($OpenBlasDll) {
+    $openBlasDllPath = (Resolve-Path -LiteralPath $OpenBlasDll).Path
+    $openBlasLicensePath = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../packaging/windows/OpenBLAS-LICENSE.txt')).Path
+    $openBlasDefinitions = @("-dOpenBlasDll=$openBlasDllPath", "-dOpenBlasLicense=$openBlasLicensePath")
+}
 $emojiLicenses = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../crates/workspace-desktop/assets/emoji')).Path
 $scratch = New-Item -ItemType Directory -Path (Join-Path (Split-Path -Parent $installerPath) "workspace-msi-$([guid]::NewGuid())")
 
@@ -19,7 +26,7 @@ try {
     $object = Join-Path $scratch.FullName 'workspace-desktop.wixobj'
     $releaseChannel = if ($Prerelease) { 'yes' } else { 'no' }
     & (Join-Path $WixBin 'candle.exe') -nologo -arch x64 "-dExecutable=$executablePath" "-dVersion=$Version" `
-        "-dPrerelease=$releaseChannel" "-dEmojiLicenses=$emojiLicenses" -out $object $manifest
+        "-dPrerelease=$releaseChannel" "-dEmojiLicenses=$emojiLicenses" @openBlasDefinitions -out $object $manifest
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
@@ -36,6 +43,19 @@ try {
     if (@($installedExe).Count -ne 1 -or
         (Get-FileHash -LiteralPath $installedExe.FullName).Hash -ne (Get-FileHash -LiteralPath $executablePath).Hash) {
         throw 'The Windows installer does not contain the expected executable'
+    }
+    if ($OpenBlasDll) {
+        $openBlasFiles = @{
+            'libopenblas.dll' = $openBlasDllPath
+            'OpenBLAS-LICENSE.txt' = $openBlasLicensePath
+        }
+        foreach ($name in $openBlasFiles.Keys) {
+            $installedFile = Join-Path $installedExe.DirectoryName $name
+            if (!(Test-Path -LiteralPath $installedFile -PathType Leaf) -or
+                (Get-FileHash -LiteralPath $installedFile).Hash -ne (Get-FileHash -LiteralPath $openBlasFiles[$name]).Hash) {
+                throw "The Windows installer does not contain the expected OpenBLAS file $name"
+            }
+        }
     }
     $installedLicenses = Join-Path $installedExe.DirectoryName 'licenses/emoji'
     foreach ($license in Get-ChildItem -LiteralPath $emojiLicenses -File -Filter '*.txt') {

@@ -8340,6 +8340,8 @@ dependencies = [
  "objc2-user-notifications",
  "raw-window-handle",
  "reqwest",
+ "resvg",
+ "roxmltree",
  "rpassword",
  "rust-i18n",
  "rustls",

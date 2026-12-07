@@ -112,6 +112,20 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+      - name: Prepare OpenBLAS for Windows dictation
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'OpenBLAS-0.3.33-x64.zip'
+          Invoke-WebRequest -Uri 'https://github.com/OpenMathLib/OpenBLAS/releases/download/v0.3.33/OpenBLAS-0.3.33-x64.zip' -OutFile $archive
+          $expected = '7ad797ef0c9a5c42e28903bf726eaaaade307dafe187ff0e923d90cd4002780c'
+          if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
+            throw 'OpenBLAS archive SHA-256 mismatch'
+          }
+          $openBlas = Join-Path $env:RUNNER_TEMP 'workspace-openblas'
+          Expand-Archive -LiteralPath $archive -DestinationPath $openBlas
+          "OPENBLAS_PATH=$openBlas" >> $env:GITHUB_ENV
+          "BLAS_INCLUDE_DIRS=$($openBlas.Replace('\', '/'))/include" >> $env:GITHUB_ENV
+          "CMAKE_LIBRARY_PATH=$($openBlas.Replace('\', '/'))/lib" >> $env:GITHUB_ENV
       - name: Build and verify the Windows installer
         shell: pwsh
         run: |
@@ -120,9 +134,13 @@ jobs:
             Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
           if (-not $fxc) { throw 'Windows SDK fxc.exe was not found' }
           $env:GPUI_FXC_PATH = $fxc.FullName
-          # Не привязываем процессорный код Whisper к CPU сборочного сервера.
+          # Сам GGML собираем для обычного x64. OpenBLAS выбирает быстрый вариант на компьютере пользователя.
           $env:SOURCE_DATE_EPOCH = (git log -1 '--format=%ct')
-          cargo +stable-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc -p workspace-desktop --bin workspace-desktop
+          $env:GGML_NATIVE = 'OFF'
+          # cmake для MSVC подменяет стандартные Release-флаги, если их не указать явно.
+          $env:CMAKE_C_FLAGS_RELEASE = '/MD /O2 /Ob2 /DNDEBUG /Brepro'
+          $env:CMAKE_CXX_FLAGS_RELEASE = $env:CMAKE_C_FLAGS_RELEASE
+          cargo +stable-x86_64-pc-windows-msvc build --locked --release --target x86_64-pc-windows-msvc -p workspace-desktop --features whisper-rs/openblas --bin workspace-desktop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = '0.0.0'
           if ($env:WORKSPACE_DESKTOP_RELEASE_TAG) {
@@ -133,6 +151,7 @@ jobs:
           }
           ./scripts/bundle-workspace-desktop-windows.ps1 `
             -Executable 'target/x86_64-pc-windows-msvc/release/workspace-desktop.exe' `
+            -OpenBlasDll (Join-Path $env:OPENBLAS_PATH 'bin/libopenblas.dll') `
             -Installer 'workspace-desktop-windows-x64.msi' -Version $version `
             -Prerelease:($env:WORKSPACE_DESKTOP_RELEASE_TAG -like '*-*')
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
