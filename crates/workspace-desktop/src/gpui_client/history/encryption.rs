@@ -23,6 +23,7 @@ use super::{
     key_exchange::{CheckedKeyRequest, KeyActions},
     protected_body::ProtectedLayout,
     protected_quotes::{ProtectedQuotes, QuoteSlot},
+    source::shows_outbox,
 };
 
 /// Видимое состояние тела, которое может меняться под тем же UUID.
@@ -113,9 +114,10 @@ impl PrepareEncrypted {
         self,
         window: &HistoryWindow,
         outbox: &[OutboxEntry],
+        sent: &[HistoryMessage],
         background: &BackgroundExecutor,
     ) -> Vec<PreparedBody> {
-        let requests = ciphertexts(window, outbox)
+        let requests = ciphertexts(window, outbox, sent)
             .filter_map(|(id, key_id, ciphertext)| {
                 if self
                     .known
@@ -382,10 +384,15 @@ impl HistoryEncryption {
     }
 
     /// Оставляет состояния только тех шифротекстов, которые продолжают принадлежать окну.
-    pub(super) fn retain(&mut self, window: &HistoryWindow, outbox: &[OutboxEntry]) {
+    pub(super) fn retain(
+        &mut self,
+        window: &HistoryWindow,
+        outbox: &[OutboxEntry],
+        sent: &[HistoryMessage],
+    ) {
         self.key_actions
             .retain(|id, record| record.still_visible(*id, window));
-        let current: HashMap<_, _> = ciphertexts(window, outbox)
+        let current: HashMap<_, _> = ciphertexts(window, outbox, sent)
             .map(|(id, key, text)| (id, (key, text)))
             .collect();
         self.by_id.retain(|id, body| {
@@ -402,12 +409,13 @@ impl HistoryEncryption {
         &mut self,
         window: &HistoryWindow,
         outbox: &[OutboxEntry],
+        sent: &[HistoryMessage],
         bodies: Vec<PreparedBody>,
     ) -> Vec<(Uuid, EncryptedPresentation)> {
         if bodies.is_empty() {
             return Vec::new();
         }
-        let current: HashMap<_, _> = ciphertexts(window, outbox)
+        let current: HashMap<_, _> = ciphertexts(window, outbox, sent)
             .map(|(id, key, text)| (id, (key, text)))
             .collect();
         let mut changed = Vec::new();
@@ -700,7 +708,7 @@ impl Conversation {
         let State::Ready(window) = &self.state else {
             return;
         };
-        let requests: Vec<_> = ciphertexts(window, &self.outbox)
+        let requests: Vec<_> = ciphertexts(window, &self.outbox, &self.viewport.sent)
             .filter(|(id, key_id, _)| {
                 key.is_none_or(|key| *key_id == key) && !encryption.pending_messages.contains(id)
             })
@@ -782,8 +790,8 @@ impl Conversation {
         if encryption.pending_messages.contains(&id) || encryption.retrying.contains_key(&id) {
             return;
         }
-        let Some((_, key, ciphertext)) =
-            ciphertexts(window, &self.outbox).find(|(current, _, _)| *current == id)
+        let Some((_, key, ciphertext)) = ciphertexts(window, &self.outbox, &self.viewport.sent)
+            .find(|(current, _, _)| *current == id)
         else {
             return;
         };
@@ -805,7 +813,7 @@ impl Conversation {
         let (State::Ready(window), Some(encryption)) = (&self.state, &self.encryption) else {
             return;
         };
-        let requests = ciphertexts(window, &self.outbox)
+        let requests = ciphertexts(window, &self.outbox, &self.viewport.sent)
             .filter(|(id, _, _)| {
                 encryption.presentation(*id).is_none() && !encryption.pending_messages.contains(id)
             })
@@ -849,7 +857,7 @@ impl Conversation {
                 } else {
                     false
                 };
-                let changes = encryption.accept(window, &view.outbox, bodies);
+                let changes = encryption.accept(window, &view.outbox, &view.viewport.sent, bodies);
                 if view.viewport.apply_encryption(changes) || retry_finished {
                     cx.notify();
                 }
@@ -864,11 +872,17 @@ impl Conversation {
 pub(super) fn ciphertexts<'a>(
     window: &'a HistoryWindow,
     outbox: &'a [OutboxEntry],
+    sent: &'a [HistoryMessage],
 ) -> impl Iterator<Item = (Uuid, Uuid, &'a str)> {
-    let pending = outbox.iter().filter_map(|entry| {
+    let include_pending = shows_outbox(window, sent);
+    let pending = outbox.iter().filter_map(move |entry| {
         let id = entry.snapshot.public_id;
-        if window.newer != HistoryEdge::End
-            || window.messages.iter().any(|message| message.id == id)
+        if !include_pending
+            || window
+                .messages
+                .iter()
+                .chain(sent)
+                .any(|message| message.id == id)
         {
             return None;
         }
@@ -883,6 +897,7 @@ pub(super) fn ciphertexts<'a>(
     window
         .messages
         .iter()
+        .chain(sent)
         .filter_map(|message| {
             let (key, text) = encrypted_body(message)?;
             Some((message.id, key, text))

@@ -38,6 +38,257 @@ fn history() -> Vec<HistoryMessage> {
     ]
 }
 
+/// Удерживает отправленный ответ в кадре до его появления в серверной странице.
+#[gpui::test]
+fn sent_reply_stays_visible_when_latest_page_lags_confirmation(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        history(),
+        vec![],
+        ui,
+    );
+    allow(&requests, Ok(TOPIC), ui);
+    choose(ui, MESSAGE, "history-reply-replace");
+    paste(ui, "Проверка отправленного ответа");
+    click(ui, "conversation-send");
+
+    let request = next(&requests.save, "запись ответа");
+    let scope = request.input.address.route.scope;
+    assert_eq!(request.input.quote_sources[0].message_id, MESSAGE);
+    let markdown = request.input.markdown.clone();
+    let reply = OutboxEntry {
+        snapshot: PreparedSend {
+            canonical_id: Uuid::from_u128(3000),
+            public_id: OTHER,
+            stream_id: scope.stream_id,
+            topic_id: TOPIC,
+            body: workspace_core::storage::PreparedSendBody::Markdown(markdown.clone()),
+        },
+        status: DeliveryStatus::Sending,
+    };
+    let confirmed = server_message(OTHER, &markdown, true, "02");
+    let next_id = Uuid::from_u128(3001);
+    let next_send = OutboxEntry {
+        snapshot: PreparedSend {
+            canonical_id: Uuid::from_u128(3002),
+            public_id: next_id,
+            body: workspace_core::storage::PreparedSendBody::Markdown("Следующая отправка".into()),
+            ..reply.snapshot.clone()
+        },
+        status: DeliveryStatus::Waiting,
+    };
+    saved(request, Some(OTHER), ui);
+    publish(
+        &requests,
+        Load::Read(7),
+        history(),
+        vec![reply, next_send.clone()],
+        ui,
+    );
+    assert!(ui.read(|app| view.read(app).viewport.y(OTHER).is_some()));
+
+    changed(
+        &view,
+        ui,
+        SyncChange::HistoryMessageCreated {
+            scope,
+            message_id: OTHER,
+        },
+    );
+    publish_with_edges(
+        &requests,
+        Load::Read(7),
+        history(),
+        (vec![next_send.clone()], vec![confirmed.clone()]),
+        (HistoryEdge::End, HistoryEdge::Unchecked),
+        ui,
+    );
+    ui.read(|app| {
+        let view = view.read(app);
+        assert!(view.viewport.y(OTHER).is_some());
+        assert!(
+            view.viewport.y(next_id).is_some(),
+            "Следующая отправка остаётся видимой"
+        );
+    });
+
+    publish_with_edges(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        history(),
+        (vec![next_send.clone()], vec![confirmed.clone()]),
+        (HistoryEdge::End, HistoryEdge::End),
+        ui,
+    );
+    assert!(
+        ui.read(|app| view.read(app).viewport.y(OTHER).is_some()),
+        "Подтверждённый ответ исчез, пока серверная страница ещё отстаёт"
+    );
+    assert!(ui.debug_bounds("history-latest").is_some());
+    click(ui, "history-latest");
+    assert!(ui.read(|app| view.read(app).viewport.y(OTHER).is_some()));
+    let mut messages = history();
+    messages.push(confirmed);
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        messages,
+        vec![next_send],
+        ui,
+    );
+    ui.read(|app| {
+        let view = view.read(app);
+        assert!(view.viewport.y(OTHER).is_some());
+        assert!(view.viewport.y(next_id).is_some());
+        assert_eq!(view.viewport.list().item_count(), 4);
+        assert!(view.viewport.contains_confirmed(OTHER));
+        assert!(
+            view.viewport.sent.is_empty(),
+            "Строка уже входит в окно истории"
+        );
+    });
+}
+
+/// Удерживает быструю отправку, если Core уже убрал её из очереди, а страница отстаёт.
+#[gpui::test]
+fn quick_reply_stays_visible_when_first_read_misses_outbox(cx: &mut TestAppContext) {
+    let (view, ui, requests) = start(cx);
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        history(),
+        vec![],
+        ui,
+    );
+    allow(&requests, Ok(TOPIC), ui);
+    choose(ui, MESSAGE, "history-reply-replace");
+    paste(ui, "Быстрый ответ");
+    click(ui, "conversation-send");
+
+    let request = next(&requests.save, "быстрая запись ответа");
+    let scope = request.input.address.route.scope;
+    let markdown = request.input.markdown.clone();
+    let confirmed = server_message(OTHER, &markdown, true, "02");
+    saved(request, Some(OTHER), ui);
+
+    // Быстрое подтверждение уже удалило запись из очереди к первому чтению.
+    let read = next(&requests.history, "первое чтение после отправки");
+    assert_eq!(read.input.1, Load::Read(7));
+    assert_eq!(
+        read.input.2.iter().filter(|id| **id == OTHER).count(),
+        1,
+        "UUID успешной отправки должен дойти до поиска подтверждённой строки один раз"
+    );
+    assert!(
+        read.reply
+            .send(ConversationReply {
+                address: read.input.0,
+                value: Ok(Some(Snapshot {
+                    window: HistoryWindow {
+                        id: 7,
+                        scope,
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::Unchecked,
+                        needs_refresh: false,
+                        messages: history(),
+                    },
+                    outbox: Some(vec![]),
+                    sent: vec![confirmed.clone()],
+                    media_access: None,
+                    first_unread: None,
+                    unread_checked: true,
+                })),
+            })
+            .is_ok()
+    );
+    ui.run_until_parked();
+    let open = next(&requests.history, "обновление конца после подтверждения");
+    assert_eq!(open.input.1, Load::Open(ChatEntry::Latest));
+    assert_eq!(open.input.2.iter().filter(|id| **id == OTHER).count(), 1);
+    assert!(
+        open.reply
+            .send(ConversationReply {
+                address: open.input.0,
+                value: Ok(Some(Snapshot {
+                    window: HistoryWindow {
+                        id: 7,
+                        scope,
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End,
+                        needs_refresh: false,
+                        messages: history(),
+                    },
+                    outbox: Some(vec![]),
+                    sent: vec![confirmed],
+                    media_access: None,
+                    first_unread: None,
+                    unread_checked: true,
+                })),
+            })
+            .is_ok()
+    );
+    ui.run_until_parked();
+    assert!(
+        ui.read(|app| view.read(app).viewport.y(OTHER).is_some()),
+        "Подтверждённый ответ остаётся видимым до обновления серверной страницы"
+    );
+    changed(
+        &view,
+        ui,
+        SyncChange::HistoryMessageCreated {
+            scope,
+            message_id: OTHER,
+        },
+    );
+    let mut messages = history();
+    let confirmed = server_message(OTHER, &markdown, true, "02");
+    messages.push(confirmed.clone());
+    publish(&requests, Load::Read(7), messages.clone(), vec![], ui);
+    changed(&view, ui, SyncChange::OutboxChanged { scope });
+    let canonical = next(
+        &requests.history,
+        "чтение после появления канонической строки",
+    );
+    assert_eq!(canonical.input.1, Load::Read(7));
+    assert!(!canonical.input.2.contains(&OTHER));
+    assert!(
+        canonical
+            .reply
+            .send(ConversationReply {
+                address: canonical.input.0,
+                value: Ok(Some(Snapshot {
+                    window: HistoryWindow {
+                        id: 7,
+                        scope,
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End,
+                        needs_refresh: false,
+                        messages,
+                    },
+                    outbox: Some(vec![]),
+                    sent: vec![],
+                    media_access: None,
+                    first_unread: None,
+                    unread_checked: true,
+                })),
+            })
+            .is_ok()
+    );
+    ui.run_until_parked();
+    ui.read(|app| {
+        let view = view.read(app);
+        assert!(view.viewport.y(OTHER).is_some());
+        assert!(view.viewport.contains_confirmed(OTHER));
+        assert_eq!(view.viewport.list().item_count(), 3);
+        assert!(
+            view.pending_confirmations.is_empty(),
+            "Каноническая история снимает временное подтверждение"
+        );
+    });
+}
+
 /// Открывает реальное контекстное меню и выбирает способ добавления цитаты.
 fn choose(ui: &mut VisualTestContext, id: Uuid, action: &'static str) {
     let body = ui

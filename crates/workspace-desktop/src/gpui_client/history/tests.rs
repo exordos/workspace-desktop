@@ -250,7 +250,7 @@ fn scenario<'a>(
     mpsc::Receiver<Request>,
 ) {
     let (changes, requests) = mpsc::channel();
-    let source: Source = Arc::new(move |address, load, _, cache| {
+    let source: Source = Arc::new(move |address, load, _, _, cache| {
         let (response, ready) = oneshot::channel();
         changes
             .send(Request {
@@ -286,6 +286,7 @@ fn request(requests: &mpsc::Receiver<Request>, expected: Load) -> Request {
 /// Возвращает успешный ответ и даёт GPUI отрисовать принятый снимок.
 fn answer(request: Request, window: HistoryWindow, ui: &mut VisualTestContext) {
     request.finish(Ok(Some(Snapshot {
+        sent: Vec::new(),
         first_unread: None,
         unread_checked: false,
         media_access: None,
@@ -351,6 +352,7 @@ fn confirmed_read_separator_moves_without_scrolling_the_message(cx: &mut TestApp
     }
     let id = snapshot.id;
     request(&requests, Load::Open(ChatEntry::Latest)).finish(Ok(Some(Snapshot {
+        sent: Vec::new(),
         first_unread: Some(first),
         unread_checked: true,
         media_access: None,
@@ -448,6 +450,7 @@ fn latest_button_opens_tail_after_first_unread(cx: &mut TestAppContext) {
         row.read = Some(row.id < first);
     }
     request(&requests, Load::Open(ChatEntry::Latest)).finish(Ok(Some(Snapshot {
+        sent: Vec::new(),
         first_unread: Some(first),
         unread_checked: true,
         media_access: None,
@@ -750,6 +753,7 @@ fn queued_time_opens_the_shared_calendar(cx: &mut TestAppContext) {
         status: DeliveryStatus::Waiting,
     };
     request(&requests, Load::Open(ChatEntry::Latest)).finish(Ok(Some(Snapshot {
+        sent: Vec::new(),
         first_unread: None,
         unread_checked: false,
         media_access: None,
@@ -2076,6 +2080,7 @@ fn prepared_message_reveal_centers_the_first_frame(cx: &mut TestAppContext) {
     let prepared = super::PreparedMessageHistory {
         address: target_address,
         snapshot: Snapshot {
+            sent: Vec::new(),
             first_unread: None,
             unread_checked: false,
             window: window(
@@ -2577,6 +2582,7 @@ fn empty_cache_keeps_skeleton_until_server_confirms_empty_history(cx: &mut TestA
     pending
         .cache
         .send(Snapshot {
+            sent: Vec::new(),
             first_unread: None,
             unread_checked: false,
             media_access: None,
@@ -2595,6 +2601,7 @@ fn empty_cache_keeps_skeleton_until_server_confirms_empty_history(cx: &mut TestA
         .send(ConversationReply {
             address: pending.address,
             value: Ok(Some(Snapshot {
+                sent: Vec::new(),
                 first_unread: None,
                 unread_checked: false,
                 media_access: None,
@@ -2753,6 +2760,7 @@ fn cached_tail_refreshes_and_deduplicates_outbox(cx: &mut TestAppContext) {
     pending
         .cache
         .send(Snapshot {
+            sent: Vec::new(),
             first_unread: None,
             unread_checked: false,
             media_access: None,
@@ -2805,6 +2813,7 @@ fn cached_tail_refreshes_and_deduplicates_outbox(cx: &mut TestAppContext) {
         .send(ConversationReply {
             address: pending.address,
             value: Ok(Some(Snapshot {
+                sent: Vec::new(),
                 first_unread: None,
                 unread_checked: false,
                 media_access: None,
@@ -2878,6 +2887,7 @@ fn cached_refresh_keeps_the_anchor_after_leaving_the_tail(cx: &mut TestAppContex
     pending
         .cache
         .send(Snapshot {
+            sent: Vec::new(),
             first_unread: None,
             unread_checked: false,
             window: fresh_cache,

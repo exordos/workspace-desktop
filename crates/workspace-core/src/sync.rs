@@ -628,6 +628,31 @@ impl Sync {
         })??)
     }
 
+    /// Читает подтверждённые сервером строки исходящих UUID в открытой области.
+    pub fn confirmed_outgoing(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<HistoryMessage>, SyncError> {
+        let Ok(author) = owner.user_id.parse::<Uuid>() else {
+            return Ok(Vec::new());
+        };
+        self.auth.with_active_generation(owner, generation, || {
+            let mut messages = Vec::new();
+            for id in ids {
+                if let Some(message) = self.storage.history_read_candidate(owner, scope, *id)?
+                    && message.metadata.author_id == Some(author)
+                    && !matches!(message.body, MessageBody::KeyService { .. })
+                {
+                    messages.push(message);
+                }
+            }
+            Ok(messages)
+        })?
+    }
+
     /// Применяет только доказанную сервером границу и публикует новую версию флагов.
     pub(crate) fn confirm_history_read(
         &self,
