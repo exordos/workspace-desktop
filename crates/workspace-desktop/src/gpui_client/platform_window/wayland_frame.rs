@@ -11,14 +11,15 @@ use super::super::{
     ui::{Icon, Palette, activate_click, popup::tooltip},
 };
 
-const CONTROL_SIZE: f32 = 32.;
+const CONTROL_WIDTH: f32 = 32.;
+const CONTROL_HEIGHT: f32 = HEADER_HEIGHT - EDGE;
 const CONTROL_GAP: f32 = 4.;
 /// Толщина края для изменения размера окна.
 pub(super) const EDGE: f32 = 5.;
 /// Размер угловой зоны, которую полоса оставляет свободной по бокам.
 pub(super) const CORNER: f32 = 9.;
-/// Высота кнопок и зоны захвата вдоль верхнего края.
-pub(super) const HEADER_HEIGHT: f32 = CONTROL_SIZE + EDGE;
+/// Общая высота полосы, включая зону захвата вдоль верхнего края.
+pub(super) const HEADER_HEIGHT: f32 = 32.;
 
 /// Возвращает суммарную ширину левой и правой линий рамки.
 pub(in crate::gpui_client) fn horizontal_inset(window: &Window) -> Pixels {
@@ -152,7 +153,7 @@ pub(in crate::gpui_client) fn controls(
     maximized: bool,
 ) -> Div {
     let mut row = div()
-        .h(px(CONTROL_SIZE))
+        .h(px(CONTROL_HEIGHT))
         .flex_none()
         .flex()
         .items_center()
@@ -209,7 +210,8 @@ fn control_button(
 ) -> gpui::Stateful<Div> {
     let button = div()
         .id(id)
-        .size(px(CONTROL_SIZE))
+        .w(px(CONTROL_WIDTH))
+        .h(px(CONTROL_HEIGHT))
         .flex_none()
         .flex()
         .items_center()

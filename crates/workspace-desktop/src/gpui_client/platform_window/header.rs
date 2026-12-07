@@ -63,6 +63,7 @@ impl WindowHeader {
             )),
         );
 
+        // Верхние 5 px входят в высоту полосы. Кнопки и область перетаскивания начинаются ниже.
         #[cfg(target_os = "linux")]
         let row = Self::row(
             height,
