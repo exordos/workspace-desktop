@@ -1,8 +1,8 @@
 //! Подключает палитры Workspace к режиму текущего окна и задаёт общие радиусы и роли текста.
 
 use gpui::{
-    App, Div, FontWeight, HighlightStyle, Hsla, Pixels, ShapedLine, SharedString, TextStyle,
-    Window, WindowAppearance, canvas, div, prelude::*, px, rgb,
+    App, Bounds, Div, FontWeight, HighlightStyle, Hsla, Pixels, ShapedLine, SharedString,
+    TextStyle, Window, WindowAppearance, canvas, div, prelude::*, px, rgb,
 };
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -325,7 +325,8 @@ fn single_line_text(
     base.h(height).overflow_hidden().child(
         canvas(
             move |bounds, window, _| {
-                fit_line(&text, bounds.size.width, more, |text, prefix| {
+                let width = single_line_width(bounds, window.content_mask().bounds);
+                fit_line(&text, width, more, |text, prefix| {
                     shape(window, text, prefix)
                 })
             },
@@ -337,6 +338,16 @@ fn single_line_text(
         )
         .size_full(),
     )
+}
+
+/// Берёт ширину полотна или видимый остаток строки, если вложенный замер дал ноль.
+fn single_line_width(bounds: Bounds<Pixels>, clip: Bounds<Pixels>) -> Pixels {
+    if bounds.size.width > px(0.) {
+        bounds.size.width
+    } else {
+        // Родитель с overflow_hidden ограничивает полотно фактическими границами строки.
+        clip.right() - bounds.left()
+    }
 }
 
 /// Подбирает первую строку для элемента, которому доступен текст только во время замера.
@@ -458,6 +469,27 @@ mod tests {
 
     const TOPIC: &str = "Тема e\u{301}👩‍💻";
     const TITLE: &str = "Тема e\u{301}👩‍💻 · Канал проекта";
+
+    /// Использует видимую ширину строки, когда полотно цитаты получило нулевую ширину.
+    #[gpui::test]
+    fn collapsed_quote_canvas_still_fits_text(cx: &mut gpui::TestAppContext) {
+        let (_, ui) = cx.add_window_view(|_, _| Heading);
+        let origin = gpui::point(px(382.), px(428.));
+        let bounds = |width| Bounds::new(origin, gpui::size(px(width), px(20.)));
+        let clip = bounds(266.);
+        let text = "Первый источник";
+
+        ui.update(|window, _| {
+            let style = window.text_style();
+            let fit = |canvas| {
+                fit_first_text_line(text, Some(single_line_width(canvas, clip)), &style, window)
+            };
+            assert_eq!(fit(bounds(0.)).unwrap().text.as_ref(), text);
+            assert_eq!(fit(bounds(266.)).unwrap().text.as_ref(), text);
+            let offscreen = Bounds::new(clip.top_right(), gpui::size(px(0.), px(20.)));
+            assert!(fit(offscreen).is_none());
+        });
+    }
 
     /// Задаёт отдельное начертание и цвет для канала после названия темы.
     fn trailing() -> Option<(usize, HighlightStyle)> {
