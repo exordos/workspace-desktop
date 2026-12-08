@@ -1,6 +1,8 @@
 //! Проверяет страницу внешних аккаунтов из профиля через рабочий HTTPS и WebSocket.
 //! Сначала описан сервер подключений, затем проверки очереди запросов и смены входа.
 
+mod connect;
+
 use super::super::profile::external_accounts::ExternalAccounts;
 use super::*;
 
@@ -24,6 +26,7 @@ pub(super) struct Fixture {
     second: Mutex<(&'static str, bool)>, // Серверное состояние и отключение второй строки A.
     empty: AtomicBool,                   // Сервер больше не возвращает подтверждённые записи.
     rejected_marker: AtomicBool,         // Сервер отклоняет следующую страницу со старым маркером.
+    connect: Option<connect::Fixture>,   // Сервер создания и сверки в тестах записи.
 }
 
 impl Fixture {
@@ -37,15 +40,29 @@ impl Fixture {
             second: Mutex::new(("active", false)),
             empty: AtomicBool::new(false),
             rejected_marker: AtomicBool::new(false),
+            connect: None,
         }
+    }
+
+    /// Обрабатывает старый маршрут списка и дополнительные маршруты при проверке POST.
+    pub(super) fn handles(&self, path: &str) -> bool {
+        path == PATH
+            || self
+                .connect
+                .as_ref()
+                .is_some_and(|fixture| fixture.handles(path))
     }
 
     /// Проверяет форму запроса и отдаёт снимок той версии, с которой началось чтение.
     pub(super) async fn respond(
         &self,
-        request: &Request<Incoming>,
+        request: Request<Incoming>,
         user: &'static str,
     ) -> Response<Full<Bytes>> {
+        if let Some(fixture) = &self.connect {
+            return fixture.respond(request, user).await;
+        }
+        let request = &request;
         assert_eq!(*request.method(), Method::GET);
         assert_eq!(query_value(request, "provider"), Some("zulip"));
         assert_eq!(query_value(request, "page_limit"), Some("50"));
@@ -104,15 +121,20 @@ impl Fixture {
 
     /// Отправляет подтверждаемый журналом сигнал перечитать внешний аккаунт.
     fn emit(&self, version: u64) {
+        self.emit_account(version, SECOND);
+    }
+
+    /// Отправляет изменение указанного подключения для того же владельца.
+    fn emit_account(&self, version: u64, account: &str) {
         let sent = self.live.send(RecoverySignal::Event(json!({
             "schema_version": 1, "uuid": Uuid::new_v4(),
             "epoch_generation": "local", "epoch_version": version,
             "object_type": "external_account", "action": "updated",
             "project_id": PROJECT, "user_uuid": USER,
             "payload": {
-                "kind": "external_account.updated", "uuid": SECOND,
+                "kind": "external_account.updated", "uuid": account,
                 "snapshot": {
-                    "uuid": SECOND, "project_id": PROJECT, "provider": "zulip"
+                    "uuid": account, "project_id": PROJECT, "provider": "zulip"
                 }
             }
         })));
@@ -147,6 +169,7 @@ fn open_window<'a>(
     cx: &'a mut TestAppContext,
     profile: &std::path::Path,
     server: &Server,
+    zulip_connect_pilot: bool,
 ) -> (
     Entity<Client>,
     &'a mut VisualTestContext,
@@ -168,6 +191,7 @@ fn open_window<'a>(
         Client::new(
             Options {
                 active: Some(owner.account_id.clone()),
+                zulip_connect_pilot,
                 ..Options::default()
             },
             runtime.clone(),
@@ -238,7 +262,7 @@ fn external_accounts_realtime_coalesces_reads_and_preserves_page(cx: &mut TestAp
     });
     let fixture = server.state.external_accounts.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
-    let (client, ui, runtime, owner, _) = open_window(cx, profile.path(), &server);
+    let (client, ui, runtime, owner, _) = open_window(cx, profile.path(), &server, false);
 
     open_accounts(ui);
     until(ui, "первая страница открыта", |ui| {
@@ -372,7 +396,7 @@ fn external_accounts_drops_old_owner_and_handles_access_errors(cx: &mut TestAppC
     });
     let fixture = server.state.external_accounts.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
-    let (client, ui, runtime, _, other) = open_window(cx, profile.path(), &server);
+    let (client, ui, runtime, _, other) = open_window(cx, profile.path(), &server, false);
 
     let held = fixture.hold_next();
     open_accounts(ui);

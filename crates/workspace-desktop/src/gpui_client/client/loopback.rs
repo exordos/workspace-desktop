@@ -674,9 +674,9 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
     if let Some(fixture) = &state.external_accounts
-        && path == external_accounts::PATH
+        && fixture.handles(path)
     {
-        return fixture.respond(&request, user).await;
+        return fixture.respond(request, user).await;
     }
     if let Some(mail) = &state.mail
         && mail::handles(path)

@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Subscription, Task, Window, div,
-    point, prelude::*, px,
+    Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Subscription, Task, WeakEntity,
+    Window, div, point, prelude::*, px,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -24,6 +24,10 @@ use crate::gpui_client::{
     ui::{Button, Palette, TextRole, label},
 };
 
+mod connect;
+
+use connect::ConnectDialog;
+
 const UPDATE_DELAY: Duration = Duration::from_millis(250);
 const SUBSCRIPTION_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(250), Duration::from_millis(500)];
@@ -39,10 +43,11 @@ struct Page {
 /// Безопасные подписи ошибки чтения, которые можно показать пользователю.
 #[derive(Clone, Copy)]
 enum Problem {
-    Temporary,   // Связь или ответ временно недоступны.
-    SignIn,      // Сессия больше не даёт прочитать данные.
-    Forbidden,   // Нет серверного права читать подключения.
-    Unsupported, // Сервер ещё не поддерживает чтение списка.
+    Temporary,          // Связь или ответ временно недоступны.
+    SessionUnavailable, // Поколение или активность входа нужно подтвердить заново.
+    SignIn,             // Сессия больше не даёт прочитать данные.
+    Forbidden,          // Нет серверного права читать подключения.
+    Unsupported,        // Сервер ещё не поддерживает чтение списка.
 }
 
 impl Problem {
@@ -50,12 +55,11 @@ impl Problem {
     fn from_read_error(error: ExternalAccountsError) -> Self {
         match error {
             ExternalAccountsError::Unsupported => Self::Unsupported,
+            ExternalAccountsError::Auth(AuthError::SessionUnavailable) => Self::SessionUnavailable,
             ExternalAccountsError::Source(SourceError::Forbidden) => Self::Forbidden,
             ExternalAccountsError::Source(SourceError::Unauthorized)
             | ExternalAccountsError::Auth(
-                AuthError::SessionUnavailable
-                | AuthError::ReauthenticationRequired
-                | AuthError::LogoutPending,
+                AuthError::ReauthenticationRequired | AuthError::LogoutPending,
             ) => Self::SignIn,
             _ => Self::Temporary,
         }
@@ -66,11 +70,16 @@ impl Problem {
         matches!(self, Self::Temporary)
     }
 
+    /// Обновляет список после восстановления временно недоступной сессии.
+    fn can_refresh_automatically(self) -> bool {
+        matches!(self, Self::Temporary | Self::SessionUnavailable)
+    }
+
     /// Подбирает подпись с учётом того, видны ли предыдущие данные.
     fn message(self, previous: bool) -> &'static str {
         match self {
             Self::Temporary if previous => "desktop.externalAccounts.stale",
-            Self::Temporary => "desktop.externalAccounts.unavailable",
+            Self::Temporary | Self::SessionUnavailable => "desktop.externalAccounts.unavailable",
             Self::SignIn => "desktop.externalAccounts.signIn",
             Self::Forbidden => "desktop.externalAccounts.forbidden",
             Self::Unsupported => "desktop.externalAccounts.unsupported",
@@ -80,12 +89,16 @@ impl Problem {
 
 /// Страница профиля. Запрос и подписка живут, пока правая панель показывает этот экран.
 pub(in crate::gpui_client::client) struct ExternalAccounts {
-    session: AccountSession, // Вход и поколение, для которых открыт профиль.
-    runtime: RuntimeClient,  // Ограниченная очередь чтения через Core.
-    page: Option<Page>,      // Последняя подтверждённая страница этого входа.
+    session: AccountSession,      // Вход и поколение, для которых открыт профиль.
+    runtime: RuntimeClient,       // Ограниченная очередь чтения и записи через Core.
+    host: WeakEntity<RightPanel>, // Слой диалога исходной страницы.
+    pilot: bool,                  // Показывает добавление в отдельном тестовом профиле.
+    connect: FocusHandle,         // Кнопка открытия формы и фокус возврата.
+    saved_connection: bool,       // Последнюю команду записи принял Workspace.
+    page: Option<Page>,           // Последняя подтверждённая страница этого входа.
     failure: Option<(Problem, Option<Uuid>)>, // Причина и маркер запроса, который можно повторить.
-    anchor_reset: bool,      // Сервер отклонил маркер, получена первая страница.
-    visible: bool,           // Правая панель показывает эту страницу.
+    anchor_reset: bool,           // Сервер отклонил маркер, получена первая страница.
+    visible: bool,                // Правая панель показывает эту страницу.
     subscribing: bool, // Сначала регистрируем подписку, чтобы не потерять событие между ней и GET.
     listener: Option<Task<()>>, // Сигнал Workspace может объединять много изменений.
     request: Option<Task<()>>, // Текущий GET. У страницы может быть один запрос.
@@ -106,14 +119,20 @@ impl ExternalAccounts {
         key: PanelKey,
         session: AccountSession,
         runtime: RuntimeClient,
+        pilot: bool,
         cx: &mut Context<Self>,
     ) -> Self {
         let visibility = cx.observe(&host, move |page, host, cx| {
-            page.set_visible(host.read(cx).is_active(&key), cx);
+            let host = host.read(cx);
+            page.set_visible(host.is_active(&key) && !host.has_modal(), cx);
         });
         Self {
             session,
             runtime,
+            host: host.downgrade(),
+            pilot,
+            connect: cx.focus_handle(),
+            saved_connection: false,
             page: None,
             failure: None,
             anchor_reset: false,
@@ -130,6 +149,71 @@ impl ExternalAccounts {
             scroll: ScrollHandle::new(),
             _visibility: visibility,
         }
+    }
+
+    /// Разрешает запись после подтверждённого чтения для текущего входа.
+    fn can_connect(&self) -> bool {
+        self.pilot && self.visible && self.page.is_some() && self.failure.is_none()
+    }
+
+    /// Открывает добавление над этой панелью и привязывает его к исходному входу.
+    fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_connect() {
+            return;
+        }
+        let session = self.session.clone();
+        let runtime = self.runtime.clone();
+        let scope = session.clone();
+        let panel = self.host.clone();
+        let page = cx.weak_entity();
+        self.saved_connection = false;
+        let _ = self.host.update(cx, |host, cx| {
+            host.open_modal(&scope, self.connect.clone(), window, cx, |region, cx| {
+                cx.new(|cx| ConnectDialog::new(panel, page, session, runtime, region, cx))
+            });
+        });
+        cx.notify();
+    }
+
+    /// Показывает подтверждение Workspace после закрытия диалога исходного входа.
+    fn connection_saved(&mut self, cx: &mut Context<Self>) {
+        self.saved_connection = true;
+        cx.notify();
+    }
+
+    /// Рисует действие подключения для пилотного профиля.
+    fn connect_button(
+        &self,
+        language: Language,
+        palette: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let view = cx.weak_entity();
+        let mut button = Button::new(
+            "profile-external-accounts-connect",
+            language.tr("desktop.externalAccounts.connectService"),
+        );
+        button.disabled = !self.can_connect();
+        button
+            .render(palette, Some(&self.connect), move |window, app| {
+                let _ = view.update(app, |view, cx| view.open_connect(window, cx));
+            })
+            .debug_selector(|| "profile-external-accounts-connect".into())
+    }
+
+    /// Показывает тесту состояние кнопки добавления после чтения списка.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client::client) fn tested_can_connect(&self) -> bool {
+        self.can_connect()
+    }
+
+    /// Проверяет, что диалог прочитал незавершённую попытку и готов её сверить.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client::client) fn tested_zulip_unknown(&self, app: &gpui::App) -> bool {
+        self.host
+            .upgrade()
+            .and_then(|host| host.read(app).tested_modal_view::<ConnectDialog>())
+            .is_some_and(|view| view.read(app).tested_unknown_ready())
     }
 
     /// Возвращает актуальные строки готовой страницы для проверки без кэша селекторов GPUI.
@@ -254,7 +338,7 @@ impl ExternalAccounts {
     fn invalidate(&mut self, cx: &mut Context<Self>) {
         if self
             .failure
-            .is_some_and(|(problem, _)| !problem.can_show_previous())
+            .is_some_and(|(problem, _)| !problem.can_refresh_automatically())
         {
             return;
         }
@@ -362,6 +446,8 @@ impl ExternalAccounts {
                 log::debug!("event=workspace_external_accounts_unavailable op_id={operation}");
                 if !problem.can_show_previous() {
                     self.page = None;
+                }
+                if !problem.can_refresh_automatically() {
                     self.check_again = false;
                 }
                 self.failure = Some((problem, requested));
@@ -421,7 +507,11 @@ impl Render for ExternalAccounts {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
+                    .when(self.pilot, |actions| {
+                        actions.child(self.connect_button(language, palette, cx))
+                    })
                     .child(if let Some((_, marker)) = self.failure {
                         self.control(
                             "profile-external-accounts-retry",
@@ -442,6 +532,16 @@ impl Render for ExternalAccounts {
                         )
                     }),
             )
+            .when(self.saved_connection, |body| {
+                body.child(
+                    label(
+                        palette,
+                        TextRole::Body,
+                        language.tr("desktop.externalAccounts.connectAccepted"),
+                    )
+                    .debug_selector(|| "profile-external-accounts-connect-accepted".into()),
+                )
+            })
             .children(self.failure.map(|(problem, _)| {
                 label(
                     palette,

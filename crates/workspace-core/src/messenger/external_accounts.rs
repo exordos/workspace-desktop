@@ -1,9 +1,19 @@
 //! Читает безопасный снимок внешних аккаунтов из Workspace.
-//! Сначала объявлены публичные данные и ошибки, затем загрузка одной страницы и проверка ответа.
+//! Сначала объявлены команды подключения и публичные данные, затем загрузка и проверка страницы.
+
+mod commands;
+
+pub use commands::{ConnectZulip, ZulipConnectError, ZulipConnectReceipt, ZulipConnectState};
+
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, Weak},
+};
 
 use reqwest::Url;
 use serde::Deserialize;
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::{
@@ -35,6 +45,7 @@ pub struct ExternalAccount {
     pub status: ExternalAccountStatus, // Состояние из публичного контракта.
     pub disabled: bool,                // Признак остановленного сервером подключения.
     pub origin: Option<String>,        // Только схема и host HTTPS-адреса провайдера.
+    pub label: Option<String>,         // Короткое безопасное имя из публичных настроек.
 }
 
 /// Одна ограниченная страница внешних подключений.
@@ -64,6 +75,7 @@ pub enum ExternalAccountsError {
 struct WireAccount {
     uuid: Uuid,                      // Идентификатор подключения.
     provider: String,                // Код провайдера для фильтра.
+    provider_uuid: Option<Uuid>,     // Идентификатор провайдера для ограниченной сверки.
     status: String,                  // Публичное состояние подключения.
     project_id: String,              // Проект-владелец записи.
     owner_user_uuid: Option<String>, // Если сервер прислал, дополнительная проверка пользователя.
@@ -75,6 +87,27 @@ struct WireAccount {
 #[derive(Deserialize)]
 struct WireSettings {
     server_url: Option<String>, // Адрес Zulip, очищаемый до схемы и host.
+    label: Option<serde_json::Value>, // Имя подключения, если сервер прислал строку.
+}
+
+/// Даёт одному владельцу один сетевой GET подключения, даже если экран сменился.
+#[derive(Default)]
+pub(super) struct ReadGates {
+    owners: Mutex<HashMap<OwnerContext, Weak<AsyncMutex<()>>>>, // Очереди только для живых чтений.
+}
+
+impl ReadGates {
+    /// Возвращает общую очередь чтений для владельца и убирает закончившиеся очереди.
+    fn for_owner(&self, owner: &OwnerContext) -> Arc<AsyncMutex<()>> {
+        let mut owners = self.owners.lock().unwrap();
+        owners.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = owners.get(owner).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(AsyncMutex::new(()));
+        owners.insert(owner.clone(), Arc::downgrade(&gate));
+        gate
+    }
 }
 
 impl MessengerSource {
@@ -86,6 +119,8 @@ impl MessengerSource {
         generation: SessionGeneration,
         page_marker: Option<Uuid>,
     ) -> Result<ExternalAccountsPage, ExternalAccountsError> {
+        let gate = self.external_account_reads.for_owner(owner);
+        let _read = gate.lock().await;
         let token = auth
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
@@ -137,6 +172,17 @@ fn decode_page(
     page_marker: Option<Uuid>,
     raw_marker: Option<String>,
 ) -> Result<(Vec<ExternalAccount>, Option<Uuid>), SourceError> {
+    decode_provider_page(body, owner, page_marker, raw_marker, None)
+}
+
+/// Дополнительно сверяет провайдера, если сервер получил его UUID в фильтре.
+fn decode_provider_page(
+    body: &[u8],
+    owner: &OwnerContext,
+    page_marker: Option<Uuid>,
+    raw_marker: Option<String>,
+    expected_provider: Option<Uuid>,
+) -> Result<(Vec<ExternalAccount>, Option<Uuid>), SourceError> {
     let rows: Vec<WireAccount> =
         serde_json::from_slice(body).map_err(|_| SourceError::InvalidResponse)?;
     if rows.len() > PAGE_LIMIT {
@@ -145,32 +191,13 @@ fn decode_page(
     let mut accounts = Vec::with_capacity(rows.len());
     let mut previous = page_marker;
     for item in rows {
-        if item.uuid.is_nil()
-            || previous.is_some_and(|marker| item.uuid <= marker)
-            || item.provider != "zulip"
-            || item.project_id != owner.project_id
-            || item
-                .owner_user_uuid
-                .as_deref()
-                .is_some_and(|id| id != owner.user_id)
+        if previous.is_some_and(|marker| item.uuid <= marker)
+            || expected_provider.is_some_and(|provider| item.provider_uuid != Some(provider))
         {
             return Err(SourceError::InvalidResponse);
         }
         previous = Some(item.uuid);
-        let status = match item.status.as_str() {
-            "new" => ExternalAccountStatus::New,
-            "syncing" => ExternalAccountStatus::Syncing,
-            "active" => ExternalAccountStatus::Active,
-            "error" => ExternalAccountStatus::Error,
-            _ => return Err(SourceError::InvalidResponse),
-        };
-        accounts.push(ExternalAccount {
-            id: item.uuid,
-            provider: item.provider,
-            status,
-            disabled: item.disabled,
-            origin: item.settings.server_url.as_deref().and_then(safe_origin),
-        });
+        accounts.push(public_account(item, owner)?);
     }
     let next_page_marker = raw_marker
         .map(|marker| Uuid::parse_str(&marker).map_err(|_| SourceError::InvalidResponse))
@@ -181,6 +208,54 @@ fn decode_page(
         return Err(SourceError::InvalidResponse);
     }
     Ok((accounts, next_page_marker))
+}
+
+/// Проверяет область и публичные поля одной записи Zulip.
+fn public_account(item: WireAccount, owner: &OwnerContext) -> Result<ExternalAccount, SourceError> {
+    if item.uuid.is_nil()
+        || item.provider != "zulip"
+        || item.project_id != owner.project_id
+        || item
+            .owner_user_uuid
+            .as_deref()
+            .is_some_and(|id| id != owner.user_id)
+    {
+        return Err(SourceError::InvalidResponse);
+    }
+    let status = match item.status.as_str() {
+        "new" => ExternalAccountStatus::New,
+        "syncing" => ExternalAccountStatus::Syncing,
+        "active" => ExternalAccountStatus::Active,
+        "error" => ExternalAccountStatus::Error,
+        _ => return Err(SourceError::InvalidResponse),
+    };
+    Ok(ExternalAccount {
+        id: item.uuid,
+        provider: item.provider,
+        status,
+        disabled: item.disabled,
+        origin: item.settings.server_url.as_deref().and_then(safe_origin),
+        label: item
+            .settings
+            .label
+            .as_ref()
+            .and_then(serde_json::Value::as_str)
+            .and_then(safe_label),
+    })
+}
+
+/// Разрешает короткую подпись без управляющих символов и разрыва строки.
+fn safe_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty()
+        || label.chars().count() > 120
+        || label.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(label.to_owned())
 }
 
 /// Сохраняет только origin HTTPS и отбрасывает путь, параметры и учётные данные.
@@ -199,6 +274,18 @@ fn safe_origin(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Использует короткую безопасную подпись и оставляет запасную подпись для другого формата.
+    #[test]
+    fn account_label_is_optional_and_safe_to_display() {
+        assert_eq!(safe_label("  Команда  ").as_deref(), Some("Команда"));
+        assert_eq!(safe_label("Команда\nдругая строка"), None);
+        assert_eq!(safe_label("Значение\u{202e}"), None);
+        assert_eq!(safe_label(&"а".repeat(121)), None);
+        let body = br#"[{"uuid":"00000000-0000-0000-0000-000000000001","provider":"zulip","status":"active","disabled":false,"project_id":"p","settings":{"label":{"value":"ignored"}}}]"#;
+        let (accounts, _) = decode_page(body, &owner(), None, None).unwrap();
+        assert_eq!(accounts[0].label, None);
+    }
 
     #[test]
     fn safe_origin_discards_path_and_rejects_credentials_and_http() {

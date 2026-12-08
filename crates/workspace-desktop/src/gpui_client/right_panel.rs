@@ -410,6 +410,12 @@ impl RightPanel {
             .is_some_and(|modal| modal.body.entity_type() == std::any::TypeId::of::<V>())
     }
 
+    /// Возвращает текущий диалог для проверки его состояния без кэша отрисовки.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.modal.as_ref()?.body.clone().downcast::<T>().ok()
+    }
+
     /// Проверяет, что результат фоновой команды относится к тому же экземпляру диалога.
     pub(super) fn modal_has_entity(&self, id: EntityId) -> bool {
         self.modal

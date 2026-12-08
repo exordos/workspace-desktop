@@ -52,6 +52,7 @@ actions!(
 pub struct Options {
     pub active: Option<AccountId>, // Предпочитаемый сохранённый вход; None сохраняет обычный выбор.
     pub labels: HashMap<AccountId, String>, // Временные подписи для окна и системных баннеров.
+    pub zulip_connect_pilot: bool, // Явное включение подключения Zulip в выделенном тестовом профиле.
 }
 
 /// Проверяет доставку ONNX Runtime без запуска окна и загрузки модели.
@@ -60,7 +61,8 @@ pub fn check_dictation_runtime() -> io::Result<()> {
 }
 
 /// Открывает обычное окно с существующим профилем Workspace.
-pub fn run(options: Options) -> io::Result<()> {
+pub fn run(mut options: Options) -> io::Result<()> {
+    options.zulip_connect_pilot = false;
     let profile = state_directory().map_err(|_| io::Error::other(StartupError::Profile))?;
     let runtime_start = if client::updates::UpdateCheck::policy_enabled() {
         RuntimeClient::start_waiting_in(profile.clone())
@@ -71,17 +73,33 @@ pub fn run(options: Options) -> io::Result<()> {
     run_in(options, profile, runtime, events)
 }
 
-/// Входит тестовым аккаунтом в новый профиль с токенами в памяти и открывает окно.
-pub fn run_test_profile() -> io::Result<()> {
+/// Входит тестовым аккаунтом с токенами в памяти и открывает выделенный профиль.
+pub fn run_test_profile(zulip_connect_pilot: bool) -> io::Result<()> {
     let login = test_profile::TestLogin::from_environment()?;
-    let temporary = tempfile::Builder::new()
-        .prefix("workspace-agent-")
-        .tempdir()?;
-    let profile = temporary.path().to_path_buf();
+    let temporary = (!zulip_connect_pilot)
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix("workspace-agent-")
+                .tempdir()
+        })
+        .transpose()?;
+    let profile = match &temporary {
+        Some(temporary) => temporary.path().to_path_buf(),
+        // Незавершённая попытка подключения нужна и после повторного запуска пилота.
+        None => state_directory()?.join("zulip-connect-pilot"),
+    };
     let (runtime, events) = RuntimeClient::start_test_profile(profile.clone(), login)?;
     // Ошибки стенда видны в терминале. Окно открывается после успешного входа.
     futures::executor::block_on(runtime.ready()).map_err(io::Error::other)?;
-    run_in(Options::default(), profile, runtime, events)
+    run_in(
+        Options {
+            zulip_connect_pilot,
+            ..Options::default()
+        },
+        profile,
+        runtime,
+        events,
+    )
 }
 
 /// Подключает один и тот же клиент к уже выбранному профилю и фоновой работе.

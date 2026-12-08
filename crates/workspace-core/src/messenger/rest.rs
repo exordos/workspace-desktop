@@ -105,7 +105,7 @@ async fn read_bounded_response(
 }
 
 /// Читает тело потоком и прекращает чтение сразу после превышения лимита.
-async fn read_bounded_body(
+pub(super) async fn read_bounded_body(
     response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, SourceError> {
@@ -982,6 +982,24 @@ impl RestClient {
     ) -> Result<BoundedPageResponse, SourceError> {
         let request = self.request(owner, access_token, path)?.query(query);
         read_bounded_response(request, max_bytes).await
+    }
+
+    /// Готовит POST с токеном Workspace и без внутренних повторов транспорта.
+    pub(super) fn external_account_create_request(
+        &self,
+        owner: &OwnerContext,
+        access_token: &str,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<RequestBuilder, SourceError> {
+        let mut url = workspace_origin(owner)?;
+        url.set_path(path);
+        Ok(self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_token)
+            .json(body))
     }
 
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.

@@ -342,6 +342,7 @@ pub struct Sync {
     media_updates: watch::Sender<()>,       // Сигнал повторно проверить незавершённое чтение.
     pub(crate) media_loads: MediaLoads,     // Одна работа на вложение и поколение сессии.
     external_account_updates: Mutex<HashMap<OwnerContext, ExternalAccountsSubscription>>, // Один сигнал на владельца с открытым списком.
+    pub(crate) zulip_connection_flights: Mutex<HashSet<OwnerContext>>, // Владельцы с начатой командой или сверкой.
 }
 
 impl Sync {
@@ -362,6 +363,7 @@ impl Sync {
             media_updates: watch::channel(()).0,
             media_loads: MediaLoads::default(),
             external_account_updates: Mutex::default(),
+            zulip_connection_flights: Mutex::default(),
         }
     }
 
@@ -1366,7 +1368,11 @@ impl Sync {
     }
 
     /// Просит открытый список перечитать страницу. Повторные отметки занимают одно место.
-    fn note_external_accounts_change(&self, owner: &OwnerContext, generation: SessionGeneration) {
+    pub(crate) fn note_external_accounts_change(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) {
         let mut subscriptions = self.external_account_updates.lock().unwrap();
         if let Some(subscription) = subscriptions.get(owner)
             && subscription.generation == generation

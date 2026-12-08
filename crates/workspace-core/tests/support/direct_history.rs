@@ -44,6 +44,8 @@ use super::Fixture;
 mod attachment_upload;
 #[path = "avatars.rs"]
 mod avatars;
+#[path = "external_accounts_connect.rs"]
+mod external_accounts_connect;
 #[path = "external_accounts_flood.rs"]
 mod external_accounts_flood;
 #[path = "folder_runtime.rs"]
@@ -106,6 +108,7 @@ struct HistoryApi {
     flood_sockets: AtomicUsize, // Число открытий WSS в проверке восстановления.
     flood_first_cursor: AtomicUsize, // Курсор первого подключения WSS.
     flood_second_cursor: AtomicUsize, // Курсор повторного подключения WSS.
+    external_connect: Option<Arc<external_accounts_connect::Api>>, // Сервер команды подключения Zulip.
     external_accounts: Option<Arc<external_accounts_flood::Api>>, // Сервер нагрузочного теста подключений.
     outgoing: Option<Arc<outgoing::Api>>, // Подмена маршрутов очереди для теста отправки.
     folders: Option<Arc<folder_runtime::Api>>, // Подмена маршрутов папок и журнала.
@@ -156,6 +159,12 @@ async fn reply(socket: TcpStream, tls: TlsAcceptor, api: Arc<HistoryApi>) {
             break;
         }
         headers.push_str(&line);
+    }
+    if let Some(external_connect) = &api.external_connect {
+        external_connect
+            .reply(socket, request, &method, &headers)
+            .await;
+        return;
     }
     if let Some(external_accounts) = &api.external_accounts {
         external_accounts

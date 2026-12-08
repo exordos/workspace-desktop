@@ -41,9 +41,36 @@ const OTHER_ACCOUNT: Uuid = Uuid::from_u128(4);
 const STEP_TIMEOUT: Duration = Duration::from_secs(90);
 const MESSAGE_INTERVAL: u64 = 257;
 
+/// Выбирает преобладающий тип изменений для отдельного нагрузочного прогона.
+#[derive(Clone, Copy, Debug)]
+enum Traffic {
+    Accounts, // Zulip-подключения с редкими сообщениями и служебными изменениями.
+    Messages, // Обычные сообщения с двумя контрольными событиями в конце.
+}
+
+impl Traffic {
+    /// Возвращает расстояние между сообщениями в журнале этого прогона.
+    fn message_interval(self) -> u64 {
+        match self {
+            Self::Accounts => MESSAGE_INTERVAL,
+            Self::Messages => 1,
+        }
+    }
+
+    /// Даёт длинному дисковому измерению время на штатные транзакции.
+    fn step_timeout(self, count: u64, disk: bool) -> Duration {
+        match (self, count, disk) {
+            (Self::Messages, 100_000.., true) => Duration::from_secs(900),
+            (Self::Messages, _, _) => Duration::from_secs(240),
+            (Self::Accounts, _, _) => STEP_TIMEOUT,
+        }
+    }
+}
+
 /// Управляет восстановлением и считает запросы без накопления кадров в памяти.
 pub(super) struct Api {
     count: u64,                  // Последняя позиция журнала первого владельца.
+    traffic: Traffic,            // Тип событий на большей части журнала.
     closed: AtomicBool,          // Первый сокет уже отправил событие перед разрывом.
     sockets: AtomicUsize,        // Число подключений WebSocket первого владельца.
     pages: AtomicUsize,          // Число ручных чтений списка подключений обоих владельцев.
@@ -59,9 +86,10 @@ pub(super) struct Api {
 
 impl Api {
     /// Создаёт два независимых журнала без предварительной подготовки событий.
-    fn new(count: u64) -> Self {
+    fn new(count: u64, traffic: Traffic) -> Self {
         Self {
             count,
+            traffic,
             closed: AtomicBool::new(false),
             sockets: AtomicUsize::new(0),
             pages: AtomicUsize::new(0),
@@ -136,7 +164,7 @@ impl Api {
             };
             json!(
                 ((from + 1)..=(from + limit).min(to))
-                    .map(|v| burst_event(v, self.count))
+                    .map(|v| burst_event(v, self.count, self.traffic))
                     .collect::<Vec<_>>()
             )
         } else if path.ends_with("/messenger/external_accounts/") {
@@ -209,15 +237,21 @@ impl Api {
         if connection == 0 {
             assert_eq!(cursor, self.rest_end());
             for version in cursor..before_close {
-                send(&mut socket, burst_event(version, self.count)).await;
+                send(&mut socket, burst_event(version, self.count, self.traffic)).await;
                 if version == self.rest_end() + 128 {
                     self.pause.notify_one();
-                    self.resume.notified().await;
+                    if matches!(self.traffic, Traffic::Accounts) {
+                        self.resume.notified().await;
+                    }
                 }
             }
             send(&mut socket, ready(before_close - 1)).await;
             self.closed.store(true, Relaxed);
-            send(&mut socket, burst_event(before_close, self.count)).await;
+            send(
+                &mut socket,
+                burst_event(before_close, self.count, self.traffic),
+            )
+            .await;
             socket.close(None).await.unwrap();
         } else {
             assert_eq!(connection, 1);
@@ -226,7 +260,7 @@ impl Api {
                 if version == self.count - 1 {
                     self.final_snapshot.store(true, Relaxed);
                 }
-                send(&mut socket, burst_event(version, self.count)).await;
+                send(&mut socket, burst_event(version, self.count, self.traffic)).await;
             }
             self.sent.notify_one();
             send(&mut socket, ready(self.count)).await;
@@ -267,16 +301,20 @@ fn all_chats() -> Value {
 }
 
 /// Генерирует событие по позиции. Почтовое изменение приходит один раз в конце.
-fn burst_event(version: u64, count: u64) -> Value {
+fn burst_event(version: u64, count: u64, traffic: Traffic) -> Value {
     if version == count {
         return account_event(version, "first", MAILBOX, "imap_smtp", "updated");
     }
     if version == count - 1 {
         return account_event(version, "first", OLD_ACCOUNT, "zulip", "deleted");
     }
-    if version.is_multiple_of(MESSAGE_INTERVAL) {
+    if version.is_multiple_of(traffic.message_interval()) {
         let mut event = messenger_flood_event(version);
         event["epoch_generation"] = json!(EPOCH);
+        if matches!(traffic, Traffic::Messages) {
+            event["payload"]["source_name"] = json!("native");
+            event["payload"]["read"] = json!(false);
+        }
         return event;
     }
     if version.is_multiple_of(100) {
@@ -301,8 +339,8 @@ fn account_event(version: u64, user: &str, id: Uuid, provider: &str, action: &st
 }
 
 /// Ждёт нужную позицию после фиксации в SQLite через публичный Sync.
-async fn wait_cursor(sync: &Sync, owner: &OwnerContext, version: u64) {
-    timeout(STEP_TIMEOUT, async {
+async fn wait_cursor(sync: &Sync, owner: &OwnerContext, version: u64, deadline: Duration) {
+    timeout(deadline, async {
         while !sync
             .cursor(owner, SOURCE_ID)
             .unwrap()
@@ -316,15 +354,14 @@ async fn wait_cursor(sync: &Sync, owner: &OwnerContext, version: u64) {
 }
 
 /// Ждёт наблюдаемый шаг тестового сервера.
-async fn wait_step(step: &Notify, description: &str) {
-    timeout(STEP_TIMEOUT, step.notified())
-        .await
-        .expect(description);
+async fn wait_step(step: &Notify, description: &str, deadline: Duration) {
+    timeout(deadline, step.notified()).await.expect(description);
 }
 
 /// Проверяет штатный Runtime, изоляцию двух владельцев и один почтовый сигнал на весь поток.
-async fn flood(count: u64, profile: Option<&Path>) {
-    let api = Arc::new(Api::new(count));
+async fn flood(count: u64, profile: Option<&Path>, traffic: Traffic) {
+    let deadline = traffic.step_timeout(count, profile.is_some());
+    let api = Arc::new(Api::new(count, traffic));
     let (server, network) = serve(Arc::new(HistoryApi {
         external_accounts: Some(api.clone()),
         ..HistoryApi::default()
@@ -381,11 +418,12 @@ async fn flood(count: u64, profile: Option<&Path>) {
         let _ = stopped.await;
     }));
 
-    wait_step(&api.pause, "первый сокет не начал догонку").await;
+    wait_step(&api.pause, "первый сокет не начал догонку", deadline).await;
     timeout(STEP_TIMEOUT, second_changes.changed())
         .await
         .expect("второй аккаунт не получил сигнал готовности")
         .unwrap();
+    let probe_started = Instant::now();
     api.probe.notify_one();
     timeout(STEP_TIMEOUT, async {
         loop {
@@ -403,16 +441,30 @@ async fn flood(count: u64, profile: Option<&Path>) {
     })
     .await
     .expect("второй аккаунт не получил scoped-сигнал после фиксации");
+    let second_account_time = probe_started.elapsed();
+    assert!(
+        sync.cursor(&first, SOURCE_ID)
+            .unwrap()
+            .unwrap()
+            .epoch_version
+            < count
+    );
     api.resume.notify_one();
-    wait_step(&api.ready, "первый клиент не обработал WSS ready").await;
+    wait_step(&api.ready, "первый клиент не обработал WSS ready", deadline).await;
     let first_ready = started.elapsed();
-    wait_step(&api.sent, "второй сокет не закончил выдачу событий").await;
+    wait_step(
+        &api.sent,
+        "второй сокет не закончил выдачу событий",
+        deadline,
+    )
+    .await;
     let drained = Instant::now();
-    wait_cursor(&sync, &first, count).await;
+    wait_cursor(&sync, &first, count, deadline).await;
     let drain_time = drained.elapsed();
     wait_step(
         &api.recovered,
         "клиент не обработал WSS ready после разрыва",
+        deadline,
     )
     .await;
     assert_eq!(
@@ -455,7 +507,8 @@ async fn flood(count: u64, profile: Option<&Path>) {
     assert_eq!(second_page.accounts.len(), 1);
     assert_eq!(second_page.accounts[0].id, OTHER_ACCOUNT);
     assert_eq!(api.pages.load(Relaxed), 3);
-    let last_message_version = (count - 2) / MESSAGE_INTERVAL * MESSAGE_INTERVAL;
+    let message_interval = traffic.message_interval();
+    let last_message_version = (count - 2) / message_interval * message_interval;
     let last_message_id = Uuid::from_u128(10_000 + u128::from(last_message_version)).to_string();
     assert!(storage.message(&first, &last_message_id).unwrap().is_some());
     assert!(
@@ -467,15 +520,16 @@ async fn flood(count: u64, profile: Option<&Path>) {
     stop_audit.send(()).unwrap();
     let (mailbox_count, message_count) = timeout(STEP_TIMEOUT, audit).await.unwrap().unwrap();
     assert_eq!(mailbox_count, 1);
-    assert_eq!(message_count, last_message_version / MESSAGE_INTERVAL);
+    assert_eq!(message_count, last_message_version / message_interval);
 
     println!(
-        "events={count} rest={} wss={} ready_ms={} drain_ms={} total_ms={} requests={}",
+        "traffic={traffic:?} events={count} messages={message_count} rest={} wss={} ready_ms={} drain_ms={} total_ms={} second_account_ms={} requests={}",
         api.rest_end() + 1,
         count - api.rest_end() + 1,
         first_ready.as_millis(),
         drain_time.as_millis(),
         started.elapsed().as_millis(),
+        second_account_time.as_millis(),
         api.pages.load(Relaxed)
     );
     fixture.auth.logout(&first.account_id).unwrap();
@@ -515,6 +569,14 @@ async fn flood(count: u64, profile: Option<&Path>) {
                 .is_some()
         );
         let connection = rusqlite::Connection::open(path).unwrap();
+        let persisted_count = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sync_messages WHERE account_id = ?1",
+                [&first.account_id.0],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(u64::try_from(persisted_count).unwrap(), message_count);
         let mode: String = connection
             .pragma_query_value(None, "journal_mode", |row| row.get(0))
             .unwrap();
@@ -563,28 +625,49 @@ async fn audit_shared_changes(
 /// Проверяет 10 тысяч изменений в штатном запуске автотестов.
 #[tokio::test]
 async fn external_accounts_flood_ten_thousand() {
-    flood(10_000, None).await;
+    flood(10_000, None, Traffic::Accounts).await;
 }
 
 /// Измеряет задержку штатных дисковых транзакций и проверяет позицию после открытия базы.
 #[tokio::test]
 #[ignore = "явный измерительный прогон с дисковым профилем"]
 async fn external_accounts_flood_disk() {
-    flood_disk(1_000).await;
+    flood_disk(1_000, Traffic::Accounts).await;
 }
 
 /// Повторяет штатный нагрузочный сценарий с дисковым профилем.
 #[tokio::test]
 #[ignore = "длительный измерительный прогон с дисковым профилем"]
 async fn external_accounts_flood_disk_ten_thousand() {
-    flood_disk(10_000).await;
+    flood_disk(10_000, Traffic::Accounts).await;
+}
+
+/// Измеряет плотный поток обычных сообщений в постоянной SQLite.
+#[tokio::test]
+#[ignore = "явный дисковый прогон сообщений"]
+async fn native_message_flood_disk_ten_thousand() {
+    flood_disk(10_000, Traffic::Messages).await;
+}
+
+/// Проверяет длительный плотный поток с теми же транзакциями SQLite в памяти.
+#[tokio::test]
+#[ignore = "явный нагрузочный прогон сообщений"]
+async fn native_message_flood_one_hundred_thousand() {
+    flood(100_000, None, Traffic::Messages).await;
+}
+
+/// Повторяет большой поток на диске для отдельной приёмки производительности.
+#[tokio::test]
+#[ignore = "длительный дисковый прогон сообщений"]
+async fn native_message_flood_disk_one_hundred_thousand() {
+    flood_disk(100_000, Traffic::Messages).await;
 }
 
 /// Создаёт временную базу и удаляет её после измерения дисковых транзакций.
-async fn flood_disk(count: u64) {
+async fn flood_disk(count: u64, traffic: Traffic) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("external-accounts.sqlite");
-    flood(count, Some(&path)).await;
+    flood(count, Some(&path), traffic).await;
 }
 
 /// Запрещает запись позиции и проверяет, что сверка происходит только после фиксации.
@@ -640,11 +723,11 @@ async fn external_accounts_flood_one_hundred_thousand() {
     const EVENTS: u64 = 100_000;
     let server_start = Instant::now();
     let wire_bytes: usize = (1..=EVENTS)
-        .map(|version| black_box(burst_event(version, EVENTS).to_string()).len())
+        .map(|version| black_box(burst_event(version, EVENTS, Traffic::Accounts).to_string()).len())
         .sum();
     println!(
         "server_encode_ms={} wire_bytes={wire_bytes}",
         server_start.elapsed().as_millis()
     );
-    flood(EVENTS, None).await;
+    flood(EVENTS, None, Traffic::Accounts).await;
 }
