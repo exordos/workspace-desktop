@@ -184,7 +184,16 @@ impl Runtime {
                 }
                 completed = workers.join_next(), if !workers.is_empty() => match completed {
                     Some(Ok((key, Ok(())))) => {
-                        tasks.remove(&key);
+                        // Запись может первой заметить отзыв сессии и завершить задачу
+                        // раньше, чем Runtime прочитает снимок авторизации.
+                        if let Some(task) = tasks.remove(&key)
+                            && key.source == crate::messenger::SOURCE_ID
+                            && self.sync.auth()
+                                .with_confirmed_generation(&key.context, task.generation, || ())
+                                .is_err()
+                        {
+                            self.sync.clear_messenger_session(&key.context, task.generation);
+                        }
                         self.reconcile(self.sync.auth().snapshot(), &mut tasks, &mut workers);
                     }
                     Some(Ok((_, Err(error))) | Err(error)) => {
@@ -232,7 +241,7 @@ impl Runtime {
                 && current.is_none_or(|session| session.generation != task.generation)
             {
                 self.sync
-                    .clear_sidebar_session(&key.context, task.generation);
+                    .clear_messenger_session(&key.context, task.generation);
             }
             if current.is_none_or(|session| {
                 session.generation != task.generation || session.token_version != task.token_version

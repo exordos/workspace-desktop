@@ -1,0 +1,22 @@
+{
+  "desktop.externalAccounts.title": "Внешние аккаунты",
+  "desktop.externalAccounts.provider": "Zulip",
+  "desktop.externalAccounts.loading": "Загружаем подключения…",
+  "desktop.externalAccounts.empty": "На этой странице нет подключений Zulip.",
+  "desktop.externalAccounts.emptyFirst": "Нет подключений Zulip.",
+  "desktop.externalAccounts.refresh": "Обновить",
+  "desktop.externalAccounts.first": "К началу",
+  "desktop.externalAccounts.next": "Следующая страница",
+  "desktop.externalAccounts.retry": "Повторить",
+  "desktop.externalAccounts.new": "Ожидает подключения",
+  "desktop.externalAccounts.syncing": "Синхронизация",
+  "desktop.externalAccounts.active": "Подключён",
+  "desktop.externalAccounts.error": "Ошибка подключения",
+  "desktop.externalAccounts.disabled": "Отключён",
+  "desktop.externalAccounts.unavailable": "Не удалось загрузить подключения.",
+  "desktop.externalAccounts.stale": "Не удалось обновить подключения. Показаны предыдущие данные.",
+  "desktop.externalAccounts.forbidden": "У вас нет доступа к внешним аккаунтам.",
+  "desktop.externalAccounts.signIn": "Войдите в Workspace, чтобы просмотреть подключения.",
+  "desktop.externalAccounts.unsupported": "На этом сервере список подключений недоступен.",
+  "desktop.externalAccounts.anchorReset": "Список изменился. Открыта первая страница."
+}

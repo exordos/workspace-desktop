@@ -1672,7 +1672,19 @@ pub(super) fn wire_event(
         mail::decode_change(owner, &wire.object_type, &wire.action, &value["payload"])
             .map_err(|_| SourceError::InvalidResponse)?
     {
-        return Ok((Event::MailChanged { cursor, change }, None));
+        // Снимки подключений используют один формат для всех провайдеров. Проверяем его
+        // до выбора получателя и перечитываем только данные затронутого раздела.
+        let provider = value["payload"]["snapshot"].get("provider");
+        let event = match (wire.object_type.as_str(), provider) {
+            ("external_account", Some(provider)) if provider.as_str() == Some("zulip") => {
+                Event::ExternalAccountsChanged(cursor)
+            }
+            ("external_account", Some(provider)) if provider.as_str() != Some("imap_smtp") => {
+                Event::Checkpoint(cursor)
+            }
+            _ => Event::MailChanged { cursor, change },
+        };
+        return Ok((event, None));
     }
 
     let message_created = wire.object_type == "message" && wire.action == "created";

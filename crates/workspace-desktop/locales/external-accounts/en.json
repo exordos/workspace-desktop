@@ -1,0 +1,22 @@
+{
+  "desktop.externalAccounts.title": "External accounts",
+  "desktop.externalAccounts.provider": "Zulip",
+  "desktop.externalAccounts.loading": "Loading connections…",
+  "desktop.externalAccounts.empty": "There are no Zulip connections on this page.",
+  "desktop.externalAccounts.emptyFirst": "No Zulip connections.",
+  "desktop.externalAccounts.refresh": "Refresh",
+  "desktop.externalAccounts.first": "Back to start",
+  "desktop.externalAccounts.next": "Next page",
+  "desktop.externalAccounts.retry": "Try again",
+  "desktop.externalAccounts.new": "Waiting to connect",
+  "desktop.externalAccounts.syncing": "Syncing",
+  "desktop.externalAccounts.active": "Connected",
+  "desktop.externalAccounts.error": "Connection error",
+  "desktop.externalAccounts.disabled": "Disconnected",
+  "desktop.externalAccounts.unavailable": "Could not load connections.",
+  "desktop.externalAccounts.stale": "Could not refresh connections. Showing the previous results.",
+  "desktop.externalAccounts.forbidden": "You do not have access to external accounts.",
+  "desktop.externalAccounts.signIn": "Sign in to Workspace to view connections.",
+  "desktop.externalAccounts.unsupported": "This server does not provide the list of connections.",
+  "desktop.externalAccounts.anchorReset": "The list changed. The first page is now open."
+}
