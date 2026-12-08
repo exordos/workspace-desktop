@@ -44,6 +44,10 @@ use super::Fixture;
 mod attachment_upload;
 #[path = "avatars.rs"]
 mod avatars;
+#[path = "external_accounts_connect.rs"]
+mod external_accounts_connect;
+#[path = "external_accounts_flood.rs"]
+mod external_accounts_flood;
 #[path = "folder_runtime.rs"]
 mod folder_runtime;
 #[path = "key_lifecycle.rs"]
@@ -104,9 +108,11 @@ struct HistoryApi {
     flood_sockets: AtomicUsize, // Число открытий WSS в проверке восстановления.
     flood_first_cursor: AtomicUsize, // Курсор первого подключения WSS.
     flood_second_cursor: AtomicUsize, // Курсор повторного подключения WSS.
+    external_connect: Option<Arc<external_accounts_connect::Api>>, // Сервер команды подключения Zulip.
+    external_accounts: Option<Arc<external_accounts_flood::Api>>, // Сервер нагрузочного теста подключений.
     outgoing: Option<Arc<outgoing::Api>>, // Подмена маршрутов очереди для теста отправки.
     folders: Option<Arc<folder_runtime::Api>>, // Подмена маршрутов папок и журнала.
-    avatars: Option<Arc<avatars::Api>>, // Подмена профиля и файлов для тестов аватаров.
+    avatars: Option<Arc<avatars::Api>>,   // Подмена профиля и файлов для тестов аватаров.
     media: Option<Arc<media_cache::Api>>, // Подмена истории, байтов и журнала для кэша вложений.
     upload: Option<Arc<attachment_upload::Api>>, // Проверяемый API отправки нового файла.
     key_lifecycle: Option<Arc<key_lifecycle::Api>>, // Управление каналом и ротацией ключа.
@@ -153,6 +159,18 @@ async fn reply(socket: TcpStream, tls: TlsAcceptor, api: Arc<HistoryApi>) {
             break;
         }
         headers.push_str(&line);
+    }
+    if let Some(external_connect) = &api.external_connect {
+        external_connect
+            .reply(socket, request, &method, &headers)
+            .await;
+        return;
+    }
+    if let Some(external_accounts) = &api.external_accounts {
+        external_accounts
+            .reply(socket, request, &method, &headers)
+            .await;
+        return;
     }
     if let Some(outgoing) = &api.outgoing {
         outgoing.reply(socket, request, &method, &headers).await;

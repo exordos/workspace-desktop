@@ -217,6 +217,12 @@ impl RightPanel {
         self.entries.last().is_some_and(|entry| &entry.key == key)
     }
 
+    /// Возвращает текущее содержимое стека для проверки состояния открытой страницы.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_active_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.entries.last()?.body.clone().downcast::<T>().ok()
+    }
+
     /// Проверяет, что экран есть в стеке, даже если его прикрыла другая панель.
     pub fn contains_view(&self, id: EntityId) -> bool {
         self.entries
@@ -402,6 +408,12 @@ impl RightPanel {
         self.modal
             .as_ref()
             .is_some_and(|modal| modal.body.entity_type() == std::any::TypeId::of::<V>())
+    }
+
+    /// Возвращает текущий диалог для проверки его состояния без кэша отрисовки.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.modal.as_ref()?.body.clone().downcast::<T>().ok()
     }
 
     /// Проверяет, что результат фоновой команды относится к тому же экземпляру диалога.

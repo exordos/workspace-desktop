@@ -65,6 +65,7 @@ pub struct MessengerSource {
     self_chat_requests: activity::SelfChatRequests, // Общий запрос «Избранного» одного входа.
     reaction_requests: reactions::ReactionRequests, // Активные команды переключения реакций.
     read_requests: read::ReadRequests, // Заявки на чтение в исходных сессиях и темах.
+    external_account_reads: Arc<external_accounts::ReadGates>, // Один GET подключений для владельца.
 }
 
 impl MessengerSource {
@@ -104,6 +105,7 @@ impl MessengerSource {
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
             read_requests: read::ReadRequests::default(),
+            external_account_reads: Arc::default(),
         })
     }
 
@@ -127,6 +129,7 @@ impl MessengerSource {
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
             read_requests: read::ReadRequests::default(),
+            external_account_reads: Arc::default(),
         })
     }
 }

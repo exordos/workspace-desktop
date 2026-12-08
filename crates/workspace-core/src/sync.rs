@@ -1,7 +1,12 @@
 //! Связывает получение событий с локальной базой.
 //! Проверяет сессию перед записью и публикует изменения для оболочки после записи.
 
-use std::{cmp::Ordering, collections::HashSet, path::PathBuf, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use thiserror::Error;
 use tokio::sync::{broadcast, watch};
@@ -206,6 +211,7 @@ pub enum Event {
         cursor: Cursor,     // Позиция почтового события в общем журнале Workspace.
         change: MailChange, // UUID затронутого ресурса и возможные связи со снимком.
     },
+    ExternalAccountsChanged(Cursor), // Позиция изменения списка подключений Zulip.
     UnreadChanged {
         cursor: Cursor, // Позиция события обновления папки в журнале.
         count: u32,     // Новый счётчик папки «Все чаты».
@@ -249,6 +255,7 @@ impl Event {
             | Self::UnreadBaseline { cursor, .. }
             | Self::HistoryRead { cursor, .. }
             | Self::SourceReady(cursor)
+            | Self::ExternalAccountsChanged(cursor)
             | Self::Checkpoint(cursor) => cursor,
         }
     }
@@ -313,6 +320,12 @@ pub(crate) struct ForwardPermit<'a> {
     pub destination_revision: i64,          // Версия доступа к точной теме назначения.
 }
 
+/// Хранит отметку для перечитывания списка подключений одного поколения.
+struct ExternalAccountsSubscription {
+    generation: SessionGeneration, // Поколение, открывшее список.
+    changes: watch::Sender<()>,    // Последняя отметка о необходимости сверки.
+}
+
 /// Проверяет право сессии на запись и передаёт события в хранилище.
 pub struct Sync {
     pub(crate) avatar_cache: AvatarCache, // Временные файлы аватаров по владельцу и сессии.
@@ -328,6 +341,8 @@ pub struct Sync {
     media_authority: Arc<()>,               // Отличает допуск этого экземпляра от другого профиля.
     media_updates: watch::Sender<()>,       // Сигнал повторно проверить незавершённое чтение.
     pub(crate) media_loads: MediaLoads,     // Одна работа на вложение и поколение сессии.
+    external_account_updates: Mutex<HashMap<OwnerContext, ExternalAccountsSubscription>>, // Один сигнал на владельца с открытым списком.
+    pub(crate) zulip_connection_flights: Mutex<HashSet<OwnerContext>>, // Владельцы с начатой командой или сверкой.
 }
 
 impl Sync {
@@ -347,6 +362,8 @@ impl Sync {
             media_authority: Arc::new(()),
             media_updates: watch::channel(()).0,
             media_loads: MediaLoads::default(),
+            external_account_updates: Mutex::default(),
+            zulip_connection_flights: Mutex::default(),
         }
     }
 
@@ -532,6 +549,7 @@ impl Sync {
                 self.sidebar_cache
                     .invalidate(owner, generation, None, false);
                 self.note_media_change();
+                self.note_external_accounts_change(owner, generation);
                 self.publish(owner, generation, SyncChange::MessengerReset);
             } else {
                 self.storage.reset_source(owner, source)?;
@@ -1326,6 +1344,44 @@ impl Sync {
         self.updates.subscribe()
     }
 
+    /// Подписывает подтверждённый вход на сверку списка Zulip. Первую страницу читает подписчик.
+    pub fn subscribe_external_accounts(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<watch::Receiver<()>, AuthError> {
+        self.auth.with_confirmed_generation(owner, generation, || {
+            let mut subscriptions = self.external_account_updates.lock().unwrap();
+            subscriptions.retain(|key, subscription| {
+                subscription.changes.receiver_count() > 0
+                    && (key != owner || subscription.generation == generation)
+            });
+            subscriptions
+                .entry(owner.clone())
+                .or_insert_with(|| ExternalAccountsSubscription {
+                    generation,
+                    changes: watch::channel(()).0,
+                })
+                .changes
+                .subscribe()
+        })
+    }
+
+    /// Просит открытый список перечитать страницу. Повторные отметки занимают одно место.
+    pub(crate) fn note_external_accounts_change(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) {
+        let mut subscriptions = self.external_account_updates.lock().unwrap();
+        if let Some(subscription) = subscriptions.get(owner)
+            && subscription.generation == generation
+            && subscription.changes.send(()).is_err()
+        {
+            subscriptions.remove(owner);
+        }
+    }
+
     /// Проверяет цель клика в действующей сессии и возвращает подтверждённый адрес сообщения.
     pub fn resolve_notification_target(
         &self,
@@ -1356,6 +1412,7 @@ impl Sync {
         self.auth.with_active_generation(owner, generation, || {
             if matches!(event, Event::SourceReady(_)) {
                 if source == crate::messenger::SOURCE_ID {
+                    self.note_external_accounts_change(owner, generation);
                     self.publish(owner, generation, SyncChange::MessengerSourceReady);
                 }
                 return Ok(ApplyOutcome::Applied);
@@ -1365,6 +1422,7 @@ impl Sync {
                     self.publish(owner, generation, SyncChange::Unread(*count));
                 }
                 if source == crate::messenger::SOURCE_ID {
+                    self.note_external_accounts_change(owner, generation);
                     self.publish(owner, generation, SyncChange::MessengerSourceReady);
                 }
                 return Ok(ApplyOutcome::Applied);
@@ -1554,6 +1612,9 @@ impl Sync {
                 if let Event::MailChanged { change, .. } = &event {
                     self.publish(owner, generation, SyncChange::MailChanged(*change));
                 }
+                if matches!(event, Event::ExternalAccountsChanged(_)) {
+                    self.note_external_accounts_change(owner, generation);
+                }
                 if let Some(message_id) = saved.reaction_message {
                     self.publish(
                         owner,
@@ -1684,14 +1745,21 @@ impl Sync {
         );
     }
 
-    /// Освобождает сведения и изображения после завершения сессии.
-    pub(crate) fn clear_sidebar_session(
+    /// Освобождает снимки и закрывает подписку на список после завершения сессии.
+    pub(crate) fn clear_messenger_session(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
     ) {
         self.sidebar_cache.clear_session(owner, generation);
         self.avatar_cache.clear_session(owner, generation);
+        let mut subscriptions = self.external_account_updates.lock().unwrap();
+        if subscriptions
+            .get(owner)
+            .is_some_and(|subscription| subscription.generation == generation)
+        {
+            subscriptions.remove(owner);
+        }
     }
 
     /// Перечитывает панель после подтверждённого действия текущего пользователя.

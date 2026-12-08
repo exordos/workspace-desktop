@@ -19,6 +19,7 @@ use crate::gpui_client::{
 use super::Client;
 mod about;
 mod appearance;
+pub(super) mod external_accounts;
 mod general;
 mod personal;
 mod status;
@@ -26,6 +27,7 @@ mod status;
 use about::About;
 pub(super) use about::Licenses;
 use appearance::Appearance;
+use external_accounts::ExternalAccounts;
 pub(super) use general::Hotkeys;
 use general::{General, SettingsPage};
 use personal::Personal;
@@ -66,6 +68,7 @@ enum Action {
     Status,                 // Диалог изменения статуса.
     Settings(SettingsPage), // Общие настройки или настройки диктовки.
     Appearance,             // Страница внешнего вида.
+    ExternalAccounts,       // Страница подключений Zulip.
     About,                  // Версия, проверка обновлений и лицензии.
     ClearCache,             // Подтверждение сброса кэша и настроек.
     Logout,                 // Подтверждение выхода из текущей организации.
@@ -86,6 +89,13 @@ const STATUS: Row = Row {
     subtitle: Some("settings.statusPlaceholder"),
     icon: Icon::StatusSmile,
     action: Action::Status,
+};
+const EXTERNAL_ACCOUNTS: Row = Row {
+    id: "profile-external-accounts",
+    title: "desktop.externalAccounts.title",
+    subtitle: None,
+    icon: Icon::Links,
+    action: Action::ExternalAccounts,
 };
 const GENERAL: Row = Row {
     id: "profile-settings",
@@ -137,19 +147,21 @@ pub(super) struct Profile {
     sidebar: WeakEntity<Sidebar>, // Каталог для настроек панели папок и открытия избранного.
     runtime: RuntimeClient,       // Операции над выбранным входом.
     opener: FocusHandle,          // Кнопка аккаунта вне сайдбара.
-    row_focus: [FocusHandle; 8],  // Фокусы строк, к которым можно вернуться.
+    row_focus: [FocusHandle; 9],  // Фокусы строк, к которым можно вернуться.
     account_label: String,        // Подпись текущего входа.
     client: WeakEntity<Client>,   // Рабочее окно для перехода к лицензиям.
     public_profile: Option<UserProfile>, // Статус и имя из подтверждённого ответа.
     action_error: Option<&'static str>, // Ключ безопасной подписи сбоя локальной команды.
+    zulip_connect_pilot: bool,    // Подключения разрешены в отдельном тестовом профиле.
 }
 
 /// Живые части окна, которые использует панель аккаунта.
 pub(super) struct ProfileServices {
-    pub runtime: RuntimeClient,       // Операции над входом.
+    pub zulip_connect_pilot: bool, // Разрешение на диалог добавления в данном тестовом профиле.
+    pub runtime: RuntimeClient,    // Операции над входом.
     pub sidebar: WeakEntity<Sidebar>, // Настройка папок по этому входу.
-    pub client: WeakEntity<Client>,   // Переход на главную страницу лицензий.
-    pub account_label: String,        // Резервная подпись до чтения собственного профиля.
+    pub client: WeakEntity<Client>, // Переход на главную страницу лицензий.
+    pub account_label: String,     // Резервная подпись до чтения собственного профиля.
     pub details: Option<UserProfile>, // Снимок, который уже показывает шапка.
 }
 
@@ -187,6 +199,7 @@ impl Profile {
                             client: services.client,
                             public_profile: services.details,
                             action_error: None,
+                            zulip_connect_pilot: services.zulip_connect_pilot,
                         };
                         profile.load(cx);
                         profile
@@ -311,6 +324,7 @@ impl Profile {
         let client = self.client.clone();
         let root = cx.weak_entity();
         let public_profile = self.public_profile.clone();
+        let zulip_connect_pilot = self.zulip_connect_pilot;
         let preferences = Preferences::read(cx);
         let away = preferences.manual_away;
         let title = preferences.language.tr(row.title);
@@ -334,6 +348,30 @@ impl Profile {
                     window,
                     cx,
                 ),
+                Action::ExternalAccounts => {
+                    let page_key = key.clone();
+                    if let Some(panel) = weak.upgrade() {
+                        host.open(
+                            key,
+                            title,
+                            opener,
+                            |cx| {
+                                cx.new(|cx| {
+                                    ExternalAccounts::new(
+                                        panel,
+                                        page_key,
+                                        session,
+                                        runtime,
+                                        zulip_connect_pilot,
+                                        cx,
+                                    )
+                                })
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                }
                 Action::Personal => host.open(
                     key,
                     title,
@@ -634,7 +672,8 @@ impl Render for Profile {
                             .flex_col()
                             .child(self.server(palette, language))
                             .child(self.row(PERSONAL, 0, true, palette, cx))
-                            .child(self.row(STATUS, 1, true, palette, cx)),
+                            .child(self.row(STATUS, 1, true, palette, cx))
+                            .child(self.row(EXTERNAL_ACCOUNTS, 8, true, palette, cx)),
                     ))
                     .child(group(
                         language.tr("settings.settings"),

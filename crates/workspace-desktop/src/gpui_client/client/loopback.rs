@@ -5,6 +5,7 @@ mod calls;
 mod composer_attachments;
 mod drafts;
 mod encryption;
+mod external_accounts;
 mod fragment_forward;
 mod gallery;
 mod key_lifecycle;
@@ -395,6 +396,7 @@ struct Received {
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
     folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
+    external_accounts: Option<external_accounts::Fixture>, // Страницы и события подключений Zulip.
 }
 
 impl Received {
@@ -550,7 +552,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.topic.is_some()
             || state.protected_wire.is_some()
             || state.new_chats.is_some()
-            || state.mail.is_some();
+            || state.mail.is_some()
+            || state.external_accounts.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
@@ -600,6 +603,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         }
         if user == PEER
             && let Some(fixture) = &state.shared
+        {
+            live = Some((fixture.live.subscribe(), false));
+        }
+        if user == USER
+            && let Some(fixture) = &state.external_accounts
         {
             live = Some((fixture.live.subscribe(), false));
         }
@@ -658,12 +666,18 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.topic.is_some()
                 || state.protected_wire.is_some()
                 || state.new_chats.is_some()
-                || state.mail.is_some() =>
+                || state.mail.is_some()
+                || state.external_accounts.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
+    if let Some(fixture) = &state.external_accounts
+        && fixture.handles(path)
+    {
+        return fixture.respond(request, user).await;
+    }
     if let Some(mail) = &state.mail
         && mail::handles(path)
     {

@@ -105,7 +105,7 @@ async fn read_bounded_response(
 }
 
 /// Читает тело потоком и прекращает чтение сразу после превышения лимита.
-async fn read_bounded_body(
+pub(super) async fn read_bounded_body(
     response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, SourceError> {
@@ -984,6 +984,24 @@ impl RestClient {
         read_bounded_response(request, max_bytes).await
     }
 
+    /// Готовит POST с токеном Workspace и без внутренних повторов транспорта.
+    pub(super) fn external_account_create_request(
+        &self,
+        owner: &OwnerContext,
+        access_token: &str,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<RequestBuilder, SourceError> {
+        let mut url = workspace_origin(owner)?;
+        url.set_path(path);
+        Ok(self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access_token)
+            .json(body))
+    }
+
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.
     pub(super) async fn media_download(
         &self,
@@ -1672,7 +1690,19 @@ pub(super) fn wire_event(
         mail::decode_change(owner, &wire.object_type, &wire.action, &value["payload"])
             .map_err(|_| SourceError::InvalidResponse)?
     {
-        return Ok((Event::MailChanged { cursor, change }, None));
+        // Снимки подключений используют один формат для всех провайдеров. Проверяем его
+        // до выбора получателя и перечитываем только данные затронутого раздела.
+        let provider = value["payload"]["snapshot"].get("provider");
+        let event = match (wire.object_type.as_str(), provider) {
+            ("external_account", Some(provider)) if provider.as_str() == Some("zulip") => {
+                Event::ExternalAccountsChanged(cursor)
+            }
+            ("external_account", Some(provider)) if provider.as_str() != Some("imap_smtp") => {
+                Event::Checkpoint(cursor)
+            }
+            _ => Event::MailChanged { cursor, change },
+        };
+        return Ok((event, None));
     }
 
     let message_created = wire.object_type == "message" && wire.action == "created";

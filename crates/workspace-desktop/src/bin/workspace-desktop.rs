@@ -12,7 +12,7 @@ fn main() -> std::process::ExitCode {
     use std::process::ExitCode;
     use workspace_desktop::gpui_client;
 
-    const USAGE: &str = "Usage: workspace-desktop [--active ACCOUNT_ID] [--label ACCOUNT_ID NAME]… | --test-profile | --check-dictation-runtime";
+    const USAGE: &str = "Usage: workspace-desktop [--active ACCOUNT_ID] [--label ACCOUNT_ID NAME]… | --test-profile [--zulip-connect-pilot] | --check-dictation-runtime";
     let arguments = std::env::args().skip(1).collect::<Vec<_>>();
     if matches!(arguments.as_slice(), [help] if help == "--help" || help == "-h") {
         println!("{USAGE}");
@@ -27,8 +27,8 @@ fn main() -> std::process::ExitCode {
         };
         log::set_max_level(level);
     }
-    let result = if matches!(arguments.as_slice(), [flag] if flag == "--test-profile") {
-        gpui_client::run_test_profile()
+    let result = if let Some(zulip_connect_pilot) = test_profile_options(&arguments) {
+        gpui_client::run_test_profile(zulip_connect_pilot)
     } else if matches!(arguments.as_slice(), [flag] if flag == "--check-dictation-runtime") {
         gpui_client::check_dictation_runtime()
     } else if let Some(options) = parse_options(&arguments) {
@@ -43,6 +43,18 @@ fn main() -> std::process::ExitCode {
             eprintln!("{error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// Разрешает пилот только вместе с явным запуском выделенного тестового профиля.
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn test_profile_options(args: &[String]) -> Option<bool> {
+    match args {
+        [profile] if profile == "--test-profile" => Some(false),
+        [profile, pilot] if profile == "--test-profile" && pilot == "--zulip-connect-pilot" => {
+            Some(true)
+        }
+        _ => None,
     }
 }
 
@@ -97,4 +109,27 @@ impl log::Log for DesktopLog {
 fn main() -> std::process::ExitCode {
     eprintln!("Клиент Workspace Desktop на GPUI запускается на macOS, Windows и Linux");
     std::process::ExitCode::FAILURE
+}
+#[cfg(all(
+    test,
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+mod tests {
+    use super::{parse_options, test_profile_options};
+
+    /// Проверяет, что флаг пилота не принимается при обычном запуске.
+    #[test]
+    fn zulip_pilot_requires_test_profile() {
+        let normal_test = ["--test-profile".to_owned()];
+        let pilot = [
+            "--test-profile".to_owned(),
+            "--zulip-connect-pilot".to_owned(),
+        ];
+        let standalone = ["--zulip-connect-pilot".to_owned()];
+
+        assert_eq!(test_profile_options(&normal_test), Some(false));
+        assert_eq!(test_profile_options(&pilot), Some(true));
+        assert_eq!(test_profile_options(&standalone), None);
+        assert!(parse_options(&standalone).is_none());
+    }
 }
