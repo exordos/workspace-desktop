@@ -695,7 +695,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
     if let Some(calendar) = &state.calendar
-        && calendar::handles(path)
+        && calendar::handles(&request)
     {
         return calendar.respond(request, user).await;
     }

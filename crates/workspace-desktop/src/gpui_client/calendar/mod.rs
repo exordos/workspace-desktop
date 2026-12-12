@@ -227,6 +227,7 @@ fn event_tile_interaction(
 /// Экран календаря для автономного использования и последующего подключения к Runtime.
 pub struct CalendarView {
     state: CalendarState, // Последний снимок, переданный владельцем данных.
+    schedule_refresh_error: Option<String>, // Ошибка сверки при доступном расписании.
     date_picker: Entity<DatePicker>, // Общий UI-кит выбора дня.
     caldav: CaldavPanel,  // Форма подключения и безопасный снимок статусов.
     mode_filters: FilterGroup, // Общий ряд кнопок вида с клавиатурным фокусом.
@@ -276,6 +277,7 @@ impl CalendarView {
         Self {
             caldav: CaldavPanel::new(state.language, cx),
             state,
+            schedule_refresh_error: None,
             date_picker,
             mode_filters: FilterGroup::new(3, cx),
             week_scroll,
@@ -313,6 +315,11 @@ impl CalendarView {
     /// Обновляет список и ход подключения отдельно от расписания.
     pub(super) fn set_caldav_state(&mut self, state: CalendarCaldavState, cx: &mut Context<Self>) {
         self.caldav.set_state(state, cx);
+    }
+
+    /// Показывает ошибку фонового запроса отдельно от доступного расписания.
+    pub(super) fn set_schedule_refresh_error(&mut self, error: Option<String>) {
+        self.schedule_refresh_error = error;
     }
 
     /// Очищает форму и статусы при уходе из календаря или смене входа.
@@ -369,7 +376,12 @@ impl CalendarView {
                 self.state.selected_event = None;
                 self.state.details = None;
             }
-            CalendarIntent::RetrySchedule { .. } => self.state.load = LoadState::Loading,
+            CalendarIntent::RetrySchedule { .. } => {
+                if self.state.load != LoadState::Ready {
+                    self.state.load = LoadState::Loading;
+                }
+                self.schedule_refresh_error = None;
+            }
             CalendarIntent::RetryDetails(_) => self.state.details_load = LoadState::Loading,
         }
         cx.emit(intent);
@@ -504,6 +516,7 @@ impl CalendarView {
                     },
                 )
                 .h(px(40.))
+                .debug_selector(move || format!("calendar-mode-{index}"))
             });
         self.mode_filters
             .render(Palette::for_window(window, cx), window, buttons)
@@ -1386,6 +1399,25 @@ impl CalendarView {
         .bg(Palette::for_window(window, cx).accent_soft)
     }
 
+    /// Оставляет расписание видимым и предлагает повторить неудачную сверку.
+    fn render_schedule_refresh_error(&self, window: &Window, cx: &Context<Self>) -> Option<Div> {
+        let message = self.schedule_refresh_error.as_ref()?;
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .px(px(18.))
+                .child(label(
+                    Palette::for_window(window, cx),
+                    TextRole::Body,
+                    message.clone(),
+                ))
+                .child(self.retry_button(window, cx)),
+        )
+    }
+
     /// Показывает подробности выбранного события или состояние их загрузки.
     fn render_details(
         &self,
@@ -1501,6 +1533,7 @@ impl gpui::Render for CalendarView {
         let details = self.render_details(window, panel_width, cx);
         let period_events = (self.state.mode != CalendarMode::Day && details.is_none())
             .then(|| self.render_period_events(window, panel_width, cx));
+        let refresh_error = self.render_schedule_refresh_error(window, cx);
         let sidebar = self.render_sidebar(window, panel_width, cx);
         let mut panels = div()
             .id("calendar-panels")
@@ -1518,6 +1551,7 @@ impl gpui::Render for CalendarView {
                     .flex()
                     .flex_col()
                     .child(self.render_toolbar(window, cx))
+                    .children(refresh_error)
                     .child(
                         div()
                             .flex_1()
@@ -1553,6 +1587,7 @@ impl gpui::Render for CalendarView {
                     .flex()
                     .flex_col()
                     .child(self.render_toolbar(window, cx))
+                    .children(refresh_error)
                     .child(
                         div()
                             .flex_1()

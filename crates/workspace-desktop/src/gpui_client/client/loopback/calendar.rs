@@ -2,6 +2,7 @@
 //! Управляемый сервер привязывает каталоги и ответы периода к текущему аккаунту.
 
 mod caldav;
+mod warm_restore;
 
 use std::collections::{HashMap, HashSet};
 
@@ -53,18 +54,20 @@ impl Drop for DelayedRequest<'_> {
 /// Хранит счётчики запросов календаря и последнюю выдачу для карточки.
 #[derive(Default)]
 pub(super) struct Fixture {
-    catalog_a: AtomicUsize,   // Чтение списка календарей аккаунта A.
-    catalog_b: AtomicUsize,   // Чтение списка календарей аккаунта B.
-    ranges_a: AtomicUsize,    // Запросы периода аккаунта A.
-    ranges_b: AtomicUsize,    // Запросы периода аккаунта B.
-    completed_a: AtomicUsize, // Полностью сформированные ответы периодов аккаунта A.
-    completed_b: AtomicUsize, // Полностью сформированные ответы периодов аккаунта B.
-    return_empty: bool,       // Возвращает пустой ответ, чтобы проверить готовность без событий.
-    details_a: AtomicUsize,   // Запросы карточки события A.
-    details_b: AtomicUsize,   // Запросы карточки события B.
+    catalog_a: AtomicUsize,    // Чтение списка календарей аккаунта A.
+    catalog_b: AtomicUsize,    // Чтение списка календарей аккаунта B.
+    ranges_a: AtomicUsize,     // Запросы периода аккаунта A.
+    ranges_b: AtomicUsize,     // Запросы периода аккаунта B.
+    completed_a: AtomicUsize,  // Полностью сформированные ответы периодов аккаунта A.
+    completed_b: AtomicUsize,  // Полностью сформированные ответы периодов аккаунта B.
+    return_empty: bool,        // Возвращает пустой ответ, чтобы проверить готовность без событий.
+    details_a: AtomicUsize,    // Запросы карточки события A.
+    details_b: AtomicUsize,    // Запросы карточки события B.
+    caldav_reads: AtomicUsize, // Чтения подключений CalDAV, отдельно от почтовых ящиков.
     requests: Mutex<Vec<(String, String, String)>>, // Владелец и UTC границы каждого периода.
     last_event: Mutex<HashMap<(String, Uuid), Value>>, // События для чтения карточек по UUID.
-    delayed: Option<Delayed>, // Необязательный ответ A, который ждёт управления теста.
+    delayed: Option<Delayed>,  // Необязательный ответ A, который ждёт управления теста.
+    warm: warm_restore::RangeResponse, // Управляемый ответ при возврате из другого раздела.
     caldav: Option<caldav::Fixture>, // Подключения и управляемый импорт для сценариев CalDAV.
 }
 
@@ -132,7 +135,16 @@ impl Fixture {
     ) -> Response<Full<Bytes>> {
         let path = request.uri().path();
         if path.starts_with(caldav::ACCOUNTS) {
-            return self.caldav.as_ref().unwrap().respond(request, owner).await;
+            if request.method() == Method::GET {
+                self.caldav_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(caldav) = &self.caldav {
+                return caldav.respond(request, owner).await;
+            }
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(path, caldav::ACCOUNTS);
+            assert_eq!(query_value(&request, "provider"), Some("caldav"));
+            return json_response(StatusCode::OK, json!([]));
         }
         assert_eq!(request.method(), Method::GET);
         if path == CALENDARS {
@@ -226,7 +238,21 @@ impl Fixture {
             assert_eq!(owner, PEER);
             self.ranges_b.fetch_add(1, Ordering::SeqCst)
         };
-        if self.return_empty {
+        let event_removed = if owner == USER {
+            let failure = self.warm.failure.lock().unwrap().take();
+            let wait = self.warm.wait.lock().unwrap().take();
+            if let Some(wait) = wait {
+                let _ = wait.await;
+            }
+            if let Some(failure) = failure {
+                self.completed_a.fetch_add(1, Ordering::SeqCst);
+                return json_response(failure, Value::Null);
+            }
+            self.warm.event_removed.load(Ordering::SeqCst)
+        } else {
+            false
+        };
+        if self.return_empty || event_removed {
             if owner == USER {
                 self.completed_a.fetch_add(1, Ordering::SeqCst);
             } else {
@@ -252,6 +278,12 @@ impl Fixture {
             self.completed_b.fetch_add(1, Ordering::SeqCst);
         }
         let mut rows = vec![row];
+        if owner == USER
+            && let Some(boundary) = self.warm.crossing
+            && let Some(crossing) = warm_restore::crossing_event(boundary, from_time, to_time)
+        {
+            rows.push(crossing);
+        }
         if self.imported_connection(owner).is_some() {
             rows.push(event_row(
                 caldav::CALENDAR,
@@ -273,11 +305,15 @@ impl Fixture {
 }
 
 /// Направляет чтение календаря и операции CalDAV в одну локальную фикстуру.
-pub(super) fn handles(path: &str) -> bool {
+pub(super) fn handles(request: &Request<Incoming>) -> bool {
+    let path = request.uri().path();
     path == CALENDARS
-        || path == EVENTS
         || path.starts_with(EVENTS)
-        || path.starts_with(caldav::ACCOUNTS)
+        || (path.starts_with(caldav::ACCOUNTS)
+            // Без фильтра Mail читает список своих ящиков по тому же адресу.
+            && (path != caldav::ACCOUNTS
+                || request.method() != Method::GET
+                || query_value(request, "provider") == Some("caldav")))
 }
 
 /// Создаёт DTO встречи с текущими границами синтетического периода.

@@ -1,14 +1,19 @@
 //! Привязывает GPUI календарь к выбранному входу и читает данные из Core.
-//! Здесь отсекаются запоздавшие ответы, рассчитываются локальные границы и переводятся ошибки.
+//! Здесь хранятся подтверждённые периоды, отсекаются запоздавшие ответы и переводятся ошибки.
 
 mod caldav;
+mod snapshot;
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration as StdDuration, Instant},
+};
 
 use caldav::CaldavPage;
 pub(super) use caldav::PendingCalDav;
 use chrono::{Duration, NaiveDate};
 use gpui::{AppContext, Context, Entity, Render, Subscription, Task, Window, prelude::*};
+pub(super) use snapshot::CalendarPageSnapshot;
 use uuid::Uuid;
 use workspace_core::{
     auth::{AuthError, IamError},
@@ -32,17 +37,36 @@ use crate::gpui_client::{
 
 type RangeKey = (NaiveDate, NaiveDate);
 
-/// Сохраняет ответ периода и его состояние в ограниченном кэше сессии.
-struct RangeSnapshot {
+/// Подтверждённые данные периода, которые можно перенести между экранами.
+#[derive(Clone)]
+struct ConfirmedRange {
     events: Vec<CalendarEvent>, // Последний успешный ответ диапазона.
-    loaded: bool,               // Отличает успешный пустой ответ от ещё не загруженного диапазона.
-    error: Option<String>,      // Ошибка, которую можно повторить при возвращении к диапазону.
-    loading: bool,              // Истина, пока запрос диапазона выполняется.
-    request_id: u64,            // Не даёт позднему ответу старой ревизии обновить кэш.
+    confirmed_at: Instant,      // Монотонная метка последнего полного ответа, включая пустой.
+    dirty: bool,                // Истина, если нужен повторный запрос до истечения срока.
     used_at: u64,               // Счётчик последнего использования для вытеснения старых данных.
 }
 
+impl ConfirmedRange {
+    /// Проверяет, нужен ли новый ответ для показа этого периода.
+    fn needs_reconcile(&self) -> bool {
+        self.dirty || self.confirmed_at.elapsed() >= RANGE_TTL
+    }
+}
+
+/// Состояние ограниченного кэша диапазонов открытой страницы.
+#[derive(Default)]
+struct RangeSlot {
+    confirmed: Option<ConfirmedRange>, // Полный ответ или None до первой успешной загрузки.
+    confirmed_revision: u64,           // Ревизия запроса подтверждённого ответа, 0 для снимка.
+    dirty_during_request: bool,        // Нужна следующая сверка после сигнала во время текущей.
+    error: Option<String>, // Ошибка, которую можно повторить при возвращении к диапазону.
+    loading: bool,         // Истина, пока запрос диапазона выполняется.
+    request_id: u64,       // Не даёт позднему ответу старой ревизии обновить кэш.
+    used_at: u64,          // Счётчик последнего использования для вытеснения старых данных.
+}
+
 const MAX_CACHED_RANGES: usize = 12;
+const RANGE_TTL: StdDuration = StdDuration::from_secs(30);
 
 /// Видимый календарь, чьи запросы принадлежат одному подтверждённому входу.
 pub(in crate::gpui_client) struct LiveCalendar {
@@ -56,7 +80,7 @@ pub(in crate::gpui_client) struct LiveCalendar {
     details_task: Option<Task<()>>, // Отменяемая загрузка выбранного события.
     range_revision: u64,            // Счётчик уникальности запросов диапазонов.
     details_revision: u64,          // Отличает UUID и повторы карточки.
-    ranges: HashMap<RangeKey, RangeSnapshot>, // Результаты и ошибки диапазонов этой сессии.
+    ranges: HashMap<RangeKey, RangeSlot>, // Результаты и ошибки диапазонов этой сессии.
     range_clock: u64,               // Возраст записей кэша.
     catalog_loaded: bool,           // Получен ли каталог для фильтрации событий.
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
@@ -66,12 +90,13 @@ pub(in crate::gpui_client) struct LiveCalendar {
 }
 
 impl LiveCalendar {
-    /// Создаёт экран для одного поколения входа и начинает читать каталог с периодом.
+    /// Создаёт экран для одного поколения входа и восстанавливает или загружает расписание.
     pub(super) fn new(
         runtime: RuntimeClient,
         session: AccountSession,
         language: Language,
         pending: PendingCalDav,
+        snapshot: Option<CalendarPageSnapshot>,
         cx: &mut Context<Self>,
     ) -> Self {
         let now = current_local_datetime();
@@ -116,14 +141,34 @@ impl LiveCalendar {
             _view_subscription: subscription,
             _caldav_subscription: caldav_subscription,
         };
-        page.load_calendar_directory(cx);
-        page.load_schedule(cx, true);
+        if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.session() == &page.session) {
+            page.restore_snapshot(snapshot, cx);
+        } else {
+            log::debug!("event=calendar_page_cold_open");
+            page.load_calendar_directory(cx);
+            page.load_schedule(cx);
+        }
         page
     }
 
     /// Возвращает владельца страницы, чтобы оболочка могла проверить активный вход.
     pub(in crate::gpui_client) fn session(&self) -> &AccountSession {
         &self.session
+    }
+
+    /// Сверяет видимый диапазон после восстановления синхронизации входа.
+    pub(super) fn refresh_from_server(&mut self, cx: &mut Context<Self>) {
+        for slot in self.ranges.values_mut() {
+            slot.dirty_during_request = slot.loading;
+            if let Some(range) = &mut slot.confirmed {
+                range.dirty = true;
+            }
+        }
+        let key = self.visible_key();
+        if self.catalog_loaded && self.ranges.contains_key(&key) {
+            self.start_range_request(key, true, cx);
+            self.publish_schedule(cx);
+        }
     }
 
     /// Отменяет работу страницы, если раздел скрыли или сменили аккаунт.
@@ -140,11 +185,11 @@ impl LiveCalendar {
         match intent {
             CalendarIntent::SetDate(date) => {
                 self.state.current_date = date;
-                self.load_schedule(cx, false);
+                self.load_schedule(cx);
             }
             CalendarIntent::SetMode(mode) => {
                 self.state.mode = mode;
-                self.load_schedule(cx, false);
+                self.load_schedule(cx);
             }
             CalendarIntent::SetCalendarVisibility { id, visible } => {
                 if let Some(calendar) = self
@@ -166,13 +211,19 @@ impl LiveCalendar {
                 self.state.details_load = LoadState::Ready;
                 self.publish(cx);
             }
-            CalendarIntent::RetrySchedule { .. } => {
+            CalendarIntent::RetrySchedule {
+                start,
+                end_exclusive,
+            } if (start, end_exclusive) == self.visible_key() => {
                 if !self.catalog_loaded {
                     self.catalog_error = None;
                     self.load_calendar_directory(cx);
                 }
-                self.load_schedule(cx, true);
+                self.ranges.entry((start, end_exclusive)).or_default();
+                self.start_range_request((start, end_exclusive), true, cx);
+                self.publish_schedule(cx);
             }
+            CalendarIntent::RetrySchedule { .. } => {}
             CalendarIntent::RetryDetails(id) => self.load_details(id, cx),
         }
     }
@@ -206,6 +257,8 @@ impl LiveCalendar {
                 })
                 .await;
             let _ = page.update(cx, |page, cx| {
+                page.catalog_task = None;
+                let denied = access_denied(&reply);
                 match calendar_result(reply, page.language) {
                     Ok(items) => {
                         let previous = std::mem::take(&mut page.state.calendars);
@@ -225,17 +278,16 @@ impl LiveCalendar {
                             })
                             .collect();
                         page.catalog_loaded = true;
-                        page.update_schedule_state();
-                        page.publish(cx);
                     }
                     Err(message) => {
-                        page.catalog_error = Some(message.clone());
-                        page.state.load = LoadState::Error(message);
-                        page.catalog_task = None;
-                        page.publish(cx);
+                        if denied {
+                            page.clear_access(message);
+                        } else {
+                            page.catalog_error = Some(message);
+                        }
                     }
                 }
-                page.catalog_task = None;
+                page.publish_schedule(cx);
             });
         }));
     }
@@ -245,33 +297,30 @@ impl LiveCalendar {
         self.catalog_task.take();
         self.range_tasks.clear();
         self.ranges.clear();
+        self.catalog_loaded = false;
         self.load_calendar_directory(cx);
-        self.load_schedule(cx, true);
+        self.load_schedule(cx);
     }
 
     /// Читает видимый период и соседние недели, сохраняя общие запросы при свайпе.
-    fn load_schedule(&mut self, cx: &mut Context<Self>, force: bool) {
+    fn load_schedule(&mut self, cx: &mut Context<Self>) {
         let targets = self.target_ranges();
         for (index, range) in targets.iter().enumerate() {
             let key = (range.start, range.end_exclusive);
             self.range_clock = self.range_clock.wrapping_add(1);
             let clock = self.range_clock;
             let should_load = {
-                let slot = self.ranges.entry(key).or_insert_with(|| RangeSnapshot {
-                    events: Vec::new(),
-                    loaded: false,
-                    error: None,
-                    loading: false,
-                    request_id: 0,
-                    used_at: clock,
-                });
+                let slot = self.ranges.entry(key).or_default();
                 slot.used_at = clock;
-                !self.range_tasks.contains_key(&key)
-                    && (!slot.loaded || slot.error.is_some() || (force && index == 0))
+                !slot.loading
+                    && slot
+                        .confirmed
+                        .as_ref()
+                        .is_none_or(|confirmed| index == 0 && confirmed.needs_reconcile())
             };
             if should_load {
                 self.start_range_request(key, index == 0, cx);
-            } else if self.ranges.get(&key).is_some_and(|slot| slot.loaded) {
+            } else if self.ranges[&key].confirmed.is_some() {
                 let slot = &self.ranges[&key];
                 tracing::debug!(
                     event = "calendar_range_cache_hit",
@@ -283,25 +332,38 @@ impl LiveCalendar {
         }
         self.cancel_ranges_outside(&targets);
         self.evict_ranges(&targets);
-        self.refresh_visible_events(&targets);
-        self.update_schedule_state();
-        self.publish(cx);
+        self.publish_schedule(cx);
     }
 
     /// Запускает запрос диапазона, оставляя его в полёте при перелистывании недели.
     fn start_range_request(&mut self, key: RangeKey, is_visible: bool, cx: &mut Context<Self>) {
+        let Some(slot) = self.ranges.get_mut(&key) else {
+            return;
+        };
+        if slot.loading {
+            return;
+        }
         let Some(range) = utc_range(key.0, key.1) else {
-            if let Some(slot) = self.ranges.get_mut(&key) {
-                slot.error = Some(self.language.tr("calendar.error.unavailable").to_owned());
-            }
+            slot.error = Some(self.language.tr("calendar.error.unavailable").to_owned());
             return;
         };
         self.range_revision = self.range_revision.wrapping_add(1);
         let revision = self.range_revision;
-        if let Some(slot) = self.ranges.get_mut(&key) {
-            slot.loading = true;
-            slot.error = None;
-            slot.request_id = revision;
+        slot.loading = true;
+        slot.dirty_during_request = false;
+        slot.error = None;
+        slot.request_id = revision;
+        let is_reconcile = slot.confirmed.is_some();
+        if let Some(confirmed) = &mut slot.confirmed {
+            // Если пользователь уйдёт до ответа, следующий экран повторит сверку.
+            confirmed.dirty = true;
+        }
+        if is_reconcile {
+            log::debug!(
+                "event=calendar_range_reconcile_started op_id={revision} range_start={} range_end_exclusive={}",
+                key.0,
+                key.1,
+            );
         }
         tracing::debug!(
             event = "calendar_range_request_started",
@@ -330,16 +392,16 @@ impl LiveCalendar {
                     return;
                 }
                 page.range_tasks.remove(&key);
+                let denied = access_denied(&reply);
                 let (outcome, event_count) = match calendar_result(reply, page.language) {
                     Ok(items) => {
                         let event_count = items.len();
-                        if let Some(slot) = page.ranges.get_mut(&key) {
-                            slot.events = items.into_iter().filter_map(to_local_event).collect();
-                            slot.loaded = true;
-                            slot.error = None;
-                            slot.loading = false;
-                        }
+                        page.confirm_range(key, revision, items);
                         ("ready", event_count)
+                    }
+                    Err(message) if denied => {
+                        page.clear_access(message);
+                        ("denied", 0)
                     }
                     Err(message) => {
                         if let Some(slot) = page.ranges.get_mut(&key) {
@@ -357,13 +419,100 @@ impl LiveCalendar {
                     outcome,
                     event_count,
                 );
-                let targets = page.target_ranges();
-                page.refresh_visible_events(&targets);
-                page.update_schedule_state();
-                page.publish(cx);
+                if is_reconcile {
+                    log::debug!(
+                        "event=calendar_range_reconcile_finished op_id={revision} outcome={outcome} event_count={event_count}",
+                    );
+                }
+                page.publish_schedule(cx);
             });
         });
         self.range_tasks.insert(key, task);
+    }
+
+    /// Подтверждает новый ответ и убирает устаревшие копии событий из других периодов.
+    fn confirm_range(
+        &mut self,
+        key: RangeKey,
+        revision: u64,
+        items: Vec<workspace_core::calendar::CalendarEvent>,
+    ) {
+        let mut events: Vec<_> = items
+            .into_iter()
+            .filter_map(|mut event| {
+                event.description = None;
+                event.location = None;
+                to_local_event(event)
+            })
+            .collect();
+        // Запоздавший ответ не должен возвращать старую копию из соседней недели.
+        let mut newer_ranges: Vec<_> = self
+            .ranges
+            .iter()
+            .filter_map(|(&other_key, slot)| {
+                let confirmed = slot.confirmed.as_ref()?;
+                (slot.confirmed_revision > revision).then_some((
+                    slot.confirmed_revision,
+                    other_key,
+                    &confirmed.events,
+                ))
+            })
+            .collect();
+        newer_ranges.sort_unstable_by_key(|(revision, ..)| *revision);
+        for (_, newer_key, newer_events) in newer_ranges {
+            let newer_ids = newer_events.iter().map(|event| event.id).collect();
+            reconcile_events(&mut events, key, newer_key, newer_events, &newer_ids);
+        }
+
+        let updated_ids = events.iter().map(|event| event.id).collect();
+        for (&other_key, slot) in &mut self.ranges {
+            if other_key != key
+                && slot.confirmed_revision < revision
+                && let Some(confirmed) = &mut slot.confirmed
+            {
+                reconcile_events(&mut confirmed.events, other_key, key, &events, &updated_ids);
+            }
+        }
+        let slot = self
+            .ranges
+            .get_mut(&key)
+            .expect("запрос владеет диапазоном");
+        slot.confirmed = Some(ConfirmedRange {
+            events,
+            confirmed_at: Instant::now(),
+            dirty: slot.dirty_during_request,
+            used_at: slot.used_at,
+        });
+        slot.confirmed_revision = revision;
+        slot.error = None;
+        slot.loading = false;
+    }
+
+    /// Убирает расписание и карточку, если сервер отклонил допуск к календарю.
+    fn clear_access(&mut self, message: String) {
+        self.catalog_task.take();
+        self.catalog_loaded = false;
+        self.catalog_error = Some(message);
+        self.state.calendars.clear();
+        self.range_tasks.clear();
+        self.ranges.clear();
+        self.details_task.take();
+        self.state.selected_event = None;
+        self.state.details = None;
+        self.state.details_load = LoadState::Ready;
+    }
+
+    /// Возвращает границы диапазона, на который смотрит пользователь.
+    fn visible_key(&self) -> RangeKey {
+        let range = visible_range(self.state.current_date, self.state.mode);
+        (range.start, range.end_exclusive)
+    }
+
+    /// Передаёт экрану данные диапазонов, новый статус и возможную ошибку фоновой сверки.
+    fn publish_schedule(&mut self, cx: &mut Context<Self>) {
+        self.refresh_visible_events(&self.target_ranges());
+        self.update_schedule_state();
+        self.publish(cx);
     }
 
     /// Возвращает текущий диапазон и соседние недели для предварительной загрузки.
@@ -388,10 +537,27 @@ impl LiveCalendar {
 
     /// Объединяет события выбранного окна по UUID и выдаёт их в стабильном порядке.
     fn refresh_visible_events(&mut self, targets: &[crate::gpui_client::calendar::VisibleRange]) {
+        let visible_key = self.visible_key();
+        let visible_confirmed = self
+            .ranges
+            .get(&visible_key)
+            .is_some_and(|slot| slot.confirmed.is_some());
         let mut unique = HashMap::<Uuid, CalendarEvent>::new();
         for range in targets {
-            if let Some(slot) = self.ranges.get(&(range.start, range.end_exclusive)) {
-                for event in &slot.events {
+            let key = (range.start, range.end_exclusive);
+            if let Some(confirmed) = self
+                .ranges
+                .get(&key)
+                .and_then(|slot| slot.confirmed.as_ref())
+            {
+                for event in &confirmed.events {
+                    if key != visible_key
+                        && visible_confirmed
+                        && event_intersects_range(event, visible_key)
+                    {
+                        // Копия из соседней недели не дополняет подтверждённый видимый период.
+                        continue;
+                    }
                     unique.entry(event.id).or_insert_with(|| event.clone());
                 }
             }
@@ -403,16 +569,15 @@ impl LiveCalendar {
 
     /// Ставит состояние только по каталогу и диапазону, который сейчас видит пользователь.
     fn update_schedule_state(&mut self) {
-        let visible = visible_range(self.state.current_date, self.state.mode);
-        let current = self.ranges.get(&(visible.start, visible.end_exclusive));
+        let current = self.ranges.get(&self.visible_key());
         self.state.load = if let Some(message) = self.catalog_error.clone() {
             LoadState::Error(message)
+        } else if self.catalog_loaded && current.is_some_and(|slot| slot.confirmed.is_some()) {
+            LoadState::Ready
         } else if let Some(message) = current.and_then(|slot| slot.error.clone()) {
             LoadState::Error(message)
-        } else if !self.catalog_loaded || current.is_none_or(|slot| slot.loading || !slot.loaded) {
-            LoadState::Loading
         } else {
-            LoadState::Ready
+            LoadState::Loading
         };
     }
 
@@ -460,7 +625,7 @@ impl LiveCalendar {
                 );
                 slot.loading = false;
                 slot.request_id = slot.request_id.wrapping_add(1);
-                !slot.loaded
+                slot.confirmed.is_none()
             } else {
                 false
             };
@@ -492,10 +657,16 @@ impl LiveCalendar {
                     return;
                 }
                 page.details_task = None;
+                let session_rejected = matches!(&reply, Ok(Err(error)) if inactive_session(error));
                 match calendar_result(reply, page.language) {
                     Ok(event) => {
                         page.state.details = event.and_then(to_local_event);
                         page.state.details_load = LoadState::Ready;
+                    }
+                    Err(message) if session_rejected => {
+                        page.clear_access(message);
+                        page.publish_schedule(cx);
+                        return;
                     }
                     Err(message) => page.state.details_load = LoadState::Error(message),
                 }
@@ -511,7 +682,17 @@ impl LiveCalendar {
         self.state.today = now.date();
         self.state.language = self.language;
         let state = self.state.clone();
-        self.view.update(cx, |view, cx| view.set_state(state, cx));
+        let refresh_error = if state.load == LoadState::Ready {
+            self.ranges
+                .get(&self.visible_key())
+                .and_then(|slot| slot.error.clone())
+        } else {
+            None
+        };
+        self.view.update(cx, |view, cx| {
+            view.set_schedule_refresh_error(refresh_error);
+            view.set_state(state, cx);
+        });
         cx.notify();
     }
 
@@ -539,18 +720,60 @@ fn calendar_result<T>(
         Ok(Err(CalendarError::Forbidden)) => {
             Err(language.tr("calendar.error.forbidden").to_owned())
         }
-        Ok(Err(
-            CalendarError::Unauthorized
-            | CalendarError::Auth(
-                AuthError::SessionUnavailable | AuthError::ReauthenticationRequired,
-            ),
-        )) => Err(language.tr("calendar.error.sessionUnavailable").to_owned()),
+        Ok(Err(error)) if inactive_session(&error) => {
+            Err(language.tr("calendar.error.sessionUnavailable").to_owned())
+        }
         Ok(Err(
             CalendarError::Temporary | CalendarError::Auth(AuthError::Iam(IamError::Temporary)),
         ))
         | Err(RequestError::Busy) => Err(language.tr("calendar.error.temporary").to_owned()),
         _ => Err(language.tr("calendar.error.unavailable").to_owned()),
     }
+}
+
+/// Определяет отказ, после которого нельзя оставлять ранее полученные данные.
+fn access_denied<T>(reply: &Result<Result<T, CalendarError>, RequestError>) -> bool {
+    matches!(reply, Ok(Err(error)) if *error == CalendarError::Forbidden || inactive_session(error))
+}
+
+/// Узнаёт ответ, который больше не разрешает читать данные текущего входа.
+fn inactive_session(error: &CalendarError) -> bool {
+    matches!(
+        error,
+        CalendarError::Unauthorized
+            | CalendarError::Auth(
+                AuthError::SessionUnavailable
+                    | AuthError::ReauthenticationRequired
+                    | AuthError::LogoutPending
+                    | AuthError::Iam(IamError::ReauthenticationRequired),
+            )
+    )
+}
+
+/// Проверяет пересечение события с местными границами периода, конец не входит.
+fn event_intersects_range(event: &CalendarEvent, key: RangeKey) -> bool {
+    event.starts_at.date() < key.1
+        && (event.ends_at.date() > key.0
+            || (event.ends_at.date() == key.0 && event.ends_at.time() != chrono::NaiveTime::MIN))
+}
+
+/// Обновляет старый период по более новому ответу, включая переносы и удаления.
+fn reconcile_events(
+    events: &mut Vec<CalendarEvent>,
+    range: RangeKey,
+    newer_range: RangeKey,
+    newer_events: &[CalendarEvent],
+    newer_ids: &HashSet<Uuid>,
+) {
+    events.retain(|event| {
+        !newer_ids.contains(&event.id) && !event_intersects_range(event, newer_range)
+    });
+    events.extend(
+        newer_events
+            .iter()
+            .filter(|event| event_intersects_range(event, range))
+            .cloned(),
+    );
 }
 
 /// Рассчитывает UTC интервал как две локальные календарные границы.
@@ -602,6 +825,20 @@ fn calendar_color(id: Uuid) -> u32 {
 #[cfg(all(test, feature = "gpui-test"))]
 mod tests {
     use super::*;
+
+    /// Проверяет свежесть подтверждённой пустой выдачи до и после истечения срока.
+    #[test]
+    fn empty_confirmed_range_expires() {
+        let mut range = ConfirmedRange {
+            events: Vec::new(),
+            confirmed_at: Instant::now(),
+            dirty: false,
+            used_at: 0,
+        };
+        assert!(!range.needs_reconcile());
+        range.confirmed_at -= RANGE_TTL;
+        assert!(range.needs_reconcile());
+    }
 
     /// Строит пару локальных дней, чтобы даты пересекали сутки перехода DST без шага в 24 часа.
     #[test]

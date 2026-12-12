@@ -30,7 +30,7 @@ use workspace_core::{
 };
 
 use activity::FavoritesLoad;
-use calendar::{LiveCalendar, PendingCalDav};
+use calendar::{CalendarPageSnapshot, LiveCalendar, PendingCalDav};
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
@@ -168,6 +168,7 @@ pub(super) struct Client {
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
     mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
+    calendar_snapshot: Option<CalendarPageSnapshot>, // Подтверждённое расписание скрытого раздела.
     calendar_attempts: HashMap<AccountSession, PendingCalDav>, // Только UUID попыток живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
@@ -279,6 +280,7 @@ impl Client {
             if blocked {
                 client.policy_was_blocked = true;
                 client.sync_mail(cx);
+                client.sync_calendar(cx);
                 if client.policy_initial_released && !client.policy_shutdown_started {
                     client.policy_shutdown_started = true;
                     let runtime = client.runtime.clone();
@@ -446,6 +448,7 @@ impl Client {
             mail: None,
             mail_snapshot: None,
             calendar: None,
+            calendar_snapshot: None,
             calendar_attempts: HashMap::new(),
             mail_feedback: None,
             mail_background,
@@ -648,6 +651,13 @@ impl Client {
                     self.places.revoke_reading(update, revoked);
                     self.revoke_dictations(update, Some(revoked), cx);
                 }
+                if matches!(update.change, SyncChange::MessengerSourceReady) {
+                    let session = AccountSession {
+                        owner: update.context.clone(),
+                        generation: update.generation,
+                    };
+                    self.mark_calendar_for_reconcile(Some(&session), cx);
+                }
                 if matches!(update.change, SyncChange::MessengerReset) {
                     self.revoke_dictations(update, None, cx);
                 }
@@ -698,6 +708,7 @@ impl Client {
                 }
             }
             RuntimeEvent::SyncLagged => {
+                self.mark_calendar_for_reconcile(None, cx);
                 self.note_message_navigation_change(None);
                 if let Some(session) = self.shell.selected()
                     && let Some((_, activation)) = self.runtime.message_encryption(session)
@@ -1194,22 +1205,54 @@ impl Client {
         self.mail = Some(mail);
     }
 
-    /// Создаёт Calendar экран только для активного входа и видимого календарного раздела.
+    /// Сохраняет подтверждённое расписание при уходе и возвращает его тому же входу.
     fn sync_calendar(&mut self, cx: &mut Context<Self>) {
         self.calendar_attempts.retain(|session, _| {
             self.shell.accounts().iter().any(|account| {
                 &account.session == session && account.status != SessionStatus::SigningOut
             })
         });
+        let active = self.selected_session_status() == Some(SessionStatus::Active)
+            && self.status().is_none()
+            && self.workspace_allowed(cx);
+        let session = self.shell.selected().filter(|_| active).cloned();
+        if self
+            .calendar_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| Some(snapshot.session()) != session.as_ref())
+        {
+            self.calendar_snapshot = None;
+            log::debug!("event=calendar_snapshot_discarded reason=session_unavailable_or_changed");
+        }
+
         let visible = self.section == TopBarSection::Calendar
             && self.sign_in.is_none()
-            && self.licenses.is_none()
-            && self.status().is_none()
-            && self.selected_session_status() == Some(SessionStatus::Active);
-        let Some(session) = self.shell.selected().filter(|_| visible) else {
-            self.close_calendar(cx);
+            && self.licenses.is_none();
+        let Some(session) = session.as_ref().filter(|_| visible) else {
+            if let Some(calendar) = self.calendar.take() {
+                let owner = calendar.read(cx).session();
+                let can_save = Some(owner) == session.as_ref();
+                let pending_write = self
+                    .calendar_attempts
+                    .get(owner)
+                    .is_some_and(|pending| pending.get().is_some());
+                self.calendar_snapshot = calendar.update(cx, |page, cx| {
+                    let mut snapshot = can_save.then(|| page.snapshot()).flatten();
+                    // Сервер мог принять запись CalDAV до закрытия страницы.
+                    if pending_write && let Some(snapshot) = &mut snapshot {
+                        snapshot.mark_dirty();
+                    }
+                    page.close(cx);
+                    snapshot
+                });
+                log::debug!(
+                    "event=calendar_page_closed snapshot_saved={}",
+                    self.calendar_snapshot.is_some()
+                );
+            }
             return;
         };
+
         let language = super::preferences::Preferences::read(cx).language;
         if let Some(calendar) = self
             .calendar
@@ -1219,22 +1262,46 @@ impl Client {
             calendar.update(cx, |page, cx| page.set_language(language, cx));
             return;
         }
-        let session = session.clone();
-        self.close_calendar(cx);
+        if let Some(calendar) = self.calendar.take() {
+            calendar.update(cx, |page, cx| page.close(cx));
+        }
         let pending = self
             .calendar_attempts
             .entry(session.clone())
             .or_default()
             .clone();
         let runtime = self.runtime.clone();
-        let page = cx.new(|cx| LiveCalendar::new(runtime, session, language, pending, cx));
+        let snapshot = self.calendar_snapshot.take();
+        let session = session.clone();
+        log::debug!(
+            "event=calendar_page_opened snapshot_restored={}",
+            snapshot.is_some()
+        );
+        // Запросы нового экрана не могут получить ответ, адресованный прежней странице.
+        let page =
+            cx.new(|cx| LiveCalendar::new(runtime, session, language, pending, snapshot, cx));
         self.calendar = Some(page);
     }
 
-    /// Очищает ввод и останавливает запросы скрытой страницы; UUID остаётся у входа.
-    fn close_calendar(&mut self, cx: &mut Context<Self>) {
-        if let Some(calendar) = self.calendar.take() {
-            calendar.update(cx, |page, cx| page.close(cx));
+    /// После восстановления сети помечает скрытые данные или сверяет видимый период.
+    fn mark_calendar_for_reconcile(
+        &mut self,
+        session: Option<&AccountSession>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(snapshot) = self
+            .calendar_snapshot
+            .as_mut()
+            .filter(|snapshot| session.is_none_or(|session| snapshot.session() == session))
+        {
+            snapshot.mark_dirty();
+        }
+        if let Some(calendar) = self
+            .calendar
+            .as_ref()
+            .filter(|calendar| session.is_none_or(|session| calendar.read(cx).session() == session))
+        {
+            calendar.update(cx, |page, cx| page.refresh_from_server(cx));
         }
     }
 

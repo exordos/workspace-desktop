@@ -65,6 +65,7 @@
 - Core читает календари, расписание и карточку по текущей IAM-сессии. Прошли три модульных теста `calendar::` и четыре HTTPS-теста календаря в `auth_lifecycle`. В полном прогоне `cargo test --locked --workspace --no-default-features` ошибок нет. [Core клиента календаря](../../../crates/workspace-core/src/calendar.rs) · [HTTPS-фикстура](../../../crates/workspace-core/tests/support/calendar.rs)
 - GPUI календарь подключён к штатной верхней панели. Локальный loopback подтвердил загрузку периода, открытие события по UUID и отсутствие данных старого входа после выбора другого аккаунта и выхода. [Сценарии loopback](../../../crates/workspace-desktop/src/gpui_client/client/loopback/calendar.rs)
 - По `CAL-005` все календарные GPUI/HTTPS-тесты прошли в одном прогоне; `cargo check-architecture` и `cargo test --workspace --no-default-features` также прошли. На кадрах подтверждена часовая шкала; в правом списке остаётся прежнее усечение названий. Физический трекпад не проверялся. [GPUI-тесты](../../../crates/workspace-desktop/src/gpui_client/calendar/tests.rs)
+- Возврат из Почты в Календарь проверяется отдельным срезом `CAL-001` и `CAL-005`. [Сценарий, замер и приёмка](service-switch-cache.md#cal-001-и-cal-005-возврат-в-календарь)
 - Следующая функциональная итерация — запись разовых событий. Действия над встречами из макета ждут соответствующих команд и серверных контрактов.
 
 Кадры в тёмной теме можно воспроизвести сценами `calendar-day`, `calendar-week` и `calendar-month`. Область `1920x960` соответствует телу фрейма Figma `1920x1080` под общей шапкой.
