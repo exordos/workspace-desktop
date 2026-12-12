@@ -42,8 +42,9 @@ pub struct PollVotersPage {
 /// Доступный вариант и серверное превью его голосовавших.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PollOptionVoters {
-    pub count: u64,         // Общее число голосов за вариант.
-    pub preview: Vec<Uuid>, // До 20 уникальных UUID из начала списка в серверном порядке.
+    pub count: u64,          // Общее число голосов за вариант.
+    pub deadline_only: bool, // Только местные часы считают срок истекшим.
+    pub preview: Vec<Uuid>,  // До 20 уникальных UUID из начала списка в серверном порядке.
 }
 
 /// Причина, по которой не удалось показать страницу голосовавших.
@@ -54,7 +55,9 @@ pub enum PollVotersError {
     #[error("invalid poll voters query")]
     InvalidQuery, // Параметры запроса не соответствуют контракту.
     #[error("poll voter identities are unavailable")]
-    Unavailable, // Опция скрыта, исчезла или закрыта для чтения этому владельцу.
+    Unavailable, // Размещение исчезло или недоступно текущему владельцу.
+    #[error("the server forbids this poll voter list")]
+    Forbidden, // Сервер отказал в чтении голосовавших выбранного вопроса.
     #[error(transparent)]
     Source(#[from] SourceError), // Сбой транспорта или несогласованный ответ.
     #[error(transparent)]
@@ -131,7 +134,11 @@ pub fn poll_option_voters(payload: &Value, option: PollOption) -> Option<PollOpt
         .filter(|id| seen.insert(*id))
         .take(count.min(20) as usize)
         .collect();
-    Some(PollOptionVoters { count, preview })
+    Some(PollOptionVoters {
+        count,
+        deadline_only: !preview_allowed,
+        preview,
+    })
 }
 
 /// Сравнивает серверный срок с текущим временем, сохраняя часовой пояс срока.
@@ -259,6 +266,7 @@ mod tests {
             poll_option_voters(&payload, option),
             Some(PollOptionVoters {
                 count: 3,
+                deadline_only: false,
                 preview: voters.clone()
             })
         );
@@ -270,6 +278,7 @@ mod tests {
             poll_option_voters(&payload, option),
             Some(PollOptionVoters {
                 count: 3,
+                deadline_only: false,
                 preview: voters
             })
         );
@@ -286,6 +295,7 @@ mod tests {
             poll_option_voters(&payload, option),
             Some(PollOptionVoters {
                 count: 3,
+                deadline_only: true,
                 preview: Vec::new()
             })
         );

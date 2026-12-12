@@ -1470,10 +1470,36 @@ fn native_topic_poll_voters_hide_anonymous_previews(cx: &mut TestAppContext) {
     );
 }
 
-/// Отказ сервера скрывает уже открытое превью и не предлагает повтор запроса.
+/// Отказ по одному вопросу скрывает его варианты и сохраняет доступ к другому вопросу.
 #[gpui::test]
-fn native_topic_poll_voters_clear_preview_when_server_denies_page(cx: &mut TestAppContext) {
-    let (poll, [_, partial, _]) = poll_with_voter_previews();
+fn native_topic_poll_voters_scope_after_vote_denial_to_one_question(cx: &mut TestAppContext) {
+    let (mut poll, [complete, partial, _]) = poll_with_voter_previews();
+    let [second_question, second_option, second_alternative] = [821, 822, 823].map(Uuid::from_u128);
+    poll.author_row["payload"]["results_visibility"] = json!("after_vote");
+    let first_question = poll.author_row["payload"]["questions"][0]["uuid"].clone();
+    poll.author_row["payload"]["questions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "uuid": second_question, "text": "Где созвонимся?",
+            "options": [
+                {"uuid": second_option, "text": "В чате"},
+                {"uuid": second_alternative, "text": "В приложении"}
+            ]
+        }));
+    poll.author_row["poll_state"]["questions"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "question_uuid": second_question,
+            "voter_count": 1,
+            "option_counts": {second_option.to_string(): 1, second_alternative.to_string(): 0},
+            "option_voter_previews": {second_option.to_string(): [USER]}
+        }));
+    poll.author_row["poll_state"]["my_votes"] = json!([
+        {"question_uuid": first_question, "option_uuids": [complete]},
+        {"question_uuid": second_question, "option_uuids": [second_option]}
+    ]);
     let preview = PEER.parse().unwrap();
     let (server, _profile, _runtime, client, mut ui) = voter_window(
         cx,
@@ -1486,6 +1512,7 @@ fn native_topic_poll_voters_clear_preview_when_server_denies_page(cx: &mut TestA
         }],
     );
     let entry = selector("poll-option-voters", &partial.to_string());
+    let other_first_entry = selector("poll-option-voters", &complete.to_string());
     click_voters_control(&mut ui, entry);
     wait_voter(&mut ui, preview);
     click_voters_control(&mut ui, VOTERS_MORE);
@@ -1501,13 +1528,68 @@ fn native_topic_poll_voters_clear_preview_when_server_denies_page(cx: &mut TestA
         "состояние недоступности закрыто",
         |ui| !voters_modal(&client, ui),
     );
-    click_choice(&mut ui, entry);
-    ui.run_until_parked();
-    assert!(!voters_modal(&client, &mut ui));
+    // Старые координаты остаются в GPUI и позволяют проверить исчезновение кнопок.
+    for stale_entry in [entry, other_first_entry] {
+        click_choice(&mut ui, stale_entry);
+        ui.run_until_parked();
+        assert!(!voters_modal(&client, &mut ui));
+    }
+    click_voters_control(
+        &mut ui,
+        selector("poll-option-voters", &second_option.to_string()),
+    );
+    wait_voter(&mut ui, USER.parse().unwrap());
+    assert!(voters_modal(&client, &mut ui));
     let fixture = server.state.polls.as_ref().unwrap();
     assert_eq!(
         *fixture.voter_requests.lock().unwrap(),
         [(partial, Some(preview))]
+    );
+}
+
+/// Локальный срок не раскрывает превью до подтверждения сервера, а отказ допускает повтор.
+#[gpui::test]
+fn native_topic_poll_voters_retry_deadline_before_server_closes_poll(cx: &mut TestAppContext) {
+    let (mut poll, [_, partial, _]) = poll_with_voter_previews();
+    poll.author_row["payload"]["results_visibility"] = json!("after_vote");
+    poll.author_row["payload"]["closes_at"] = json!("2026-11-17T10:02:00Z");
+    let stale = PEER.parse::<Uuid>().unwrap();
+    let fresh = Uuid::from_u128(824);
+    let (server, _profile, _runtime, client, mut ui) = voter_window(
+        cx,
+        poll,
+        vec![
+            VotersReply {
+                option: partial,
+                cursor: None,
+                page: Err(StatusCode::FORBIDDEN),
+                release: None,
+            },
+            VotersReply {
+                option: partial,
+                cursor: None,
+                page: Ok((vec![fresh], None)),
+                release: None,
+            },
+        ],
+    );
+    let entry = selector("poll-option-voters", &partial.to_string());
+    click_voters_control(&mut ui, entry);
+    until(
+        &mut ui,
+        "сервер ещё не открыл результат, диалог предлагает повтор",
+        |ui| ui.debug_bounds(VOTERS_RETRY).is_some(),
+    );
+    let stale_row = selector("poll-voter", &stale.to_string());
+    assert!(ui.debug_bounds(stale_row).is_none());
+    click_voters_control(&mut ui, VOTERS_RETRY);
+    wait_voter(&mut ui, fresh);
+    assert!(voters_modal(&client, &mut ui));
+    assert!(ui.debug_bounds(stale_row).is_none());
+    let fixture = server.state.polls.as_ref().unwrap();
+    assert_eq!(
+        *fixture.voter_requests.lock().unwrap(),
+        [(partial, None); 2]
     );
 }
 

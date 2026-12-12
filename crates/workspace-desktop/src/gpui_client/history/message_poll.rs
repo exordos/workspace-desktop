@@ -39,34 +39,52 @@ type QuestionKey = (Uuid, Uuid);
 /// Версия доступности списка, подтверждённая сервером.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct VoterSnapshot {
-    revision: Option<u64>, // Ревизия серверного состояния.
-    closed: Option<bool>,  // Закрытие может прийти на той же ревизии.
+    revision: Option<u64>,            // Ревизия серверного состояния.
+    closed: Option<bool>,             // Закрытие может прийти на той же ревизии.
+    pub(super) after_vote_open: bool, // Право просмотра открытого опроса проверяется по вопросу.
 }
 
 /// Фиксирует серверное состояние, которому принадлежит отказ или список.
 pub(super) fn voter_snapshot(payload: &Value) -> VoterSnapshot {
+    let closed = payload
+        .pointer("/_poll_state/is_closed")
+        .and_then(Value::as_bool);
     VoterSnapshot {
         revision: revision(payload),
-        closed: payload
-            .pointer("/_poll_state/is_closed")
-            .and_then(Value::as_bool),
+        closed,
+        after_vote_open: closed == Some(false)
+            && payload.get("results_visibility").and_then(Value::as_str) == Some("after_vote"),
     }
+}
+
+/// Отказы для всего опроса или отдельного вопроса, привязанные к версии состояния.
+pub(super) type VoterDenials = HashMap<(Uuid, Option<Uuid>), VoterSnapshot>;
+
+/// Проверяет отказы для размещения и для выбранного вопроса.
+pub(super) fn voters_denied(
+    denied: &VoterDenials,
+    message: Uuid,
+    question: Uuid,
+    snapshot: VoterSnapshot,
+) -> bool {
+    denied.get(&(message, None)) == Some(&snapshot)
+        || denied.get(&(message, Some(question))) == Some(&snapshot)
 }
 
 /// Ход голосования и ближайший срок в открытом окне.
 #[derive(Default)]
 pub(super) struct MessagePolls {
-    pub(super) denied: Rc<HashMap<Uuid, VoterSnapshot>>, // Опросы, по которым сервер уже отказал текущему входу.
-    feedback: Rc<HashMap<QuestionKey, VoteFeedback>>,    // Состояния по UUID сообщения и вопроса.
+    pub(super) denied: Rc<VoterDenials>, // Опросы, по которым сервер уже отказал текущему входу.
+    feedback: Rc<HashMap<QuestionKey, VoteFeedback>>, // Состояния по UUID сообщения и вопроса.
     deadline: Option<(DateTime<Utc>, Task<()>)>, // Таймер ближайшего срока, отменяется при закрытии окна.
 }
 
 /// Снимок обратной связи, с которым отрисовывается список.
 #[derive(Clone)]
 pub(super) struct PollControls {
-    denied: Rc<HashMap<Uuid, VoterSnapshot>>, // Отказы сервера для текущего снимка.
-    pub(super) can_vote: bool,                // Архивный разговор разрешает только просмотр.
-    conversation: WeakEntity<Conversation>,   // Экран, которому передаётся действие.
+    denied: Rc<VoterDenials>,  // Отказы сервера для текущего снимка.
+    pub(super) can_vote: bool, // Архивный разговор разрешает только просмотр.
+    conversation: WeakEntity<Conversation>, // Экран, которому передаётся действие.
     address: ConversationAddress, // Полный адрес исходного кадра, включая владельца и поколение.
     feedback: Rc<HashMap<QuestionKey, VoteFeedback>>, // Состояние из того же кадра.
 }
@@ -79,7 +97,12 @@ impl PollControls {
         payload: &Value,
         option: PollOption,
     ) -> Option<PollOptionVoters> {
-        if self.denied.get(&id) == Some(&voter_snapshot(payload)) {
+        if voters_denied(
+            &self.denied,
+            id,
+            option.question_id,
+            voter_snapshot(payload),
+        ) {
             return None;
         }
         poll_option_voters(payload, option)

@@ -59,9 +59,12 @@ impl RestClient {
             }
         })
         .await?;
+        if response.status == StatusCode::FORBIDDEN {
+            return Err(PollVotersError::Forbidden);
+        }
         if matches!(
             response.status,
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
         ) {
             return Err(PollVotersError::Unavailable);
         }

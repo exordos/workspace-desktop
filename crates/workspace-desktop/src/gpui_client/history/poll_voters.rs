@@ -3,7 +3,9 @@
 use std::rc::Rc;
 
 use futures::{StreamExt, stream};
-use gpui::{Context, Render, SharedString, Task, WeakEntity, Window, div, prelude::*, px};
+use gpui::{
+    Context, FocusHandle, Render, SharedString, Task, WeakEntity, Window, div, prelude::*, px,
+};
 use uuid::Uuid;
 use workspace_core::messenger::message_actions::{
     MessageTarget, PollOption, PollVotersError, PollVotersQuery, poll_option_voters,
@@ -25,6 +27,7 @@ struct Choice {
     option: PollOption,                    // UUID вопроса и ответа.
     question: SharedString,                // Текст вопроса для сводки.
     answer: SharedString,                  // Текст ответа.
+    deadline_only: bool,                   // Сервер ещё не подтвердил, что срок истёк.
     count: u64,                            // Число голосов из снимка.
     preview: Vec<Uuid>,                    // Первые участники в серверном порядке.
     snapshot: message_poll::VoterSnapshot, // Ревизия, которой принадлежат превью и страницы.
@@ -33,20 +36,21 @@ struct Choice {
 /// Данные списка и активная задача одного экземпляра диалога.
 pub(super) struct VotersDialog {
     conversation: WeakEntity<Conversation>, // Сбрасывает превью при отказе сервера.
-    host: WeakEntity<RightPanel>,           // Общий оверлей и возврат фокуса.
-    address: ConversationAddress,           // Разговор, владелец и поколение входа.
-    target: MessageTarget,                  // Адрес сообщения с опросом.
-    runtime: RuntimeClient,                 // Клиент адресных запросов.
-    locale: Language,                       // Язык активного аккаунта.
-    overview: bool,                         // Показывать переключатель вариантов.
-    choices: Vec<Choice>,                   // Варианты с доступными списками.
-    selected: PollOption,                   // Текущий вопрос и вариант.
-    current: Option<Choice>,                // Снимок, которому принадлежат видимые строки.
-    names: Vec<(Uuid, Option<String>)>,     // Публичные подписи в серверном порядке.
-    marker: Option<Uuid>,                   // Курсор для следующей страницы.
-    first: bool,                            // Превью отсутствует и нужна первая страница.
-    failed: bool,                           // Текущую страницу можно запросить повторно.
-    running: Option<(Uuid, Task<()>)>,      // Активная задача и её идентификатор.
+    region: FocusHandle, // Сохраняет Escape и Tab, когда кнопка загрузки исчезает.
+    host: WeakEntity<RightPanel>, // Общий оверлей и возврат фокуса.
+    address: ConversationAddress, // Разговор, владелец и поколение входа.
+    target: MessageTarget, // Адрес сообщения с опросом.
+    runtime: RuntimeClient, // Клиент адресных запросов.
+    locale: Language,    // Язык активного аккаунта.
+    overview: bool,      // Показывать переключатель вариантов.
+    choices: Vec<Choice>, // Варианты с доступными списками.
+    selected: PollOption, // Текущий вопрос и вариант.
+    current: Option<Choice>, // Снимок, которому принадлежат видимые строки.
+    names: Vec<(Uuid, Option<String>)>, // Публичные подписи в серверном порядке.
+    marker: Option<Uuid>, // Курсор для следующей страницы.
+    first: bool,         // Превью отсутствует и нужна первая страница.
+    failed: bool,        // Текущую страницу можно запросить повторно.
+    running: Option<(Uuid, Task<()>)>, // Активная задача и её идентификатор.
 }
 
 impl Conversation {
@@ -65,9 +69,6 @@ impl Conversation {
             return Vec::new();
         };
         let snapshot = message_poll::voter_snapshot(payload);
-        if self.message_polls.denied.get(&id) == Some(&snapshot) {
-            return Vec::new();
-        }
         let mut choices = Vec::new();
         for question in payload
             .get("questions")
@@ -82,6 +83,9 @@ impl Conversation {
             else {
                 continue;
             };
+            if message_poll::voters_denied(&self.message_polls.denied, id, question_id, snapshot) {
+                continue;
+            }
             let Some(text) = question.get("text").and_then(serde_json::Value::as_str) else {
                 continue;
             };
@@ -110,6 +114,7 @@ impl Conversation {
                         option,
                         question: text.to_owned().into(),
                         answer: answer.to_owned().into(),
+                        deadline_only: result.deadline_only,
                         count: result.count,
                         preview: result.preview,
                         snapshot,
@@ -160,10 +165,11 @@ impl Conversation {
                 self.history_focus.clone(),
                 window,
                 cx,
-                |_, cx| {
+                |region, cx| {
                     let dialog = cx.new(|cx| {
                         let mut view = VotersDialog {
                             conversation,
+                            region,
                             host: weak_host,
                             address,
                             target,
@@ -350,8 +356,24 @@ impl VotersDialog {
                             }
                         }
                     }
-                    Ok(Err(PollVotersError::Unavailable | PollVotersError::Auth(_))) => {
-                        view.choices.clear();
+                    Ok(Err(PollVotersError::Forbidden))
+                        if snapshot.as_ref().is_some_and(|choice| choice.deadline_only) =>
+                    {
+                        // Сервер может достичь срока позже клиента. Повтор начинает чтение с нуля.
+                        view.names.clear();
+                        view.marker = None;
+                        view.first = true;
+                        view.failed = true;
+                    }
+                    Ok(Err(error @ (PollVotersError::Unavailable
+                        | PollVotersError::Auth(_)
+                        | PollVotersError::Forbidden))) => {
+                        let question = (matches!(error, PollVotersError::Forbidden)
+                            && snapshot.as_ref().is_some_and(|choice| choice.snapshot.after_vote_open))
+                            .then_some(query.option.question_id);
+                        view.choices.retain(|choice| {
+                            question.is_some_and(|question| choice.option.question_id != question)
+                        });
                         view.use_selection(cx);
                         let conversation = view.conversation.clone();
                         let address = view.address.clone();
@@ -362,7 +384,7 @@ impl VotersDialog {
                                     && let Some(snapshot) = snapshot
                                     && view.voter_choices(id).contains(&snapshot)
                                 {
-                                    Rc::make_mut(&mut view.message_polls.denied).insert(id, snapshot.snapshot);
+                                    Rc::make_mut(&mut view.message_polls.denied).insert((id, question), snapshot.snapshot);
                                     view.viewport.invalidate_row_height(id);
                                     view.reconcile_poll_voters(cx);
                                     cx.notify();
@@ -490,7 +512,8 @@ impl Render for VotersDialog {
                                         .render_event(
                                             palette,
                                             None,
-                                            cx.listener(move |view, _, _, cx| {
+                                            cx.listener(move |view, _, window, cx| {
+                                                window.focus(&view.region);
                                                 view.selected = option;
                                                 view.use_selection(cx);
                                             }),
@@ -545,7 +568,8 @@ impl Render for VotersDialog {
                                     more.render_event(
                                         palette,
                                         None,
-                                        cx.listener(|view, _, _, cx| {
+                                        cx.listener(|view, _, window, cx| {
+                                            window.focus(&view.region);
                                             view.request(view.first || view.marker.is_some(), cx);
                                         }),
                                     )
