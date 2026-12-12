@@ -25,6 +25,7 @@ Dock показывает первое положительное число в�
 
 ### Срез NTF-006 для Windows
 
+Коммиты в dev — `141984d`.
 Кнопка штатного окна использует ту же политику Мессенджер → Почта и красную точку для фоновой организации. Windows рисует отдельное наложение 16 × 16 при 96 dpi. Значения от 1 до 99 видны целиком, от 100 видны как `99+`. Описание для средств доступности передаёт точное число на языке выбранного аккаунта. Адаптер ждёт `TaskbarButtonCreated`, применяет последнее состояние и повторно устанавливает его при пересоздании кнопки после перезапуска Explorer. [Адаптер Windows](../../../../crates/workspace-desktop/src/platform/dock_badge/windows.rs) · [API Windows](https://learn.microsoft.com/en-us/windows/win32/api/shobjidl_core/nf-shobjidl_core-itaskbarlist3-setoverlayicon)
 
 Web/Electron на `6e5392e2f` передаёт на панель задач точку. Политика Desktop добавляет число и состояние фоновой организации. API Календаря на сервере `2dd335c3` предоставляет календари и события, счётчика непрочитанного в его контракте нет. Сценарий NTF-006 остаётся частичным до появления этого источника и системного адаптера Linux. [Electron](https://github.com/exordos/workspace_ui/blob/6e5392e2fe85a69611b22d14b199d1f88f6fbd0f/packages/electron/src/main.ts#L700-L724) · [API Календаря](https://github.com/exordos/workspace_backend/blob/2dd335c3978ab39cf632d62dd45a48a9cafba306/docs/ru/calendar_api.md)
