@@ -112,6 +112,15 @@ impl Unlink {
         self.working
     }
 
+    /// Показывает доступность команды и метку текущего сообщения для UI-теста.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_state(&self) -> (bool, Option<&'static str>) {
+        (
+            !self.working && !matches!(self.action, Action::Inspect),
+            self.notice.map(|(_, selector)| selector),
+        )
+    }
+
     /// Использует отдельный запрос чтения, если пользователь нажал проверку статуса.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.working || matches!(self.action, Action::Inspect) {

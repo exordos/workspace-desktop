@@ -922,6 +922,12 @@ impl RightPanel {
         self.entries.last()?.body.clone().downcast().ok()
     }
 
+    /// Возвращает содержимое живого диалога, если он ещё открыт.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.modal.as_ref()?.body.clone().downcast().ok()
+    }
+
     /// Возвращает живой фокус кнопки закрытия для проверок окна.
     #[cfg(all(test, feature = "gpui-test"))]
     pub fn close_focus(&self, key: &PanelKey, window: &Window) -> bool {

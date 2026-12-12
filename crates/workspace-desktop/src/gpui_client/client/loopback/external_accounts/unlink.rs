@@ -6,7 +6,6 @@ const UNLINK_A: &str = "profile-zulip-unlink-10000000-0000-4000-8000-00000000010
 const UNLINK_B: &str = "profile-zulip-unlink-10000000-0000-4000-8000-000000000102";
 const SUBMIT: &str = "profile-zulip-unlink-submit";
 const CANCEL: &str = "profile-zulip-unlink-cancel";
-const WORKING: &str = "profile-zulip-unlink-working";
 const FORBIDDEN: &str = "profile-zulip-unlink-forbidden";
 const UNKNOWN: &str = "profile-zulip-unlink-unknown";
 const STILL_LINKED: &str = "profile-zulip-unlink-still-linked";
@@ -91,6 +90,14 @@ impl Fixture {
     }
 }
 
+/// Читает состояние текущего диалога, поскольку GPUI хранит координаты прошлых кадров.
+fn dialog_state(
+    ui: &mut VisualTestContext,
+    client: &Entity<Client>,
+) -> Option<(bool, Option<&'static str>)> {
+    ui.read(|app| profile::tested_zulip_unlink(client.read(app).right_panel.read(app), app))
+}
+
 /// Открывает диалог из списка и дожидается доступности действия.
 fn open_unlink(ui: &mut VisualTestContext, client: &Entity<Client>, selector: &'static str) {
     until(
@@ -102,11 +109,19 @@ fn open_unlink(ui: &mut VisualTestContext, client: &Entity<Client>, selector: &'
         },
     );
     click(ui, selector);
-    until(ui, "готов диалог отвязки", |ui| {
-        has_modal(ui, client)
-            && ui.debug_bounds(SUBMIT).is_some()
-            && ui.debug_bounds(WORKING).is_none()
-    });
+    until(
+        ui,
+        &format!("открылся диалог отвязки {selector}"),
+        |ui| dialog_state(ui, client).is_some(),
+    );
+    until(
+        ui,
+        &format!("готово действие в диалоге {selector}"),
+        |ui| {
+            dialog_state(ui, client).is_some_and(|(ready, _)| ready)
+                && ui.debug_bounds(SUBMIT).is_some()
+        },
+    );
 }
 
 /// Проверяет, что клавиатурный фокус вернулся в заголовок открытого списка.
@@ -146,7 +161,7 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     until(
         ui,
         "403 оставил диалог открытым для повторной попытки",
-        |ui| has_modal(ui, &client) && ui.debug_bounds(FORBIDDEN).is_some(),
+        |ui| dialog_state(ui, &client) == Some((true, Some(FORBIDDEN))),
     );
     assert_eq!(page_state(ui, &client), Some((None, false)));
 
@@ -154,7 +169,7 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     until(
         ui,
         "после 503 и отказа GET нужна сверка",
-        |ui| ui.debug_bounds(UNKNOWN).is_some(),
+        |ui| dialog_state(ui, &client) == Some((true, Some(UNKNOWN))),
     );
     assert_eq!(fixture.deletes.load(Ordering::SeqCst), 2);
 
@@ -162,7 +177,7 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     open_connections(ui);
     open_unlink(ui, &client, UNLINK_B);
     assert!(
-        ui.debug_bounds(UNKNOWN).is_none(),
+        dialog_state(ui, &client) == Some((true, None)),
         "результат A не относится к B"
     );
     click(ui, CANCEL);
@@ -170,7 +185,7 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     open_connections(ui);
     open_unlink(ui, &client, UNLINK_A);
     assert!(
-        ui.debug_bounds(UNKNOWN).is_some(),
+        dialog_state(ui, &client) == Some((true, Some(UNKNOWN))),
         "новый диалог A должен помнить сверку"
     );
 
@@ -179,7 +194,10 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     until(
         ui,
         "повторный сбой чтения оставил сверку доступной",
-        |ui| !fixture.fail_read.load(Ordering::SeqCst) && ui.debug_bounds(UNKNOWN).is_some(),
+        |ui| {
+            !fixture.fail_read.load(Ordering::SeqCst)
+                && dialog_state(ui, &client) == Some((true, Some(UNKNOWN)))
+        },
     );
     assert_eq!(fixture.deletes.load(Ordering::SeqCst), 2);
 
@@ -187,7 +205,7 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     until(
         ui,
         "чтение подтвердило, что запись всё ещё есть",
-        |ui| ui.debug_bounds(STILL_LINKED).is_some(),
+        |ui| dialog_state(ui, &client) == Some((true, Some(STILL_LINKED))),
     );
     assert_eq!(fixture.deletes.load(Ordering::SeqCst), 2);
 
@@ -195,7 +213,10 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
     until(
         ui,
         "сервер удерживает DELETE после явного повтора",
-        |ui| fixture.deletes.load(Ordering::SeqCst) == 3 && ui.debug_bounds(WORKING).is_some(),
+        |ui| {
+            fixture.deletes.load(Ordering::SeqCst) == 3
+                && dialog_state(ui, &client) == Some((false, None))
+        },
     );
     click(ui, SUBMIT);
     release.send(()).unwrap();
@@ -205,7 +226,6 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
         |ui| {
             !has_modal(ui, &client)
                 && page_state(ui, &client) == Some((Some("profile-zulip-unlinked"), true))
-                && ui.debug_bounds(UNLINK_A).is_none()
                 && fixture.refreshed.load(Ordering::SeqCst) > 0
         },
     );
@@ -244,21 +264,20 @@ fn profile_refreshes_reopened_zulip_list_after_late_unlink(cx: &mut TestAppConte
     open_connections(ui);
     open_unlink(ui, &client, UNLINK_B);
     assert_eq!(page_state(ui, &client), Some((None, false)));
-    assert!(ui.debug_bounds(UNKNOWN).is_none());
+    assert!(dialog_state(ui, &client) == Some((true, None)));
     click(ui, CANCEL);
 
     click_account(&client, ui, &owner_a);
     open_connections(ui);
     open_unlink(ui, &client, UNLINK_A);
     assert_eq!(page_state(ui, &client), Some((None, false)));
-    assert!(ui.debug_bounds(UNKNOWN).is_some());
+    assert!(dialog_state(ui, &client) == Some((true, Some(UNKNOWN))));
     release.send(()).unwrap();
     until(
         ui,
         "поздний 204 обновил открытый заново список A",
         |ui| {
             page_state(ui, &client) == Some((Some("profile-zulip-unlinked"), true))
-                && ui.debug_bounds(UNLINK_A).is_none()
                 && fixture.refreshed.load(Ordering::SeqCst) > 0
         },
     );

@@ -43,6 +43,15 @@ pub(super) fn tested_zulip_page(
     page.read(app).tested_notice_and_empty()
 }
 
+/// Читает доступность команды и текущее сообщение открытого диалога отвязки.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_zulip_unlink(
+    host: &RightPanel,
+    app: &App,
+) -> Option<(bool, Option<&'static str>)> {
+    external_accounts::tested_unlink_dialog(host, app)
+}
+
 /// Открывает тот же диалог горячих клавиш из сочетания помощи в рабочем окне.
 pub(super) fn open_hotkey_dialog(
     host: &Entity<RightPanel>,

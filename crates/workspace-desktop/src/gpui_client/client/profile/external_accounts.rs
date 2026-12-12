@@ -21,6 +21,16 @@ mod unlink;
 use edit::Edit;
 use unlink::Unlink;
 
+/// Проверяет состояние живого подтверждения, даже когда GPUI хранит старые селекторы.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_unlink_dialog(
+    host: &RightPanel,
+    app: &gpui::App,
+) -> Option<(bool, Option<&'static str>)> {
+    let dialog = host.tested_modal_view::<Unlink>()?;
+    Some(dialog.read(app).tested_state())
+}
+
 /// Состояние чтения внешних подключений для открытого профиля.
 pub(super) struct ExternalAccounts {
     host: WeakEntity<RightPanel>, // Диалог закрывается вместе с областью текущего входа.
