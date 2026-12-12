@@ -60,6 +60,7 @@ embed-resource = { version = "3", optional = true }
 gpui = { version = "=0.2.2", default-features = false, features = ["x11", "wayland"], optional = true }
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"], optional = true }
 x11rb = { version = "0.13", optional = true }
+dbus = { version = "0.9.12", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
@@ -67,7 +68,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"], opti
 [features]
 default = ["gpui"]
 macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:raw-window-handle"]
-gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:embed-resource", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:raw-window-handle", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:ort", "dep:rustfft", "dep:tar", "dep:windows-sys", "dep:x11rb", "dep:zeroize", "macos-adapters"]
+gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:dbus", "dep:embed-resource", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:raw-window-handle", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:ort", "dep:rustfft", "dep:tar", "dep:windows-sys", "dep:x11rb", "dep:zeroize", "macos-adapters"]
 gpui-test = ["gpui", "gpui/test-support"]
 
 [dev-dependencies]

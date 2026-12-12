@@ -8391,6 +8391,7 @@ dependencies = [
  "block2 0.5.1",
  "chrono",
  "cpal",
+ "dbus",
  "embed-resource",
  "futures",
  "gpui",
