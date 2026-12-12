@@ -38,7 +38,7 @@ use crate::{
         HistoryStarFence, HistoryTime, HistoryWindow, KeyRequestCursor, KeyRequestPage,
         KeyResponseCursor, KeyResponsePage, KeyServicePayload, Message, MessageBody,
         MessageEditVersion, MessagePlacement, OutboxEntry, PlaintextDraft, PollCreationChange,
-        PollVoteFence, PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent,
+        PollPlacementFence, PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent,
         Storage, StorageError,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
@@ -840,7 +840,7 @@ impl Sync {
         generation: SessionGeneration,
         target: MessageTarget,
         vote: PollVote,
-    ) -> Result<Option<PollVoteFence>, SyncError> {
+    ) -> Result<Option<PollPlacementFence>, SyncError> {
         self.auth.with_active_generation(owner, generation, || {
             Ok(self.storage.prepare_poll_vote(owner, target, vote)?)
         })?
@@ -852,7 +852,7 @@ impl Sync {
         owner: &OwnerContext,
         generation: SessionGeneration,
         target: MessageTarget,
-        fence: &PollVoteFence,
+        fence: &PollPlacementFence,
         receipt: &HistoryMessage,
     ) -> Result<bool, SyncError> {
         self.auth.with_active_generation(owner, generation, || {

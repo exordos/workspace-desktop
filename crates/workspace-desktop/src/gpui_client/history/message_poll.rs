@@ -7,7 +7,9 @@ use gpui::{Context, Task, WeakEntity};
 use serde_json::Value;
 use uuid::Uuid;
 use workspace_core::{
-    messenger::message_actions::{MessageTarget, PollVote},
+    messenger::message_actions::{
+        MessageTarget, PollOption, PollOptionVoters, PollVote, poll_option_voters,
+    },
     storage::{HistoryMessage, MessageBody},
 };
 
@@ -34,9 +36,45 @@ pub(super) enum VoteFeedback {
 /// Адрес вопроса внутри истории текущего входа.
 type QuestionKey = (Uuid, Uuid);
 
+/// Версия доступности списка, подтверждённая сервером.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct VoterSnapshot {
+    revision: Option<u64>,            // Ревизия серверного состояния.
+    closed: Option<bool>,             // Закрытие может прийти на той же ревизии.
+    pub(super) after_vote_open: bool, // Право просмотра открытого опроса проверяется по вопросу.
+}
+
+/// Фиксирует серверное состояние, которому принадлежит отказ или список.
+pub(super) fn voter_snapshot(payload: &Value) -> VoterSnapshot {
+    let closed = payload
+        .pointer("/_poll_state/is_closed")
+        .and_then(Value::as_bool);
+    VoterSnapshot {
+        revision: revision(payload),
+        closed,
+        after_vote_open: closed == Some(false)
+            && payload.get("results_visibility").and_then(Value::as_str) == Some("after_vote"),
+    }
+}
+
+/// Отказы для всего опроса или отдельного вопроса, привязанные к версии состояния.
+pub(super) type VoterDenials = HashMap<(Uuid, Option<Uuid>), VoterSnapshot>;
+
+/// Проверяет отказы для размещения и для выбранного вопроса.
+pub(super) fn voters_denied(
+    denied: &VoterDenials,
+    message: Uuid,
+    question: Uuid,
+    snapshot: VoterSnapshot,
+) -> bool {
+    denied.get(&(message, None)) == Some(&snapshot)
+        || denied.get(&(message, Some(question))) == Some(&snapshot)
+}
+
 /// Ход голосования и ближайший срок в открытом окне.
 #[derive(Default)]
 pub(super) struct MessagePolls {
+    pub(super) denied: Rc<VoterDenials>, // Опросы, по которым сервер уже отказал текущему входу.
     feedback: Rc<HashMap<QuestionKey, VoteFeedback>>, // Состояния по UUID сообщения и вопроса.
     deadline: Option<(DateTime<Utc>, Task<()>)>, // Таймер ближайшего срока, отменяется при закрытии окна.
 }
@@ -44,12 +82,32 @@ pub(super) struct MessagePolls {
 /// Снимок обратной связи, с которым отрисовывается список.
 #[derive(Clone)]
 pub(super) struct PollControls {
+    denied: Rc<VoterDenials>,  // Отказы сервера для текущего снимка.
+    pub(super) can_vote: bool, // Архивный разговор разрешает только просмотр.
     conversation: WeakEntity<Conversation>, // Экран, которому передаётся действие.
     address: ConversationAddress, // Полный адрес исходного кадра, включая владельца и поколение.
     feedback: Rc<HashMap<QuestionKey, VoteFeedback>>, // Состояние из того же кадра.
 }
 
 impl PollControls {
+    /// Читает участников из серверного снимка с учётом уже полученного отказа.
+    pub(super) fn inspect(
+        &self,
+        id: Uuid,
+        payload: &Value,
+        option: PollOption,
+    ) -> Option<PollOptionVoters> {
+        if voters_denied(
+            &self.denied,
+            id,
+            option.question_id,
+            voter_snapshot(payload),
+        ) {
+            return None;
+        }
+        poll_option_voters(payload, option)
+    }
+
     /// Передаёт действие экрану только пока открыт исходный разговор.
     pub(super) fn vote(
         &self,
@@ -62,6 +120,21 @@ impl PollControls {
         let _ = self.conversation.update(app, |view, cx| {
             if view.address == self.address {
                 view.vote_in_poll(message, vote, revision, displayed, cx);
+            }
+        });
+    }
+
+    /// Передаёт действие просмотра только экрану того же входа и разговора.
+    pub(super) fn voters(
+        &self,
+        id: Uuid,
+        option: Option<PollOption>,
+        window: &mut gpui::Window,
+        app: &mut gpui::App,
+    ) {
+        let _ = self.conversation.update(app, |view, cx| {
+            if view.address == self.address {
+                view.open_poll_voters(id, option, window, cx);
             }
         });
     }
@@ -158,20 +231,21 @@ pub(super) fn can_change_vote(payload: &Value, own: &[Value]) -> bool {
 
 impl Conversation {
     /// Проверяет, что открыт нативный незашифрованный разговор с конкретной темой.
-    fn poll_voting_available(&self) -> bool {
+    pub(super) fn poll_inspection_available(&self) -> bool {
         self.has_access()
             && self.avatar_runtime.is_some()
             && self.address.route.scope.topic_id.is_some()
             && self.heading.native_markdown
             && self.heading.encrypted == Some(false)
             && !self.heading.direct
-            && !self.is_archived()
             && !self.message_selection.is_active()
     }
 
     /// Передаёт состояние окна и действия в отрисовку опросов.
     pub(super) fn poll_controls(&self, cx: &Context<Self>) -> Option<PollControls> {
-        self.poll_voting_available().then(|| PollControls {
+        self.poll_inspection_available().then(|| PollControls {
+            can_vote: !self.is_archived(),
+            denied: self.message_polls.denied.clone(),
             conversation: cx.entity().downgrade(),
             address: self.address.clone(),
             feedback: self.message_polls.feedback.clone(),
@@ -179,7 +253,7 @@ impl Conversation {
     }
 
     /// Находит подтверждённое размещение в истории или среди серверных квитанций.
-    fn poll_message(&self, id: Uuid) -> Option<&HistoryMessage> {
+    pub(super) fn poll_message(&self, id: Uuid) -> Option<&HistoryMessage> {
         let State::Ready(history) = &self.state else {
             return None;
         };
@@ -206,7 +280,8 @@ impl Conversation {
     ) {
         let key = (id, clicked.question_id);
         let current = self.message_polls.feedback.get(&key).copied();
-        if !self.poll_voting_available()
+        if !self.poll_inspection_available()
+            || self.is_archived()
             || current != displayed
             || matches!(
                 current,
@@ -446,6 +521,7 @@ impl Conversation {
                     }
                     view.message_polls.deadline = None;
                     view.arm_poll_deadline(cx);
+                    view.reconcile_poll_voters(cx);
                     cx.notify();
                 });
             });

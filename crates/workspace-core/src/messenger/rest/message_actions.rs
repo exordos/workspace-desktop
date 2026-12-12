@@ -1,6 +1,6 @@
-//! Проверяет серверный адрес редактируемой или удаляемой строки и выполняет одну HTTPS-мутацию.
+//! Выполняет адресные действия над сообщениями и читает списки голосовавших.
 
-use std::{future::poll_fn, pin::pin, task::Poll};
+use std::{collections::HashSet, future::poll_fn, pin::pin, task::Poll};
 
 use reqwest::{StatusCode, header::ACCEPT};
 use serde_json::Value;
@@ -11,7 +11,10 @@ use crate::{
     context::{OwnerContext, SessionGeneration},
     messenger::{
         history::OpenHistoryError,
-        message_actions::{DeleteError, MessageTarget, PollVote, StarError, VoteError},
+        message_actions::{
+            DeleteError, MessageTarget, PollVote, PollVotersError, PollVotersPage, PollVotersQuery,
+            StarError, VoteError,
+        },
         send::SendError,
     },
     runtime::SourceError,
@@ -20,10 +23,60 @@ use crate::{
 
 use super::{
     MESSAGES_PATH, RestClient, WireHistoryMessage, check_explicit_owner, check_status,
-    encrypted_payload, mutations::mutation_id, parse_uuid, request_error, workspace_origin,
+    encrypted_payload, mutations::mutation_id, parse_uuid, read_bounded_response, request_error,
+    workspace_origin,
 };
 
 impl RestClient {
+    /// Читает страницу по публичному UUID размещения и связывает запрос с исходной сессией.
+    pub(in crate::messenger) async fn poll_voters(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        token: &str,
+        target: MessageTarget,
+        query: PollVotersQuery,
+    ) -> Result<PollVotersPage, PollVotersError> {
+        let path = format!("{MESSAGES_PATH}{}/poll_voters/", target.message_id);
+        let mut request = self.request(owner, token, &path)?.query(&[
+            ("question_uuid", query.option.question_id),
+            ("option_uuid", query.option.option_id),
+        ]);
+        if let Some(marker) = query.page_marker {
+            request = request.query(&[("page_marker", marker)]);
+        }
+        if let Some(limit) = query.limit {
+            request = request.query(&[("page_limit", limit)]);
+        }
+        let mut response = pin!(read_bounded_response(request, 32 * 1024));
+        let response = poll_fn(|context| {
+            match auth.with_active_generation(owner, generation, || response.as_mut().poll(context))
+            {
+                Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(PollVotersError::from)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error.into())),
+            }
+        })
+        .await?;
+        if response.status == StatusCode::FORBIDDEN {
+            return Err(PollVotersError::Forbidden);
+        }
+        if matches!(
+            response.status,
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+        ) {
+            return Err(PollVotersError::Unavailable);
+        }
+        check_status(response.status)?;
+        let body = response.body.ok_or(SourceError::InvalidResponse)?;
+        Ok(decode_poll_voters(
+            &body,
+            response.pagination_marker.as_deref(),
+            query,
+        )?)
+    }
+
     /// Подтверждает нативную открытую проекцию независимо от разрешения отправлять сообщения в тему.
     pub(in crate::messenger) async fn check_poll_vote_target(
         &self,
@@ -469,5 +522,90 @@ impl WireStarMessage {
             return Err(SourceError::InvalidResponse);
         }
         Ok(self.starred)
+    }
+}
+
+/// Строка серверной страницы с участником, проголосовавшим за выбранный вариант.
+#[derive(serde::Deserialize)]
+struct WirePollVoter {
+    uuid: Uuid, // UUID пользователя проекта.
+}
+
+/// Убирает повторяющиеся UUID, сохраняя порядок, и проверяет продвижение курсора.
+fn decode_poll_voters(
+    body: &[u8],
+    marker: Option<&str>,
+    query: PollVotersQuery,
+) -> Result<PollVotersPage, SourceError> {
+    let rows: Vec<WirePollVoter> =
+        serde_json::from_slice(body).map_err(|_| SourceError::InvalidResponse)?;
+    if rows.len() > usize::from(query.limit.unwrap_or(50))
+        || rows.iter().any(|row| row.uuid.is_nil())
+    {
+        return Err(SourceError::InvalidResponse);
+    }
+    let mut seen = HashSet::new();
+    let mut last = None;
+    let voter_ids = rows
+        .into_iter()
+        .map(|row| row.uuid)
+        .filter(|id| query.page_marker.is_none_or(|previous| *id > previous))
+        .inspect(|id| last = Some(*id))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let next_page_marker = match marker {
+        Some(marker) => {
+            let marker = parse_uuid(marker).ok_or(SourceError::InvalidResponse)?;
+            if last != Some(marker) {
+                return Err(SourceError::InvalidResponse);
+            }
+            Some(marker)
+        }
+        None => None,
+    };
+    Ok(PollVotersPage {
+        voter_ids,
+        next_page_marker,
+    })
+}
+
+#[cfg(test)]
+mod poll_voter_tests {
+    use super::*;
+    use crate::messenger::message_actions::PollOption;
+
+    /// Проверяет исключающий курсор, порядок выдачи и обработку повторных UUID.
+    #[test]
+    fn poll_voters_page_deduplicates_and_requires_cursor_progress() {
+        let previous = Uuid::from_u128(100);
+        let first = Uuid::from_u128(101);
+        let last = Uuid::from_u128(102);
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"uuid": previous}, {"uuid": first}, {"uuid": first}, {"uuid": last}
+        ]))
+        .unwrap();
+        let query = PollVotersQuery {
+            option: PollOption {
+                question_id: Uuid::from_u128(1),
+                option_id: Uuid::from_u128(2),
+            },
+            page_marker: Some(previous),
+            limit: Some(5),
+        };
+        assert_eq!(
+            decode_poll_voters(&body, Some(&last.to_string()), query),
+            Ok(PollVotersPage {
+                voter_ids: vec![first, last],
+                next_page_marker: Some(last),
+            })
+        );
+        assert_eq!(
+            decode_poll_voters(&body, Some(&previous.to_string()), query),
+            Err(SourceError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_poll_voters(br#"[{"uuid":"invalid"}]"#, None, query),
+            Err(SourceError::InvalidResponse)
+        );
     }
 }

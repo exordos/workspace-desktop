@@ -1,9 +1,14 @@
 //! Выполняет действия над подтверждённой строкой истории.
 //! Проверяет сессию перед запросом и связывает серверную квитанцию с этим входом.
 
+mod poll_voters;
 mod stars;
 mod votes;
 
+pub use poll_voters::{
+    PollOption, PollOptionVoters, PollVotersError, PollVotersPage, PollVotersQuery,
+    poll_option_voters,
+};
 pub use stars::StarError;
 pub(in crate::messenger) use stars::{StarRequests, run_star_checks};
 pub use votes::{PollVote, VoteError};

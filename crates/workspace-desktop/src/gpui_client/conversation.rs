@@ -44,6 +44,8 @@ pub(super) use message_navigation::{
 };
 #[path = "history/people.rs"]
 mod people;
+#[path = "history/poll_voters.rs"]
+mod poll_voters;
 #[path = "history/protected_body.rs"]
 mod protected_body;
 #[path = "history/protected_quotes.rs"]
@@ -454,9 +456,10 @@ pub struct Conversation {
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
     message_selection: message_selection::MessageSelection, // UUID, отмеченные в текущей истории.
+    poll_voters_dialog: Option<WeakEntity<poll_voters::VotersDialog>>, // Окно участников текущего опроса.
     message_polls: message_poll::MessagePolls, // Голосование и сроки опросов открытой истории.
-    message_stars: MessageStars, // Операции личной отметки и события во время чтения.
-    reactions: Reactions,     // Популярность и ожидающие реакции открытого разговора.
+    message_stars: MessageStars,               // Операции личной отметки и события во время чтения.
+    reactions: Reactions, // Популярность и ожидающие реакции открытого разговора.
     message_delete: message_delete::MessageDelete, // Подтверждение и ход удаления одного сообщения.
     time_reference: Option<references::TimeReference>, // Панель момента из активной строки истории.
     sending: Option<Sending>, // Рабочий редактор; изолированные тесты истории могут его не подключать.
@@ -666,6 +669,7 @@ impl Conversation {
             history_focus: cx.focus_handle().tab_stop(true),
             message_menu: MessageMenu::new(cx.focus_handle()),
             message_selection: message_selection::MessageSelection::new(cx.focus_handle()),
+            poll_voters_dialog: None,
             message_polls: message_poll::MessagePolls::default(),
             message_stars: MessageStars::default(),
             reactions: Reactions::default(),
@@ -1211,6 +1215,7 @@ impl Conversation {
     fn set_heading(&mut self, heading: Heading, cx: &mut Context<Self>) {
         if heading != self.heading {
             self.heading = heading;
+            self.reconcile_poll_voters(cx);
             self.refresh_heading_avatar(cx);
             if self.avatars_visible
                 && self.has_access()
@@ -1368,6 +1373,7 @@ impl Conversation {
         self.avatars_visible = visible;
         self.refresh_heading_avatar(cx);
         if !visible {
+            self.invalidate_poll_voters(cx);
             self.message_selection.clear();
             self.clear_history_avatars();
             self.cancel_gallery_export();
@@ -1621,6 +1627,7 @@ impl Conversation {
         self.message_delete.clear();
         self.reactions.clear_visible();
         self.message_stars.clear_visible();
+        self.invalidate_poll_voters(cx);
         self.message_polls = message_poll::MessagePolls::default();
         // Повтор текущего маршрута, в том числе явный переход в конец, сохраняет его цель.
         self.start(Load::Open(self.opening_entry()), cx);
@@ -1681,6 +1688,7 @@ impl Conversation {
         self.message_delete.clear();
         self.reactions.clear_visible();
         self.message_stars.clear_visible();
+        self.invalidate_poll_voters(cx);
         self.message_polls = message_poll::MessagePolls::default();
         cx.notify();
     }
@@ -2061,6 +2069,7 @@ impl Conversation {
             .retain(|id| self.viewport.can_select_message(id));
         self.state = State::Ready(window);
         self.reconcile_poll_votes();
+        self.reconcile_poll_voters(cx);
         self.arm_poll_deadline(cx);
         self.refresh_gallery_counts(cx);
         if first_view {
@@ -2301,6 +2310,7 @@ impl Conversation {
                             Preferences::read_for(cx, &self.address.route.owner).language,
                             cx,
                         ),
+                        self.poll_controls(cx),
                     ))
                 },
             )

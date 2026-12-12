@@ -22,7 +22,7 @@ pub use drafts::{
 pub use folders::FolderChange;
 pub(crate) use history::{
     ConfirmedEdit, HistoryPageGuard, HistoryReadFence, HistoryReadGuard, HistoryReadRow,
-    HistoryStarFence, MessageEditVersion, PollCreationChange, PollVoteFence, StarCheck,
+    HistoryStarFence, MessageEditVersion, PollCreationChange, PollPlacementFence, StarCheck,
     StarConfirmation, StarEvent,
 };
 pub use history::{

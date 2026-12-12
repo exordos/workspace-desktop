@@ -20,7 +20,7 @@ use crate::{
 pub(super) mod polls;
 mod read;
 mod stars;
-pub(crate) use polls::{PollCreationChange, PollVoteFence};
+pub(crate) use polls::{PollCreationChange, PollPlacementFence};
 pub(crate) use read::{HistoryReadFence, HistoryReadGuard, HistoryReadRow};
 pub(super) use read::{apply_read_event, forget_read, reset_read, write_read};
 pub(crate) use stars::{HistoryStarFence, StarCheck, StarConfirmation, StarEvent};
