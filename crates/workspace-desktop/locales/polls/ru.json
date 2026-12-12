@@ -11,6 +11,7 @@
     "deadline": "До %{date}",
     "read_only": "Только для чтения",
     "add_option_placeholder": "Добавить вариант ответа…",
+    "vote_error": "Не удалось сохранить голос. Попробуйте ещё раз.",
     "add_error": "Не удалось добавить вариант. Попробуйте ещё раз.",
     "participant_count_one": "%{count} участник",
     "participant_count_few": "%{count} участника",

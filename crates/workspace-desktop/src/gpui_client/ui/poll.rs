@@ -307,7 +307,9 @@ impl PollBubble {
                     .then(|| style.language.tr("poll_bubble.read_only")),
             )
             .children(self.error.as_ref().map(|error| {
+                let id = self.id.clone();
                 div()
+                    .debug_selector(move || format!("poll-vote-error-{id}"))
                     .min_w_0()
                     .max_w_full()
                     .text_color(style.palette.danger)
@@ -449,6 +451,10 @@ impl PollOption {
             .into(),
             None => self.text,
         };
+        let option_id = self.id.clone();
+        let selection_id = self.id.clone();
+        let result_id = self.id.clone();
+        let votes = self.result.as_ref().map(|result| result.votes);
         let choice = div()
             .id("poll-choice")
             .flex_1()
@@ -461,20 +467,29 @@ impl PollOption {
             .text_size(px(14.))
             .line_height(px(17.))
             .when(can_vote, |choice| choice.hover(|style| style.underline()))
-            .child(Checkbox::circle(
-                "poll-choice-checkbox",
-                self.selected || correct,
-                if correct { color } else { palette.accent },
-                style.motion,
-            ))
+            .child(
+                div()
+                    .when(self.selected, |mark| {
+                        mark.debug_selector(move || format!("poll-selected-{selection_id}"))
+                    })
+                    .child(Checkbox::circle(
+                        "poll-choice-checkbox",
+                        self.selected || correct,
+                        if correct { color } else { palette.accent },
+                        style.motion,
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(text)
-                    .when(self.result.is_some(), |label| {
+                    .debug_selector(move || match votes {
+                        Some(votes) => format!("poll-answer-result-{result_id}-{votes}"),
+                        None => format!("poll-answer-result-hidden-{result_id}"),
+                    })
+                    .child(div().child(text).when(votes.is_some(), |label| {
                         label.debug_selector(|| "poll-answer-with-result".into())
-                    }),
+                    })),
             );
         let choice = poll_control(
             choice,
@@ -541,6 +556,7 @@ impl PollOption {
                     .min_w_0()
                     .items_center()
                     .gap(px(8.))
+                    .debug_selector(move || format!("poll-choice-{option_id}"))
                     .child(choice)
                     .children(voters),
             )

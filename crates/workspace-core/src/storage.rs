@@ -22,7 +22,8 @@ pub use drafts::{
 pub use folders::FolderChange;
 pub(crate) use history::{
     ConfirmedEdit, EncryptedEditVersion, HistoryPageGuard, HistoryReadFence, HistoryReadGuard,
-    HistoryReadRow, HistoryStarFence, StarCheck, StarConfirmation, StarEvent,
+    HistoryReadRow, HistoryStarFence, PollCreationChange, PollVoteFence, StarCheck,
+    StarConfirmation, StarEvent,
 };
 pub use history::{
     HistoryDirection, HistoryEdge, HistoryMessage, HistoryMetadata, HistoryPageEdges,
@@ -240,12 +241,13 @@ pub enum ApplyOutcome {
 
 /// Результаты одной транзакции. Помогают опубликовать только записанные изменения.
 pub(crate) struct AppliedEvent {
-    pub outcome: ApplyOutcome,     // Была ли сохранена позиция источника.
-    pub message_inserted: bool,    // Появилась ли новая строка с сообщением.
-    pub unread_changed: bool,      // Изменилось ли число непрочитанных.
-    pub send_confirmed: bool,      // Закрыта ли строка очереди отправки.
-    pub avatar_changed: Vec<Uuid>, // Пользователи, чьи фото или состояния сверки изменились.
-    pub history_changed: bool,     // Лента должна применить событие или сверить спорное тело.
+    pub outcome: ApplyOutcome,      // Была ли сохранена позиция источника.
+    pub message_inserted: bool,     // Появилась ли новая строка с сообщением.
+    pub created_poll_updated: bool, // Снимок создания обновил уже известный опрос.
+    pub unread_changed: bool,       // Изменилось ли число непрочитанных.
+    pub send_confirmed: bool,       // Закрыта ли строка очереди отправки.
+    pub avatar_changed: Vec<Uuid>,  // Пользователи, чьи фото или состояния сверки изменились.
+    pub history_changed: bool,      // Лента должна применить событие или сверить спорное тело.
     pub star_update: Option<(Uuid, bool, StarEvent)>, // Публичный UUID, флаг снимка и итог записи.
     pub reaction_message: Option<Uuid>, // Строка с обновлёнными группами реакций.
     pub read_scopes: Vec<HistoryScope>, // Темы, в которых обновились флаги известных строк.
@@ -718,6 +720,7 @@ impl Storage {
                 return Ok(AppliedEvent {
                     outcome: ApplyOutcome::Duplicate,
                     message_inserted: false,
+                    created_poll_updated: false,
                     unread_changed: false,
                     send_confirmed: false,
                     avatar_changed: Vec::new(),
@@ -747,7 +750,8 @@ impl Storage {
                     }
                     true
                 }
-                history::HistoryEventEffect::Reconcile => true,
+                history::HistoryEventEffect::Reconcile
+                | history::HistoryEventEffect::PollUpdated => true,
                 history::HistoryEventEffect::Known => false,
             }
         } else {
@@ -875,6 +879,7 @@ impl Storage {
         } else {
             (false, None)
         };
+        let mut created_poll_updated = false;
         let message_inserted = if let Some(message) = change.message
             && history::before_creation(&transaction, owner, &message.id)?
         {
@@ -922,6 +927,11 @@ impl Storage {
                 if source == crate::messenger::SOURCE_ID {
                     history::project_media_message(&transaction, owner, &message.id)?;
                 }
+            } else if source == crate::messenger::SOURCE_ID {
+                created_poll_updated = matches!(
+                    history::polls::apply_event(&transaction, owner, message, change.placement)?,
+                    Some(history::HistoryEventEffect::PollUpdated)
+                );
             }
             inserted
         } else {
@@ -1017,7 +1027,9 @@ impl Storage {
         if catalog_changed || counts_changed {
             self.notify_catalog_change();
         } else {
-            if source == crate::messenger::SOURCE_ID && (message_inserted || history_changed) {
+            if source == crate::messenger::SOURCE_ID
+                && (message_inserted || history_changed || created_poll_updated)
+            {
                 self.notify_catalog_rows();
             }
             if folder_changed || unread_changed {
@@ -1027,6 +1039,7 @@ impl Storage {
         Ok(AppliedEvent {
             outcome: ApplyOutcome::Applied,
             message_inserted,
+            created_poll_updated,
             unread_changed,
             send_confirmed,
             avatar_changed,

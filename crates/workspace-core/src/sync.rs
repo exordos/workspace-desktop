@@ -24,6 +24,7 @@ use crate::{
         encryption::fragments::has_protected_draft,
         files::OpenMediaError,
         media::MediaLoads,
+        message_actions::{MessageTarget, PollVote},
         quick_reactions::{self, QuickReactionUsage},
         quote::QuoteSourceFence,
         send::PlainSendTarget,
@@ -37,8 +38,8 @@ use crate::{
         HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryStarFence, HistoryTime,
         HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage,
         KeyServicePayload, Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft,
-        PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent, Storage,
-        StorageError,
+        PollCreationChange, PollVoteFence, PreparedSend, PreparedSendBody, StarCheck,
+        StarConfirmation, StarEvent, Storage, StorageError,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -823,6 +824,91 @@ impl Sync {
                 );
             }
             Ok(())
+        })?
+    }
+
+    /// Закрепляет активный опрос и доступ к нему перед сетевой командой.
+    pub(crate) fn prepare_poll_vote(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        vote: PollVote,
+    ) -> Result<Option<PollVoteFence>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.prepare_poll_vote(owner, target, vote)?)
+        })?
+    }
+
+    /// Применяет личный HTTP-снимок в исходном входе и сообщает истории о новом состоянии.
+    pub(crate) fn confirm_poll_vote(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        fence: &PollVoteFence,
+        receipt: &HistoryMessage,
+    ) -> Result<bool, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let outcome = self
+                .storage
+                .confirm_poll_vote(owner, target, fence, receipt)?;
+            if outcome == Some(true) {
+                self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageChanged {
+                        message_id: target.message_id,
+                    },
+                );
+            }
+            Ok(outcome.is_some())
+        })?
+    }
+
+    /// Закрепляет состояние доступа перед первым или повторным POST создания опроса.
+    pub(crate) fn prepare_poll_creation(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<i64, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.media_history_generation(owner)?)
+        })?
+    }
+
+    /// Принимает состояние опроса после создания и возвращает общую строку истории.
+    pub(crate) fn confirm_poll_creation(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        local_generation: i64,
+        receipt: &HistoryMessage,
+    ) -> Result<Option<HistoryMessage>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let Some((message, outcome)) =
+                self.storage
+                    .confirm_poll_creation(owner, local_generation, receipt)?
+            else {
+                return Ok(None);
+            };
+            let update = match outcome {
+                PollCreationChange::Inserted => Some(SyncChange::HistoryMessageCreated {
+                    scope: HistoryScope {
+                        stream_id: message.stream_id,
+                        topic_id: Some(message.topic_id),
+                    },
+                    message_id: message.id,
+                }),
+                PollCreationChange::Updated => Some(SyncChange::HistoryMessageChanged {
+                    message_id: message.id,
+                }),
+                PollCreationChange::Unchanged => None,
+            };
+            if let Some(update) = update {
+                self.publish(owner, generation, update);
+            }
+            Ok(Some(message))
         })?
     }
 
@@ -1615,6 +1701,12 @@ impl Sync {
                         owner,
                         generation,
                         SyncChange::HistoryMessageCreated { scope, message_id },
+                    );
+                } else if saved.created_poll_updated {
+                    self.publish(
+                        owner,
+                        generation,
+                        SyncChange::HistoryMessageChanged { message_id },
                     );
                 }
                 // REST может записать эту строку первым. Допуск рабочего процесса зависит от

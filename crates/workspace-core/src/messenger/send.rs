@@ -240,7 +240,8 @@ impl MessengerSource {
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await
             .map_err(|_| SendError::InvalidInput)?;
-        auth.with_active_generation(owner, generation, || ())
+        let local_generation = sync
+            .prepare_poll_creation(owner, generation)
             .map_err(|_| SendError::InvalidInput)?;
         let result = self
             .rest
@@ -248,7 +249,9 @@ impl MessengerSource {
             .await;
         auth.with_active_generation(owner, generation, || ())
             .map_err(|_| SendError::Unknown)?;
-        result
+        sync.confirm_poll_creation(owner, generation, local_generation, &result?)
+            .map_err(|_| SendError::Unknown)?
+            .ok_or(SendError::Unknown)
     }
 
     /// Подтверждает обычную цель и происхождение Markdown одним запросом уже нужных данных.

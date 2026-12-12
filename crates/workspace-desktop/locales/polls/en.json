@@ -11,6 +11,7 @@
     "deadline": "Until %{date}",
     "read_only": "Read only",
     "add_option_placeholder": "Add an answer option…",
+    "vote_error": "Could not save your vote. Try again.",
     "add_error": "Could not add the option. Try again.",
     "participant_count_one": "%{count} participant",
     "participant_count_other": "%{count} participants",

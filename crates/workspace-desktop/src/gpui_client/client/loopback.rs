@@ -618,10 +618,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         {
             live = Some((fixture.live.subscribe(), false));
         }
-        if user == USER
-            && let Some(fixture) = &state.polls
-        {
-            live = Some((fixture.live.subscribe(), false));
+        if let Some(fixture) = &state.polls {
+            live = Some((fixture.poll_events(user).subscribe(), false));
         }
         if user == USER
             && let Some(fixture) = &state.stars
@@ -736,6 +734,13 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && request.method() == Method::POST
     {
         return fixture.accept(request, user).await;
+    }
+    if let Some(fixture) = &state.polls
+        && path.starts_with(MESSAGES)
+        && path.ends_with("/actions/vote/invoke")
+        && request.method() == Method::POST
+    {
+        return fixture.vote(request, user).await;
     }
     if let Some(media) = &state.media
         && let Some(response) = media.response(&request, user, peer)
@@ -1074,6 +1079,9 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 "name": "Общая", "is_default": true},
             channel_topic(user, TopicGate::Open),
         ]),
+        TOPICS if state.polls.is_some() && let Some(topic) = &state.topic => {
+            json!([channel_topic(user, *topic.gate.lock().unwrap())])
+        }
         TOPICS if state.topic.is_some() => json!([channel_topic(user, TopicGate::Open)]),
         MESSAGES
             if state.topic.is_some() && query_value(&request, "stream_uuid") == Some(CHANNEL) =>
@@ -1102,7 +1110,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                     .filter(|post| post.author == user)
                     .map(|post| topic_message(user, user, post.id, "2026-11-17T10:01:00Z", MARKER)),
             );
-            if let Some(poll) = state.polls.as_ref().and_then(polls::Fixture::confirmed) {
+            if let Some(poll) = state.polls.as_ref().and_then(|fixture| fixture.for_reader(user)) {
                 rows.insert(0, poll);
             }
             json!(rows)

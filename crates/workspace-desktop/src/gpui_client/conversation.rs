@@ -33,6 +33,8 @@ mod message_delete;
 mod message_menu;
 #[path = "history/message_navigation.rs"]
 mod message_navigation;
+#[path = "history/message_poll.rs"]
+mod message_poll;
 #[path = "history/message_selection.rs"]
 mod message_selection;
 #[path = "history/message_star.rs"]
@@ -444,6 +446,7 @@ pub struct Conversation {
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
     message_selection: message_selection::MessageSelection, // UUID, отмеченные в текущей истории.
+    message_polls: message_poll::MessagePolls, // Голосование и сроки опросов открытой истории.
     message_stars: MessageStars, // Операции личной отметки и события во время чтения.
     reactions: Reactions,     // Популярность и ожидающие реакции открытого разговора.
     message_delete: message_delete::MessageDelete, // Подтверждение и ход удаления одного сообщения.
@@ -655,6 +658,7 @@ impl Conversation {
             history_focus: cx.focus_handle().tab_stop(true),
             message_menu: MessageMenu::new(cx.focus_handle()),
             message_selection: message_selection::MessageSelection::new(cx.focus_handle()),
+            message_polls: message_poll::MessagePolls::default(),
             message_stars: MessageStars::default(),
             reactions: Reactions::default(),
             message_delete: message_delete::MessageDelete::default(),
@@ -1607,6 +1611,7 @@ impl Conversation {
         self.message_delete.clear();
         self.reactions.clear_visible();
         self.message_stars.clear_visible();
+        self.message_polls = message_poll::MessagePolls::default();
         // Повтор текущего маршрута, в том числе явный переход в конец, сохраняет его цель.
         self.start(Load::Open(self.opening_entry()), cx);
         if let Some(sending) = &self.sending {
@@ -1666,6 +1671,7 @@ impl Conversation {
         self.message_delete.clear();
         self.reactions.clear_visible();
         self.message_stars.clear_visible();
+        self.message_polls = message_poll::MessagePolls::default();
         cx.notify();
     }
 
@@ -1824,6 +1830,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.active = None;
+        self.finish_poll_read(flight.id);
         if let Err(reason) = &result {
             log::debug!(
                 "gpui_history op_id={} event=request_failed reason={reason:?}",
@@ -2043,6 +2050,8 @@ impl Conversation {
         self.message_selection
             .retain(|id| self.viewport.can_select_message(id));
         self.state = State::Ready(window);
+        self.prune_poll_failures();
+        self.arm_poll_deadline(cx);
         self.refresh_gallery_counts(cx);
         if first_view {
             self.refresh_heading_details(cx);
@@ -2722,6 +2731,7 @@ impl Conversation {
                                 )
                                 .show_full_quote_text,
                                 quick_reply,
+                                polls: self.poll_controls(cx),
                                 reactions: self.reaction_controls(locale, cx),
                                 people: self.history_people.labels.clone(),
                                 quick_hidden: self.message_menu.is_open()

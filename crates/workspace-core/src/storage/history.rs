@@ -17,8 +17,10 @@ use crate::{
     },
 };
 
+pub(super) mod polls;
 mod read;
 mod stars;
+pub(crate) use polls::{PollCreationChange, PollVoteFence};
 pub(crate) use read::{HistoryReadFence, HistoryReadGuard, HistoryReadRow};
 pub(super) use read::{apply_read_event, forget_read, reset_read, write_read};
 pub(crate) use stars::{HistoryStarFence, StarCheck, StarConfirmation, StarEvent};
@@ -1292,8 +1294,11 @@ fn save_snapshot(
     reaction_guard: Option<i64>,
 ) -> Result<(), StorageError> {
     let id = message.id.to_string();
-    let (body, key_id) = message.body.storage_parts();
-    let (service, canonical) = message.body.key_service_parts()?;
+    // У снимков страницы свой порядок для флагов и реакций. Версия опроса защищает только тело.
+    let merged = polls::merge_page_body(connection, owner, message)?;
+    let body = merged.as_ref().unwrap_or(&message.body);
+    let (body_text, key_id) = body.storage_parts();
+    let (service, canonical) = body.key_service_parts()?;
     connection.execute(
         "INSERT INTO sync_messages (account_id, server, organization_id, project_id, user_id,
             message_id, text, stream_id, topic_id, author_id, created_at, updated_at, encryption_key_id,
@@ -1308,7 +1313,7 @@ fn save_snapshot(
             key_service_canonical_id = CASE WHEN excluded.key_service_payload IS NULL THEN NULL
                 ELSE COALESCE(excluded.key_service_canonical_id, sync_messages.key_service_canonical_id) END",
         params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id, owner.user_id,
-            id, body, stream, message.topic_id.to_string(), message.metadata.author_id.map(|id| id.to_string()),
+            id, body_text, stream, message.topic_id.to_string(), message.metadata.author_id.map(|id| id.to_string()),
             message.metadata.created_at.0, message.metadata.updated_at.as_ref().map(|time| &time.0), key_id,
             service, canonical, message.metadata.native_source],
     )?;
@@ -1790,9 +1795,10 @@ pub(super) fn record_creation(
 
 /// Как сохранённое событие должно повлиять на тело и наблюдателей строки.
 pub(super) enum HistoryEventEffect {
-    Write,     // Заменяем или удаляем общую строку и публикуем изменение.
-    Reconcile, // Тело остаётся до сверки, экран должен перечитать окно.
-    Known,     // Уже записали тот же конверт, курсор продвигается без обновления строки.
+    Write,       // Заменяем или удаляем общую строку и публикуем изменение.
+    PollUpdated, // Опрос уже записан. Остальные части события применяем независимо.
+    Reconcile,   // Тело остаётся до сверки, экран должен перечитать окно.
+    Known,       // Уже записали тот же конверт, курсор продвигается без обновления строки.
 }
 
 /// Проверяет эффект события в общей строке. Готовит окна к удалению или сверке.
@@ -1833,7 +1839,17 @@ pub(super) fn before_change(
                 }
                 return Ok(HistoryEventEffect::Reconcile);
             }
-            let same_body = if stored.snapshot || reactions.is_some() || starred.is_some() {
+            let poll_reconcile =
+                match polls::apply_event(connection, owner, message, placement.as_ref())? {
+                    Some(HistoryEventEffect::Reconcile) => true,
+                    Some(effect) => return Ok(effect),
+                    None => false,
+                };
+            let same_body = if stored.snapshot
+                || poll_reconcile
+                || reactions.is_some()
+                || starred.is_some()
+            {
                 let (body, key_id) = message.body.storage_parts();
                 let (service, canonical) = message.body.key_service_parts()?;
                 let same_body: bool = connection.query_row(
@@ -1852,6 +1868,7 @@ pub(super) fn before_change(
                 false
             };
             if same_body
+                && !poll_reconcile
                 && (reactions.is_some()
                     || starred.is_some()
                     || matches!(message.body, MessageBody::Encrypted { .. }))
@@ -1859,7 +1876,7 @@ pub(super) fn before_change(
                 // Событие со счётчиками может повторить прежнее тело. Цитаты и вложения остаются доступны.
                 return Ok(HistoryEventEffect::Known);
             }
-            if stored.snapshot {
+            if stored.snapshot || poll_reconcile {
                 // REST-снимок мог уже учесть более позднюю правку. Сохраняем его до сверки,
                 // но новая локальная версия блокирует страницы, которые начали читать раньше.
                 let revision = advance(connection, owner, false)?;
@@ -2124,6 +2141,89 @@ mod tests {
             panic!("новое окно должно сохраниться")
         };
         id
+    }
+
+    /// Запоздавшая страница сохраняет свежий опрос из журнала и применяет независимые поля.
+    #[test]
+    fn late_poll_page_keeps_newer_body_but_applies_other_fields() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("a");
+        let (_, topic) = scopes();
+        let mut row = message(topic, 10, "2026-01-01T10:00:00Z");
+        row.body = MessageBody::Poll(serde_json::json!({
+            "kind": "poll",
+            "questions": [{"text": "Старый вопрос"}],
+            "_poll_state": {"revision": 7, "is_closed": false, "my_votes": []},
+        }));
+        row.read = Some(false);
+        row.starred = Some(false);
+        let window = new_window(&storage, &owner, topic, std::slice::from_ref(&row));
+        let late_page = storage
+            .prepare_history_page(&owner, topic, HistoryPageTarget::New)
+            .unwrap()
+            .unwrap();
+
+        let newer = MessageBody::Poll(serde_json::json!({
+            "kind": "poll",
+            "questions": [{"text": "Новая формулировка"}],
+            "_poll_state": {
+                "revision": 8, "is_closed": false,
+                "my_votes": [{"question_uuid": Uuid::from_u128(11), "option_uuids": [Uuid::from_u128(12)]}],
+            },
+        }));
+        let edit = HistoryChange::Edit {
+            message: Message {
+                id: row.id.to_string(),
+                body: newer.clone(),
+            },
+            placement: Some(MessagePlacement {
+                stream_id: row.stream_id.to_string(),
+                topic_id: row.topic_id.to_string(),
+            }),
+            reactions: None,
+            starred: None,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                history: Some(&edit),
+                ..Default::default()
+            },
+        );
+        row.read = Some(true);
+        row.starred = Some(true);
+        row.reactions = vec![MessageReaction {
+            emoji: "heart".into(),
+            count: 2,
+            users: None,
+            is_own: false,
+        }];
+        assert!(matches!(
+            storage
+                .save_history_page(
+                    &owner,
+                    late_page,
+                    std::slice::from_ref(&row),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End
+                    },
+                )
+                .unwrap(),
+            HistoryPageOutcome::Saved(_)
+        ));
+        let current = storage
+            .history_window(&owner, topic, window)
+            .unwrap()
+            .unwrap()
+            .messages
+            .remove(0);
+        assert_eq!(current.body, newer);
+        assert_eq!(current.read, row.read);
+        assert_eq!(current.starred, row.starred);
+        assert_eq!(current.reactions, row.reactions);
     }
 
     /// Флаг защищён от поздней страницы, а конфликтующая квитанция требует сверки.

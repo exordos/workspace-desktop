@@ -2,9 +2,11 @@
 //! Проверяет сессию перед запросом и связывает серверную квитанцию с этим входом.
 
 mod stars;
+mod votes;
 
 pub use stars::StarError;
 pub(in crate::messenger) use stars::{StarRequests, run_star_checks};
+pub use votes::{PollVote, VoteError};
 
 use thiserror::Error;
 use uuid::Uuid;

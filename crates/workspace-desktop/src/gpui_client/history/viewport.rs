@@ -18,6 +18,7 @@ use workspace_core::{
     messenger::{
         calls::JitsiSettings,
         encryption::ProtectedMessage,
+        message_actions::PollVote,
         references::{MediaReference, WorkspaceReferenceTarget, media_references},
         sticker_reference::standalone_sticker_id,
     },
@@ -39,6 +40,7 @@ use super::{
     key_exchange::{KeyAction, KeyActionState, KeyPermission},
     media_album::{self, Tile},
     message_menu::MenuHit,
+    message_poll::{self, PollControls, VoteFeedback},
     message_selection::{SelectionControls, selected_bubble_color},
     protected_body::{ProtectedLayout, ProtectedReferenceControls},
     protected_quotes::{QuotePresentation, QuoteSlot, render_quote},
@@ -167,6 +169,7 @@ pub(super) struct HistoryControls {
     pub show_full_quote_text: bool,   // Показывать тело цитаты с переносами.
     pub quick_reply: bool,            // Готовый обычный редактор позволяет показать быструю кнопку.
     pub quick_hidden: bool,           // Активное контекстное меню закрывает быстрые действия.
+    pub polls: Option<PollControls>,  // Действия голосования и состояние запросов.
     pub reactions: Option<ReactionControls>, // Состояние реакций в текущем разговоре.
     pub people: Rc<HashMap<Uuid, HistoryPerson>>, // Публичные имена видимых участников.
     pub conversation: Option<WeakEntity<Conversation>>, // Повтор расшифровки в открытом экране.
@@ -1920,22 +1923,34 @@ fn message_row(
         );
     }
     if let Some(poll) = &row.poll {
-        use super::super::ui::poll::{PollBubble, PollOption, PollQuestion, PollResult};
+        use super::super::ui::poll::{
+            PollAction, PollBubble, PollOption, PollQuestion, PollResult,
+        };
         let state = poll.get("_poll_state");
-        let show_results = poll
-            .get("results_visibility")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("always")
-            == "always";
-        let questions = poll
+        let closed = message_poll::closed(poll, message_poll::now_utc());
+        let voting = controls.polls.as_ref().filter(|_| row.confirmed());
+        let can_vote = voting.is_some() && message_poll::supports_vote(poll);
+        let show_all_results = closed
+            || poll
+                .get("results_visibility")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("always")
+                == "always";
+        let questions: Vec<_> = poll
             .get("questions")
             .and_then(serde_json::Value::as_array)
             .into_iter()
             .flatten()
-            .enumerate()
-            .filter_map(|(question_index, question)| {
+            .filter_map(|question| {
                 let id = question.get("uuid")?.as_str()?;
                 let text = question.get("text")?.as_str()?;
+                let own = message_poll::my_options(poll, id);
+                let feedback = id
+                    .parse()
+                    .ok()
+                    .and_then(|question| voting?.feedback(row.id, question));
+                let show_results = show_all_results || !own.is_empty();
+                let enabled = message_poll::can_change_vote(poll, own);
                 let question_state = state
                     .and_then(|state| state.get("questions"))
                     .and_then(serde_json::Value::as_array)
@@ -1946,12 +1961,6 @@ fn message_row(
                                 .and_then(serde_json::Value::as_str)
                                 == Some(id)
                         })
-                    })
-                    .or_else(|| {
-                        state
-                            .and_then(|state| state.get("questions"))
-                            .and_then(serde_json::Value::as_array)
-                            .and_then(|states| states.get(question_index))
                     });
                 let participants = show_results
                     .then(|| {
@@ -1965,26 +1974,28 @@ fn message_row(
                     .as_array()?
                     .iter()
                     .filter_map(|option| {
+                        let option_id = option.get("uuid")?.as_str()?;
                         Some(PollOption {
-                            id: option.get("uuid")?.as_str()?.to_owned().into(),
+                            id: option_id.to_owned().into(),
                             text: option.get("text")?.as_str()?.to_owned().into(),
-                            selected: false,
+                            selected: own.iter().any(|vote| vote.as_str() == Some(option_id)),
                             correctness: None,
-                            enabled: false,
+                            enabled,
                             result: show_results
                                 .then(|| {
                                     question_state
                                         .and_then(|state| state.get("option_counts"))
-                                        .and_then(|counts| {
-                                            counts.get(option.get("uuid")?.as_str()?)
-                                        })
+                                        .and_then(|counts| counts.get(option_id))
                                         .and_then(serde_json::Value::as_u64)
                                         .map(|votes| PollResult {
                                             votes,
                                             percent: participants
                                                 .filter(|count| *count > 0)
                                                 .map_or(0, |count| {
-                                                    ((votes * 100 / count).min(100)) as u8
+                                                    let count = u128::from(count);
+                                                    ((u128::from(votes) * 100 + count / 2) / count)
+                                                        .min(100)
+                                                        as u8
                                                 }),
                                         })
                                 })
@@ -1997,7 +2008,10 @@ fn message_row(
                     id: id.to_owned().into(),
                     text: text.to_owned().into(),
                     participants,
-                    pending: false,
+                    pending: matches!(
+                        feedback,
+                        Some(VoteFeedback::Sending(_) | VoteFeedback::Reading(_))
+                    ),
                     error: None,
                     correct_answer: None,
                     reserve_correct_answer: false,
@@ -2017,6 +2031,20 @@ fn message_row(
             own: row.own,
             delivery: row.delivery,
         };
+        let show_summary = show_all_results
+            || (!questions.is_empty()
+                && questions
+                    .iter()
+                    .all(|question| question.options.iter().any(|option| option.selected)));
+        let vote_error = questions.iter().any(|question| {
+            question
+                .id
+                .parse()
+                .ok()
+                .and_then(|question| voting?.feedback(id, question))
+                == Some(VoteFeedback::Failed)
+        });
+        let voting = voting.cloned();
         let bubble = PollBubble {
             id: row.id.to_string().into(),
             anonymous: poll
@@ -2027,13 +2055,10 @@ fn message_row(
                 .get("multiple_answers")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
-            closed: state
-                .and_then(|state| state.get("is_closed"))
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false),
+            closed,
             read_only: false,
-            can_vote: false,
-            participants: show_results
+            can_vote,
+            participants: show_summary
                 .then(|| {
                     state
                         .and_then(|state| state.get("voter_count"))
@@ -2042,10 +2067,35 @@ fn message_row(
                 .flatten(),
             view_votes: false,
             status_date: None,
-            error: None,
+            error: vote_error.then(|| controls.locale.tr("poll_bubble.vote_error").into()),
             questions,
         }
-        .render(message, palette, controls.locale, false, |_, _, _| {});
+        .render(
+            message,
+            palette,
+            controls.locale,
+            false,
+            move |action, _, app| {
+                if let PollAction::Vote {
+                    question,
+                    option,
+                    selected,
+                } = action
+                    && let (Some(conversation), Ok(question), Ok(option)) =
+                        (&voting, question.parse(), option.parse())
+                {
+                    conversation.vote(
+                        id,
+                        PollVote {
+                            question_id: question,
+                            option_id: option,
+                            selected,
+                        },
+                        app,
+                    );
+                }
+            },
+        );
         let bubble = if row.starred {
             div()
                 .child(bubble)

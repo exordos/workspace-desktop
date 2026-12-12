@@ -1,14 +1,17 @@
 //! Проверяет серверный адрес редактируемой или удаляемой строки и выполняет одну HTTPS-мутацию.
 
+use std::{future::poll_fn, pin::pin, task::Poll};
+
 use reqwest::{StatusCode, header::ACCEPT};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    context::OwnerContext,
+    auth::Auth,
+    context::{OwnerContext, SessionGeneration},
     messenger::{
         history::OpenHistoryError,
-        message_actions::{DeleteError, MessageTarget, StarError},
+        message_actions::{DeleteError, MessageTarget, PollVote, StarError, VoteError},
         send::SendError,
     },
     runtime::SourceError,
@@ -21,6 +24,106 @@ use super::{
 };
 
 impl RestClient {
+    /// Подтверждает нативную открытую проекцию независимо от разрешения отправлять сообщения в тему.
+    pub(in crate::messenger) async fn check_poll_vote_target(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+    ) -> Result<bool, OpenHistoryError> {
+        let topic = self
+            .topic_access(owner, token, target.scope.stream_id, target.topic_id)
+            .await?;
+        check_explicit_owner(
+            owner,
+            topic.project_id.as_deref(),
+            topic.user_uuid.as_deref(),
+        )?;
+        let stream = self
+            .stream_access(owner, token, target.scope.stream_id)
+            .await?;
+        check_explicit_owner(
+            owner,
+            stream.project_id.as_deref(),
+            stream.user_uuid.as_deref(),
+        )?;
+        Ok(!stream.is_archived
+            && stream.direct_user_uuid.is_none()
+            && stream.source_name.as_deref() == Some("native")
+            && stream.encryption == Some(Value::Bool(false)))
+    }
+
+    /// Устанавливает один выбор и проверяет адрес, формат и владельца ответного снимка.
+    pub(in crate::messenger) async fn vote_in_poll(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        token: &str,
+        target: MessageTarget,
+        vote: PollVote,
+    ) -> Result<HistoryMessage, VoteError> {
+        let mut url = workspace_origin(owner)?;
+        url.set_path(&format!(
+            "{MESSAGES_PATH}{}/actions/vote/invoke",
+            target.message_id
+        ));
+        let request = self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "question_uuid": vote.question_id,
+                "option_uuid": vote.option_id,
+                "selected": vote.selected,
+            }))
+            .send();
+        let mut request = pin!(request);
+        let response = poll_fn(|context| {
+            match auth.with_active_generation(owner, generation, || request.as_mut().poll(context))
+            {
+                Ok(Poll::Ready(result)) => {
+                    Poll::Ready(result.map_err(request_error).map_err(VoteError::from))
+                }
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error.into())),
+            }
+        })
+        .await?;
+        let status = response.status();
+        if status.is_client_error() {
+            return Err(VoteError::Rejected(status.as_u16()));
+        }
+        check_status(status)?;
+        if status != StatusCode::OK {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        let row: WireHistoryMessage = response.json().await.map_err(request_error)?;
+        check_explicit_owner(owner, row.project_id.as_deref(), row.user_uuid.as_deref())?;
+        let state = row
+            .poll_state
+            .as_ref()
+            .ok_or(SourceError::InvalidResponse)?;
+        if row.uuid != target.message_id
+            || row.stream_uuid != target.scope.stream_id
+            || row.topic_uuid != target.topic_id
+            || row.author_uuid.is_nil()
+            || row.source_name.as_deref() != Some("native")
+            || row.payload.kind != "poll"
+            || state.get("revision").and_then(Value::as_u64).is_none()
+            || state.get("is_closed").and_then(Value::as_bool).is_none()
+            || state.get("voter_count").and_then(Value::as_u64).is_none()
+            || state.get("questions").and_then(Value::as_array).is_none()
+            || state.get("my_votes").and_then(Value::as_array).is_none()
+        {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        Ok(row
+            .into_history(owner, target.scope.stream_id)?
+            .ok_or(SourceError::InvalidResponse)?)
+    }
+
     /// Отправляет ровно один POST без тела и проверяет только целевой личный флаг.
     pub(in crate::messenger) async fn set_message_star(
         &self,
