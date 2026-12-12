@@ -8,12 +8,34 @@ use std::{
 use futures::{StreamExt, stream};
 use gpui::{App, Context, ImageSource, Task};
 use uuid::Uuid;
+use workspace_core::{
+    context::{OwnerContext, SessionGeneration},
+    messenger::MessengerSource,
+    sync::Sync,
+};
 
 use super::{Conversation, quick_actions::HistoryPerson};
 use crate::gpui_client::runtime::RuntimeClient;
 
 const PROFILE_BATCH: usize = 16;
 const PROFILE_CONCURRENCY: usize = 4;
+
+/// Читает публичное имя участника в пределах текущего входа.
+pub(super) async fn reference_name(
+    messenger: &MessengerSource,
+    sync: &Sync,
+    owner: &OwnerContext,
+    generation: SessionGeneration,
+    id: Uuid,
+) -> Option<String> {
+    messenger
+        .reference_user_profile(sync, owner, generation, id)
+        .await
+        .ok()
+        .flatten()
+        .map(|profile| profile.display_name)
+        .filter(|name| !name.trim().is_empty())
+}
 
 /// Короткие подписи только для людей, которые ещё нужны видимой истории.
 #[derive(Default)]
@@ -139,14 +161,7 @@ impl Conversation {
                     let sync = &services.sync;
                     stream::iter(waiting)
                         .map(|id| async move {
-                            let profile = messenger
-                                .reference_user_profile(sync, owner, generation, id)
-                                .await;
-                            let name = profile
-                                .ok()
-                                .flatten()
-                                .map(|profile| profile.display_name)
-                                .filter(|name| !name.trim().is_empty());
+                            let name = reference_name(messenger, sync, owner, generation, id).await;
                             (id, name)
                         })
                         .buffer_unordered(PROFILE_CONCURRENCY)

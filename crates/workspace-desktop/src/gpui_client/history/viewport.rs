@@ -112,6 +112,7 @@ struct Row {
     encrypted: Option<EncryptedPresentation>, // Состояние E2EE; None для обычной строки.
     service: Option<KeyServiceRow>, // Видимая часть служебного сообщения без криптографического тела.
     starred: bool,                  // Личная отметка владельца на подтверждённой строке.
+    poll_native: bool,              // Источник сообщения подтверждён сервером.
     poll: Option<serde_json::Value>, // Подтверждённое тело опроса для отдельного бабла.
     retry_send: Option<Uuid>, // Канонический UUID защищённой попытки, которую можно повторить.
     plain_text: bool,         // Обычное текстовое содержимое без зависимости от других строк.
@@ -1229,6 +1230,7 @@ impl Viewport {
                         accessory: accessory(row.id),
                         fragments: Some(&fragments),
                         reaction_avatars: &reaction_avatars,
+                        avatar_images: &images,
                         app: Some(app),
                     },
                 );
@@ -1639,6 +1641,7 @@ impl Viewport {
         conversation: WeakEntity<Conversation>,
         previous: &[Uuid],
         reactions: Option<ReactionControls>,
+        polls: Option<PollControls>,
     ) -> impl IntoElement {
         let rows = self.rows.clone();
         let index = self.index.clone();
@@ -1654,6 +1657,7 @@ impl Viewport {
                     &painted.borrow(),
                     list_state.viewport_bounds(),
                     reactions.as_ref(),
+                    polls.as_ref(),
                 );
                 if users == previous {
                     return;
@@ -1715,6 +1719,7 @@ impl Viewport {
             &self.painted.borrow(),
             self.list.viewport_bounds(),
             None,
+            None,
         )
     }
 }
@@ -1765,6 +1770,7 @@ fn visible_avatar_users(
     painted: &HashMap<Uuid, Bounds<Pixels>>,
     viewport: Bounds<Pixels>,
     reactions: Option<&ReactionControls>,
+    polls: Option<&PollControls>,
 ) -> Vec<Uuid> {
     if viewport.size.height <= px(0.) || viewport.size.width <= px(0.) {
         return Vec::new();
@@ -1778,6 +1784,39 @@ fn visible_avatar_users(
             continue;
         };
         users.extend(row.avatar_author());
+        if let Some((controls, payload)) = polls
+            .zip(row.poll.as_ref())
+            .filter(|_| row.confirmed() && row.poll_native)
+        {
+            for question in payload
+                .get("questions")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let question_id = question.get("uuid").and_then(serde_json::Value::as_str);
+                for option in question
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let option_id = option.get("uuid").and_then(serde_json::Value::as_str);
+                    if let Some(result) = question_id
+                        .zip(option_id)
+                        .and_then(|(question, option)| poll_option_key(question, option))
+                        .and_then(|option| controls.inspect(row.id, payload, option))
+                    {
+                        users.extend(
+                            result
+                                .preview
+                                .into_iter()
+                                .take(crate::gpui_client::ui::poll::MAX_VOTER_AVATARS),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(reactions) = reactions.filter(|_| row.reactions_readable()) {
             users.extend(reaction_participants(reactions.groups(*id)));
         }
@@ -1892,11 +1931,23 @@ fn date_separator(palette: Palette, date: CalendarDate, id: Uuid, locale: Langua
 
 /// Передаёт дополнительные элементы содержимого при отрисовке одного бабла.
 struct RowBodyExtras<'a> {
-    media: Option<&'a Cards>,              // Карточки вложений рабочего чата.
+    media: Option<&'a Cards>,             // Карточки вложений рабочего чата.
     accessory: Option<AnyElement>, // Управляемый блок, который появляется внутри бабла на стенде.
     fragments: Option<&'a FragmentViews>, // Кэш спойлеров этого списка.
+    avatar_images: &'a HashMap<Uuid, ImageSource>, // Загруженные аватары видимой истории.
     reaction_avatars: &'a ReactionAvatars, // Готовые изображения для групп этой строки.
     app: Option<&'a mut App>,      // Контекст для создания элементов видимой строки.
+}
+
+/// Собирает точный адрес варианта из строки истории.
+fn poll_option_key(
+    question: &str,
+    option: &str,
+) -> Option<workspace_core::messenger::message_actions::PollOption> {
+    Some(workspace_core::messenger::message_actions::PollOption {
+        question_id: question.parse().ok()?,
+        option_id: option.parse().ok()?,
+    })
 }
 
 /// Рисует сообщение с общим пузырём и оставляет место аватару в группе собеседника.
@@ -1924,12 +1975,13 @@ fn message_row(
     }
     if let Some(poll) = &row.poll {
         use super::super::ui::poll::{
-            PollAction, PollBubble, PollOption, PollQuestion, PollResult,
+            MAX_VOTER_AVATARS, PollAction, PollBubble, PollOption, PollQuestion, PollResult,
         };
         let state = poll.get("_poll_state");
         let closed = message_poll::closed(poll, message_poll::now_utc());
         let voting = controls.polls.as_ref().filter(|_| row.confirmed());
-        let can_vote = voting.is_some() && message_poll::supports_vote(poll);
+        let can_vote =
+            voting.is_some_and(|controls| controls.can_vote) && message_poll::supports_vote(poll);
         let show_all_results = closed
             || poll
                 .get("results_visibility")
@@ -1975,6 +2027,11 @@ fn message_row(
                     .iter()
                     .filter_map(|option| {
                         let option_id = option.get("uuid")?.as_str()?;
+                        let inspection = poll_option_key(id, option_id).and_then(|option| {
+                            voting
+                                .filter(|_| row.poll_native)?
+                                .inspect(row.id, poll, option)
+                        });
                         Some(PollOption {
                             id: option_id.to_owned().into(),
                             text: option.get("text")?.as_str()?.to_owned().into(),
@@ -2000,7 +2057,24 @@ fn message_row(
                                         })
                                 })
                                 .flatten(),
-                            voters: Vec::new(),
+                            view_voters: inspection.as_ref().is_some_and(|result| result.count > 0),
+                            voters: inspection
+                                .into_iter()
+                                .flat_map(|result| result.preview)
+                                .take(MAX_VOTER_AVATARS)
+                                .map(|id| {
+                                    let mut avatar = crate::gpui_client::ui::Avatar::from_initials(
+                                        controls
+                                            .people
+                                            .get(&id)
+                                            .map_or_else(SharedString::default, |person| {
+                                                person.initials.clone()
+                                            }),
+                                    );
+                                    avatar.image = extras.avatar_images.get(&id).cloned();
+                                    avatar
+                                })
+                                .collect(),
                         })
                     })
                     .collect();
@@ -2068,7 +2142,9 @@ fn message_row(
                         .and_then(serde_json::Value::as_u64)
                 })
                 .flatten(),
-            view_votes: false,
+            view_votes: questions
+                .iter()
+                .any(|question| question.options.iter().any(|option| option.view_voters)),
             status_date: None,
             error: vote_error.then(|| controls.locale.tr("poll_bubble.vote_error").into()),
             questions,
@@ -2078,25 +2154,34 @@ fn message_row(
             palette,
             controls.locale,
             false,
-            move |action, _, app| {
-                if let PollAction::Vote {
-                    question,
-                    option,
-                    selected,
-                } = action
-                    && let (Some(conversation), Ok(question), Ok(option)) =
-                        (&voting, question.parse(), option.parse())
-                {
-                    conversation.vote(
-                        id,
-                        PollVote {
-                            question_id: question,
-                            option_id: option,
-                            selected,
-                        },
-                        revision,
-                        app,
-                    );
+            move |action, window, app| {
+                let Some(conversation) = &voting else { return };
+                match action {
+                    PollAction::Vote {
+                        question,
+                        option,
+                        selected,
+                    } => {
+                        if let Some(option) = poll_option_key(&question, &option) {
+                            conversation.vote(
+                                id,
+                                PollVote {
+                                    question_id: option.question_id,
+                                    option_id: option.option_id,
+                                    selected,
+                                },
+                                revision,
+                                app,
+                            );
+                        }
+                    }
+                    PollAction::Voters { question, option } => {
+                        if let Some(option) = poll_option_key(&question, &option) {
+                            conversation.voters(id, Some(option), window, app);
+                        }
+                    }
+                    PollAction::Overview => conversation.voters(id, None, window, app),
+                    PollAction::AddOption { .. } => {}
                 }
             },
         );
@@ -4585,6 +4670,7 @@ fn build_rows(
                 encrypted,
                 service,
                 starred: in_history && message.starred == Some(true),
+                poll_native: message.metadata.native_source == Some(true),
                 poll: match &message.body {
                     MessageBody::Poll(payload) => Some(payload.clone()),
                     _ => None,
@@ -4645,6 +4731,7 @@ fn build_rows(
                         encrypted: state,
                         service: None,
                         starred: false,
+                        poll_native: false,
                         poll: None,
                         retry_send,
                         plain_text: false,

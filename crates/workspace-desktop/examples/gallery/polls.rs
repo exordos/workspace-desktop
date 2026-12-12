@@ -169,6 +169,7 @@ fn option(
         correctness: None,
         enabled: true,
         result,
+        view_voters: false,
         voters: Vec::new(),
     }
 }

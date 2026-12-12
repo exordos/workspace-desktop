@@ -61,6 +61,7 @@ impl Render for Preview {
                         votes: 6,
                         percent: self.result_percent.unwrap_or(50),
                     }),
+                    view_voters: false,
                     voters: ["А", "Б", "В", "Г", "Д"]
                         .into_iter()
                         .map(Avatar::from_initials)

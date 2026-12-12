@@ -742,6 +742,13 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
     {
         return fixture.vote(request, user).await;
     }
+    if let Some(fixture) = &state.polls
+        && path.starts_with(MESSAGES)
+        && path.ends_with("/poll_voters/")
+        && request.method() == Method::GET
+    {
+        return fixture.voters(request, user).await;
+    }
     if let Some(media) = &state.media
         && let Some(response) = media.response(&request, user, peer)
     {

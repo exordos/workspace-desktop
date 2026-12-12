@@ -23,6 +23,13 @@
     "completed_at": "Завершён %{date}",
     "unavailable": "Не удалось загрузить опрос",
     "gallery_motion_on": "Анимации опроса включены",
-    "gallery_motion_off": "Анимации опроса выключены"
+    "gallery_motion_off": "Анимации опроса выключены",
+    "voters": "Голосовавшие",
+    "voters_loading": "Загружаем список…",
+    "voters_empty": "За этот вариант пока никто не голосовал",
+    "voters_error": "Не удалось загрузить список",
+    "voters_unavailable": "Список голосовавших недоступен",
+    "voters_retry": "Повторить",
+    "voters_more": "Загрузить ещё"
   }
 }
