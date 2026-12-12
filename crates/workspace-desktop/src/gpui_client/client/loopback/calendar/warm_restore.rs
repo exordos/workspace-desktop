@@ -17,6 +17,7 @@ pub(super) struct RangeResponse {
     pub(super) event_removed: AtomicBool, // Следующие ответы A больше не содержат событий.
     pub(super) added_calendar: AtomicBool, // В каталоге A появился общий календарь.
     pub(super) added_calendar_empty: bool, // Общий календарь отсутствует в расписании.
+    pub(super) added_event_range: Option<DateTime<chrono::FixedOffset>>, // Начало недели общей встречи, если задано.
     pub(super) renamed_calendar: AtomicBool, // Сервер переименовал основной календарь A.
 }
 
@@ -406,6 +407,160 @@ fn restores_calendar_then_refreshes_only_expired_catalog(cx: &mut TestAppContext
     assert!(!confirmed.calendars[0].visible);
     assert_eq!(confirmed.events, original.events);
     assert_eq!(reads(fixture), (2, 5));
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Проверяет, что после подтверждённого отзыва календаря его старых встреч нет в Ready.
+fn assert_revoked_events_absent(ui: &VisualTestContext, client: &Entity<Client>) {
+    let state = calendar_state(ui, client);
+    assert_eq!(state.load, LoadState::Ready);
+    assert!(
+        state
+            .events
+            .iter()
+            .any(|event| event.calendar_id == Uuid::from_u128(A_CALENDAR))
+    );
+    assert!(
+        state
+            .events
+            .iter()
+            .all(|event| event.calendar_id != Uuid::from_u128(ADDED_CALENDAR))
+    );
+}
+
+/// Повторный доступ не возвращает строки, полученные до отзыва доступа.
+#[gpui::test]
+fn calendar_regrant_requires_new_range_after_confirmed_revocation(cx: &mut TestAppContext) {
+    let week = visible_range(current_local_datetime().date(), CalendarMode::Week);
+    let server = Server::serve(Received {
+        calendar: Some(Fixture {
+            warm: RangeResponse {
+                added_calendar: AtomicBool::new(true),
+                added_event_range: Some(utc_midnight(week.start)),
+                ..RangeResponse::default()
+            },
+            ..Fixture::default()
+        }),
+        mail: Some(mail::Fixture::default()),
+        ..Received::default()
+    });
+    let fixture = server.state.calendar.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let account = saved_account(&server, USER, Uuid::nil());
+    let account_id = account.context.account_id.clone();
+    let (runtime, events) = start_runtime(profile.path(), account);
+    let (client, ui) = open_window(cx, &runtime, events, account_id);
+    let shared_id = Uuid::from_u128(ADDED_EVENT);
+    let shared_row = event_selector(shared_id);
+    open_calendar(ui);
+    until(
+        ui,
+        "два календаря и их исходные события готовы",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.load == LoadState::Ready
+                && state.calendars.len() == 2
+                && state.events.len() == 6
+                && ui.debug_bounds(shared_row).is_some()
+        },
+    );
+    assert_eq!(reads(fixture), (1, 5));
+
+    // Смена доступа происходит только через каталог, пока подтверждённый период ещё свежий.
+    fixture.warm.added_calendar.store(false, Ordering::SeqCst);
+    age_catalog(ui, &client);
+    leave_calendar(ui, &client);
+    open_calendar(ui);
+    until(
+        ui,
+        "каталог подтвердил отзыв доступа",
+        |ui| calendar_state(ui, &client).calendars.len() == 1,
+    );
+    assert_eq!(reads(fixture), (2, 5));
+    assert_revoked_events_absent(ui, &client);
+
+    fixture.warm.added_calendar.store(true, Ordering::SeqCst);
+    age_catalog(ui, &client);
+    leave_calendar(ui, &client);
+    open_calendar(ui);
+    assert_revoked_events_absent(ui, &client);
+    until(
+        ui,
+        "в каталоге снова появился календарь с прежним UUID",
+        |ui| calendar_state(ui, &client).calendars.len() == 2,
+    );
+    assert_eq!(reads(fixture), (3, 5));
+    assert_revoked_events_absent(ui, &client);
+
+    let (failed_release, failed_wait) = oneshot::channel();
+    *fixture.warm.wait.lock().unwrap() = Some(failed_wait);
+    *fixture.warm.failure.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+    leave_calendar(ui, &client);
+    open_calendar(ui);
+    until(
+        ui,
+        "новый запрос расписания после выдачи доступа удерживается сервером",
+        |_| fixture.warm.wait.lock().unwrap().is_none(),
+    );
+    assert_eq!(reads(fixture), (3, 6));
+    assert_revoked_events_absent(ui, &client);
+    failed_release.send(()).unwrap();
+    until(
+        ui,
+        "ошибка показала кнопку повтора",
+        |ui| ui.debug_bounds("calendar-retry").is_some(),
+    );
+    assert_revoked_events_absent(ui, &client);
+    click(ui, "calendar-retry");
+    until(
+        ui,
+        "запрос нового периода подтвердил событие",
+        |ui| !event_is_absent(ui, &client, shared_id),
+    );
+    assert_eq!(reads(fixture), (3, 7));
+
+    // Второй отзыв проходит с открытым экраном, пока старый ответ ждёт отправки.
+    let (late_release, late_wait) = oneshot::channel();
+    *fixture.warm.wait.lock().unwrap() = Some(late_wait);
+    invalidate_calendar(ui, &client);
+    until(
+        ui,
+        "запрос ещё содержит старый состав календарей",
+        |_| fixture.warm.wait.lock().unwrap().is_none(),
+    );
+    fixture.warm.added_calendar.store(false, Ordering::SeqCst);
+    age_catalog(ui, &client);
+    invalidate_calendar(ui, &client);
+    until(
+        ui,
+        "повторный отзыв подтверждён до сетевого ответа",
+        |ui| calendar_state(ui, &client).calendars.len() == 1,
+    );
+    assert_eq!(reads(fixture), (4, 8));
+    assert_revoked_events_absent(ui, &client);
+
+    fixture.warm.added_calendar.store(true, Ordering::SeqCst);
+    age_catalog(ui, &client);
+    invalidate_calendar(ui, &client);
+    until(
+        ui,
+        "каталог восстановил доступ до отправки задержанного ответа",
+        |ui| calendar_state(ui, &client).calendars.len() == 2,
+    );
+    assert_eq!(reads(fixture), (5, 8));
+    assert_revoked_events_absent(ui, &client);
+    late_release.send(()).unwrap();
+    let late_primary = Uuid::from_u128(A_EVENT + 7);
+    until(
+        ui,
+        "задержанный ответ применил только разрешённую встречу A",
+        |ui| !event_is_absent(ui, &client, late_primary),
+    );
+    assert_eq!(reads(fixture), (5, 8));
+    assert_revoked_events_absent(ui, &client);
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

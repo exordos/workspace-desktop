@@ -59,6 +59,7 @@ struct RangeSlot {
     confirmed: Option<ConfirmedRange>, // Полный ответ или None до первой успешной загрузки.
     confirmed_revision: u64,           // Ревизия запроса подтверждённого ответа, 0 для снимка.
     dirty_during_request: bool,        // Нужна следующая сверка после сигнала во время текущей.
+    excluded_calendars: HashSet<Uuid>, // Календарям из этого набора нельзя вернуться через ответ.
     error: Option<String>, // Ошибка, которую можно повторить при возвращении к диапазону.
     loading: bool,         // Истина, пока запрос диапазона выполняется.
     request_id: u64,       // Не даёт позднему ответу старой ревизии обновить кэш.
@@ -87,6 +88,7 @@ pub(in crate::gpui_client) struct LiveCalendar {
     catalog_fresh_until: Option<Instant>, // Срок свежести каталога, None до первой загрузки.
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
     catalog_unlisted: HashSet<Uuid>, // Календари событий, отсутствующие в последнем ответе каталога.
+    revoked_calendars: HashSet<Uuid>, // Ранее подтверждённые календари до восстановления доступа.
     caldav: CaldavPage,              // Состояние подключений и задачи видимой страницы.
     _view_subscription: Subscription, // Доставляет намерения экрана этому владельцу.
     _caldav_subscription: Subscription, // Принимает действия формы с отдельным временем жизни секрета.
@@ -142,6 +144,7 @@ impl LiveCalendar {
             catalog_fresh_until: None,
             catalog_error: None,
             catalog_unlisted: HashSet::new(),
+            revoked_calendars: HashSet::new(),
             caldav: CaldavPage::new(pending),
             _view_subscription: subscription,
             _caldav_subscription: caldav_subscription,
@@ -286,6 +289,7 @@ impl LiveCalendar {
                             })
                             .collect();
                         page.catalog_fresh_until = Some(Instant::now() + CATALOG_TTL);
+                        page.update_revoked_calendars(&previous);
                         if page
                             .details_calendar_id
                             .is_some_and(|id| !page.catalog_contains(id))
@@ -310,6 +314,41 @@ impl LiveCalendar {
                 page.publish_schedule(cx);
             });
         }));
+    }
+
+    /// Убирает события отозванных календарей и ограничивает применимость поздних ответов.
+    fn update_revoked_calendars(&mut self, previous: &[CalendarSource]) {
+        let listed: HashSet<_> = self
+            .state
+            .calendars
+            .iter()
+            .map(|calendar| calendar.id)
+            .collect();
+        let removed: HashSet<_> = previous
+            .iter()
+            .map(|calendar| calendar.id)
+            .filter(|id| !listed.contains(id))
+            .collect();
+        let before = self.revoked_calendars.len();
+        self.revoked_calendars.retain(|id| !listed.contains(id));
+        let restored = self.revoked_calendars.len() != before;
+        self.revoked_calendars.extend(removed.iter().copied());
+        if removed.is_empty() && !restored {
+            return;
+        }
+        for slot in self.ranges.values_mut() {
+            if let Some(confirmed) = &mut slot.confirmed {
+                confirmed
+                    .events
+                    .retain(|event| !removed.contains(&event.calendar_id));
+                confirmed.dirty |= restored;
+            }
+            if slot.loading {
+                slot.excluded_calendars.extend(removed.iter().copied());
+                // Запрос, начатый до восстановления доступа, всё ещё исключает этот календарь.
+                slot.dirty_during_request |= restored;
+            }
+        }
     }
 
     /// Перечитывает старый каталог или проверяет неизвестный календарь из расписания.
@@ -412,6 +451,7 @@ impl LiveCalendar {
         let revision = self.range_revision;
         slot.loading = true;
         slot.dirty_during_request = false;
+        slot.excluded_calendars.clone_from(&self.revoked_calendars);
         slot.error = None;
         slot.request_id = revision;
         let is_reconcile = slot.confirmed.is_some();
@@ -445,18 +485,19 @@ impl LiveCalendar {
                 })
                 .await;
             let _ = page.update(cx, |page, cx| {
-                if page
-                    .ranges
-                    .get(&key)
-                    .is_none_or(|slot| !slot.loading || slot.request_id != revision)
-                {
+                let Some(slot) = page.ranges.get_mut(&key) else {
+                    return;
+                };
+                if !slot.loading || slot.request_id != revision {
                     return;
                 }
+                let excluded = std::mem::take(&mut slot.excluded_calendars);
                 page.range_tasks.remove(&key);
                 let denied = access_denied(&reply);
                 let (outcome, event_count) = match calendar_result(reply, page.language) {
-                    Ok(items) => {
+                    Ok(mut items) => {
                         let event_count = items.len();
+                        items.retain(|item| !excluded.contains(&item.calendar_id));
                         page.confirm_range(key, revision, items);
                         if page.catalog_error.is_none() {
                             page.reconcile_catalog(cx);
@@ -697,6 +738,7 @@ impl LiveCalendar {
                     range_end_exclusive = %key.1,
                 );
                 slot.loading = false;
+                slot.excluded_calendars.clear();
                 slot.request_id = slot.request_id.wrapping_add(1);
                 slot.confirmed.is_none()
             } else {

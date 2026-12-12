@@ -258,6 +258,14 @@ impl Fixture {
             assert_eq!(owner, PEER);
             self.ranges_b.fetch_add(1, Ordering::SeqCst)
         };
+        // Состав ответа фиксируется до барьера: сервер мог прочитать старый состав календарей.
+        let added_calendar = owner == USER
+            && self.warm.added_calendar.load(Ordering::SeqCst)
+            && !self.warm.added_calendar_empty
+            && self
+                .warm
+                .added_event_range
+                .is_none_or(|start| from_time == start);
         let event_removed = if owner == USER {
             let failure = self.warm.failure.lock().unwrap().take();
             let wait = self.warm.wait.lock().unwrap().take();
@@ -304,10 +312,7 @@ impl Fixture {
         {
             rows.push(crossing);
         }
-        if owner == USER
-            && self.warm.added_calendar.load(Ordering::SeqCst)
-            && !self.warm.added_calendar_empty
-        {
+        if added_calendar {
             let added = event_row(ADDED_CALENDAR, ADDED_EVENT, &start, &end, owner);
             self.last_event.lock().unwrap().insert(
                 (owner.to_owned(), Uuid::from_u128(ADDED_EVENT)),

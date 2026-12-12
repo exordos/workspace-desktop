@@ -22,6 +22,7 @@ pub(in crate::gpui_client::client) struct CalendarPageSnapshot {
     calendars: Vec<CalendarSource>, // Подтверждённый каталог с пользовательской видимостью.
     catalog_fresh_until: Instant, // До какого момента каталог можно открыть без сверки.
     catalog_unlisted: HashSet<Uuid>, // Проверенные UUID календарей, которых не было в каталоге.
+    revoked_calendars: HashSet<Uuid>, // Ранее подтверждённые календари без текущего доступа.
     ranges: HashMap<RangeKey, ConfirmedRange>, // До двенадцати подтверждённых периодов.
     range_clock: u64,        // Последнее значение счётчика использования периодов.
 }
@@ -52,6 +53,7 @@ impl LiveCalendar {
         self.state.calendars = snapshot.calendars;
         self.catalog_fresh_until = Some(snapshot.catalog_fresh_until);
         self.catalog_unlisted = snapshot.catalog_unlisted;
+        self.revoked_calendars = snapshot.revoked_calendars;
         self.range_clock = snapshot.range_clock;
         self.ranges = snapshot
             .ranges
@@ -101,6 +103,7 @@ impl LiveCalendar {
             calendars: self.state.calendars.clone(),
             catalog_fresh_until,
             catalog_unlisted: self.catalog_unlisted.clone(),
+            revoked_calendars: self.revoked_calendars.clone(),
             ranges,
             range_clock: self.range_clock,
         })
