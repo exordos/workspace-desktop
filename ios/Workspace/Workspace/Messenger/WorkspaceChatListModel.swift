@@ -12,6 +12,9 @@ struct WorkspaceChatListRow: Identifiable, Equatable, Sendable {
     let title: String
     let preview: String?
     let lastMessageAt: Date?
+    var defaultTopicID: UUID? = nil
+    var peerUsername: String? = nil
+    var peerEmail: String? = nil
 
     /// Преобразует идентификатор ядра в тип маршрута SwiftUI.
     init(id: String, title: String, preview: String?, lastMessageAt: Date?) {

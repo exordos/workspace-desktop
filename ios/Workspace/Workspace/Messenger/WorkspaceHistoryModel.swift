@@ -6,6 +6,7 @@ struct WorkspaceHistoryRoute: Hashable, Sendable {
     let scopeID: WorkspaceSignedInScope.ID
     enum Conversation: Hashable, Sendable {
         case direct(WorkspaceChatListRow.ID)
+        case directMention(WorkspaceChatListRow.ID, expectedTopicID: UUID)
         case topic(streamID: UUID, topicID: UUID)
     }
 
@@ -17,11 +18,25 @@ struct WorkspaceHistoryRoute: Hashable, Sendable {
         conversation = .direct(chatID)
     }
 
+    /// Сохраняет ожидаемую тему упоминания для повторной проверки при открытии.
+    init(scopeID: WorkspaceSignedInScope.ID, chatID: WorkspaceChatListRow.ID, expectedTopicID: UUID) {
+        self.scopeID = scopeID
+        conversation = .directMention(chatID, expectedTopicID: expectedTopicID)
+    }
+
     /// Различает темы одного канала в подписках, состоянии экрана и навигации.
     init(scopeID: WorkspaceSignedInScope.ID, streamID: UUID, topicID: UUID) {
         self.scopeID = scopeID
         conversation = .topic(streamID: streamID, topicID: topicID)
     }
+}
+
+/// Отдельно разобранный Core заголовок ответа с адресом его оригинала.
+struct WorkspaceQuoteHeader: Equatable, Sendable {
+    let sourceID: String
+    let author: String
+    let fragment: String?
+    let answer: String
 }
 
 /// Строка истории в порядке, который определило ядро.
@@ -46,8 +61,15 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     let direction: Direction
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
+    var unread = false
     var editable = false
+    var deletable = false
+    var copyLink = false
+    var forwardable = false
+    var forwardCard: MobileForwardCard? = nil
     var updatedAt: String? = nil
+    var replyTopic: String? = nil
+    var quote: WorkspaceQuoteHeader? = nil
     var receivedAttachments: [WorkspaceReceivedAttachment] = []
 
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.
@@ -58,7 +80,9 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
             reactions: reactions,
             quickEmoji: WorkspaceMessageReactionEmoji.quick,
             allowsReactions: enabled,
-            editableText: enabled && editable ? body : nil
+            editableText: enabled && editable ? body : nil,
+            canDelete: enabled && deletable,
+            canCopyLink: enabled && copyLink
         )
     }
 }
@@ -83,6 +107,14 @@ struct WorkspaceHistorySnapshot: Sendable {
     let older: Older
     let composer: WorkspaceTextComposerAvailability
     let rows: [WorkspaceHistoryRow]
+    var replyTopic: String? = nil
+    var firstUnreadPosition: WorkspaceFirstUnreadPosition? = nil
+}
+
+/// Цель прокрутки, подтверждаемая только после измерения строки.
+struct WorkspaceFirstUnreadPosition: Equatable, Sendable {
+    let token: UInt64
+    let messageID: String
 }
 
 /// Поток и команды одного открытия истории. Close прерывает next и допускает повтор.
@@ -92,12 +124,26 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var textDraft: WorkspaceTextDraftSource? = nil
+    var reportVisibleRows: @Sendable ([String]?) -> Void = { _ in }
+    var openFirstUnread: (@Sendable () async throws -> String?)? = nil
+    var confirmFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
+    var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
+    var forward: WorkspaceForwardSource? = nil
+    var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
     var startAttachmentUpload: WorkspaceAttachmentDraftModel.StartUpload? = nil
     var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource? = nil
+    var files: WorkspaceHistoryFilesSource? = nil
     var editText: @Sendable (String, String, String?, String) async throws -> Void = { _, _, _, _ in
+        throw WorkspaceMessageActionFailure.unavailable
+    }
+    var copyLink: @Sendable (String) async throws -> String = { _ in
+        throw WorkspaceMessageActionFailure.unavailable
+    }
+    var deleteMessage: @Sendable (String) async throws -> Void = { _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
 }
@@ -108,6 +154,9 @@ enum WorkspaceMessageActionFailure: Error, Equatable {
     case stale
     case unconfirmed
     case failed
+    case deleteForbidden
+    case deleteUnconfirmed
+    case deleteFailed
 
     var message: String {
         switch self {
@@ -115,6 +164,9 @@ enum WorkspaceMessageActionFailure: Error, Equatable {
         case .stale: String(localized: "The message changed. Close editing and open it again.")
         case .unconfirmed: String(localized: "The change couldn’t be confirmed. Check the message in the conversation.")
         case .failed: String(localized: "Couldn’t update the message. Try again.")
+        case .deleteForbidden: String(localized: "You don’t have permission to delete this message.")
+        case .deleteUnconfirmed: String(localized: "Deletion couldn’t be confirmed. Check the conversation for an update.")
+        case .deleteFailed: String(localized: "Couldn’t delete the message. Open its menu to try again.")
         }
     }
 }
@@ -138,6 +190,11 @@ final class WorkspaceHistoryModel {
     let attachment: WorkspaceAttachmentDraftModel?
 
     private let route: WorkspaceHistoryRoute
+    var routeForFiles: WorkspaceHistoryRoute { route }
+    var supportsFiles: Bool {
+        if case .directMention = route.conversation { return false }
+        return true
+    }
     private let source: WorkspaceHistorySource
     @ObservationIgnored private var currentObservation: UUID?
     @ObservationIgnored private var subscription: WorkspaceHistorySubscription?
@@ -147,7 +204,16 @@ final class WorkspaceHistoryModel {
     private(set) var status: WorkspaceHistorySnapshot.Status = .loading
     private(set) var older: WorkspaceHistorySnapshot.Older = .end
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
+    private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
+    private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
+    private(set) var findingFirstUnread = false
+    private(set) var firstUnreadMessage: String?
+    var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
+    private var replyTopic: String?
+    private var quoteSourceRequest: UUID?
+    private(set) var openedQuote: WorkspaceHistoryRow?
+    private(set) var failedToOpenQuote = false
     private(set) var pendingActions: Set<WorkspaceMessageActions.Request> = []
     private(set) var editMode: WorkspaceMessageEditMode?
     private(set) var actionFailure: WorkspaceMessageActionFailure?
@@ -166,8 +232,10 @@ final class WorkspaceHistoryModel {
         guard expectedAttempt == attempt, !Task.isCancelled, status != .accessLost else { return }
         let observation = UUID()
         currentObservation = observation
+        closeQuoteSource()
         receivedAttachmentPreview?.setAccess(false)
         receivedAttachmentPreview = nil
+        files = nil
         subscription?.close()
         subscription = nil
         command = nil
@@ -176,6 +244,7 @@ final class WorkspaceHistoryModel {
         older = .end
         rows = []
         composer.updateAvailability(.checking)
+        composer.bindDraftSource(nil)
         attachment?.updateAvailability(false)
         attachment?.remove()
         attachment?.bindUpload(nil)
@@ -185,10 +254,12 @@ final class WorkspaceHistoryModel {
                 currentObservation = nil
                 receivedAttachmentPreview?.setAccess(false)
                 receivedAttachmentPreview = nil
+                files = nil
                 subscription = nil
                 command = nil
                 resetActions()
                 if status != .accessLost { composer.updateAvailability(.checking) }
+                composer.bindDraftSource(nil)
                 attachment?.updateAvailability(false)
                 attachment?.remove()
                 attachment?.bindUpload(nil)
@@ -200,6 +271,8 @@ final class WorkspaceHistoryModel {
             defer { opened.close() }
             guard accepts(observation) else { return }
             subscription = opened
+            files = opened.files
+            composer.bindDraftSource(opened.textDraft)
             receivedAttachmentPreview = opened.receivedAttachmentPreview.map { .init(route: route, source: $0) }
             attachment?.bindUpload(opened.startAttachmentUpload)
 
@@ -221,10 +294,61 @@ final class WorkspaceHistoryModel {
         guard !Task.isCancelled, status != .accessLost else { return }
 
         // Закрытый поток больше не подтверждает, что историю можно показывать.
+        closeQuoteSource()
         rows = []
         older = .end
         status = .failed
     }
+
+    /// Передаёт только непрочитанные строки актуального снимка или отзывает отчёт.
+    func reportVisibleRows(_ visible: Set<String>?) {
+        guard let subscription, let observation = currentObservation, accepts(observation) else { return }
+        guard let visible, status == .ready else {
+            subscription.reportVisibleRows(nil)
+            return
+        }
+        let ids = rows.compactMap { row in
+            row.delivery == .confirmed && row.unread && visible.contains(row.id) ? row.id : nil
+        }
+        subscription.reportVisibleRows(ids)
+    }
+
+    /// Открывает проверенное ядром окно и сообщает, если непрочитанных нет.
+    func openFirstUnread() async {
+        guard status == .ready, !findingFirstUnread, firstUnreadPosition == nil,
+              let subscription, let open = subscription.openFirstUnread,
+              let observation = currentObservation, accepts(observation) else { return }
+        findingFirstUnread = true
+        firstUnreadMessage = nil
+        defer { if currentObservation == observation { findingFirstUnread = false } }
+        do {
+            let id = try await open()
+            if accepts(observation), id == nil { firstUnreadMessage = String(localized: "No unread messages") }
+        } catch {
+            if accepts(observation) { firstUnreadMessage = String(localized: "Couldn’t open unread messages") }
+        }
+    }
+
+    /// Завершает переход в той же подписке, ожидая обработки команды ядром.
+    func finishFirstUnread(_ position: WorkspaceFirstUnreadPosition, cancel: Bool) async -> Bool {
+        guard let subscription, let observation = currentObservation, accepts(observation),
+              firstUnreadPosition == position else { return false }
+        do {
+            guard let finish = cancel ? subscription.cancelFirstUnread : subscription.confirmFirstUnread else { return false }
+            try await finish(position.token)
+            return accepts(observation)
+        } catch {
+            if accepts(observation) {
+                firstUnreadMessage = String(localized: "Couldn’t open unread messages")
+                // Закрытая подписка не оставляет блокировку отметки прочтения.
+                subscription.close()
+            }
+            return false
+        }
+    }
+
+    /// Закрывает сообщение о результате поиска.
+    func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
     /// Передаёт текст ядру через активную подписку на точный маршрут.
     func sendText(_ markdown: String) async throws -> String {
@@ -238,9 +362,80 @@ final class WorkspaceHistoryModel {
         row.actions(in: route, enabled: status == .ready)
     }
 
+    /// Предлагает пересылку для актуальной подтверждённой строки.
+    func canForward(_ id: String) -> Bool {
+        guard status == .ready, subscription?.forward != nil,
+              let observation = currentObservation, accepts(observation) else { return false }
+        return rows.contains { $0.id == id && $0.delivery == .confirmed && $0.forwardable }
+    }
+
+    /// Связывает лист со снимком строки и операциями той же подписки.
+    func forwardRequest(for id: String) -> WorkspaceForwardRequest? {
+        guard canForward(id), let forward = subscription?.forward else { return nil }
+        return WorkspaceForwardRequest(messageID: id, source: forward)
+    }
+
+    /// Меню доступно для подтверждённой строки точной темы обычного редактора.
+    func canReply(to row: WorkspaceHistoryRow) -> Bool {
+        guard status == .ready, composer.availability == .ready, let replyTopic,
+              let observation = currentObservation, accepts(observation) else { return false }
+        return row.delivery == .confirmed && row.replyTopic == replyTopic && editMode == nil
+            && !composer.isSubmitting && attachment?.hasPendingAttachment != true
+    }
+
+    /// Повторно проверяет строку из меню после возможной смены окна истории.
+    func reply(to row: WorkspaceHistoryRow) {
+        guard let current = rows.first(where: { $0.id == row.id }), canReply(to: current) else { return }
+        composer.selectReply(current.id)
+    }
+
+    /// Берёт предпросмотр из самого свежего видимого снимка.
+    var replyPreview: WorkspaceHistoryRow? {
+        guard let replySource = composer.replySource, let replyTopic else { return nil }
+        return rows.first { $0.id == replySource && $0.replyTopic == replyTopic && $0.delivery == .confirmed }
+    }
+
+    /// Открывает точный оригинал. Запоздавший ответ не меняет отключённый экран.
+    func openQuoteSource(_ source: String, quotedID: String?) async {
+        guard status == .ready, let open = subscription?.openQuoteSource,
+              let observation = currentObservation, accepts(observation) else { return }
+        let request = UUID()
+        let liveOriginal = rows.first(where: { $0.id == source })
+        quoteSourceRequest = request
+        failedToOpenQuote = false
+        do {
+            let row = try await open(source, quotedID)
+            guard accepts(observation), status == .ready, quoteSourceRequest == request,
+                  row.id == source else { return }
+            if liveOriginal != nil, !rows.contains(where: { $0.id == source && $0.body == row.body }) { return }
+            openedQuote = row
+        } catch {
+            if accepts(observation), status == .ready, quoteSourceRequest == request {
+                failedToOpenQuote = true
+            }
+        }
+    }
+
+    /// Закрывает показ оригинала и отзывает незавершённый запрос.
+    func closeQuoteSource() {
+        quoteSourceRequest = nil
+        openedQuote = nil
+        failedToOpenQuote = false
+    }
+
     /// Открывает только ссылку текущей истории, включая точный маршрут и сообщение.
     func openReceivedAttachment(_ attachment: WorkspaceReceivedAttachment, in row: WorkspaceHistoryRow) {
         receivedAttachmentPreview?.open(.init(route: route, messageID: row.id, referenceID: attachment.id))
+    }
+
+    /// Отбрасывает запоздавшую ссылку после смены снимка или маршрута.
+    func copyLink(_ request: WorkspaceMessageActions.Request) async -> String? {
+        guard request.action == .copyLink, request.target.route == route, status == .ready,
+              let observation = currentObservation, accepts(observation), let subscription,
+              let row = rows.first(where: { $0.id == request.target.messageID && $0.copyLink && $0.delivery == .confirmed }) else { return nil }
+        guard let value = try? await subscription.copyLink(row.id),
+              accepts(observation), status == .ready, rows.contains(row) else { return nil }
+        return value
     }
 
     /// Повторно проверяет строку и отправляет команду по подписке этого экрана.
@@ -251,6 +446,22 @@ final class WorkspaceHistoryModel {
               let actions = actions(for: row) else { return }
 
         switch request.action {
+        case .copyLink:
+            return // Буфер меняет экран после проверки его видимости.
+        case .delete:
+            guard actions.deleteRequest == request, !pendingActions.contains(request) else { return }
+            pendingActions.insert(request)
+            actionFailure = nil
+            defer {
+                if accepts(observation) { pendingActions.remove(request) }
+            }
+            do {
+                try await subscription.deleteMessage(row.id)
+            } catch {
+                if accepts(observation), status == .ready {
+                    actionFailure = error as? WorkspaceMessageActionFailure ?? .deleteFailed
+                }
+            }
         case .edit:
             guard !pendingActions.contains(request),
                   let mode = WorkspaceMessageEditMode(actions: actions, route: route) else { return }
@@ -258,9 +469,8 @@ final class WorkspaceHistoryModel {
             editUpdatedAt = row.updatedAt
             editMode = mode
         case let .reaction(emojiID, _):
-            guard let emoji = (actions.reactions.map(\.emoji) + actions.quickEmoji)
-                .first(where: { $0.id == emojiID }),
-                  actions.toggle(emoji) == request,
+            let emoji = WorkspaceMessageReactionEmoji(serverID: emojiID)
+            guard emoji.id == emojiID, actions.toggle(emoji) == request,
                   !actions.isReactionPending(emojiID, in: pendingActions) else { return }
             pendingActions.insert(request)
             actionFailure = nil
@@ -375,6 +585,15 @@ final class WorkspaceHistoryModel {
     /// Скрывает содержимое сразу при отзыве доступа, включая уже отрисованные строки.
     private func apply(_ update: WorkspaceHistorySnapshot) {
         status = update.status
+        firstUnreadPosition = update.firstUnreadPosition
+        let openedOriginalChanged = openedQuote.map { opened in
+            rows.contains { $0.id == opened.id }
+                && !update.rows.contains { $0.id == opened.id && $0.body == opened.body }
+        } ?? false
+        if status != .ready || replyTopic != update.replyTopic || openedOriginalChanged {
+            closeQuoteSource()
+        }
+        replyTopic = update.replyTopic
         if status == .ready {
             let targets = update.rows.flatMap { row in
                 row.receivedAttachments.map {

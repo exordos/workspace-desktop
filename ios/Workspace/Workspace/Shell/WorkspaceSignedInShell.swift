@@ -1,5 +1,29 @@
 import SwiftUI
 
+/// Доступность вкладки для наблюдений истории в сохранённых стеках.
+private struct WorkspaceHistoryTabActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+extension EnvironmentValues {
+    var workspaceHistoryTabActive: Bool {
+        get { self[WorkspaceHistoryTabActiveKey.self] }
+        set { self[WorkspaceHistoryTabActiveKey.self] = newValue }
+    }
+}
+
+/// Переключение канала заменяет текущий маршрут в стеке мессенджера.
+private struct WorkspaceSelectChannelKey: EnvironmentKey {
+    static let defaultValue: ((UUID) -> Void)? = nil
+}
+
+extension EnvironmentValues {
+    var workspaceSelectChannel: ((UUID) -> Void)? {
+        get { self[WorkspaceSelectChannelKey.self] }
+        set { self[WorkspaceSelectChannelKey.self] = newValue }
+    }
+}
+
 /// Показывает доступные экраны в системной нижней навигации.
 struct WorkspaceSignedInShell<SectionRoot: View>: View {
     private let scope: WorkspaceSignedInScope
@@ -68,6 +92,8 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
                 NavigationStack(path: path(for: section)) {
                     sectionRoot(section)
                 }
+                .environment(\.workspaceHistoryTabActive, currentNavigation.selection == section)
+                .environment(\.workspaceSelectChannel, section == .messenger ? selectChannel : nil)
                 .tabItem {
                     Label(section.title, systemImage: section.systemImage)
                 }
@@ -83,6 +109,15 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
             updated.openTopic(topic)
             navigation = updated
         }
+    }
+
+    /// В колонке выбранный канал занимает единственную позицию над каталогом.
+    private func selectChannel(_ id: UUID) {
+        var path = NavigationPath()
+        path.append(WorkspaceFolderChannelRoute.channel(id))
+        var updated = currentNavigation
+        updated.setPath(path, for: .messenger)
+        navigation = updated
     }
 
     /// Применяет доступность сразу, в том числе в кадре до вызова onChange.

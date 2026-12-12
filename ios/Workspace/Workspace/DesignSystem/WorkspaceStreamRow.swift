@@ -1,0 +1,91 @@
+import SwiftUI
+
+/// Строка каталога показывает данные чата или стрима, подготовленные экраном.
+struct WorkspaceStreamRow<Avatar: View>: View {
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    let title: String
+    var topicTitle: String? = nil
+    let preview: String?
+    let time: String?
+    let unreadCount: UInt64?
+    let isPinned: Bool
+    var isSelected: Bool = false
+    @ViewBuilder let avatar: () -> Avatar
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            content
+            if dynamicTypeSize.isAccessibilitySize { metadata }
+        }
+        .foregroundStyle(WorkspaceColors.primaryText)
+        .padding(WorkspaceMetrics.Chat.rowPadding)
+        .frame(maxWidth: .infinity, minHeight: WorkspaceMetrics.Chat.rowMinHeight, alignment: .leading)
+        .background(
+            isSelected ? WorkspaceColors.Chat.rowFill : Color.clear,
+            in: RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
+        )
+        .accessibilityElement(children: .combine)
+    }
+
+    private var content: some View {
+        HStack(alignment: .center, spacing: WorkspaceMetrics.Chat.rowSpacing) {
+            avatar()
+                .frame(width: 40, height: 40)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Text(verbatim: title)
+                    if let topicTitle, !topicTitle.isEmpty {
+                        Text(verbatim: "# \(topicTitle)")
+                    }
+                }
+                .font(.system(.footnote).weight(.medium))
+                .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+
+                if let preview, !preview.isEmpty {
+                    Text(verbatim: preview)
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                        .font(.system(.caption))
+                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !dynamicTypeSize.isAccessibilitySize {
+                metadata
+            }
+        }
+    }
+
+    private var metadata: some View {
+            VStack(alignment: .trailing, spacing: 0) {
+                HStack(spacing: 8) {
+                    if isPinned {
+                        Image(systemName: "pin.fill")
+                            .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                            .accessibilityLabel("Pinned in folder")
+                    }
+                    if let unreadCount, unreadCount > 0 {
+                        Text(verbatim: String(unreadCount))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 5)
+                            .background(Color.red, in: Capsule())
+                            .accessibilityHidden(true)
+                    }
+                }
+                .font(.system(.caption))
+                .frame(minHeight: 20, alignment: .trailing)
+
+                if let time, !time.isEmpty {
+                    Text(verbatim: time)
+                        .font(.system(.caption))
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                        .lineLimit(1)
+                }
+            }
+            .fixedSize(horizontal: true, vertical: false)
+    }
+
+}

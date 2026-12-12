@@ -15,6 +15,27 @@ extension WorkspaceFolderChannelSource {
                 let folders = try auth.subscribeToFolders(owner: owner, generation: generation)
                 defer { folders.close() }
                 try folders.retry()
+            },
+            execute: { command in
+                do {
+                    let folders = try auth.subscribeToFolders(owner: owner, generation: generation)
+                    defer { folders.close() }
+                    try await folders.execute(command: command)
+                } catch SessionError.Closed, SessionError.SessionUnavailable, SessionError.LogoutPending {
+                    throw MobileFolderCommandError.StaleSession
+                }
+            },
+            createTopic: { streamID, topicID, name in
+                try await auth.createMobileTopic(owner: owner, generation: generation,
+                    streamId: streamID.uuidString, topicId: topicID.uuidString, name: name)
+            },
+            renameTopic: { streamID, topicID, name in
+                try await auth.renameMobileTopic(owner: owner, generation: generation,
+                    streamId: streamID.uuidString, topicId: topicID.uuidString, name: name)
+            },
+            setTopicNotifications: { streamID, topicID, mode in
+                try await auth.setMobileTopicNotifications(owner: owner, generation: generation,
+                    streamId: streamID.uuidString, topicId: topicID.uuidString, mode: mode)
             }
         )
     }
@@ -31,6 +52,7 @@ private extension WorkspaceFolderChannelSnapshot {
         status = switch mobile.status {
         case .pending, .needsRefresh: .loading
         case .ready: .ready
+        case .refreshFailed: .failed
         }
         folders = mobile.folders?.compactMap { folder in
             guard let id = UUID(uuidString: folder.id) else { return nil }
@@ -47,9 +69,24 @@ private extension WorkspaceFolderChannelSnapshot {
 private extension WorkspaceFolderChannelFolder {
     /// Переносит строки в порядке Rust, пропуская только некорректные адреса.
     init(mobile: MobileFolder, id: ID, title: String) {
-        self.init(id: id, title: title, unreadCount: mobile.unread, rows: mobile.rows.compactMap {
-            WorkspaceFolderChannelRow(mobile: $0)
-        })
+        var rows: [WorkspaceFolderChannelRow] = []
+        var items: [WorkspaceFolderChannelRow.ID: WorkspaceFolderChannelItem] = [:]
+        for mobileRow in mobile.rows {
+            guard let row = WorkspaceFolderChannelRow(mobile: mobileRow) else { continue }
+            rows.append(row)
+            if let itemID = mobileRow.itemId {
+                items[row.id] = WorkspaceFolderChannelItem(id: itemID, pinned: mobileRow.pinned)
+            }
+        }
+        self.init(
+            id: id,
+            title: title,
+            unreadCount: mobile.unread,
+            rows: rows,
+            isCustom: mobile.isCustom,
+            allowsPin: mobile.allowsPin,
+            items: items
+        )
     }
 }
 
@@ -59,10 +96,13 @@ private extension WorkspaceFolderChannelRow {
         let date = mobile.lastMessageAt.flatMap(workspaceMessengerDate)
         switch mobile.kind {
         case .direct:
-            self = .chat(
-                .init(id: mobile.id, title: mobile.title, preview: mobile.preview, lastMessageAt: date),
-                unreadCount: mobile.unread
+            var chat = WorkspaceChatListRow(
+                id: mobile.id, title: mobile.title, preview: mobile.preview, lastMessageAt: date
             )
+            chat.defaultTopicID = mobile.defaultTopicId.flatMap(UUID.init(uuidString:))
+            chat.peerUsername = mobile.peerUsername
+            chat.peerEmail = mobile.peerEmail
+            self = .chat(chat, unreadCount: mobile.unread)
         case .channel:
             guard let id = UUID(uuidString: mobile.id) else { return nil }
             self = .channel(.init(
@@ -86,7 +126,9 @@ private extension WorkspaceFolderChannelTopic {
             title: mobile.title,
             preview: mobile.preview,
             lastMessageAt: mobile.lastMessageAt.flatMap(workspaceMessengerDate),
-            unreadCount: mobile.unread
+            unreadCount: mobile.unread,
+            notificationMode: mobile.notificationMode,
+            notificationChoices: mobile.notificationChoices
         )
     }
 }

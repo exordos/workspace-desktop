@@ -241,6 +241,86 @@ impl LatestHistoryOpening<'_> {
 }
 
 impl MessengerSource {
+    /// Сверяет новый край окна и читает хвост заново, если опорные строки исчезли.
+    pub async fn refresh_history_newer(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        window_id: i64,
+    ) -> Result<HistoryWindow, OpenHistoryError> {
+        self.verify_conversation_access(sync, owner, generation, scope)
+            .await?;
+        let read_window = || {
+            sync.refresh_history_window(owner, generation, scope, window_id)?
+                .ok_or(OpenHistoryError::StaleWindow)
+        };
+        let guard = sync.prepare_history_page(
+            owner,
+            generation,
+            scope,
+            HistoryPageTarget::RecheckNewer { window_id },
+        )?;
+        let current = sync.refresh_history_window(owner, generation, scope, window_id)?;
+        let (Some(mut guard), Some(current)) = (guard, current) else {
+            // Подтверждённый разговор мог потерять окно после удаления или переноса строк.
+            return self
+                .load_latest_history(sync, owner, generation, scope)
+                .await;
+        };
+        if current.messages.is_empty() {
+            return self
+                .load_latest_history(sync, owner, generation, scope)
+                .await;
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        // Если маркер страницы удалён, пробуем ближайшую живую строку из этого окна.
+        let markers = guard.marker().map(str::to_owned).into_iter().chain(
+            current
+                .messages
+                .iter()
+                .rev()
+                .take(2)
+                .map(|message| message.id.to_string()),
+        );
+        let mut tried = HashSet::new();
+        for marker in markers.filter(|marker| tried.insert(marker.clone())) {
+            let response = self
+                .rest
+                .ascending_page(owner, &token, scope, &marker)
+                .await;
+            auth.with_active_generation(owner, generation, || ())?;
+            let page = match response {
+                Err(OpenHistoryError::MessageMissing) => continue,
+                other => other?,
+            };
+            self.verify_legacy_encrypted_messages(
+                sync,
+                owner,
+                generation,
+                &token,
+                &mut guard,
+                &page.messages,
+            )
+            .await?;
+            let outcome =
+                sync.save_history_page(guard, &page.messages, HistoryPageEdges::Extend(page.edge))?;
+            if outcome != HistoryPageOutcome::Saved(window_id) {
+                return Err(OpenHistoryError::StaleWindow);
+            }
+            return read_window();
+        }
+        // Все опорные строки исчезли. Повторно проверяем область перед чтением хвоста.
+        self.verify_conversation_access(sync, owner, generation, scope)
+            .await?;
+        self.load_latest_history(sync, owner, generation, scope)
+            .await
+    }
+
     /// Сверяет флаги в открытом окне после события с неточной областью прочитанного.
     pub async fn refresh_history_read(
         &self,

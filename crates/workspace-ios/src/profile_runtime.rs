@@ -14,9 +14,11 @@ use crate::session::SessionError;
 /// Управляет рабочим потоком системного профиля.
 pub(crate) struct ProfileRuntime {
     pub(crate) catalog: ChatCatalog, // Подписки и очередь повторов общего каталога.
-    wake: mpsc::Sender<()>,          // Один ожидающий сигнал возврата приложения.
-    stop: watch::Sender<()>,         // Закрытие канала останавливает каталог и поток событий.
-    thread: thread::JoinHandle<()>,  // Рабочий поток освобождает профиль после остановки.
+    #[cfg(any(target_os = "ios", test))]
+    pub(crate) executor: tokio::runtime::Handle, // Выполняет принятые Core команды после закрытия экрана.
+    wake: mpsc::Sender<()>,  // Один ожидающий сигнал возврата приложения.
+    stop: watch::Sender<()>, // Закрытие канала останавливает каталог и поток событий.
+    thread: thread::JoinHandle<()>, // Рабочий поток освобождает профиль после остановки.
 }
 
 impl ProfileRuntime {
@@ -31,6 +33,7 @@ impl ProfileRuntime {
             .enable_all()
             .build()
             .map_err(|_| SessionError::WorkerUnavailable)?;
+        let handle = executor.handle().clone();
         let (catalog, startup) = chat_catalog(catalog);
         let (stop, mut catalog_stop) = watch::channel(());
         let mut realtime_stop = catalog_stop.clone();
@@ -69,6 +72,7 @@ impl ProfileRuntime {
             .map_err(|_| SessionError::WorkerUnavailable)?;
         Ok(Self {
             catalog,
+            executor: handle,
             wake,
             stop,
             thread,

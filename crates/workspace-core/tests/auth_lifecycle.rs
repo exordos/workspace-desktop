@@ -15,7 +15,7 @@ use futures::{StreamExt, executor::block_on, task::noop_waker_ref};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 use workspace_core::auth::{
     AccountRecord, AccountStore, Auth, AuthError, Clock, IamClient, IamError, IamProject, IamToken,
-    SecretStore, Service, SessionStatus, StoreError,
+    JsonAccountStore, SecretStore, Service, SessionStatus, StoreError,
 };
 use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
 use workspace_core::notification_target::{NotificationTarget, NotificationTargetError};
@@ -587,6 +587,15 @@ impl Fixture {
         )
     }
 
+    /// Открывает тот же профиль с настоящими файлами и прежним тестовым секретным хранилищем.
+    fn open_json_auth(&self, directory: &std::path::Path) -> Auth {
+        Auth::new(
+            self.iam.clone(),
+            Arc::new(JsonAccountStore::open(directory).unwrap()),
+            self.stores.clone(),
+        )
+    }
+
     /// Проходит оба шага входа и возвращает контекст тестового пользователя.
     fn login(&self, user: &str) -> OwnerContext {
         self.login_at(SERVER, user)
@@ -600,6 +609,218 @@ impl Fixture {
             .unwrap();
         self.auth.complete_login(attempt.id, "project").unwrap()
     }
+}
+
+/// Восстанавливает выбранный аккаунт из профиля и отклоняет запись со старым контекстом.
+#[test]
+fn preferred_account_survives_restart_and_requires_active_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|user, _| Ok(project_token(user, "restored", None)));
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation_a) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, generation_b) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation_a).unwrap();
+    auth.save_preferred_account(&b, generation_b).unwrap();
+
+    let mut wrong_owner = a.clone();
+    wrong_owner.project_id = "another-project".to_owned();
+    assert_eq!(
+        auth.save_preferred_account(&wrong_owner, generation_a),
+        Err(AuthError::SessionUnavailable)
+    );
+    let next_a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    auth.complete_login(next_a.id, "project").unwrap();
+    assert_eq!(
+        auth.save_preferred_account(&a, generation_a),
+        Err(AuthError::SessionUnavailable)
+    );
+    drop(auth);
+
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(
+        auth.preferred_account().unwrap(),
+        Some(b.account_id.clone())
+    );
+    block_on(auth.restore()).unwrap();
+    let restored = auth
+        .snapshot()
+        .into_iter()
+        .find(|session| session.context == b)
+        .unwrap();
+    assert_eq!(restored.status, SessionStatus::Active);
+    auth.logout_generation(&b, restored.generation).unwrap();
+    assert_eq!(
+        auth.save_preferred_account(&b, restored.generation),
+        Err(AuthError::SessionUnavailable)
+    );
+    let remaining = auth.snapshot().pop().unwrap();
+    assert_eq!(remaining.context, a);
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    assert_eq!(
+        auth.save_fallback_account(&remaining.context, remaining.generation),
+        Ok(a.account_id.clone())
+    );
+    drop(auth);
+    assert_eq!(
+        fixture
+            .open_json_auth(directory.path())
+            .preferred_account()
+            .unwrap(),
+        Some(a.account_id)
+    );
+}
+
+/// После выхода из последнего аккаунта выбор удаляется без участия оболочки.
+#[test]
+fn preferred_account_clears_on_logout_without_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    auth.logout_generation(&a, generation).unwrap();
+    drop(auth);
+
+    assert!(!directory.path().join("preferred-account.json").exists());
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    block_on(auth.restore()).unwrap();
+    assert!(auth.snapshot().is_empty());
+}
+
+/// После прерывания между выходом и переключением сохраняет пустой выбор, пока запасной вход офлайн.
+#[test]
+fn preferred_account_reopens_with_offline_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|user, _| {
+        if user == "b" {
+            Err(IamError::Temporary)
+        } else {
+            Ok(project_token(user, "restored", None))
+        }
+    });
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation_a) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, _) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation_a).unwrap();
+    auth.logout_generation(&a, generation_a).unwrap();
+    drop(auth); // Приложение завершилось до сохранения запасного входа.
+
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    block_on(auth.restore()).unwrap();
+    let offline = auth.snapshot().pop().unwrap();
+    assert_eq!(offline.context, b);
+    assert_eq!(offline.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(
+        auth.save_fallback_account(&b, offline.generation),
+        Err(AuthError::SessionUnavailable)
+    );
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, generation_b) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&b, generation_b).unwrap();
+    drop(auth);
+
+    let auth = fixture.open_json_auth(directory.path());
+    block_on(auth.restore()).unwrap();
+    assert_eq!(
+        auth.snapshot()[0].status,
+        SessionStatus::TemporarilyUnavailable
+    );
+    let c = auth.begin_login(SERVER, "c", "password", None).unwrap();
+    let (c, generation_c) = auth
+        .complete_login_with_generation(c.id, "project")
+        .unwrap();
+    assert_eq!(
+        auth.save_fallback_account(&c, generation_c),
+        Ok(b.account_id.clone())
+    );
+    assert_eq!(auth.preferred_account().unwrap(), Some(b.account_id));
+}
+
+/// При восстановлении чистит сохранённую отметку о выходе и устаревший выбор.
+#[test]
+fn preferred_account_clears_when_restore_finishes_tombstone() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        auth.logout_generation(&a, generation),
+        Err(AuthError::LogoutPending)
+    );
+    drop(auth); // Приложение завершилось после записи отметки, до удаления секрета.
+
+    let preference = directory.path().join("preferred-account.json");
+    assert!(preference.exists());
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    assert!(!preference.exists());
+    block_on(auth.restore()).unwrap();
+    assert!(auth.snapshot().is_empty());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+}
+
+/// Проверяет, что повторный вход после незавершённого выхода не возвращает старый выбор.
+#[test]
+fn preferred_account_stays_cleared_on_login_over_tombstone() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let attempt = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(attempt.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        auth.logout_generation(&a, generation),
+        Err(AuthError::LogoutPending)
+    );
+
+    let attempt = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (signed_in, new_generation) = auth
+        .complete_login_with_generation(attempt.id, "project")
+        .unwrap();
+    assert_eq!(signed_in.account_id, a.account_id);
+    assert_ne!(new_generation, generation);
+    assert_eq!(auth.preferred_account().unwrap(), None);
+
+    auth.save_preferred_account(&signed_in, new_generation)
+        .unwrap();
+    assert_eq!(
+        auth.preferred_account().unwrap(),
+        Some(signed_in.account_id)
+    );
 }
 
 /// Проверяет отказ при неизвестном проекте, отмене и истечении попытки.

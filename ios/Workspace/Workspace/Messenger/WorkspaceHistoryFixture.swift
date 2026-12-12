@@ -63,7 +63,8 @@ extension WorkspaceHistorySource {
                 receivedAttachmentPreview: receivedAttachments ? .init(acquire: { target in
                     try await fixture.preview(target)
                 }) : nil,
-                editText: { try await fixture.editText(id: $0, expectedBody: $1, expectedUpdatedAt: $2, text: $3) }
+                editText: { try await fixture.editText(id: $0, expectedBody: $1, expectedUpdatedAt: $2, text: $3) },
+                deleteMessage: { try await fixture.deleteMessage(id: $0) }
             )
         }
     }
@@ -110,6 +111,7 @@ private actor HistoryFixtureFeed {
     private var status: WorkspaceHistorySnapshot.Status = .loading
     private var outgoing: [WorkspaceHistoryRow] = []
     private var changedRows: [String: WorkspaceHistoryRow] = [:]
+    private var deletedIDs: Set<String> = []
     private var visibleRows: [WorkspaceHistoryRow] = []
 
     init(route: WorkspaceHistoryRoute, receivedAttachments: Bool) {
@@ -177,6 +179,7 @@ private actor HistoryFixtureFeed {
             direction: row.direction,
             delivery: delivery,
             editable: delivery == .confirmed && row.receivedAttachments.isEmpty,
+            deletable: delivery == .confirmed,
             receivedAttachments: row.receivedAttachments
         )
         publish(status: status)
@@ -207,8 +210,17 @@ private actor HistoryFixtureFeed {
         }
         changedRows[id] = .init(
             id: row.id, body: text, sentAt: row.sentAt, direction: row.direction, delivery: row.delivery,
-            reactions: row.reactions, editable: true, updatedAt: UUID().uuidString
+            reactions: row.reactions, editable: true, deletable: row.deletable, updatedAt: UUID().uuidString
         )
+        publish(status: status)
+    }
+
+    /// Убирает подтверждённую строку из синтетических снимков, включая следующую страницу.
+    func deleteMessage(id: String) throws {
+        guard status == .ready, visibleRows.contains(where: { $0.id == id && $0.deletable }) else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        deletedIDs.insert(id)
         publish(status: status)
     }
 
@@ -216,7 +228,7 @@ private actor HistoryFixtureFeed {
     private func publish(status: WorkspaceHistorySnapshot.Status) {
         self.status = status
         let populatedRoute = switch route.conversation {
-        case let .direct(chatID): chatID.rawValue == "fixture-1"
+        case let .direct(chatID), let .directMention(chatID, _): chatID.rawValue == "fixture-1"
         case .topic: true
         }
         let hasMessages = populatedRoute && status == .ready
@@ -234,10 +246,11 @@ private actor HistoryFixtureFeed {
                 delivery: .confirmed,
                 reactions: number == 40 ? [.init(emoji: .init(serverID: "thumbs_up"), count: 2, isOwn: false)] : [],
                 editable: !number.isMultiple(of: 2),
+                deletable: !number.isMultiple(of: 2),
                 receivedAttachments: number == 40 && receivedAttachments ? [Self.attachment] : []
             )
         } : []
-        visibleRows = (rows + outgoing).map { changedRows[$0.id] ?? $0 }
+        visibleRows = (rows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
         feed.continuation.yield(.init(
             route: route,
             status: status,

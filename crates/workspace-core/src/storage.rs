@@ -15,6 +15,8 @@ mod quick_reactions;
 
 pub(crate) use avatars::{AvatarEvent, AvatarFence, AvatarSnapshot};
 pub(crate) use catalog_messages::{CatalogMessage, CatalogSnapshot};
+pub use drafts::single_whole_reply;
+pub(crate) use drafts::{ComposerDraftMatch, is_mobile_draft};
 pub use drafts::{
     DraftAccess, DraftListEntry, DraftOpening, DraftReplies, DraftReply, DraftScope, DraftVersion,
     DraftWriteOutcome, PlaintextDraft,

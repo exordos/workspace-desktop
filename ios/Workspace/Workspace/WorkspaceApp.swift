@@ -155,6 +155,8 @@ struct WorkspaceSignedInContent: View {
     let scope: WorkspaceSignedInScope
     let chatSource: WorkspaceChatListSource
     let historySource: (WorkspaceHistoryRoute) -> WorkspaceHistorySource
+    var mentionSource: WorkspaceMentionsSource?
+    var draftsSource: WorkspaceDraftsSource?
     var folderSource: WorkspaceFolderChannelSource?
     var mailSource: WorkspaceMailSource?
     var calendarSource: WorkspaceCalendarSource?
@@ -241,6 +243,32 @@ private struct WorkspaceSignedInCatalog: View {
                 }
             )
             .workspaceDirectHistory(scopeID: scopeID, source: content.historySource)
+            .toolbar {
+                if content.draftsSource != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NavigationLink(value: WorkspaceDraftsDestination()) {
+                            Label("Drafts", systemImage: "doc.text")
+                        }
+                    }
+                }
+                if content.mentionSource != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NavigationLink(value: WorkspaceMentionsDestination()) {
+                            Label("Mentions", systemImage: "at")
+                        }
+                    }
+                }
+            }
+            .navigationDestination(for: WorkspaceDraftsDestination.self) { _ in
+                if let source = content.draftsSource {
+                    WorkspaceDraftsScreen(scopeID: scopeID, source: source, folders: folders)
+                }
+            }
+            .navigationDestination(for: WorkspaceMentionsDestination.self) { _ in
+                if let source = content.mentionSource {
+                    WorkspaceMentionsScreen(scopeID: scopeID, source: source, folders: folders)
+                }
+            }
         } else {
             WorkspaceChatListScreen(scopeID: scopeID, source: content.chatSource, historySource: content.historySource)
         }

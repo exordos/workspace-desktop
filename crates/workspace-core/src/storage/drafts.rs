@@ -123,6 +123,16 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), StorageError> {
     if !has_write_order {
         connection.execute_batch("ALTER TABLE messenger_drafts ADD COLUMN write_order INTEGER;")?;
     }
+    let has_composer_text: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messenger_drafts') WHERE name = 'composer_text')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_composer_text {
+        connection.execute_batch(
+            "ALTER TABLE messenger_drafts ADD COLUMN composer_text INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
     protected::initialize(connection)
 }
 
@@ -183,8 +193,20 @@ impl Storage {
         access: &DraftAccess,
         draft_id: Option<Uuid>,
     ) -> Result<Option<PlaintextDraft>, StorageError> {
+        Ok(self
+            .read_composer_draft(access, draft_id, false)?
+            .map(|(draft, _)| draft))
+    }
+
+    /// Читает черновик с признаком буквального ввода. При text_only пропускает сложные записи.
+    pub(crate) fn read_composer_draft(
+        &self,
+        access: &DraftAccess,
+        draft_id: Option<Uuid>,
+        text_only: bool,
+    ) -> Result<Option<(PlaintextDraft, bool)>, StorageError> {
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        Self::read_plaintext_draft_locked(&mut connection, access, draft_id)
+        Self::read_plaintext_draft_locked(&mut connection, access, draft_id, text_only)
     }
 
     /// Читает локальный снимок только для обычной темы, присутствующей в сохранённом каталоге.
@@ -195,26 +217,58 @@ impl Storage {
         scope: DraftScope,
         draft_id: Option<Uuid>,
     ) -> Result<Option<Option<PlaintextDraft>>, StorageError> {
+        Ok(self
+            .read_catalog_composer_draft(
+                owner,
+                crate::storage::HistoryScope {
+                    stream_id: scope.stream_id,
+                    topic_id: Some(scope.topic_id),
+                },
+                draft_id,
+                false,
+            )?
+            .map(|draft| draft.map(|(draft, _)| draft)))
+    }
+
+    /// Разрешает тему из локального каталога только для чтения черновика.
+    pub(crate) fn read_catalog_composer_draft(
+        &self,
+        owner: &OwnerContext,
+        history: crate::storage::HistoryScope,
+        draft_id: Option<Uuid>,
+        text_only: bool,
+    ) -> Result<Option<Option<(PlaintextDraft, bool)>>, StorageError> {
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let catalog = super::catalog_counts::read_catalog(&connection, owner)?;
-        let allowed = catalog.as_ref().is_some_and(|chats| {
-            chats.iter().any(|chat| {
-                chat.id == scope.stream_id
-                    && chat.metadata.encrypted == Some(false)
-                    && (chat.topics.iter().any(|topic| topic.id == scope.topic_id)
-                        || (chat.direct && chat.metadata.default_topic_id == Some(scope.topic_id)))
-            })
+        let topic_id = catalog.as_ref().and_then(|chats| {
+            let chat = chats.iter().find(|chat| {
+                chat.id == history.stream_id && chat.metadata.encrypted == Some(false)
+            })?;
+            match history.topic_id {
+                Some(topic_id)
+                    if chat.topics.iter().any(|topic| topic.id == topic_id)
+                        || (chat.direct && chat.metadata.default_topic_id == Some(topic_id)) =>
+                {
+                    Some(topic_id)
+                }
+                None if chat.direct => chat.metadata.default_topic_id,
+                _ => None,
+            }
         });
-        if !allowed {
+        let Some(topic_id) = topic_id else {
             return Ok(None);
-        }
+        };
+        let scope = DraftScope {
+            stream_id: history.stream_id,
+            topic_id,
+        };
         let access = DraftAccess {
             owner: owner.clone(),
             scope,
             revision: access_revision(&connection, owner, scope)?,
         };
         // Каталог и снимок читаются под одной блокировкой, чтобы отзыв не попал между ними.
-        Self::read_plaintext_draft_locked(&mut connection, &access, draft_id).map(Some)
+        Self::read_plaintext_draft_locked(&mut connection, &access, draft_id, text_only).map(Some)
     }
 
     /// Читает черновик под уже захваченной блокировкой базы и проверяет ревизию доступа.
@@ -222,51 +276,57 @@ impl Storage {
         connection: &mut Connection,
         access: &DraftAccess,
         draft_id: Option<Uuid>,
-    ) -> Result<Option<PlaintextDraft>, StorageError> {
+        text_only: bool,
+    ) -> Result<Option<(PlaintextDraft, bool)>, StorageError> {
         let transaction = connection.transaction()?;
         access.verify(&transaction)?;
         let owner = &access.owner;
-        let row = transaction
-            .query_row(
-                "SELECT draft_id, local_version, markdown, reply_context FROM messenger_drafts
+        let result = {
+            let mut query = transaction.prepare(
+                "SELECT draft_id, local_version, markdown, reply_context, composer_text FROM messenger_drafts
                  WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
                  AND project_id = ?4 AND user_id = ?5 AND stream_id = ?6 AND topic_id = ?7
                  AND markdown IS NOT NULL AND (?8 IS NULL OR draft_id = ?8)
-                 ORDER BY write_order DESC NULLS LAST, updated_at DESC NULLS LAST, sequence DESC LIMIT 1",
-                params![
-                    owner.account_id.0,
-                    owner.server,
-                    owner.organization_id,
-                    owner.project_id,
-                    owner.user_id,
-                    access.scope.stream_id.to_string(),
-                    access.scope.topic_id.to_string(),
-                    draft_id.map(|id| id.to_string())
-                ],
-                |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                    ))
-                },
-            )
-            .optional()?;
+                 AND (NOT ?9 OR reply_context IS NULL OR composer_text)
+                 ORDER BY write_order DESC NULLS LAST, updated_at DESC NULLS LAST, sequence DESC",
+            )?;
+            let mut rows = query.query(params![
+                owner.account_id.0,
+                owner.server,
+                owner.organization_id,
+                owner.project_id,
+                owner.user_id,
+                access.scope.stream_id.to_string(),
+                access.scope.topic_id.to_string(),
+                draft_id.map(|id| id.to_string()),
+                text_only,
+            ])?;
+            let mut result = None;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let version: i64 = row.get(1)?;
+                let replies: Option<String> = row.get(3)?;
+                let composer_text = row.get(4)?;
+                let draft = PlaintextDraft {
+                    id: Uuid::parse_str(&id).map_err(|_| StorageError::InvalidDraftRecord)?,
+                    version: u64::try_from(version)
+                        .map_err(|_| StorageError::InvalidDraftRecord)?,
+                    markdown: row.get(2)?,
+                    replies: replies
+                        .as_deref()
+                        .map(serde_json::from_str)
+                        .transpose()
+                        .map_err(|_| StorageError::InvalidDraftRecord)?,
+                };
+                if !text_only || is_mobile_draft(&draft, composer_text) {
+                    result = Some((draft, composer_text));
+                    break;
+                }
+            }
+            result
+        };
         transaction.commit()?;
-        row.map(|(id, version, markdown, replies)| {
-            Ok(PlaintextDraft {
-                id: Uuid::parse_str(&id).map_err(|_| StorageError::InvalidDraftRecord)?,
-                version: u64::try_from(version).map_err(|_| StorageError::InvalidDraftRecord)?,
-                markdown,
-                replies: replies
-                    .as_deref()
-                    .map(serde_json::from_str)
-                    .transpose()
-                    .map_err(|_| StorageError::InvalidDraftRecord)?,
-            })
-        })
-        .transpose()
+        Ok(result)
     }
 
     /// Сохраняет обычный снимок вместе с версией. Пустой текст фиксирует очищенный редактор.
@@ -275,6 +335,16 @@ impl Storage {
         &self,
         access: &DraftAccess,
         draft: &PlaintextDraft,
+    ) -> Result<DraftWriteOutcome, StorageError> {
+        self.save_plaintext_draft_with_origin(access, draft, false)
+    }
+
+    /// Сохраняет ввод из текстового редактора, сохраняя буквальный смысл ссылок.
+    pub(crate) fn save_plaintext_draft_with_origin(
+        &self,
+        access: &DraftAccess,
+        draft: &PlaintextDraft,
+        composer_text: bool,
     ) -> Result<DraftWriteOutcome, StorageError> {
         let version = i64::try_from(draft.version)
             .ok()
@@ -296,7 +366,7 @@ impl Storage {
         let topic = access.scope.topic_id.to_string();
         let previous = transaction
             .query_row(
-                "SELECT stream_id, topic_id, local_version, markdown, reply_context FROM messenger_drafts
+                "SELECT stream_id, topic_id, local_version, markdown, reply_context, composer_text FROM messenger_drafts
                  WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
                  AND project_id = ?4 AND user_id = ?5 AND draft_id = ?6",
                 params![
@@ -314,11 +384,13 @@ impl Storage {
                         row.get::<_, i64>(2)?,
                         row.get::<_, Option<String>>(3)?,
                         row.get::<_, Option<String>>(4)?,
+                        row.get::<_, bool>(5)?,
                     ))
                 },
             )
             .optional()?;
-        if let Some((old_stream, old_topic, old_version, text, old_replies)) = previous {
+        if let Some((old_stream, old_topic, old_version, text, old_replies, old_origin)) = previous
+        {
             if old_stream != stream || old_topic != topic {
                 return Ok(DraftWriteOutcome::ScopeConflict);
             }
@@ -327,7 +399,11 @@ impl Storage {
             };
             match version.cmp(&old_version) {
                 Ordering::Less => return Ok(DraftWriteOutcome::StaleVersion),
-                Ordering::Equal if text == draft.markdown && old_replies == replies => {
+                Ordering::Equal
+                    if text == draft.markdown
+                        && old_replies == replies
+                        && old_origin == composer_text =>
+                {
                     return Ok(DraftWriteOutcome::Unchanged);
                 }
                 Ordering::Equal => return Ok(DraftWriteOutcome::VersionConflict),
@@ -336,13 +412,14 @@ impl Storage {
         }
         transaction.execute(
             "INSERT INTO messenger_drafts (account_id, server, organization_id, project_id,
-             user_id, draft_id, stream_id, topic_id, local_version, markdown, reply_context, updated_at, write_order)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
+             user_id, draft_id, stream_id, topic_id, local_version, markdown, reply_context, composer_text, updated_at, write_order)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
                      strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
                      (SELECT COALESCE(MAX(write_order), 0) + 1 FROM messenger_drafts))
              ON CONFLICT (account_id, server, organization_id, project_id, user_id, draft_id)
              DO UPDATE SET local_version = excluded.local_version, markdown = excluded.markdown,
-                           reply_context = excluded.reply_context, updated_at = excluded.updated_at,
+                           reply_context = excluded.reply_context, composer_text = excluded.composer_text,
+                           updated_at = excluded.updated_at,
                            write_order = excluded.write_order",
             params![
                 owner.account_id.0,
@@ -355,7 +432,8 @@ impl Storage {
                 topic,
                 version,
                 draft.markdown,
-                replies
+                replies,
+                composer_text,
             ],
         )?;
         transaction.commit()?;
@@ -493,6 +571,120 @@ fn advance_access(
             topic
         ],
     )?;
+    Ok(())
+}
+
+/// Различает обычный текст и черновики, для которых нужно сохранить контекст редактора.
+pub(crate) fn is_text_draft(draft: &PlaintextDraft, composer_text: bool) -> bool {
+    use crate::messenger::{
+        encryption::fragments::{fragment_links, has_protected_draft},
+        quote,
+        references::media_references,
+    };
+
+    draft.replies.is_none()
+        && (composer_text
+            || (!has_protected_draft(&draft.markdown)
+                && fragment_links(&draft.markdown).is_empty()
+                && media_references(&draft.markdown).is_empty()
+                && !quote::blocks(&draft.markdown)
+                    .iter()
+                    .any(|block| matches!(block, quote::Block::Quote(_)))))
+}
+
+/// Возвращает единственный ответ на целое сообщение из снимка iOS.
+pub fn single_whole_reply(draft: &PlaintextDraft) -> Option<&DraftReply> {
+    let replies = draft.replies.as_ref()?;
+    let [reply] = replies.tabs.as_slice() else {
+        return None;
+    };
+    (draft.markdown.is_empty() && replies.active == reply.id && reply.fragment.is_none())
+        .then_some(reply)
+}
+
+/// Пропускает сложные записи Desktop и принимает один ответ, записанный iOS.
+pub(crate) fn is_mobile_draft(draft: &PlaintextDraft, composer_text: bool) -> bool {
+    is_text_draft(draft, composer_text) || (composer_text && single_whole_reply(draft).is_some())
+}
+
+/// Снимок для проверки версии локального поля в транзакции постановки в очередь.
+#[derive(Clone, Copy)]
+pub(crate) struct ComposerDraftMatch<'a> {
+    pub text: &'a str,        // Исходный ввод с пробелами и переносами.
+    pub source: Option<Uuid>, // UUID оригинала, если отправляется ответ.
+}
+
+/// Очищает именно принятый текст обычного редактора, если запись всё ещё совпадает.
+pub(super) fn consume_composer(
+    transaction: &Connection,
+    access: &DraftAccess,
+    version: DraftVersion,
+    expected: ComposerDraftMatch<'_>,
+) -> Result<(), StorageError> {
+    let owner = &access.owner;
+    let local_version = i64::try_from(version.version)
+        .ok()
+        .filter(|value| *value > 0)
+        .ok_or(StorageError::InvalidDraftVersion)?;
+    let address = params![
+        owner.account_id.0,
+        owner.server,
+        owner.organization_id,
+        owner.project_id,
+        owner.user_id,
+        version.id.to_string(),
+        access.scope.stream_id.to_string(),
+        access.scope.topic_id.to_string(),
+        local_version,
+    ];
+    let current = transaction
+        .query_row(
+            "SELECT markdown, reply_context, composer_text FROM messenger_drafts
+             WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
+               AND project_id = ?4 AND user_id = ?5 AND draft_id = ?6
+               AND stream_id = ?7 AND topic_id = ?8 AND local_version = ?9
+               AND markdown IS NOT NULL",
+            address,
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((markdown, replies, composer_text)) = current else {
+        return Ok(());
+    };
+    let draft = PlaintextDraft {
+        id: version.id,
+        version: version.version,
+        markdown,
+        replies: replies
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|_| StorageError::InvalidDraftRecord)?,
+    };
+    let matches = match expected.source {
+        Some(id) => {
+            composer_text
+                && single_whole_reply(&draft)
+                    .is_some_and(|reply| reply.message_id == id && reply.answer == expected.text)
+        }
+        None => draft.markdown == expected.text && is_text_draft(&draft, composer_text),
+    };
+    if matches {
+        transaction.execute(
+            "UPDATE messenger_drafts SET markdown = '', reply_context = NULL,
+               write_order = NULL, updated_at = NULL
+             WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
+               AND project_id = ?4 AND user_id = ?5 AND draft_id = ?6
+               AND stream_id = ?7 AND topic_id = ?8 AND local_version = ?9",
+            address,
+        )?;
+    }
     Ok(())
 }
 

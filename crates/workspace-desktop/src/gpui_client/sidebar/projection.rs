@@ -75,7 +75,7 @@ impl Presentation {
 
     /// Возвращает true, когда изменился запрос и прежние поисковые раскрытия сброшены.
     pub(super) fn set_query(&mut self, raw: &str) -> bool {
-        let query = raw.trim().to_lowercase();
+        let query = workspace_core::messenger::search::normalize_query(raw);
         if query == self.query {
             return false;
         }
@@ -307,7 +307,7 @@ impl Presentation {
 
     /// Сравнивает уже нормализованный запрос с названием или именем.
     fn matches(&self, text: &str) -> bool {
-        text.to_lowercase().contains(&self.query)
+        workspace_core::messenger::search::matches(&self.query, text)
     }
 }
 
