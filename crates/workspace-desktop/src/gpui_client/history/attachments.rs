@@ -304,6 +304,7 @@ impl Attachments {
                 target,
             }),
             focus: self.focus.clone(),
+            visual_fixture: false,
         }
     }
 
@@ -607,9 +608,55 @@ pub(super) struct Cards {
     sticker_thumbs: stickers::Thumbnails, // Кадры стикеров этого разговора.
     sticker_load: Option<stickers::Load>, // Адрес и вход для авторизованной загрузки стикера.
     focus: Rc<RefCell<HashMap<CardAddress, FocusHandle>>>, // Фокус переживает перерисовку строки.
+    visual_fixture: bool,             // Показывает заранее подготовленные кадры без Core и сети.
 }
 
 impl Cards {
+    /// Готовит карточки со встроенными пикселями только для локального GPUI стенда.
+    pub(super) fn visual_fixture<V: 'static>(
+        seeds: Vec<(AttachmentKey, MediaKind, f32, Arc<RenderImage>)>,
+        cx: &mut Context<V>,
+    ) -> Self {
+        let inline_thumbs = inline::Thumbnails::default();
+        for (key, kind, ratio, image) in seeds {
+            inline_thumbs.seed_visual(
+                key,
+                inline::Frame {
+                    kind,
+                    tile: Tile {
+                        ratio,
+                        crop: true,
+                        corners: gpui::Corners {
+                            top_left: px(8.),
+                            top_right: px(8.),
+                            bottom_left: px(8.),
+                            bottom_right: px(8.),
+                        },
+                    },
+                    display: inline::FrameDisplay::Album {
+                        name: "Локальное изображение".into(),
+                        language: Language::Ru,
+                    },
+                },
+                image,
+                cx,
+            );
+        }
+        Self {
+            target: WeakEntity::new_invalid(),
+            enabled: false,
+            inline_thumbs,
+            inline_load: None,
+            video_state: None,
+            protected_thumbs: ProtectedThumbnails::default(),
+            protected_load: None,
+            sticker_thumbs: stickers::Thumbnails::default(),
+            sticker_load: None,
+            focus: Rc::default(),
+            visual_fixture: true,
+        }
+    }
+
     /// Ширина области стикера с учётом места для времени и действий.
     pub(super) const STICKER_SIDE: Pixels = stickers::DISPLAY_SIDE;
 
@@ -690,7 +737,8 @@ impl Cards {
 
     /// Проверяет, что ссылка может стать кадром в пузыре.
     pub(super) fn shows_inline(&self, reference: &MediaReference) -> bool {
-        self.inline_load.is_some() && matches!(reference.kind, MediaKind::Image | MediaKind::Video)
+        (self.inline_load.is_some() || self.visual_fixture)
+            && matches!(reference.kind, MediaKind::Image | MediaKind::Video)
     }
 
     /// Проверяет допуск открытой истории на защищённые кадры.
@@ -712,6 +760,31 @@ impl Cards {
             .unwrap_or_else(|| language.tr(media_title_key(reference.kind)))
             .to_owned()
             .into();
+        if self.visual_fixture
+            && let Some(tile) = tile
+        {
+            let thumbnail = self.inline_thumbs.render_visual(
+                key,
+                inline::Frame {
+                    kind: reference.kind,
+                    tile,
+                    display: inline::FrameDisplay::Album {
+                        name: name.clone(),
+                        language,
+                    },
+                },
+                palette,
+                app,
+            );
+            let address = (key, None);
+            let card = tile.round(
+                card_element(address)
+                    .overflow_hidden()
+                    .bg(palette.card)
+                    .child(thumbnail),
+            );
+            return self.video_hint(card, address, palette, language);
+        }
         if let Some((tile, load)) = tile.zip(self.inline_load.clone()) {
             let thumbnail = self.inline_thumbs.render(
                 key,

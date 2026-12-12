@@ -227,6 +227,65 @@ impl Default for Thumbnails {
 }
 
 impl Thumbnails {
+    /// Кладёт пиксели локального стенда в тот же кэш, который использует альбом вложений.
+    pub(super) fn seed_visual<V: 'static>(
+        &self,
+        key: AttachmentKey,
+        frame: Frame,
+        image: Arc<RenderImage>,
+        cx: &mut Context<V>,
+    ) {
+        let preview = PreviewKey {
+            source: key,
+            quote: frame.is_quote(),
+        };
+        let entry = cx.new(|_| Thumbnail {
+            key,
+            frame,
+            result: Some(Ok(image)),
+            task: None,
+        });
+        self.entries.borrow_mut().push_back((preview, entry));
+    }
+
+    /// Рисует заранее подготовленный кадр, не запрашивая файл или сеть.
+    pub(super) fn render_visual(
+        &self,
+        key: AttachmentKey,
+        frame: Frame,
+        palette: Palette,
+        app: &mut App,
+    ) -> AnyElement {
+        let preview = PreviewKey {
+            source: key,
+            quote: frame.is_quote(),
+        };
+        if let Some((_, entry)) = self
+            .entries
+            .borrow()
+            .iter()
+            .find(|(stored, _)| *stored == preview)
+        {
+            let entry = entry.clone();
+            let current = entry.read(app).frame.tile;
+            let next = frame.tile;
+            if current.ratio != next.ratio
+                || current.crop != next.crop
+                || current.corners.top_left != next.corners.top_left
+                || current.corners.top_right != next.corners.top_right
+                || current.corners.bottom_left != next.corners.bottom_left
+                || current.corners.bottom_right != next.corners.bottom_right
+            {
+                entry.update(app, |thumbnail, cx| {
+                    thumbnail.frame = frame;
+                    cx.notify();
+                });
+            }
+            return entry.clone().into_any_element();
+        }
+        frame.render(key, None, palette).into_any_element()
+    }
+
     /// Проверяет, виден ли декодированный кадр в тесте истории.
     #[cfg(all(test, feature = "gpui-test"))]
     pub(super) fn has_ready(&self, app: &App) -> bool {

@@ -2155,23 +2155,27 @@ fn message_row(
                 }
             }))
         } else {
-            let structured = quote_content(
-                row,
-                true,
-                bubble_palette,
-                palette.accent,
-                window,
-                caption_metadata,
-                peer,
-                (rows, index),
-                None,
-                FragmentContent::new(
-                    controls,
-                    extras.fragments,
-                    extras.media,
-                    extras.app.as_deref_mut(),
-                ),
-            );
+            let structured = has_visible_caption_parts(&prepared.parts, controls.locale)
+                .then(|| {
+                    quote_content(
+                        row,
+                        true,
+                        bubble_palette,
+                        palette.accent,
+                        window,
+                        caption_metadata,
+                        peer,
+                        (rows, index),
+                        None,
+                        FragmentContent::new(
+                            controls,
+                            extras.fragments,
+                            extras.media,
+                            extras.app.as_deref_mut(),
+                        ),
+                    )
+                })
+                .flatten();
             has_terminal_text &= !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
@@ -2307,45 +2311,40 @@ fn message_row(
             caption.parts.as_slice()
         });
     let inline_tail = has_terminal_text && metadata.is_some();
-    let text_reaction_footer = has_terminal_text && has_reaction_chips && media.is_empty();
-    let (content, accessory) = if text_reaction_footer && content.is_some() {
+    let shared_reaction_footer =
+        has_reaction_chips && !standalone_sticker && !is_call_bubble && protected_call.is_none();
+    let special_reaction_footer =
+        has_reaction_chips && (standalone_sticker || is_call_bubble || protected_call.is_some());
+    let (content, accessory) = if shared_reaction_footer {
+        let content = BubbleContent::ReactionFooter {
+            content,
+            reactions: chips,
+        };
+        (Some(content), accessory)
+    } else if special_reaction_footer {
+        let footer = bubble
+            .reaction_footer(bubble_palette, chips)
+            .into_any_element();
+        let accessory = Some(match accessory {
+            Some(existing) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(existing)
+                .child(footer)
+                .into_any_element(),
+            None => footer,
+        });
         (
-            content.map(|content| BubbleContent::TextWithReactions {
-                content,
-                reactions: chips,
-            }),
+            content.map(|content| BubbleContent::Blocks { content }),
             accessory,
         )
     } else if content.is_some() && has_forward_cards(parts) && !inline_tail {
         (
-            content.map(|content| BubbleContent::Blocks {
-                content,
-                reactions: chips,
-            }),
+            content.map(|content| BubbleContent::Blocks { content }),
             accessory,
         )
     } else {
-        let strip = (!chips.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .mt_1()
-                .children(chips)
-                .into_any_element()
-        });
-        let accessory = match (accessory, strip) {
-            (Some(existing), Some(strip)) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(existing)
-                    .child(strip)
-                    .into_any_element(),
-            ),
-            (existing, strip) => existing.or(strip),
-        };
         (
             content.map(|content| {
                 if compact_placeholder {
@@ -2353,10 +2352,7 @@ fn message_row(
                 } else if inline_tail {
                     BubbleContent::InlineTail(content)
                 } else {
-                    BubbleContent::Blocks {
-                        content,
-                        reactions: Vec::new(),
-                    }
+                    BubbleContent::Blocks { content }
                 }
             }),
             accessory,
@@ -2402,10 +2398,21 @@ fn message_row(
             controls.locale,
             row.confirmed(),
         );
+        let card_bubble = MessageBubble {
+            author: bubble.author.clone(),
+            body: bubble.body.clone(),
+            time: (!special_reaction_footer)
+                .then(|| bubble.time.clone())
+                .flatten(),
+            own: bubble.own,
+            delivery: (!special_reaction_footer)
+                .then_some(bubble.delivery)
+                .flatten(),
+        };
         let room = GuardedText::call_room(access.clone(), controls.jitsi.clone(), controls.locale);
         let card = call_card(
             bubble_palette,
-            &bubble,
+            &card_bubble,
             controls.locale.tr("call.messageTitle").into(),
             |palette| {
                 text_role(palette, TextRole::Label)
@@ -2429,6 +2436,7 @@ fn message_row(
             controls.jitsi_location.clone(),
             row.time.caption(controls.locale),
             row.delivery,
+            special_reaction_footer,
             row.confirmed(),
             id,
             expected_body,
@@ -2443,6 +2451,7 @@ fn message_row(
             bubble_palette,
             sticker,
             Cards::STICKER_SIDE,
+            special_reaction_footer,
             accessory,
             overlay,
         )
@@ -2579,6 +2588,7 @@ fn call_bubble(
     location: Option<String>,
     time: Option<SharedString>,
     delivery: Option<DeliveryMark>,
+    metadata_in_footer: bool,
     confirmed: bool,
     id: Uuid,
     expected_body: SharedString,
@@ -2587,15 +2597,16 @@ fn call_bubble(
     overlay: Option<AnyElement>,
     selected: bool,
 ) -> Div {
+    let card_bubble = MessageBubble {
+        author: None,
+        body: SharedString::default(),
+        time: if metadata_in_footer { None } else { time },
+        own,
+        delivery: if metadata_in_footer { None } else { delivery },
+    };
     let card = call_card(
         palette,
-        &MessageBubble {
-            author: None,
-            body: SharedString::default(),
-            time,
-            own,
-            delivery,
-        },
+        &card_bubble,
         title,
         |palette| ellipsized_label(palette, TextRole::Label, room),
         location,
@@ -3379,6 +3390,18 @@ fn caption_text_content(
             body.debug_selector(|| "message-terminal-tail-text".into())
         })
         .into_any_element()
+}
+
+/// Проверяет, содержит ли подпись видимый текст или самостоятельную карточку.
+fn has_visible_caption_parts(parts: &[BodyPart], language: Language) -> bool {
+    parts.iter().any(|part| match part {
+        BodyPart::Text { text, .. } => !text.trim().is_empty(),
+        BodyPart::Inline { text, .. } => !text.visible(language).trim().is_empty(),
+        BodyPart::Preview(_)
+        | BodyPart::Fragment { .. }
+        | BodyPart::Forward { .. }
+        | BodyPart::Quote { .. } => true,
+    })
 }
 
 /// Ставит спойлеры рядом с открытыми кусками и оставляет цитаты отдельными блоками.
