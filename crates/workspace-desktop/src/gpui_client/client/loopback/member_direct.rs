@@ -1,5 +1,5 @@
 //! Проверяет переход в личку из состава канала и из сообщения с @упоминанием.
-//! Сервер управляет ответами поиска и создания, чтобы проверить повтор и уход с карточки.
+//! Сервер управляет каталогом, поиском и созданием, чтобы проверить выбор лички, повтор и уход.
 
 use super::*;
 use crate::gpui_client::conversation::ContactPanel;
@@ -9,11 +9,14 @@ const MEMBER: &str = "details-member-10000000-0000-4000-8000-000000000002";
 pub(super) const WRITE: &str = "details-peer-message";
 const INLINE_MENTION: &str = "history-inline-00000000-0000-0000-0000-000000000054-0";
 const WRITE_ERROR: &str = "channel-member-contact-direct-failed";
+const CREATED_NATIVE_STREAM: &str = "10000000-0000-4000-8000-000000000057";
 
 /// Хранит состояние лички и позволяет удержать только нужный ответ.
 #[derive(Default)]
 pub(super) struct Fixture {
     pub(super) exists: AtomicBool,   // У аккаунта уже есть личный стрим.
+    imported: bool,                  // Существующая личка пришла из Zulip.
+    lookup_only: bool,               // Личка ещё не появилась в каталоге, но доступна через поиск.
     reject_lookup: AtomicBool,       // Следующий поиск ответит ошибкой.
     pub(super) lookups: AtomicUsize, // Поиски строго по паре участников.
     pub(super) posts: AtomicUsize,   // Команды создания лички.
@@ -49,15 +52,22 @@ impl Fixture {
             .map(|id| format!("[Коллега](urn:user:{id})"))
     }
 
-    /// Добавляет в каталог общую тему канала для отдельного перехода из истории с упоминанием.
-    pub(super) fn channel_topics(&self, user: &str) -> Option<Value> {
+    /// Возвращает темы канала и начальную тему лички, если она есть в каталоге.
+    pub(super) fn catalog_topics(&self, user: &str) -> Option<Value> {
         self.mention_user.map(|_| {
             let topic = channel_topic(user, TopicGate::Open);
             let mut general = topic.clone();
             general["uuid"] = json!(CHANNEL_DEFAULT);
             general["name"] = json!("Общая");
             general["is_default"] = json!(true);
-            json!([topic, general])
+            let mut rows = vec![topic, general];
+            if self.exists.load(Ordering::SeqCst) && !self.lookup_only {
+                rows.push(json!({
+                    "uuid": TOPIC, "stream_uuid": STREAM, "project_id": PROJECT,
+                    "user_uuid": user, "name": "Общая", "is_default": true,
+                }));
+            }
+            json!(rows)
         })
     }
 
@@ -67,23 +77,45 @@ impl Fixture {
             .then(|| ChannelMembership::profile(INVITEE))
     }
 
-    /// Перехватывает список стримов, создание и чтение лички.
+    /// Перехватывает каталог стримов, создание и чтение лички с её начальной темой.
     pub(super) fn handles(&self, request: &Request<Incoming>) -> bool {
         let path = request.uri().path();
-        path == STREAMS || path.strip_prefix(STREAMS) == Some(STREAM)
+        path == STREAMS
+            || path.strip_prefix(STREAMS) == Some(STREAM)
+            || path.strip_prefix(TOPICS) == Some(TOPIC)
     }
 
-    /// Отвечает на каталог, поиск по паре и создание личного стрима.
+    /// Возвращает существующую личку с её исходным провайдером.
+    fn existing_row(&self, user: &str, peer: &str) -> Value {
+        let mut row = new_chats::direct_row(user, peer);
+        if self.imported {
+            row["source_name"] = json!("zulip");
+        }
+        row
+    }
+
+    /// Отвечает на каталог, поиск по паре, создание лички и чтение начальной темы.
     pub(super) async fn response(
         &self,
         request: Request<Incoming>,
         user: &str,
         peer: &str,
     ) -> Response<Full<Bytes>> {
-        if request.uri().path() != STREAMS {
+        let path = request.uri().path();
+        if path.strip_prefix(TOPICS) == Some(TOPIC) {
+            assert_eq!(request.method(), Method::GET);
+            return json_response(
+                StatusCode::OK,
+                json!({
+                    "uuid": TOPIC, "stream_uuid": STREAM, "project_id": PROJECT,
+                    "user_uuid": user, "notification_mode": "default", "is_done": false,
+                }),
+            );
+        }
+        if path != STREAMS {
             assert_eq!(request.method(), Method::GET);
             return if self.exists.load(Ordering::SeqCst) {
-                json_response(StatusCode::OK, new_chats::direct_row(user, peer))
+                json_response(StatusCode::OK, self.existing_row(user, peer))
             } else {
                 json_response(StatusCode::NOT_FOUND, Value::Null)
             };
@@ -101,12 +133,18 @@ impl Fixture {
                 let _ = gate.await;
             }
             self.exists.store(true, Ordering::SeqCst);
-            return json_response(StatusCode::CREATED, new_chats::direct_row(user, peer));
+            let mut row = new_chats::direct_row(user, peer);
+            if self.imported {
+                // Ошибочное создание нативной лички привело бы к другому разговору.
+                row["uuid"] = json!(CREATED_NATIVE_STREAM);
+            }
+            return json_response(StatusCode::CREATED, row);
         }
 
         assert_eq!(request.method(), Method::GET);
         let mut rows = Vec::new();
-        if let Some(target) = query_value(&request, "direct_user_uuid") {
+        let target = query_value(&request, "direct_user_uuid");
+        if let Some(target) = target {
             assert_eq!((user, target), (USER, PEER));
             assert_eq!(query_value(&request, "source_name"), Some("native"));
             self.lookups.fetch_add(1, Ordering::SeqCst);
@@ -120,8 +158,13 @@ impl Fixture {
         } else {
             rows.push(self.channel_row(user));
         }
-        if self.exists.load(Ordering::SeqCst) {
-            rows.push(new_chats::direct_row(user, peer));
+        let include_direct = if target.is_some() {
+            !self.imported
+        } else {
+            !self.lookup_only
+        };
+        if include_direct && self.exists.load(Ordering::SeqCst) {
+            rows.push(self.existing_row(user, peer));
         }
         json_response(StatusCode::OK, json!(rows))
     }
@@ -258,19 +301,41 @@ pub(super) fn active_contact(
 
 /// Проверяет, что открыт обычный чат с редактором темы по умолчанию и чистым стеком.
 pub(super) fn direct_ready(client: &Entity<Client>, ui: &mut VisualTestContext) {
+    direct_ready_with_scope(client, ui, None);
+}
+
+/// Проверяет выбранный стрим, область истории и тему редактора.
+fn direct_ready_with_scope(
+    client: &Entity<Client>,
+    ui: &mut VisualTestContext,
+    topic_scope: Option<Uuid>,
+) {
     let stream = Uuid::parse_str(STREAM).unwrap();
     let topic = Uuid::parse_str(TOPIC).unwrap();
     until(
         ui,
-        "открылась личка и редактор начальной темы",
+        "открыта личка с ожидаемой областью истории",
+        |ui| {
+            ui.read(|app| {
+                client
+                    .read(app)
+                    .shell
+                    .conversation()
+                    .is_some_and(|address| {
+                        address.route.scope.stream_id == stream
+                            && address.route.scope.topic_id == topic_scope
+                            && address.route.entry == ChatEntry::Latest
+                    })
+            })
+        },
+    );
+    until(
+        ui,
+        "редактор готов в начальной теме лички",
         |ui| {
             ui.read(|app| {
                 let client = client.read(app);
-                client.shell.conversation().is_some_and(|address| {
-                    address.route.scope.stream_id == stream
-                        && address.route.scope.topic_id.is_none()
-                        && address.route.entry == ChatEntry::Latest
-                }) && client.right_panel.read(app).is_empty()
+                client.right_panel.read(app).is_empty()
                     && client.conversation.as_ref().is_some_and(|view| {
                         view.read(app).tested_composer().is_some_and(|composer| {
                             composer.read(app).tested_send_state(app) == (Some(topic), false)
@@ -320,19 +385,26 @@ impl Entry {
 /// Существующая личка открывается без создания нового стрима.
 #[gpui::test]
 fn member_direct_opens_existing_without_post(cx: &mut TestAppContext) {
-    opens_existing_without_post(cx, Entry::Member);
+    opens_existing_without_post(cx, Entry::Member, false);
 }
 
 /// Карточка из сообщения открывает существующую личку и редактор темы по умолчанию.
 #[gpui::test]
 fn mention_direct_opens_existing_without_post(cx: &mut TestAppContext) {
-    opens_existing_without_post(cx, Entry::Mention);
+    opens_existing_without_post(cx, Entry::Mention, false);
 }
 
-/// Проверяет, что подтверждённая личка открывается без POST из выбранной точки входа.
-fn opens_existing_without_post(cx: &mut TestAppContext, entry: Entry) {
+/// Подтверждает переход из сообщения в импортированную личку и редактор её начальной темы.
+#[gpui::test]
+fn mention_direct_opens_existing_zulip_without_post(cx: &mut TestAppContext) {
+    opens_existing_without_post(cx, Entry::Mention, true);
+}
+
+/// Проверяет открытие существующей лички без создания из выбранной точки входа.
+fn opens_existing_without_post(cx: &mut TestAppContext, entry: Entry, imported: bool) {
     let server = server(entry.configure(Fixture {
         exists: AtomicBool::new(true),
+        imported,
         ..Fixture::default()
     }));
     let fixture = server.state.member_direct.as_ref().unwrap();
@@ -341,8 +413,13 @@ fn opens_existing_without_post(cx: &mut TestAppContext, entry: Entry) {
     open_channel(&client, ui, entry);
     entry.open(&client, ui);
     click(ui, WRITE);
-    direct_ready(&client, ui);
-    assert_eq!(fixture.lookups.load(Ordering::SeqCst), 1);
+    let catalogue_hit = matches!(entry, Entry::Mention);
+    let topic_scope = catalogue_hit.then(|| Uuid::parse_str(TOPIC).unwrap());
+    direct_ready_with_scope(&client, ui, topic_scope);
+    assert_eq!(
+        fixture.lookups.load(Ordering::SeqCst),
+        usize::from(!catalogue_hit)
+    );
     assert_eq!(fixture.posts.load(Ordering::SeqCst), 0);
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
@@ -433,6 +510,8 @@ fn ignores_late_result(cx: &mut TestAppContext, entry: Entry, leave: Leave) {
     };
     let server = server(entry.configure(Fixture {
         exists: AtomicBool::new(!switches_account),
+        // Упомянутая личка ещё не видна в каталоге, чтобы дождаться сетевого ответа.
+        lookup_only: matches!(entry, Entry::Mention) && !switches_account,
         hold_lookup: Mutex::new(hold_lookup),
         hold_create: Mutex::new(hold_create),
         ..Fixture::default()

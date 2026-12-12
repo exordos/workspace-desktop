@@ -44,13 +44,14 @@ use super::{
     },
     avatars::AvatarImages,
     contracts::{
-        AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress, DeepLinkTarget,
-        NotificationRouteError, RuntimeEvent, RuntimeExit, ShellAction, SidebarAction,
+        AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress,
+        ConversationReference, DeepLinkTarget, NotificationRouteError, RuntimeEvent, RuntimeExit,
+        ShellAction, SidebarAction,
     },
     conversation::{
-        Conversation, DetailsProfileAction, DetailsProfileIntent, HistoryTargetCleared,
-        OpenContactDirect, OpenConversationReference, OpenDetailsTopic, OpenMessageTarget,
-        PreparedMessageHistory, ReadingAnchor,
+        ContactDirectTarget, Conversation, DetailsProfileAction, DetailsProfileIntent,
+        HistoryTargetCleared, OpenContactDirect, OpenConversationReference, OpenDetailsTopic,
+        OpenMessageTarget, PreparedMessageHistory, ReadingAnchor,
     },
     mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
     next_control,
@@ -1562,14 +1563,21 @@ impl Client {
         {
             return;
         }
-        let scope = HistoryScope {
-            stream_id: target.stream_id,
-            topic_id: None,
+        let effect = match target.target {
+            ContactDirectTarget::CatalogPeer(user_id) => self.shell.open_conversation_reference(
+                &target.address,
+                ConversationReference::Contact(user_id),
+            ),
+            ContactDirectTarget::ConfirmedStream(stream_id) => self.shell.open_confirmed_chat(
+                &target.session,
+                HistoryScope {
+                    stream_id,
+                    topic_id: None,
+                },
+                ChatEntry::Latest,
+            ),
         };
-        if let Some(effect) =
-            self.shell
-                .open_confirmed_chat(&target.session, scope, ChatEntry::Latest)
-        {
+        if let Some(effect) = effect {
             self.apply(Some(effect), cx);
         }
     }

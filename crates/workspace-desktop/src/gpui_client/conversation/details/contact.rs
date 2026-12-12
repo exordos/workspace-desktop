@@ -17,6 +17,7 @@ use super::{
 use crate::gpui_client::{
     avatars::AvatarImages,
     contracts::{AccountSession, ConversationAddress},
+    conversation::ContactDirectTarget,
     preferences::Preferences,
     right_panel::{PanelKey, RightPanel, Scope},
     runtime::RuntimeClient,
@@ -332,6 +333,30 @@ impl ContactPanel {
         let address = address.clone();
         let origin = origin.view.clone();
         let session = self.request.session.clone();
+        // Каталог включает импортированные лички. Core ищет только нативные.
+        if matches!(&self.request.target, ContactTarget::Mention { .. })
+            && origin.upgrade().is_some_and(|origin| {
+                origin.read(cx).details.as_ref().is_some_and(|panel| {
+                    panel
+                        .catalog_chats()
+                        .iter()
+                        .any(|chat| chat.direct && chat.metadata.direct_peer_id == Some(user_id))
+                })
+            })
+        {
+            let panel = cx.weak_entity();
+            let _ = origin.update(cx, |origin, cx| {
+                origin.confirm_contact_direct(
+                    panel,
+                    session,
+                    address,
+                    ContactDirectTarget::CatalogPeer(user_id),
+                    revision,
+                    cx,
+                );
+            });
+            return;
+        }
         let runtime = self.runtime.clone();
         let op_id = Uuid::new_v4();
         self.contact_direct = ContactDirect::Pending(revision);
@@ -351,7 +376,14 @@ impl ContactPanel {
             );
             if let Some(stream_id) = stream_id.filter(|_| current) {
                 let _ = origin.update(cx, |origin, cx| {
-                    origin.confirm_contact_direct(panel, session, address, stream_id, revision, cx);
+                    origin.confirm_contact_direct(
+                        panel,
+                        session,
+                        address,
+                        ContactDirectTarget::ConfirmedStream(stream_id),
+                        revision,
+                        cx,
+                    );
                 });
             }
         }));

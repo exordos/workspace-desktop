@@ -386,12 +386,19 @@ pub(super) struct OpenDetailsTopic {
 
 impl EventEmitter<OpenDetailsTopic> for Conversation {}
 
-/// Подтверждённая личка и карточка контакта, из которой началось открытие.
+/// Источник маршрута лички после нажатия «Написать».
+#[derive(Clone, Copy)]
+pub(super) enum ContactDirectTarget {
+    CatalogPeer(Uuid),     // UUID собеседника для поиска в актуальном каталоге.
+    ConfirmedStream(Uuid), // UUID лички, подтверждённой Core.
+}
+
+/// Цель переписки и карточка контакта, из которой началось открытие.
 pub(super) struct OpenContactDirect {
     pub panel: WeakEntity<ContactPanel>, // Экземпляр карточки, которому принадлежит ответ.
-    pub session: AccountSession,         // Вход, для которого Core подтвердил личку.
+    pub session: AccountSession,         // Вход, для которого открыли карточку.
     pub address: ConversationAddress,    // Разговор, из которого открыли карточку.
-    pub stream_id: Uuid,                 // UUID подтверждённого личного стрима.
+    pub target: ContactDirectTarget,     // Как оболочка найдёт маршрут лички.
     pub revision: u64,                   // Номер показа карточки на момент нажатия.
 }
 
@@ -1123,7 +1130,7 @@ impl Conversation {
         panel: WeakEntity<ContactPanel>,
         session: AccountSession,
         address: ConversationAddress,
-        stream_id: Uuid,
+        target: ContactDirectTarget,
         revision: u64,
         cx: &mut Context<Self>,
     ) {
@@ -1132,7 +1139,7 @@ impl Conversation {
                 panel,
                 session,
                 address,
-                stream_id,
+                target,
                 revision,
             });
         }

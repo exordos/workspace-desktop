@@ -1092,7 +1092,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         TOPICS if state.topic.is_some() => state
             .member_direct
             .as_ref()
-            .and_then(|fixture| fixture.channel_topics(user))
+            .and_then(|fixture| fixture.catalog_topics(user))
             .unwrap_or_else(|| json!([channel_topic(user, TopicGate::Open)])),
         MESSAGES
             if state.topic.is_some() && query_value(&request, "stream_uuid") == Some(CHANNEL) =>
