@@ -34,7 +34,7 @@ use std::{
 
 use futures::StreamExt;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -111,7 +111,7 @@ async fn read_bounded_response(
 }
 
 /// Читает тело потоком и прекращает чтение сразу после превышения лимита.
-async fn read_bounded_body(
+pub(super) async fn read_bounded_body(
     response: reqwest::Response,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, SourceError> {
@@ -1050,6 +1050,24 @@ impl RestClient {
     ) -> Result<BoundedPageResponse, SourceError> {
         let request = self.request(owner, access_token, path)?.query(query);
         read_bounded_response(request, max_bytes).await
+    }
+
+    /// Готовит PUT без повторов и перенаправлений, сетевой вызов выполняет владелец команды.
+    pub(super) fn single_put_request(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+        payload: impl Serialize,
+    ) -> Result<RequestBuilder, SourceError> {
+        let mut url = workspace_origin(owner)?;
+        url.set_path(path);
+        Ok(self
+            .send
+            .put(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .json(&payload))
     }
 
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.

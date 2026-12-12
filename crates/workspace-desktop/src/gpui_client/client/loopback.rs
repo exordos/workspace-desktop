@@ -6,6 +6,7 @@ mod calls;
 mod composer_attachments;
 mod drafts;
 mod encryption;
+mod external_accounts;
 mod fragment_forward;
 mod gallery;
 mod key_lifecycle;
@@ -369,6 +370,7 @@ impl DetailsFixture {
 /// Записывает наблюдения сервера о готовности подключений и принятой отправке.
 #[derive(Default)]
 struct Received {
+    external_accounts: Option<external_accounts::Fixture>, // Тестовые подключения и ответы PUT.
     calendar: Option<calendar::Fixture>, // Каталоги и управляемые ответы периода Calendar.
     mail: Option<mail::Fixture>,         // Почтовые ящики и управляемые ответы страниц.
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
@@ -563,7 +565,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.protected_wire.is_some()
             || state.new_chats.is_some()
             || state.mail.is_some()
-            || state.calendar.is_some();
+            || state.calendar.is_some()
+            || state.external_accounts.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
@@ -677,7 +680,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.protected_wire.is_some()
                 || state.new_chats.is_some()
                 || state.calendar.is_some()
-                || state.mail.is_some() =>
+                || state.mail.is_some()
+                || state.external_accounts.is_some() =>
         {
             (PEER, USER)
         }
@@ -692,6 +696,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && mail::handles(path)
     {
         return mail.respond(request, user).await;
+    }
+    if let Some(fixture) = &state.external_accounts
+        && external_accounts::handles(path)
+    {
+        return fixture.respond(request, user).await;
     }
     if let Some(fixture) = &state.shared
         && fixture.handles(&request)

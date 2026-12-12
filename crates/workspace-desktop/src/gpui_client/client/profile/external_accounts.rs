@@ -1,43 +1,73 @@
-//! Показывает безопасный список подключённых аккаунтов Zulip.
-//! Страница читает все страницы Core, затем отображает загрузку, ошибку, пустой результат или строки аккаунтов.
+//! Показывает подключённые аккаунты Zulip и открывает форму обновления их данных.
+//! Страница читает публичное состояние через Core и показывает результат сохранения.
 
-use gpui::{Context, Div, FocusHandle, Window, div, prelude::*};
-use workspace_core::messenger::external_accounts::{ExternalAccount, ExternalAccountStatus};
+use gpui::{Context, Div, FocusHandle, SharedString, WeakEntity, Window, div, prelude::*};
+use uuid::Uuid;
+use workspace_core::messenger::external_accounts::{
+    ExternalAccount, ExternalAccountStatus, ExternalAccountsError,
+};
 
 use crate::gpui_client::{
     contracts::AccountSession,
-    preferences::Preferences,
+    preferences::{Language, Preferences},
+    right_panel::RightPanel,
     runtime::RuntimeClient,
     ui::{Button, ButtonAppearance, Palette, TextRole, label},
 };
 
+mod edit;
+
+use edit::Edit;
+
 /// Состояние чтения внешних подключений для открытого профиля.
 pub(super) struct ExternalAccounts {
-    runtime: RuntimeClient,  // Фоновая очередь с доступом к авторизации и Core.
-    session: AccountSession, // Вход, которому принадлежат запросы этой страницы.
-    focus: FocusHandle,      // Фокус кнопки повтора чтения.
-    state: LoadState,        // Результат последнего чтения.
+    host: WeakEntity<RightPanel>, // Диалог закрывается вместе с областью текущего входа.
+    runtime: RuntimeClient,       // Фоновая очередь с доступом к авторизации и Core.
+    session: AccountSession,      // Вход, которому принадлежат запросы этой страницы.
+    focus: FocusHandle,           // Фокус кнопки повтора чтения.
+    state: LoadState,             // Результат последнего чтения.
+    saving: bool,                 // Команда уже отправлена, даже если оверлей закрыли.
+    notice: Option<(&'static str, &'static str)>, // Подпись результата записи и её метка в тестах.
 }
 
 /// Результат загрузки списка без секретных данных сервера.
 enum LoadState {
-    Loading,                     // Страницы ещё загружаются.
-    Ready(Vec<ExternalAccount>), // Все подключённые аккаунты текущего владельца.
+    Loading,                // Страницы ещё загружаются.
+    Ready(Vec<AccountRow>), // Все подключённые аккаунты текущего владельца.
     Failed(bool), // Не удалось прочитать список; значение показывает неподдерживаемый маршрут.
 }
 
+/// Публичное состояние подключения и фокус его действия.
+struct AccountRow {
+    account: ExternalAccount, // Снимок, из которого берётся фактический UUID.
+    focus: FocusHandle,       // Возвращает фокус к действию после закрытия формы.
+}
+
 impl ExternalAccounts {
+    /// Возвращает уведомление страницы и признак загруженного пустого списка для UI-теста.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_notice_and_empty(&self) -> Option<(Option<&'static str>, bool)> {
+        let LoadState::Ready(rows) = &self.state else {
+            return None;
+        };
+        Some((self.notice.map(|(_, selector)| selector), rows.is_empty()))
+    }
+
     /// Создаёт страницу и сразу читает подключённые аккаунты текущего входа.
     pub(super) fn new(
+        host: WeakEntity<RightPanel>,
         runtime: RuntimeClient,
         session: AccountSession,
         cx: &mut Context<Self>,
     ) -> Self {
         let page = Self {
+            host,
             runtime,
             session,
             focus: cx.focus_handle().tab_stop(true),
             state: LoadState::Loading,
+            saving: false,
+            notice: None,
         };
         page.load(cx);
         page
@@ -48,45 +78,124 @@ impl ExternalAccounts {
         let runtime = self.runtime.clone();
         let session = self.session.clone();
         cx.spawn(async move |view, cx| {
-            let result = runtime.request(move |services| async move {
-                let mut marker = None;
-                let mut accounts = Vec::new();
-                loop {
-                    let page = services.messenger.external_accounts_page(
-                        &services.auth,
-                        &session.owner,
-                        session.generation,
-                        marker,
-                    ).await?;
-                    accounts.extend(page.accounts);
-                    marker = page.next_page_marker;
-                    if marker.is_none() {
-                        return Ok::<_, workspace_core::messenger::external_accounts::ExternalAccountsError>(accounts);
+            let result = runtime
+                .request(move |services| async move {
+                    let mut marker = None;
+                    let mut accounts = Vec::new();
+                    loop {
+                        let page = services
+                            .messenger
+                            .external_accounts_page(
+                                &services.auth,
+                                &session.owner,
+                                session.generation,
+                                marker,
+                            )
+                            .await?;
+                        accounts.extend(page.accounts);
+                        marker = page.next_page_marker;
+                        if marker.is_none() {
+                            return Ok::<_, ExternalAccountsError>(accounts);
+                        }
                     }
-                }
-            }).await;
+                })
+                .await;
             let _ = view.update(cx, |view, cx| {
                 view.state = match result {
-                    Ok(Ok(accounts)) => LoadState::Ready(accounts),
-                    Ok(Err(error)) => LoadState::Failed(matches!(error, workspace_core::messenger::external_accounts::ExternalAccountsError::Unsupported)),
+                    Ok(Ok(accounts)) => LoadState::Ready(
+                        accounts
+                            .into_iter()
+                            .map(|account| AccountRow {
+                                account,
+                                focus: cx.focus_handle().tab_stop(true),
+                            })
+                            .collect(),
+                    ),
+                    Ok(Err(error)) => {
+                        LoadState::Failed(matches!(error, ExternalAccountsError::Unsupported))
+                    }
                     Err(_) => LoadState::Failed(false),
                 };
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
     }
 
-    /// Показывает состояние, origin и признак отключения без приватных полей API.
+    /// Открывает форму только из строки существующего подключения текущего профиля.
+    fn open_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let LoadState::Ready(rows) = &self.state else {
+            return;
+        };
+        let Some(row) = rows.iter().find(|row| row.account.id == id) else {
+            return;
+        };
+        let account = row.account.clone();
+        let opener = row.focus.clone();
+        let page = cx.weak_entity();
+        let host_handle = self.host.clone();
+        let runtime = self.runtime.clone();
+        let session = self.session.clone();
+        let _ = self.host.update(cx, |host, cx| {
+            let mut editor = None;
+            host.open_modal(&self.session, opener, window, cx, |_, cx| {
+                let entity =
+                    cx.new(|cx| Edit::new(page, host_handle, runtime, session, account, cx));
+                editor = Some(entity.downgrade());
+                entity
+            });
+            if let Some(editor) = editor {
+                host.set_modal_dismiss(move |app| {
+                    editor
+                        .upgrade()
+                        .is_none_or(|entity| !entity.read(app).saving())
+                });
+            }
+        });
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Показывает состояние и действие обновления для фактической строки подключения.
     fn account_row(
-        account: &ExternalAccount,
+        &self,
+        row: &AccountRow,
         palette: Palette,
-        language: crate::gpui_client::preferences::Language,
+        language: Language,
+        cx: &Context<Self>,
     ) -> Div {
-        let status = match account.status {
-            ExternalAccountStatus::New => language.tr("desktop.profile.zulipStatusNew"),
-            ExternalAccountStatus::Syncing => language.tr("desktop.profile.zulipStatusSyncing"),
-            ExternalAccountStatus::Active => language.tr("desktop.profile.zulipStatusActive"),
-            ExternalAccountStatus::Error => language.tr("desktop.profile.zulipStatusError"),
+        let account = &row.account;
+        let selector: SharedString = format!("profile-zulip-edit-{}", account.id).into();
+        let mut edit = Button::new(selector.clone(), language.tr("desktop.profile.zulipEdit"));
+        edit.disabled = self.saving;
+        let page = cx.weak_entity();
+        let id = account.id;
+        let edit = edit
+            .render(palette, Some(&row.focus), move |window, app| {
+                let _ = page.update(app, |view, cx| {
+                    view.open_editor(id, window, cx);
+                });
+            })
+            .debug_selector(move || selector.to_string());
+        let (status, status_selector) = match account.status {
+            ExternalAccountStatus::New => {
+                ("desktop.profile.zulipStatusNew", "profile-zulip-status-new")
+            }
+            ExternalAccountStatus::Syncing => (
+                "desktop.profile.zulipStatusSyncing",
+                "profile-zulip-status-syncing",
+            ),
+            ExternalAccountStatus::Active => (
+                "desktop.profile.zulipStatusActive",
+                "profile-zulip-status-active",
+            ),
+            ExternalAccountStatus::Error => (
+                "desktop.profile.zulipStatusError",
+                "profile-zulip-status-error",
+            ),
         };
         div()
             .flex()
@@ -98,7 +207,11 @@ impl ExternalAccounts {
             .when_some(account.origin.clone(), |row, origin| {
                 row.child(label(palette, TextRole::Body, origin).text_color(palette.text_secondary))
             })
-            .child(label(palette, TextRole::Body, status).text_color(palette.text_muted))
+            .child(
+                label(palette, TextRole::Body, language.tr(status))
+                    .text_color(palette.text_muted)
+                    .debug_selector(move || status_selector.into()),
+            )
             .when(account.disabled, |row| {
                 row.child(
                     label(
@@ -113,6 +226,7 @@ impl ExternalAccounts {
                 label(palette, TextRole::Caption, account.id.to_string())
                     .text_color(palette.text_muted),
             )
+            .child(div().child(edit))
     }
 }
 
@@ -135,7 +249,7 @@ impl Render for ExternalAccounts {
             LoadState::Ready(accounts) => div().flex().flex_col().children(
                 accounts
                     .iter()
-                    .map(|account| Self::account_row(account, palette, language)),
+                    .map(|row| self.account_row(row, palette, language, cx)),
             ),
             LoadState::Failed(unsupported) => {
                 let message = if *unsupported {
@@ -168,9 +282,21 @@ impl Render for ExternalAccounts {
         };
         div()
             .id("profile-external-accounts-page")
+            .debug_selector(|| "profile-external-accounts-page".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(div().flex().flex_col().gap_3().py_5().child(content))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .py_5()
+                    .children(self.notice.map(|(key, selector)| {
+                        label(palette, TextRole::Body, language.tr(key))
+                            .debug_selector(move || selector.into())
+                    }))
+                    .child(content),
+            )
     }
 }

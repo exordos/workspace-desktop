@@ -33,6 +33,16 @@ use general::{General, SettingsPage};
 use personal::Personal;
 use status::Status;
 
+/// Читает результат текущей страницы Zulip без устаревших координат предыдущих кадров.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_zulip_page(
+    host: &RightPanel,
+    app: &App,
+) -> Option<(Option<&'static str>, bool)> {
+    let page = host.tested_active_view::<ExternalAccounts>()?;
+    page.read(app).tested_notice_and_empty()
+}
+
 /// Открывает тот же диалог горячих клавиш из сочетания помощи в рабочем окне.
 pub(super) fn open_hotkey_dialog(
     host: &Entity<RightPanel>,
@@ -348,7 +358,7 @@ impl Profile {
                     key,
                     title,
                     opener,
-                    |cx| cx.new(|cx| ExternalAccounts::new(runtime, session, cx)),
+                    |cx| cx.new(|cx| ExternalAccounts::new(weak, runtime, session, cx)),
                     window,
                     cx,
                 ),

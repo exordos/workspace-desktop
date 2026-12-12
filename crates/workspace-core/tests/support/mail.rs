@@ -40,7 +40,7 @@ use workspace_core::{
 
 use super::Fixture;
 
-const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
+pub(super) const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
 const API: &str = "/api/workspace/v1";
@@ -57,7 +57,7 @@ const THIRD: Uuid = Uuid::from_u128(33);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ожидаемый запрос и ответ тестового сервера.
-struct Step {
+pub(super) struct Step {
     method: &'static str,   // Метод, который должен использовать клиент.
     payload: Option<Value>, // JSON команды или None для запроса без тела.
     multipart: Option<(&'static str, &'static str)>, // Имя и содержимое ожидаемого вложения владельца.
@@ -72,7 +72,7 @@ struct Step {
 
 impl Step {
     /// Возвращает успешный JSON для указанного запроса.
-    fn get(user: &'static str, path: impl Into<String>, body: Value) -> Self {
+    pub(super) fn get(user: &'static str, path: impl Into<String>, body: Value) -> Self {
         Self {
             method: "GET",
             payload: None,
@@ -97,13 +97,13 @@ impl Step {
     }
 
     /// Подменяет ожидаемый HTTP-статус.
-    fn status(mut self, status: u16) -> Self {
+    pub(super) fn status(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
 
     /// Имитирует потерю ответа после получения тела команды.
-    fn lost(mut self) -> Self {
+    pub(super) fn lost(mut self) -> Self {
         self.disconnect = true;
         self
     }
@@ -113,10 +113,34 @@ impl Step {
         self.headers = format!("X-Pagination-Marker: {id}\r\n");
         self
     }
+
+    /// Сверяет один PUT с полным JSON команды и возвращает заданный ответ.
+    pub(super) fn put(
+        user: &'static str,
+        path: impl Into<String>,
+        sent: Value,
+        body: Value,
+    ) -> Self {
+        Self {
+            method: "PUT",
+            payload: Some(sent),
+            ..Self::get(user, path, body)
+        }
+    }
+
+    /// Приостанавливает ответ после того, как сервер целиком принял запрос.
+    pub(super) fn pause(
+        mut self,
+        ready: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    ) -> Self {
+        self.pause = Some((ready, resume));
+        self
+    }
 }
 
 /// HTTPS-сервер, который сверяет все обращения с ожидаемым списком.
-struct Server {
+pub(super) struct Server {
     origin: String,            // Корневой URL сервера, где выдаются письма.
     stop: oneshot::Sender<()>, // Запрос на завершение проверки.
     worker: JoinHandle<()>,    // Задача, которая сообщает о лишних и пропущенных запросах.
@@ -124,7 +148,7 @@ struct Server {
 
 impl Server {
     /// Слушает временный порт и проверяет авторизацию и каждый путь.
-    async fn start(steps: Vec<Step>) -> Self {
+    pub(super) async fn start(steps: Vec<Step>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -145,7 +169,7 @@ impl Server {
                     biased;
                     connection = listener.accept() => {
                         let (socket, _) = connection.unwrap();
-                        let step = steps.pop_front().expect("лишний HTTPS-запрос почты");
+                        let step = steps.pop_front().expect("лишний HTTPS-запрос");
                         let mut tls = BufReader::new(tls.accept(socket).await.unwrap());
                         let mut line = String::new();
                         tls.read_line(&mut line).await.unwrap();
@@ -205,7 +229,7 @@ impl Server {
             }
             assert!(
                 steps.is_empty(),
-                "почта пропустила запрос {:?}",
+                "клиент пропустил запрос {:?}",
                 steps.front().map(|step| &step.path)
             );
         });
@@ -217,7 +241,7 @@ impl Server {
     }
 
     /// Завершает работу сервера и проверяет все запросы.
-    async fn verify(self) {
+    pub(super) async fn verify(self) {
         self.stop.send(()).unwrap();
         timeout(TIMEOUT, self.worker)
             .await
@@ -232,7 +256,7 @@ impl Server {
     }
 
     /// Выполняет вход и находит поколение именно этого пользователя.
-    fn login(&self, fixture: &Fixture, user: &str) -> (OwnerContext, SessionGeneration) {
+    pub(super) fn login(&self, fixture: &Fixture, user: &str) -> (OwnerContext, SessionGeneration) {
         let owner = fixture.login_at(&self.origin, user);
         let generation = fixture
             .auth
