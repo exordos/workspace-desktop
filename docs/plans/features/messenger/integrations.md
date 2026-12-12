@@ -58,4 +58,4 @@ Core запоминает локальную ревизию подтверждё
 
 Локальные тестовые аккаунты получили `403` на чтение коллекции. IAM запущенного стенда выдал только `workspace.*.*`, а контроллер проверяет конкретное право. Отвязка реального подключения не выполнялась.
 
-Код итерации сохранён в Core-коммитах `852dd13`, `7e1929f` и GPUI-коммитах `7e6ae51`, `d259298`.
+Код итерации сохранён в Core-коммитах `852dd13`, `7e1929f` и GPUI-коммитах `7e6ae51`, `d259298`. На итоговой ревизии кода `d2a1df9` команда `cargo test -p workspace-core -p workspace-desktop --features workspace-desktop/gpui-test --lib --test auth_lifecycle external_accounts` прошла все 11 тестов Core и 4 теста GPUI. `cargo check-architecture` и `cargo fmt --all -- --check` прошли на той же ревизии.
