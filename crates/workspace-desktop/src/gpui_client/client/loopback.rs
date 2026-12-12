@@ -799,6 +799,13 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
     {
         return fixture.response(request, user, peer).await;
     }
+    if let Some(profile) = state
+        .member_direct
+        .as_ref()
+        .and_then(|fixture| fixture.profile_override(path))
+    {
+        return json_response(StatusCode::OK, profile);
+    }
     if let Some(fixture) = &state.member_direct
         && fixture.handles(&request)
     {
@@ -1082,7 +1089,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         TOPICS if state.polls.is_some() && let Some(topic) = &state.topic => {
             json!([channel_topic(user, *topic.gate.lock().unwrap())])
         }
-        TOPICS if state.topic.is_some() => json!([channel_topic(user, TopicGate::Open)]),
+        TOPICS if state.topic.is_some() => state
+            .member_direct
+            .as_ref()
+            .and_then(|fixture| fixture.channel_topics(user))
+            .unwrap_or_else(|| json!([channel_topic(user, TopicGate::Open)])),
         MESSAGES
             if state.topic.is_some() && query_value(&request, "stream_uuid") == Some(CHANNEL) =>
         {
@@ -1091,12 +1102,16 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 return json_response(StatusCode::OK, json!([]));
             }
             assert_eq!(requested_topic, CHANNEL_TOPIC);
+            let mention = state
+                .member_direct
+                .as_ref()
+                .and_then(member_direct::Fixture::mention_text);
             let mut rows = vec![topic_message(
                 user,
                 peer,
                 CHANNEL_HISTORY,
                 "2026-11-17T10:00:00Z",
-                "Строка синтетической темы",
+                mention.as_deref().unwrap_or("Строка синтетической темы"),
             )];
             rows.extend(
                 state
@@ -1186,7 +1201,13 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         path if state.topic.is_some() && path.ends_with(CHANNEL) => {
             state.targets.fetch_add(1, Ordering::SeqCst);
             let gate = *state.topic.as_ref().unwrap().gate.lock().unwrap();
-            let mut channel = topic_channel(user, gate == TopicGate::Encrypted);
+            let mut channel = if let Some(fixture) = &state.member_direct
+                && fixture.protected_mention
+            {
+                fixture.channel_row(user)
+            } else {
+                topic_channel(user, gate == TopicGate::Encrypted)
+            };
             if state.fragment_forward.is_some() || state.polls.is_some() {
                 channel["source_name"] = json!("native");
             }

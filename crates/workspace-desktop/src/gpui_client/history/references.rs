@@ -37,7 +37,7 @@ use crate::platform::message_time::local_datetime_for_time;
 /// Ссылка, для которой оболочка подбирает точный адрес в текущем каталоге.
 pub(in crate::gpui_client) struct OpenConversationReference {
     pub address: ConversationAddress, // Экран и вход, на которых нажали на ссылку.
-    pub target: ConversationReference, // Цель Workspace из сообщения или карточки участника.
+    pub target: ConversationReference, // Цель Workspace из сообщения.
 }
 
 impl EventEmitter<OpenConversationReference> for Conversation {}
@@ -277,21 +277,6 @@ impl Conversation {
         let Some((panel, runtime)) = self.details.as_ref().zip(self.avatar_runtime.clone()) else {
             return;
         };
-        let message = panel
-            .catalog_chats()
-            .iter()
-            .any(|chat| chat.direct && chat.metadata.direct_peer_id == Some(user_id))
-            .then(|| {
-                let view = cx.weak_entity();
-                Rc::new(move |app: &mut App| {
-                    let _ = view.update(app, |view, cx| {
-                        view.emit_conversation_reference(
-                            ConversationReference::Contact(user_id),
-                            cx,
-                        );
-                    });
-                }) as Rc<dyn Fn(&mut App)>
-            });
         let request = ContactRequest {
             session: self.avatar_session(),
             target: ContactTarget::Mention {
@@ -300,7 +285,7 @@ impl Conversation {
                 row: source.row(),
             },
             opener: self.history_focus.clone(),
-            message,
+            message: None,
             origin: Some(ContactOrigin {
                 view: cx.weak_entity(),
                 visible: Rc::new(move |view| source.is_current(view)),

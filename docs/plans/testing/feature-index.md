@@ -278,7 +278,7 @@
 | --- | --- |
 | [DIR-001](../features/foundation/directory.md#dir-001) — Каталог пользователей | Кейсы не связаны |
 | [DIR-002](../features/foundation/directory.md#dir-002) — Поиск людей | Кейсы не связаны |
-| [DIR-003](../features/foundation/directory.md#dir-003) — Карточка профиля | Частично · [«Написать» из состава канала](../roadmap/ui-parity/ui-13.md#dir-003-написать-участнику-канала) |
+| [DIR-003](../features/foundation/directory.md#dir-003) — Карточка профиля | Частично · [«Написать» из состава канала](../roadmap/ui-parity/ui-13.md#dir-003-написать-участнику-канала) и [из @упоминания](../roadmap/ui-parity/ui-13.md#dir-003-написать-из-упоминания) |
 | [DIR-004](../features/foundation/directory.md#dir-004) — Свой профиль | Кейсы не связаны |
 | [DIR-005](../features/foundation/directory.md#dir-005) — Аватар | Кейсы не связаны |
 | [DIR-006](../features/foundation/directory.md#dir-006) — Статус присутствия | Кейсы не связаны |

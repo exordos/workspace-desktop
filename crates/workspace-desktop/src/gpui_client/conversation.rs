@@ -386,15 +386,16 @@ pub(super) struct OpenDetailsTopic {
 
 impl EventEmitter<OpenDetailsTopic> for Conversation {}
 
-/// Подтверждённая личка и карточка участника, из которой началось открытие.
-pub(super) struct OpenMemberDirect {
+/// Подтверждённая личка и карточка контакта, из которой началось открытие.
+pub(super) struct OpenContactDirect {
     pub panel: WeakEntity<ContactPanel>, // Экземпляр карточки, которому принадлежит ответ.
     pub session: AccountSession,         // Вход, для которого Core подтвердил личку.
-    pub address: ConversationAddress,    // Исходный экран состава канала.
+    pub address: ConversationAddress,    // Разговор, из которого открыли карточку.
     pub stream_id: Uuid,                 // UUID подтверждённого личного стрима.
+    pub revision: u64,                   // Номер показа карточки на момент нажатия.
 }
 
-impl EventEmitter<OpenMemberDirect> for Conversation {}
+impl EventEmitter<OpenContactDirect> for Conversation {}
 
 /// Действие профиля, для которого нужен маршрут рабочего окна.
 #[derive(Clone, Copy)]
@@ -1117,20 +1118,22 @@ impl Conversation {
     }
 
     /// Передаёт оболочке цель, подтверждённую из карточки этого разговора.
-    fn confirm_member_direct(
+    fn confirm_contact_direct(
         &self,
         panel: WeakEntity<ContactPanel>,
         session: AccountSession,
         address: ConversationAddress,
         stream_id: Uuid,
+        revision: u64,
         cx: &mut Context<Self>,
     ) {
         if self.address == address {
-            cx.emit(OpenMemberDirect {
+            cx.emit(OpenContactDirect {
                 panel,
                 session,
                 address,
                 stream_id,
+                revision,
             });
         }
     }

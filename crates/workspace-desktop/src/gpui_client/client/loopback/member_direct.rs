@@ -1,4 +1,4 @@
-//! Проверяет переход из карточки участника в личку через обычные HTTPS и GPUI.
+//! Проверяет переход в личку из состава канала и из сообщения с @упоминанием.
 //! Сервер управляет ответами поиска и создания, чтобы проверить повтор и уход с карточки.
 
 use super::*;
@@ -6,21 +6,67 @@ use crate::gpui_client::conversation::ContactPanel;
 use gpui::{ScrollDelta, ScrollWheelEvent, point};
 
 const MEMBER: &str = "details-member-10000000-0000-4000-8000-000000000002";
-const WRITE: &str = "details-peer-message";
+pub(super) const WRITE: &str = "details-peer-message";
+const INLINE_MENTION: &str = "history-inline-00000000-0000-0000-0000-000000000054-0";
 const WRITE_ERROR: &str = "channel-member-contact-direct-failed";
 
 /// Хранит состояние лички и позволяет удержать только нужный ответ.
 #[derive(Default)]
 pub(super) struct Fixture {
-    exists: AtomicBool,        // У аккаунта уже есть личный стрим.
-    reject_lookup: AtomicBool, // Следующий поиск ответит ошибкой.
-    lookups: AtomicUsize,      // Поиски строго по паре участников.
-    posts: AtomicUsize,        // Команды создания лички.
+    pub(super) exists: AtomicBool,   // У аккаунта уже есть личный стрим.
+    reject_lookup: AtomicBool,       // Следующий поиск ответит ошибкой.
+    pub(super) lookups: AtomicUsize, // Поиски строго по паре участников.
+    pub(super) posts: AtomicUsize,   // Команды создания лички.
     hold_lookup: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает один ответ поиска.
     hold_create: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает один ответ создания.
+    pub(super) protected_mention: bool, // Канал требует защищённые сообщения.
+    mention_user: Option<&'static str>, // UUID в упоминании, если оно есть в сообщении.
+    wrong_mention_profile: bool,     // Возвращает чужой UUID в профиле упомянутого.
 }
 
 impl Fixture {
+    /// Настраивает защищённую тему и удерживает ответ сервера на создание лички.
+    pub(super) fn with_protected_mention(gate: oneshot::Receiver<()>) -> Self {
+        Self {
+            protected_mention: true,
+            hold_create: Mutex::new(Some(gate)),
+            ..Self::default()
+        }
+    }
+
+    /// Возвращает канал, используя точное поколение ключа для защищённого упоминания.
+    pub(super) fn channel_row(&self, user: &str) -> Value {
+        let mut row = topic_channel(user, self.protected_mention);
+        if self.protected_mention {
+            row["current_encryption_key_uuid"] = json!(encryption::KEY);
+        }
+        row
+    }
+
+    /// Подставляет упоминание как весь текст сообщения, чтобы нажать на его начало.
+    pub(super) fn mention_text(&self) -> Option<String> {
+        self.mention_user
+            .map(|id| format!("[Коллега](urn:user:{id})"))
+    }
+
+    /// Добавляет в каталог общую тему канала для отдельного перехода из истории с упоминанием.
+    pub(super) fn channel_topics(&self, user: &str) -> Option<Value> {
+        self.mention_user.map(|_| {
+            let topic = channel_topic(user, TopicGate::Open);
+            let mut general = topic.clone();
+            general["uuid"] = json!(CHANNEL_DEFAULT);
+            general["name"] = json!("Общая");
+            general["is_default"] = json!(true);
+            json!([topic, general])
+        })
+    }
+
+    /// Имитирует неверный UUID в отдельном ответе каталога на запрос карточки.
+    pub(super) fn profile_override(&self, path: &str) -> Option<Value> {
+        (self.wrong_mention_profile && path.strip_prefix("/api/workspace/v1/users/") == Some(PEER))
+            .then(|| ChannelMembership::profile(INVITEE))
+    }
+
     /// Перехватывает список стримов, создание и чтение лички.
     pub(super) fn handles(&self, request: &Request<Incoming>) -> bool {
         let path = request.uri().path();
@@ -72,7 +118,7 @@ impl Fixture {
                 return json_response(StatusCode::BAD_REQUEST, json!({}));
             }
         } else {
-            rows.push(topic_channel(user, false));
+            rows.push(self.channel_row(user));
         }
         if self.exists.load(Ordering::SeqCst) {
             rows.push(new_chats::direct_row(user, peer));
@@ -82,7 +128,7 @@ impl Fixture {
 }
 
 /// Открывает клиент с сохранённым входом и видимой строкой канала.
-fn start<'a>(
+pub(super) fn start<'a>(
     cx: &'a mut TestAppContext,
     profile: &tempfile::TempDir,
     server: &Server,
@@ -138,15 +184,21 @@ fn server(fixture: Fixture) -> Server {
     })
 }
 
-/// Открывает тему и сведения канала, откуда доступна карточка участника.
-fn open_channel(client: &Entity<Client>, ui: &mut VisualTestContext) -> ConversationAddress {
+/// Открывает тему, а для карточки участника ещё и сведения канала.
+fn open_channel(
+    client: &Entity<Client>,
+    ui: &mut VisualTestContext,
+    entry: Entry,
+) -> ConversationAddress {
     click(ui, CHANNEL_CHEVRON);
     until(ui, "видна тема канала", |ui| {
         ui.debug_bounds(CHANNEL_TOPIC_ROW).is_some()
     });
     click(ui, CHANNEL_TOPIC_ROW);
     let address = topic_ready(client, ui, "открыта тема канала");
-    click(ui, DETAILS_TRIGGER);
+    if matches!(entry, Entry::Member) {
+        click(ui, DETAILS_TRIGGER);
+    }
     address
 }
 
@@ -182,13 +234,30 @@ fn open_member(client: &Entity<Client>, ui: &mut VisualTestContext) -> Entity<Co
     ui.read(|app| active_contact(client, app).unwrap())
 }
 
+/// Нажимает на первые символы @упоминания, левее времени сообщения.
+fn click_mention(ui: &mut VisualTestContext) {
+    until(
+        ui,
+        "упоминание видно в истории",
+        |ui| ui.debug_bounds(INLINE_MENTION).is_some(),
+    );
+    let text = ui.debug_bounds(INLINE_MENTION).unwrap();
+    ui.simulate_click(
+        point(text.left() + px(8.), text.center().y),
+        Modifiers::none(),
+    );
+}
+
 /// Получает живую карточку с вершины панели.
-fn active_contact(client: &Entity<Client>, app: &gpui::App) -> Option<Entity<ContactPanel>> {
+pub(super) fn active_contact(
+    client: &Entity<Client>,
+    app: &gpui::App,
+) -> Option<Entity<ContactPanel>> {
     client.read(app).right_panel.read(app).tested_active_view()
 }
 
 /// Проверяет, что открыт обычный чат с редактором темы по умолчанию и чистым стеком.
-fn direct_ready(client: &Entity<Client>, ui: &mut VisualTestContext) {
+pub(super) fn direct_ready(client: &Entity<Client>, ui: &mut VisualTestContext) {
     let stream = Uuid::parse_str(STREAM).unwrap();
     let topic = Uuid::parse_str(TOPIC).unwrap();
     until(
@@ -200,6 +269,7 @@ fn direct_ready(client: &Entity<Client>, ui: &mut VisualTestContext) {
                 client.shell.conversation().is_some_and(|address| {
                     address.route.scope.stream_id == stream
                         && address.route.scope.topic_id.is_none()
+                        && address.route.entry == ChatEntry::Latest
                 }) && client.right_panel.read(app).is_empty()
                     && client.conversation.as_ref().is_some_and(|view| {
                         view.read(app).tested_composer().is_some_and(|composer| {
@@ -211,18 +281,65 @@ fn direct_ready(client: &Entity<Client>, ui: &mut VisualTestContext) {
     );
 }
 
+/// Определяет, где пользователь открывает карточку.
+#[derive(Clone, Copy)]
+enum Entry {
+    Member,  // Из списка состава канала.
+    Mention, // Из @упоминания, которое отрисовано в сообщении.
+}
+
+impl Entry {
+    /// Добавляет упоминание собеседника только для сценария с сообщением.
+    fn configure(self, mut fixture: Fixture) -> Fixture {
+        if matches!(self, Self::Mention) {
+            fixture.mention_user = Some(PEER);
+        }
+        fixture
+    }
+
+    /// Нажимает на участника или @упоминание и ждёт загрузки действия «Написать».
+    fn open(self, client: &Entity<Client>, ui: &mut VisualTestContext) -> Entity<ContactPanel> {
+        if matches!(self, Self::Member) {
+            return open_member(client, ui);
+        }
+        click_mention(ui);
+        until(
+            ui,
+            "упоминание открыло карточку с кнопкой «Написать»",
+            |ui| {
+                ui.read(|app| {
+                    active_contact(client, app)
+                        .is_some_and(|view| view.read(app).tested_profile(app).is_some())
+                }) && ui.debug_bounds(WRITE).is_some()
+            },
+        );
+        ui.read(|app| active_contact(client, app).unwrap())
+    }
+}
+
 /// Существующая личка открывается без создания нового стрима.
 #[gpui::test]
 fn member_direct_opens_existing_without_post(cx: &mut TestAppContext) {
-    let server = server(Fixture {
+    opens_existing_without_post(cx, Entry::Member);
+}
+
+/// Карточка из сообщения открывает существующую личку и редактор темы по умолчанию.
+#[gpui::test]
+fn mention_direct_opens_existing_without_post(cx: &mut TestAppContext) {
+    opens_existing_without_post(cx, Entry::Mention);
+}
+
+/// Проверяет, что подтверждённая личка открывается без POST из выбранной точки входа.
+fn opens_existing_without_post(cx: &mut TestAppContext, entry: Entry) {
+    let server = server(entry.configure(Fixture {
         exists: AtomicBool::new(true),
         ..Fixture::default()
-    });
+    }));
     let fixture = server.state.member_direct.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let (client, ui, runtime, _) = start(cx, &profile, &server, false);
-    open_channel(&client, ui);
-    open_member(&client, ui);
+    open_channel(&client, ui, entry);
+    entry.open(&client, ui);
     click(ui, WRITE);
     direct_ready(&client, ui);
     assert_eq!(fixture.lookups.load(Ordering::SeqCst), 1);
@@ -236,17 +353,28 @@ fn member_direct_opens_existing_without_post(cx: &mut TestAppContext) {
 /// Ошибка оставляет ту же карточку, затем повтор создаёт личку один раз.
 #[gpui::test]
 fn member_direct_retries_and_ignores_duplicate_click(cx: &mut TestAppContext) {
+    retries_and_ignores_duplicate_click(cx, Entry::Member);
+}
+
+/// При отсутствии лички карточка из @упоминания позволяет повторить запрос после ошибки.
+#[gpui::test]
+fn mention_direct_retries_and_ignores_duplicate_click(cx: &mut TestAppContext) {
+    retries_and_ignores_duplicate_click(cx, Entry::Mention);
+}
+
+/// Удерживает отправленный POST и проверяет, что повторный клик не создаёт вторую личку.
+fn retries_and_ignores_duplicate_click(cx: &mut TestAppContext, entry: Entry) {
     let (release, gate) = oneshot::channel();
-    let server = server(Fixture {
+    let server = server(entry.configure(Fixture {
         reject_lookup: AtomicBool::new(true),
         hold_create: Mutex::new(Some(gate)),
         ..Fixture::default()
-    });
+    }));
     let fixture = server.state.member_direct.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let (client, ui, runtime, _) = start(cx, &profile, &server, false);
-    let source = open_channel(&client, ui);
-    let contact = open_member(&client, ui);
+    let source = open_channel(&client, ui, entry);
+    let contact = entry.open(&client, ui);
     click(ui, WRITE);
     until(
         ui,
@@ -286,6 +414,7 @@ fn member_direct_retries_and_ignores_duplicate_click(cx: &mut TestAppContext) {
 enum Leave {
     Cover,   // Профиль аккаунта закрывает всё ещё живую карточку участника.
     Uncover, // Пользователь возвращается к той же карточке до ответа.
+    Close,   // Пользователь закрывает карточку кнопкой на правой панели.
     Replace, // Пользователь возвращается к составу и снова открывает того же человека.
     Chat,    // Пользователь выходит из канала через строку другого разговора.
     Section, // Пользователь переходит из чатов в календарь.
@@ -293,7 +422,7 @@ enum Leave {
 }
 
 /// Выпускает удержанный ответ после ухода и ждёт его обработки самой карточкой.
-fn ignores_late_result(cx: &mut TestAppContext, leave: Leave) {
+fn ignores_late_result(cx: &mut TestAppContext, entry: Entry, leave: Leave) {
     let (release, gate) = oneshot::channel();
     let switches_account = matches!(leave, Leave::Account);
     // При смене аккаунта сервер уже получил POST и всё равно может создать стрим.
@@ -302,17 +431,17 @@ fn ignores_late_result(cx: &mut TestAppContext, leave: Leave) {
     } else {
         (Some(gate), None)
     };
-    let server = server(Fixture {
+    let server = server(entry.configure(Fixture {
         exists: AtomicBool::new(!switches_account),
         hold_lookup: Mutex::new(hold_lookup),
         hold_create: Mutex::new(hold_create),
         ..Fixture::default()
-    });
+    }));
     let fixture = server.state.member_direct.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let (client, ui, runtime, next_account) = start(cx, &profile, &server, switches_account);
-    let source = open_channel(&client, ui);
-    let contact = open_member(&client, ui);
+    let source = open_channel(&client, ui, entry);
+    let contact = entry.open(&client, ui);
     click(ui, WRITE);
     until(
         ui,
@@ -347,25 +476,54 @@ fn ignores_late_result(cx: &mut TestAppContext, leave: Leave) {
                 visible_contact = Some(contact.clone());
             }
         }
+        Leave::Close => {
+            click(ui, "conversation-details-close");
+            until(ui, "карточка закрыта", |ui| {
+                ui.read(|app| active_contact(&client, app).is_none())
+            });
+        }
         Leave::Replace => {
             click(ui, "profile-back");
             until(ui, "возврат к составу канала", |ui| {
                 ui.read(|app| active_contact(&client, app).is_none())
             });
-            let new_contact = open_member(&client, ui);
+            let new_contact = entry.open(&client, ui);
             assert_ne!(contact, new_contact);
             visible_contact = Some(new_contact);
         }
         Leave::Chat => {
-            let stream = Uuid::parse_str(STREAM).unwrap();
-            click(ui, CHAT_ROW);
+            // Из темы с упоминанием уходим в общую тему, чтобы отличить её от целевой лички.
+            let (row, stream, topic) = match entry {
+                Entry::Member => (CHAT_ROW, STREAM, None),
+                Entry::Mention => (CHANNEL_ROW, CHANNEL, Some(CHANNEL_DEFAULT)),
+            };
+            let stream = Uuid::parse_str(stream).unwrap();
+            let topic = topic.map(|topic| Uuid::parse_str(topic).unwrap());
+            until(
+                ui,
+                "доступен переход в другой разговор",
+                |ui| ui.debug_bounds(row).is_some(),
+            );
+            if matches!(entry, Entry::Member) {
+                click(ui, row);
+            } else {
+                let header = ui.debug_bounds(row).unwrap();
+                ui.simulate_click(
+                    point(header.left() + px(70.), header.top() + px(13.)),
+                    Modifiers::none(),
+                );
+            }
             until(ui, "выбран другой разговор", |ui| {
                 ui.read(|app| {
                     client
                         .read(app)
                         .shell
                         .conversation()
-                        .is_some_and(|address| address.route.scope.stream_id == stream)
+                        .is_some_and(|address| {
+                            address.route.scope.stream_id == stream
+                                && (matches!(entry, Entry::Member)
+                                    || address.route.scope.topic_id == topic)
+                        })
                 })
             });
         }
@@ -393,7 +551,7 @@ fn ignores_late_result(cx: &mut TestAppContext, leave: Leave) {
         destination.as_ref() == Some(&source),
         matches!(
             leave,
-            Leave::Cover | Leave::Uncover | Leave::Replace | Leave::Section
+            Leave::Cover | Leave::Uncover | Leave::Close | Leave::Replace | Leave::Section
         )
     );
     release.send(()).unwrap();
@@ -434,35 +592,102 @@ fn ignores_late_result(cx: &mut TestAppContext, leave: Leave) {
 /// Скрытая карточка освобождает кнопку и после возврата принимает новый клик.
 #[gpui::test]
 fn member_direct_hidden_card_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Cover);
+    ignores_late_result(cx, Entry::Member, Leave::Cover);
 }
 
 /// Возвращённая карточка ждёт новое действие, даже если прошлый запрос ещё шёл при возврате.
 #[gpui::test]
 fn member_direct_uncovered_card_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Uncover);
+    ignores_late_result(cx, Entry::Member, Leave::Uncover);
 }
 
 /// Повторно открытая карточка того же участника не наследует прежний ответ.
 #[gpui::test]
 fn member_direct_replaced_card_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Replace);
+    ignores_late_result(cx, Entry::Member, Leave::Replace);
 }
 
 /// Поздний ответ не сбрасывает разговор, который выбрали после ухода из канала.
 #[gpui::test]
 fn member_direct_leaving_channel_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Chat);
+    ignores_late_result(cx, Entry::Member, Leave::Chat);
 }
 
 /// Ответ не меняет разговор и раздел, если пользователь уже смотрит календарь.
 #[gpui::test]
 fn member_direct_switching_section_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Section);
+    ignores_late_result(cx, Entry::Member, Leave::Section);
 }
 
 /// Поздний ответ не открывает личку в другом аккаунте.
 #[gpui::test]
 fn member_direct_switching_account_ignores_late_result(cx: &mut TestAppContext) {
-    ignores_late_result(cx, Leave::Account);
+    ignores_late_result(cx, Entry::Member, Leave::Account);
+}
+
+/// Закрытие карточки из @упоминания отменяет переход после ответа сервера.
+#[gpui::test]
+fn mention_direct_closed_card_ignores_late_result(cx: &mut TestAppContext) {
+    ignores_late_result(cx, Entry::Mention, Leave::Close);
+}
+
+/// Возврат к тому же экземпляру карточки не восстанавливает право старого запроса открыть личку.
+#[gpui::test]
+fn mention_direct_uncovered_card_ignores_late_result(cx: &mut TestAppContext) {
+    ignores_late_result(cx, Entry::Mention, Leave::Uncover);
+}
+
+/// После ухода из исходной темы остаётся выбранный пользователем разговор.
+#[gpui::test]
+fn mention_direct_leaving_channel_ignores_late_result(cx: &mut TestAppContext) {
+    ignores_late_result(cx, Entry::Mention, Leave::Chat);
+}
+
+/// Подтверждение создания лички не меняет разговор в другом аккаунте.
+#[gpui::test]
+fn mention_direct_switching_account_ignores_late_result(cx: &mut TestAppContext) {
+    ignores_late_result(cx, Entry::Mention, Leave::Account);
+}
+
+/// Карточка собственного @упоминания загружает профиль без кнопки «Написать».
+#[gpui::test]
+fn mention_direct_hides_write_for_self(cx: &mut TestAppContext) {
+    mention_without_write(cx, USER, false, "details-peer-share");
+}
+
+/// Серверный профиль с чужим UUID не открывает действие для упомянутого.
+#[gpui::test]
+fn mention_direct_rejects_mismatched_profile(cx: &mut TestAppContext) {
+    mention_without_write(cx, PEER, true, "catalog-contact-profile-unavailable");
+}
+
+/// Ждёт ответа профиля и проверяет, что карточка не предлагает открыть личку.
+fn mention_without_write(
+    cx: &mut TestAppContext,
+    user: &'static str,
+    wrong_mention_profile: bool,
+    completed: &'static str,
+) {
+    let server = server(Fixture {
+        mention_user: Some(user),
+        wrong_mention_profile,
+        ..Fixture::default()
+    });
+    let profile = tempfile::tempdir().unwrap();
+    let (client, ui, runtime, _) = start(cx, &profile, &server, false);
+    open_channel(&client, ui, Entry::Mention);
+    click_mention(ui);
+    until(
+        ui,
+        "карточка получила результат запроса профиля",
+        |ui| ui.debug_bounds(completed).is_some(),
+    );
+    assert!(ui.debug_bounds(WRITE).is_none());
+    let fixture = server.state.member_direct.as_ref().unwrap();
+    assert_eq!(fixture.posts.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.lookups.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
 }

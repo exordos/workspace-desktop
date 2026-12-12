@@ -49,7 +49,7 @@ use super::{
     },
     conversation::{
         Conversation, DetailsProfileAction, DetailsProfileIntent, HistoryTargetCleared,
-        OpenConversationReference, OpenDetailsTopic, OpenMemberDirect, OpenMessageTarget,
+        OpenContactDirect, OpenConversationReference, OpenDetailsTopic, OpenMessageTarget,
         PreparedMessageHistory, ReadingAnchor,
     },
     mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
@@ -1012,8 +1012,8 @@ impl Client {
         ));
         cx.subscribe(
             &conversation,
-            |client, sender, target: &OpenMemberDirect, cx| {
-                client.open_member_direct(&sender, target, cx);
+            |client, sender, target: &OpenContactDirect, cx| {
+                client.open_contact_direct(&sender, target, cx);
             },
         )
         .detach();
@@ -1533,11 +1533,11 @@ impl Client {
         }
     }
 
-    /// Открывает личку, пока исходный разговор и карточка участника всё ещё видны.
-    fn open_member_direct(
+    /// Открывает личку, пока видны исходный разговор и тот же показ карточки.
+    fn open_contact_direct(
         &mut self,
         source: &Entity<Conversation>,
-        target: &OpenMemberDirect,
+        target: &OpenContactDirect,
         cx: &mut Context<Self>,
     ) {
         if !self.workspace_allowed(cx)
@@ -1557,8 +1557,8 @@ impl Client {
         };
         let host = self.right_panel.read(cx);
         if host.current_conversation() != Some(&target.address)
-            || host.active_view_revision(panel.entity_id()).is_none()
-            || !panel.read(cx).can_open_member_direct(cx)
+            || host.active_view_revision(panel.entity_id()) != Some(target.revision)
+            || !panel.read(cx).can_open_contact_direct(cx)
         {
             return;
         }

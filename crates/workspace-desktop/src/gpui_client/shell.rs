@@ -942,12 +942,6 @@ fn reference_scope(chats: &[Chat], target: ConversationReference) -> Option<Hist
             })?,
             Some(topic_id),
         ),
-        ConversationReference::Contact(id) => (
-            chats
-                .iter()
-                .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(id))?,
-            None,
-        ),
     };
     let topic_id = exact_topic.or_else(|| default_topic(chat));
     (chat.direct || topic_id.is_some()).then_some(HistoryScope {
