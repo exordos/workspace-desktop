@@ -163,7 +163,7 @@ impl EventSource for MessengerSource {
         })
     }
 
-    /// Обрабатывает очередь, папки и удаление черновиков рядом с потоком событий.
+    /// Обрабатывает очередь, сверки и удаление черновиков рядом с потоком событий.
     fn run_session(
         &self,
         sync: Arc<Sync>,
@@ -174,6 +174,7 @@ impl EventSource for MessengerSource {
             tokio::join!(
                 outbox::run(self, sync.clone(), session.clone(), ready.clone()),
                 folder_sync::run(self, sync.clone(), session.clone(), ready.clone()),
+                message_actions::run_star_checks(self, &sync, &session, ready.clone()),
                 encryption::fragments::run_protected_draft_purges(self, &sync, &session, ready),
                 sync.run_media_cleanup(),
             );

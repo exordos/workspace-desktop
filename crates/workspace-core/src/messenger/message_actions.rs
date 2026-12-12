@@ -4,7 +4,7 @@
 mod stars;
 
 pub use stars::StarError;
-pub(in crate::messenger) use stars::StarRequests;
+pub(in crate::messenger) use stars::{StarRequests, run_star_checks};
 
 use thiserror::Error;
 use uuid::Uuid;

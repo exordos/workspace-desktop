@@ -22,7 +22,7 @@ pub use drafts::{
 pub use folders::FolderChange;
 pub(crate) use history::{
     ConfirmedEdit, EncryptedEditVersion, HistoryPageGuard, HistoryReadFence, HistoryReadGuard,
-    HistoryReadRow, HistoryStarFence, StarConfirmation,
+    HistoryReadRow, HistoryStarFence, StarCheck, StarConfirmation, StarEvent,
 };
 pub use history::{
     HistoryDirection, HistoryEdge, HistoryMessage, HistoryMetadata, HistoryPageEdges,
@@ -246,7 +246,7 @@ pub(crate) struct AppliedEvent {
     pub send_confirmed: bool,      // Закрыта ли строка очереди отправки.
     pub avatar_changed: Vec<Uuid>, // Пользователи, чьи фото или состояния сверки изменились.
     pub history_changed: bool,     // Лента должна применить событие или сверить спорное тело.
-    pub star_message: Option<(Uuid, bool)>, // Новая отметка владельца и её публичный UUID.
+    pub star_update: Option<(Uuid, bool, StarEvent)>, // Публичный UUID, флаг снимка и итог записи.
     pub reaction_message: Option<Uuid>, // Строка с обновлёнными группами реакций.
     pub read_scopes: Vec<HistoryScope>, // Темы, в которых обновились флаги известных строк.
     pub count_read_scope: Option<HistoryScope>, // Снижение счётчика требует сверить флаги области.
@@ -723,7 +723,7 @@ impl Storage {
                     avatar_changed: Vec::new(),
                     history_changed: false,
                     reaction_message: None,
-                    star_message: None,
+                    star_update: None,
                     read_scopes: Vec::new(),
                     count_read_scope: None,
                 });
@@ -753,7 +753,7 @@ impl Storage {
         } else {
             false
         };
-        let star_message = if source == crate::messenger::SOURCE_ID
+        let star_update = if source == crate::messenger::SOURCE_ID
             && let Some(HistoryChange::Edit {
                 message,
                 placement: Some(placement),
@@ -766,7 +766,8 @@ impl Storage {
                 placement.topic_id.parse::<Uuid>(),
             )
             && ![message_id, stream_id, topic_id].iter().any(Uuid::is_nil)
-            && history::apply_star_event(
+        {
+            let outcome = history::apply_star_event(
                 &transaction,
                 owner,
                 crate::messenger::message_actions::MessageTarget {
@@ -778,8 +779,8 @@ impl Storage {
                     message_id,
                 },
                 *starred,
-            )? {
-            Some((message_id, *starred))
+            )?;
+            Some((message_id, *starred, outcome))
         } else {
             None
         };
@@ -1030,7 +1031,7 @@ impl Storage {
             send_confirmed,
             avatar_changed,
             history_changed,
-            star_message,
+            star_update,
             reaction_message,
             read_scopes,
             count_read_scope,

@@ -230,6 +230,17 @@ impl ActivityMessages {
                 }
                 return;
             }
+            SyncChange::StarredActivityChanged => {
+                if self
+                    .address
+                    .as_ref()
+                    .is_some_and(|address| address.page == ActivityPage::Marked)
+                {
+                    self.page_dirty = true;
+                    self.schedule_revalidation(cx);
+                }
+                return;
+            }
             SyncChange::HistoryMessageCreated { .. }
             | SyncChange::HistoryMessageChanged { .. }
             | SyncChange::ActivityChanged

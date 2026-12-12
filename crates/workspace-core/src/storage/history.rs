@@ -21,7 +21,7 @@ mod read;
 mod stars;
 pub(crate) use read::{HistoryReadFence, HistoryReadGuard, HistoryReadRow};
 pub(super) use read::{apply_read_event, forget_read, reset_read, write_read};
-pub(crate) use stars::{HistoryStarFence, StarConfirmation};
+pub(crate) use stars::{HistoryStarFence, StarCheck, StarConfirmation, StarEvent};
 pub(super) use stars::{apply_star_event, forget_star};
 
 const MEDIA_PROJECTION_CONFLICT: i64 = 1;
@@ -2189,40 +2189,82 @@ mod tests {
             .prepare_message_star(&first, target)
             .unwrap()
             .unwrap();
-        let edit = HistoryChange::Edit {
-            message: Message {
-                id: row.id.to_string(),
-                body: row.body.clone(),
-            },
-            placement: Some(MessagePlacement {
-                stream_id: row.stream_id.to_string(),
-                topic_id: row.topic_id.to_string(),
-            }),
-            reactions: None,
-            starred: Some(false),
+        let journal = |version, starred| {
+            let edit = HistoryChange::Edit {
+                message: Message {
+                    id: row.id.to_string(),
+                    body: row.body.clone(),
+                },
+                placement: Some(MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                reactions: None,
+                starred: Some(starred),
+            };
+            storage
+                .apply(
+                    &first,
+                    SOURCE_ID,
+                    &Cursor {
+                        epoch_generation: "epoch".into(),
+                        epoch_version: version,
+                    },
+                    EventWrite {
+                        history: Some(&edit),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
         };
-        let saved = storage
-            .apply(
-                &first,
-                SOURCE_ID,
-                &Cursor {
-                    epoch_generation: "epoch".into(),
-                    epoch_version: 1,
-                },
-                EventWrite {
-                    history: Some(&edit),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(saved.star_message, Some((row.id, false)));
+        let saved = journal(1, false);
+        assert!(matches!(
+            saved.star_update,
+            Some((_, false, StarEvent::Check { refresh: false }))
+        ));
         assert!(!saved.history_changed);
+        assert_eq!(
+            storage
+                .cursor(&first, SOURCE_ID)
+                .unwrap()
+                .unwrap()
+                .epoch_version,
+            1
+        );
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert!(storage.pending_star_checks(&second).unwrap().is_empty());
         assert!(matches!(
             storage
                 .confirm_message_star(&first, target, true, before)
                 .unwrap(),
             StarConfirmation::Reconcile
         ));
+        let late = storage.pending_star_checks(&first).unwrap().remove(0);
+        let equal = journal(2, true);
+        assert!(matches!(
+            equal.star_update,
+            Some((_, true, StarEvent::Check { refresh: true }))
+        ));
+        assert_eq!(
+            storage
+                .finish_star_check(&first, &late, Some(false))
+                .unwrap(),
+            None
+        );
+        assert_eq!(read(&first, window).starred, Some(true));
+
+        assert!(matches!(
+            journal(3, false).star_update,
+            Some((_, false, StarEvent::Check { refresh: false }))
+        ));
+        let current = storage.pending_star_checks(&first).unwrap().remove(0);
+        assert_eq!(
+            storage
+                .finish_star_check(&first, &current, Some(false))
+                .unwrap(),
+            Some(false)
+        );
+        assert!(storage.pending_star_checks(&first).unwrap().is_empty());
         assert_eq!(read(&first, window).starred, Some(false));
         let after = storage
             .prepare_message_star(&first, target)

@@ -16,6 +16,9 @@ pub(super) struct Fixture {
     calls: Mutex<Vec<bool>>,                            // Состояния, запрошенные через HTTPS.
     marked_reads: AtomicUsize,                          // Чтения списка «Отмеченные».
     epoch_version: AtomicUsize,                         // Версия последнего доставленного события.
+    exact_reads: AtomicUsize,                           // Чтения исходника по публичному UUID.
+    hold_exact_read: AtomicBool,                        // Задерживает следующий точный GET.
+    release_exact_read: tokio::sync::Notify,            // Разрешает вернуть задержанный снимок.
     release_failure: tokio::sync::Notify, // Первый POST задерживается до повторного клика.
     pub(super) live: broadcast::Sender<RecoverySignal>, // События только сокета владельца.
 }
@@ -28,6 +31,9 @@ impl Default for Fixture {
             calls: Mutex::default(),
             marked_reads: AtomicUsize::new(0),
             epoch_version: AtomicUsize::new(1),
+            exact_reads: AtomicUsize::new(0),
+            hold_exact_read: AtomicBool::new(false),
+            release_exact_read: tokio::sync::Notify::new(),
             release_failure: tokio::sync::Notify::new(),
             live: broadcast::channel(8).0,
         }
@@ -76,7 +82,13 @@ impl Fixture {
         }
         if path == format!("{MESSAGES}{PLACEMENT}") {
             assert_eq!(request.method(), Method::GET);
-            return json_response(StatusCode::OK, self.row(peer));
+            let row = self.row(peer);
+            let hold = self.hold_exact_read.swap(false, Ordering::SeqCst);
+            self.exact_reads.fetch_add(1, Ordering::SeqCst);
+            if hold {
+                self.release_exact_read.notified().await;
+            }
+            return json_response(StatusCode::OK, row);
         }
 
         let starred = path == format!("{MESSAGES}{PLACEMENT}/actions/star/invoke");
@@ -127,9 +139,15 @@ impl Fixture {
         if self.starred.swap(starred, Ordering::SeqCst) == starred {
             return;
         }
+        self.emit_star_snapshot(starred, peer);
+    }
+
+    /// Доставляет снимок журнала отдельно от текущего состояния для чтений.
+    fn emit_star_snapshot(&self, starred: bool, peer: &str) {
         let version = self.epoch_version.fetch_add(1, Ordering::SeqCst) + 1;
         let mut row = self.row(peer);
         row["kind"] = json!("message.updated");
+        row["starred"] = json!(starred);
         let event = json!({
             "schema_version": 1, "uuid": Uuid::new_v4(),
             "epoch_generation": "local", "epoch_version": version,
@@ -146,7 +164,7 @@ fn drawn(ui: &mut VisualTestContext, selector: &'static str) -> bool {
     ui.debug_bounds(selector).is_some()
 }
 
-/// Повторяет отметку после отказа, открывает оригинал и обновляет открытый список по WSS.
+/// Проверяет меню и исходник, запоздалый журнал и новое внешнее действие.
 #[gpui::test]
 fn message_star_round_trips_from_history_menu_to_marked_activity(cx: &mut TestAppContext) {
     cx.update(bind_keys);
@@ -290,22 +308,53 @@ fn message_star_round_trips_from_history_menu_to_marked_activity(cx: &mut TestAp
         |ui| message_starred(ui, false),
     );
 
+    // Журнал догоняет REST. Ответ сверки ещё не доступен, а старый снимок уже пришёл.
+    let exact_reads = fixture.exact_reads.load(Ordering::SeqCst);
+    fixture.hold_exact_read.store(true, Ordering::SeqCst);
+    fixture.emit_star_snapshot(true, PEER);
+    until(
+        ui,
+        "устаревшая звезда запросила сверку исходника",
+        |ui| {
+            assert!(
+                message_starred(ui, false),
+                "старая звезда вернулась в историю"
+            );
+            fixture.exact_reads.load(Ordering::SeqCst) > exact_reads
+        },
+    );
+
     let reads = fixture.marked_reads.load(Ordering::SeqCst);
     click(ui, "activity-marked");
     until(
         ui,
-        "список перечитан и снятой отметки больше нет",
+        "в списке нет снятой отметки во время сверки",
         |ui| fixture.marked_reads.load(Ordering::SeqCst) > reads && marked_contains(ui, false),
     );
 
+    // Ответ GET содержит false. Следом журнал доставляет своё подтверждение снятия.
     let reads = fixture.marked_reads.load(Ordering::SeqCst);
+    fixture.release_exact_read.notify_one();
+    fixture.emit_star_snapshot(false, PEER);
+    until(
+        ui,
+        "совпадающее событие сверило список без возврата звезды",
+        |ui| {
+            clock.advance_clock(Duration::from_millis(350));
+            fixture.marked_reads.load(Ordering::SeqCst) > reads && marked_contains(ui, false)
+        },
+    );
+
+    let reads = fixture.marked_reads.load(Ordering::SeqCst);
+    let exact_reads = fixture.exact_reads.load(Ordering::SeqCst);
     fixture.set_starred(true, PEER);
     until(
         ui,
         "личное WSS-событие обновило открытый список",
         |ui| {
             clock.advance_clock(Duration::from_millis(350));
-            fixture.marked_reads.load(Ordering::SeqCst) > reads
+            fixture.exact_reads.load(Ordering::SeqCst) > exact_reads
+                && fixture.marked_reads.load(Ordering::SeqCst) > reads
                 && marked_contains(ui, true)
                 && drawn(ui, ACTIVITY_ROW)
         },

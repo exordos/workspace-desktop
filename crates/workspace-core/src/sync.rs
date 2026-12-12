@@ -37,7 +37,8 @@ use crate::{
         HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryStarFence, HistoryTime,
         HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage,
         KeyServicePayload, Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft,
-        PreparedSend, PreparedSendBody, StarConfirmation, Storage, StorageError,
+        PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent, Storage,
+        StorageError,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -102,6 +103,7 @@ pub enum SyncChange {
         message_id: Uuid, // Публичный UUID размещения для обновления ленты и списка.
         starred: bool,    // Подтверждённая личная отметка этого владельца.
     },
+    StarredActivityChanged, // Совпавший снимок позволяет повторно сверить список отмеченных.
     HistoryReadChanged {
         scope: HistoryScope, // Тема или окно, где изменились сохранённые флаги чтения.
     },
@@ -325,13 +327,14 @@ pub struct Sync {
     auth: Auth,                           // Авторизация для проверки владельца и поколения сессии.
     storage: Arc<Storage>,                // Общая локальная база сообщений, позиций и счётчиков.
     updates: broadcast::Sender<SyncUpdate>, // Канал изменений. Оформление окна получает их после записи.
-    fragment_origins: FragmentOrigins,      // Версии доступа исходных чатов открытых фрагментов.
-    quote_origins: QuoteOrigins,            // Проверенные версии исходников защищённых цитат.
+    star_checks: watch::Sender<()>, // Будит фоновую сверку личных отметок после записи курсора.
+    fragment_origins: FragmentOrigins, // Версии доступа исходных чатов открытых фрагментов.
+    quote_origins: QuoteOrigins,    // Проверенные версии исходников защищённых цитат.
     protected_files: CommittedOrigins<Uuid>, // Проверенные версии серверных файлов по владельцу.
-    media_cache: Option<MediaCache>,        // Дисковые копии вложений, если профиль указал каталог.
-    media_authority: Arc<()>,               // Отличает допуск этого экземпляра от другого профиля.
-    media_updates: watch::Sender<()>,       // Сигнал повторно проверить незавершённое чтение.
-    pub(crate) media_loads: MediaLoads,     // Одна работа на вложение и поколение сессии.
+    media_cache: Option<MediaCache>, // Дисковые копии вложений, если профиль указал каталог.
+    media_authority: Arc<()>,       // Отличает допуск этого экземпляра от другого профиля.
+    media_updates: watch::Sender<()>, // Сигнал повторно проверить незавершённое чтение.
+    pub(crate) media_loads: MediaLoads, // Одна работа на вложение и поколение сессии.
 }
 
 impl Sync {
@@ -344,6 +347,7 @@ impl Sync {
             avatar_cache: AvatarCache::default(),
             avatar_loads: AvatarLoads::default(),
             updates: broadcast::channel(128).0,
+            star_checks: watch::channel(()).0,
             fragment_origins: FragmentOrigins::default(),
             quote_origins: QuoteOrigins::default(),
             protected_files: CommittedOrigins::default(),
@@ -847,17 +851,49 @@ impl Sync {
             let outcome = self
                 .storage
                 .confirm_message_star(owner, target, starred, before)?;
-            if matches!(outcome, StarConfirmation::Applied) {
-                self.publish(
+            match outcome {
+                StarConfirmation::Applied => self.publish(
                     owner,
                     generation,
                     SyncChange::HistoryMessageStarChanged {
                         message_id: target.message_id,
                         starred,
                     },
-                );
+                ),
+                StarConfirmation::Reconcile => {
+                    self.star_checks.send_replace(());
+                }
+                StarConfirmation::Stale => {}
             }
             Ok(outcome)
+        })?
+    }
+
+    /// Подписывает фоновую задачу на появление несогласованных флагов.
+    pub(crate) fn subscribe_star_checks(&self) -> watch::Receiver<()> {
+        self.star_checks.subscribe()
+    }
+
+    /// Применяет результат сверки только в исходном входе и сообщает о видимой смене флага.
+    pub(crate) fn finish_star_check(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        check: &StarCheck,
+        starred: Option<bool>,
+    ) -> Result<(), SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            if let Some(starred) = self.storage.finish_star_check(owner, check, starred)? {
+                self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageStarChanged {
+                        message_id: check.target.message_id,
+                        starred,
+                    },
+                );
+            }
+            Ok(())
         })?
     }
 
@@ -1597,15 +1633,23 @@ impl Sync {
                 if let Event::MailChanged { change, .. } = &event {
                     self.publish(owner, generation, SyncChange::MailChanged(*change));
                 }
-                if let Some((message_id, starred)) = saved.star_message {
-                    self.publish(
-                        owner,
-                        generation,
-                        SyncChange::HistoryMessageStarChanged {
+                if let Some((message_id, starred, outcome)) = saved.star_update {
+                    if matches!(outcome, StarEvent::Check { .. }) {
+                        self.star_checks.send_replace(());
+                    }
+                    let change = match outcome {
+                        StarEvent::Publish => Some(SyncChange::HistoryMessageStarChanged {
                             message_id,
                             starred,
-                        },
-                    );
+                        }),
+                        StarEvent::Refresh | StarEvent::Check { refresh: true } => {
+                            Some(SyncChange::StarredActivityChanged)
+                        }
+                        StarEvent::Unchanged | StarEvent::Check { refresh: false } => None,
+                    };
+                    if let Some(change) = change {
+                        self.publish(owner, generation, change);
+                    }
                 }
                 if let Some(message_id) = saved.reaction_message {
                     self.publish(

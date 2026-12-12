@@ -62,7 +62,7 @@ impl RestClient {
         owner: &OwnerContext,
         token: &str,
         target: MessageTarget,
-    ) -> Result<bool, SourceError> {
+    ) -> Result<Option<bool>, SourceError> {
         let response = self
             .request(
                 owner,
@@ -72,9 +72,15 @@ impl RestClient {
             .send()
             .await
             .map_err(request_error)?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+        ) {
+            return Ok(None);
+        }
         check_status(response.status())?;
         let row: WireStarMessage = response.json().await.map_err(request_error)?;
-        row.checked_star(owner, target)
+        row.checked_star(owner, target).map(Some)
     }
 
     /// Читает исходное нативное сообщение по подтверждённому размещению и проверяет автора.

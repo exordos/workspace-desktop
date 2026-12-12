@@ -1,12 +1,13 @@
 //! Устанавливает личный флаг подтверждённого размещения и сверяет противоречивые ответы.
 
-use std::{collections::HashSet, sync::Mutex};
+use std::{collections::HashSet, sync::Mutex, time::Duration};
 
 use thiserror::Error;
+use tokio::{sync::watch, time::sleep};
 use uuid::Uuid;
 
 use crate::{
-    auth::{Auth, AuthError, Service},
+    auth::{Auth, AuthError, Service, SessionSnapshot},
     context::{OwnerContext, SessionGeneration},
     messenger::MessengerSource,
     runtime::SourceError,
@@ -73,25 +74,81 @@ impl MessengerSource {
             .await;
         auth.with_active_generation(owner, generation, || ())?;
         result?;
+        // Если журнал и квитанция пересеклись, итог проверит та же очередь, что и при догрузке.
         match sync.confirm_message_star(owner, generation, target, starred, before)? {
-            StarConfirmation::Applied => return Ok(()),
-            StarConfirmation::Stale => return Err(StarError::InvalidTarget),
-            StarConfirmation::Reconcile => {}
-        }
-
-        // Событие могло предшествовать применению команды или отразить более поздний клик.
-        // Один точный запрос различает эти варианты. Если за это время пришло следующее
-        // противоречащее событие, оставляем его и не запускаем ещё один запрос.
-        let before = sync
-            .prepare_message_star(owner, generation, target)?
-            .ok_or(StarError::InvalidTarget)?;
-        let confirmed = self.rest.message_star(owner, &token, target).await;
-        auth.with_active_generation(owner, generation, || ())?;
-        match sync.confirm_message_star(owner, generation, target, confirmed?, before)? {
             StarConfirmation::Applied | StarConfirmation::Reconcile => Ok(()),
             StarConfirmation::Stale => Err(StarError::InvalidTarget),
         }
     }
+}
+
+/// Сверяет спорные снимки по одному в сессии, независимо от чтения и записи курсора.
+pub(in crate::messenger) async fn run_star_checks(
+    source: &MessengerSource,
+    sync: &Sync,
+    session: &SessionSnapshot,
+    mut ready: watch::Receiver<bool>,
+) {
+    let mut changes = sync.subscribe_star_checks();
+    loop {
+        if !*ready.borrow_and_update() {
+            if ready.changed().await.is_err() {
+                return;
+            }
+            continue;
+        }
+        changes.borrow_and_update();
+        let worked = tokio::select! {
+            biased;
+            result = ready.changed() => {
+                if result.is_err() { return; }
+                continue;
+            }
+            result = check_stars(source, sync, session) => result,
+        };
+        match worked {
+            Ok(true) => continue,
+            Ok(false) => tokio::select! {
+                result = ready.changed() => if result.is_err() { return; },
+                result = changes.changed() => if result.is_err() { return; },
+            },
+            Err(error) => {
+                log::debug!("messenger event=star_check_failed error={error}");
+                tokio::select! {
+                    result = ready.changed() => if result.is_err() { return; },
+                    () = sleep(Duration::from_secs(5)) => {}
+                }
+            }
+        }
+    }
+}
+
+/// Читает одну пачку спорных сообщений. Сбой отдельного GET сохраняет его для повтора.
+async fn check_stars(
+    source: &MessengerSource,
+    sync: &Sync,
+    session: &SessionSnapshot,
+) -> Result<bool, StarError> {
+    let owner = &session.context;
+    let checks = sync
+        .storage()
+        .pending_star_checks(owner)
+        .map_err(SyncError::from)?;
+    if checks.is_empty() {
+        return Ok(false);
+    }
+    let token = sync
+        .auth()
+        .access_token_for_generation(owner, Service::Messenger, session.generation)
+        .await?;
+    let mut result = Ok(true);
+    for check in checks {
+        match source.rest.message_star(owner, &token, check.target).await {
+            Ok(starred) => sync.finish_star_check(owner, session.generation, &check, starred)?,
+            Err(error) => result = Err(error.into()),
+        }
+    }
+    result
 }
 
 /// Идентификатор команды, общий для всех окон одного входа и размещения.
