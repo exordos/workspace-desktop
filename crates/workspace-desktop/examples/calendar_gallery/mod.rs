@@ -7,7 +7,9 @@ mod fixture;
 use fixture::fixture;
 use workspace_desktop::gpui_client::{
     Language,
-    calendar::{CalendarIntent, CalendarMode, CalendarView, LoadState},
+    calendar::{
+        CalendarCreateIntent, CalendarEvent, CalendarIntent, CalendarMode, CalendarView, LoadState,
+    },
     mail::MailPreview,
     ui::WorkspaceAssets,
 };
@@ -59,7 +61,11 @@ pub fn run() {
                     ..Default::default()
                 },
                 |_, app| {
-                    let view = app.new(|cx| CalendarView::new(state, cx));
+                    let view = app.new(|cx| {
+                        let mut view = CalendarView::new(state, cx);
+                        view.set_create_available(!view.state().calendars.is_empty(), cx);
+                        view
+                    });
                     app.subscribe(&view, |view, intent: &CalendarIntent, app| {
                         view.update(app, |view, cx| {
                             let mut state = view.state().clone();
@@ -86,6 +92,27 @@ pub fn run() {
                                         LoadState::Error("Событие отсутствует в фикстурах".into())
                                     };
                                 }
+                                CalendarIntent::Create(CalendarCreateIntent::Submit {
+                                    title,
+                                    starts_at,
+                                    ends_at,
+                                }) => {
+                                    if let Some(calendar) = state.calendars.first_mut() {
+                                        calendar.visible = true;
+                                        state.events.push(CalendarEvent {
+                                            id: uuid::Uuid::new_v4(),
+                                            calendar_id: calendar.id,
+                                            title: title.clone(),
+                                            starts_at: *starts_at,
+                                            ends_at: *ends_at,
+                                            description: None,
+                                            location: None,
+                                        });
+                                        state.current_date = starts_at.date();
+                                    }
+                                    view.finish_create(cx);
+                                }
+                                CalendarIntent::Create(CalendarCreateIntent::Retry) => {}
                                 CalendarIntent::CloseDetails => {
                                     state.selected_event = None;
                                     state.details = None;

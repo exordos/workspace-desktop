@@ -2,6 +2,7 @@
 //! Управляемый сервер привязывает каталоги и ответы периода к текущему аккаунту.
 
 mod caldav;
+mod create;
 mod warm_restore;
 
 use std::collections::{HashMap, HashSet};
@@ -71,6 +72,7 @@ pub(super) struct Fixture {
     last_event: Mutex<HashMap<(String, Uuid), Value>>, // События для чтения карточек по UUID.
     delayed: Option<Delayed>,  // Необязательный ответ A, который ждёт управления теста.
     warm: warm_restore::RangeResponse, // Управляемый ответ при возврате из другого раздела.
+    create: create::Fixture,   // Управляемая запись личного события.
     caldav: Option<caldav::Fixture>, // Подключения и управляемый импорт для сценариев CalDAV.
 }
 
@@ -149,6 +151,9 @@ impl Fixture {
             assert_eq!(query_value(&request, "provider"), Some("caldav"));
             return json_response(StatusCode::OK, json!([]));
         }
+        if request.method() == Method::POST && path == EVENTS {
+            return self.create.post(request, owner).await;
+        }
         assert_eq!(request.method(), Method::GET);
         if path == CALENDARS {
             let (id, count) = if owner == USER {
@@ -188,6 +193,25 @@ impl Fixture {
             }
             return json_response(StatusCode::OK, json!(rows));
         }
+        if let Some(id) = path.strip_prefix(CALENDARS) {
+            let id = Uuid::parse_str(id).expect("calendar UUID");
+            let personal = Uuid::from_u128(if owner == USER {
+                A_CALENDAR
+            } else {
+                B_CALENDAR
+            });
+            return if id == personal {
+                json_response(
+                    StatusCode::OK,
+                    json!({
+                        "uuid": id, "name": "Workspace", "primary": true,
+                        "read_only": false, "project_id": PROJECT,
+                    }),
+                )
+            } else {
+                json_response(StatusCode::NOT_FOUND, json!({"type": "RecordNotFound"}))
+            };
+        }
         if path == EVENTS {
             return self.events(&request, owner).await;
         }
@@ -196,6 +220,9 @@ impl Fixture {
             "Unexpected Calendar route: {path}"
         );
         let id = path[EVENTS.len()..].parse::<Uuid>().expect("event UUID");
+        if let Some(created) = self.create.detail(owner, id) {
+            return json_response(StatusCode::OK, created);
+        }
         let (expected, counter) = if owner == USER {
             (
                 (A_EVENT..A_EVENT + 100)
@@ -280,13 +307,17 @@ impl Fixture {
         } else {
             false
         };
+        let created = self.create.range_snapshot(owner, from_time, to_time).await;
         if self.return_empty || event_removed {
             if owner == USER {
                 self.completed_a.fetch_add(1, Ordering::SeqCst);
             } else {
                 self.completed_b.fetch_add(1, Ordering::SeqCst);
             }
-            return json_response(StatusCode::OK, json!([]));
+            return json_response(
+                StatusCode::OK,
+                json!(created.into_iter().collect::<Vec<_>>()),
+            );
         }
         let (calendar_id, event_id) = if owner == USER {
             (A_CALENDAR, A_EVENT + request_number as u128)
@@ -306,6 +337,7 @@ impl Fixture {
             self.completed_b.fetch_add(1, Ordering::SeqCst);
         }
         let mut rows = vec![row];
+        rows.extend(created);
         if owner == USER
             && let Some(boundary) = self.warm.crossing
             && let Some(crossing) = warm_restore::crossing_event(boundary, from_time, to_time)
@@ -343,7 +375,7 @@ impl Fixture {
 /// Направляет чтение календаря и операции CalDAV в одну локальную фикстуру.
 pub(super) fn handles(request: &Request<Incoming>) -> bool {
     let path = request.uri().path();
-    path == CALENDARS
+    path.starts_with(CALENDARS)
         || path.starts_with(EVENTS)
         || (path.starts_with(caldav::ACCOUNTS)
             // Без фильтра Mail читает список своих ящиков по тому же адресу.

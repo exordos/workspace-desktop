@@ -2,6 +2,7 @@
 //! Здесь хранятся подтверждённые периоды, отсекаются запоздавшие ответы и переводятся ошибки.
 
 mod caldav;
+mod create;
 mod snapshot;
 
 use std::{
@@ -10,14 +11,16 @@ use std::{
 };
 
 use caldav::CaldavPage;
-pub(super) use caldav::PendingCalDav;
+use caldav::PendingCalDav;
 use chrono::{Duration, NaiveDate};
+pub(super) use create::CalendarAttempts;
+use create::CreatePage;
 use gpui::{AppContext, Context, Entity, Render, Subscription, Task, Window, prelude::*};
 pub(super) use snapshot::CalendarPageSnapshot;
 use uuid::Uuid;
 use workspace_core::{
     auth::{AuthError, IamError},
-    calendar::{CalendarError, CalendarRange},
+    calendar::{CalendarError, CalendarRange, CalendarSummary},
     storage::HistoryTime,
 };
 
@@ -89,7 +92,9 @@ pub(in crate::gpui_client) struct LiveCalendar {
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
     catalog_unlisted: HashSet<Uuid>, // Календари событий, отсутствующие в последнем ответе каталога.
     revoked_calendars: HashSet<Uuid>, // Ранее подтверждённые календари до восстановления доступа.
-    caldav: CaldavPage,              // Состояние подключений и задачи видимой страницы.
+    create: CreatePage,              // Незавершённая запись личного события.
+    created_events: HashMap<Uuid, CalendarEvent>, // Подтверждённые записи до ближайшей полной сверки.
+    caldav: CaldavPage, // Состояние подключений и задачи видимой страницы.
     _view_subscription: Subscription, // Доставляет намерения экрана этому владельцу.
     _caldav_subscription: Subscription, // Принимает действия формы с отдельным временем жизни секрета.
 }
@@ -100,7 +105,7 @@ impl LiveCalendar {
         runtime: RuntimeClient,
         session: AccountSession,
         language: Language,
-        pending: PendingCalDav,
+        attempts: CalendarAttempts,
         snapshot: Option<CalendarPageSnapshot>,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -145,7 +150,9 @@ impl LiveCalendar {
             catalog_error: None,
             catalog_unlisted: HashSet::new(),
             revoked_calendars: HashSet::new(),
-            caldav: CaldavPage::new(pending),
+            create: CreatePage::new(&attempts),
+            created_events: HashMap::new(),
+            caldav: CaldavPage::new(attempts.caldav),
             _view_subscription: subscription,
             _caldav_subscription: caldav_subscription,
         };
@@ -156,6 +163,7 @@ impl LiveCalendar {
             page.load_calendar_directory(cx);
             page.load_schedule(cx);
         }
+        page.restore_create_attempt(cx);
         page
     }
 
@@ -183,6 +191,7 @@ impl LiveCalendar {
     /// Отменяет работу страницы, если раздел скрыли или сменили аккаунт.
     pub(super) fn close(&mut self, cx: &mut Context<Self>) {
         self.caldav.cancel();
+        self.create.task.take();
         self.catalog_task.take();
         self.range_tasks.clear();
         self.details_task.take();
@@ -234,6 +243,7 @@ impl LiveCalendar {
             }
             CalendarIntent::RetrySchedule { .. } => {}
             CalendarIntent::RetryDetails(id) => self.load_details(id, cx),
+            CalendarIntent::Create(intent) => self.handle_create_intent(intent, cx),
         }
     }
 
@@ -272,6 +282,7 @@ impl LiveCalendar {
                 let denied = access_denied(&reply);
                 match calendar_result(reply, page.language) {
                     Ok(items) => {
+                        page.create.target = personal_calendar(&items);
                         let previous = std::mem::take(&mut page.state.calendars);
                         page.state.calendars = items
                             .into_iter()
@@ -290,6 +301,9 @@ impl LiveCalendar {
                             .collect();
                         page.catalog_fresh_until = Some(Instant::now() + CATALOG_TTL);
                         page.update_revoked_calendars(&previous);
+                        page.created_events.retain(|_, event| {
+                            !page.revoked_calendars.contains(&event.calendar_id)
+                        });
                         if page
                             .details_calendar_id
                             .is_some_and(|id| !page.catalog_contains(id))
@@ -582,6 +596,10 @@ impl LiveCalendar {
             .ranges
             .get_mut(&key)
             .expect("запрос владеет диапазоном");
+        self.created_events.retain(|_, event| {
+            let start = event.starts_at.date();
+            start < key.0 || start >= key.1
+        });
         slot.confirmed = Some(ConfirmedRange {
             events,
             confirmed_at: Instant::now(),
@@ -593,6 +611,43 @@ impl LiveCalendar {
         slot.loading = false;
     }
 
+    /// Добавляет подтверждённое событие и меняет дату на день его начала.
+    fn confirm_created_event(
+        &mut self,
+        event: workspace_core::calendar::CalendarEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(event) = to_local_event(event) else {
+            self.refresh_from_server(cx);
+            return;
+        };
+        if let Some(calendar) = self
+            .state
+            .calendars
+            .iter_mut()
+            .find(|calendar| calendar.id == event.calendar_id)
+        {
+            calendar.visible = true;
+        }
+        // Снимок, начатый до подтверждения POST, мог ещё не содержать новый UUID.
+        for (&key, slot) in &mut self.ranges {
+            if !event_intersects_range(&event, key) {
+                continue;
+            }
+            if slot.loading {
+                self.range_tasks.remove(&key);
+                slot.loading = false;
+            }
+            if let Some(confirmed) = &mut slot.confirmed {
+                confirmed.events.retain(|row| row.id != event.id);
+                confirmed.events.push(event.clone());
+            }
+        }
+        self.state.current_date = event.starts_at.date();
+        self.created_events.insert(event.id, event);
+        self.load_schedule(cx);
+    }
+
     /// Убирает расписание и карточку, если сервер отклонил допуск к календарю.
     fn clear_access(&mut self, message: String) {
         self.catalog_task.take();
@@ -600,6 +655,8 @@ impl LiveCalendar {
         self.catalog_error = Some(message);
         self.catalog_unlisted.clear();
         self.state.calendars.clear();
+        self.create.target = None;
+        self.created_events.clear();
         self.range_tasks.clear();
         self.ranges.clear();
         self.close_event_details();
@@ -674,6 +731,15 @@ impl LiveCalendar {
                 }
             }
         }
+        for event in self.created_events.values() {
+            if confirmed_calendars.contains(&event.calendar_id)
+                && targets
+                    .iter()
+                    .any(|range| event_intersects_range(event, (range.start, range.end_exclusive)))
+            {
+                unique.insert(event.id, event.clone());
+            }
+        }
         let mut events: Vec<_> = unique.into_values().collect();
         events.sort_by_key(|event| (event.starts_at, event.ends_at, event.id));
         self.state.events = events;
@@ -681,10 +747,13 @@ impl LiveCalendar {
 
     /// Ставит состояние только по каталогу и диапазону, который сейчас видит пользователь.
     fn update_schedule_state(&mut self) {
-        let current = self.ranges.get(&self.visible_key());
+        let key = self.visible_key();
+        let current = self.ranges.get(&key);
         self.state.load = if self.catalog_fresh_until.is_some()
-            && current.is_some_and(|slot| slot.confirmed.is_some())
-        {
+            && (current.is_some_and(|slot| slot.confirmed.is_some())
+                || self.created_events.values().any(|event| {
+                    self.catalog_contains(event.calendar_id) && event_intersects_range(event, key)
+                })) {
             LoadState::Ready
         } else if let Some(message) = self.catalog_error.clone() {
             LoadState::Error(message)
@@ -837,6 +906,7 @@ impl LiveCalendar {
         };
         self.view.update(cx, |view, cx| {
             view.set_schedule_refresh_error(refresh_error);
+            view.set_create_available(self.create.available(), cx);
             view.set_state(state, cx);
         });
         cx.notify();
@@ -971,6 +1041,20 @@ fn to_local_event(event: workspace_core::calendar::CalendarEvent) -> Option<Cale
     })
 }
 
+/// Выбирает единственный доступный личный календарь или основной среди нескольких.
+fn personal_calendar(items: &[CalendarSummary]) -> Option<Uuid> {
+    let mut writable = items.iter().filter(|item| item.is_personal_writable());
+    let first = writable.next()?;
+    if writable.clone().next().is_none() {
+        return Some(first.id);
+    }
+    let mut primary = std::iter::once(first)
+        .chain(writable)
+        .filter(|item| item.primary);
+    let preferred = primary.next()?;
+    primary.next().is_none().then_some(preferred.id)
+}
+
 /// Выбирает воспроизводимый цвет календаря по его UUID.
 fn calendar_color(id: Uuid) -> u32 {
     let bytes = id.as_bytes();
@@ -980,6 +1064,39 @@ fn calendar_color(id: Uuid) -> u32 {
 #[cfg(all(test, feature = "gpui-test"))]
 mod tests {
     use super::*;
+
+    /// Выбирает только личный доступный календарь с однозначным назначением.
+    #[test]
+    fn personal_calendar_selection_requires_a_unique_destination() {
+        let local = |id, primary| CalendarSummary {
+            id: Uuid::from_u128(id),
+            name: "Личный".into(),
+            primary,
+            read_only: false,
+            external_account_id: None,
+        };
+        let single = local(1, false);
+        let primary = local(2, true);
+        let imported = CalendarSummary {
+            external_account_id: Some(Uuid::from_u128(10)),
+            ..local(3, true)
+        };
+        let read_only = CalendarSummary {
+            read_only: true,
+            ..local(4, true)
+        };
+        assert_eq!(
+            personal_calendar(&[imported.clone(), single.clone(), read_only]),
+            Some(single.id)
+        );
+        assert_eq!(
+            personal_calendar(&[single.clone(), primary.clone()]),
+            Some(primary.id)
+        );
+        assert_eq!(personal_calendar(&[single, local(5, false)]), None);
+        assert_eq!(personal_calendar(&[primary, local(6, true)]), None);
+        assert_eq!(personal_calendar(&[imported]), None);
+    }
 
     /// Проверяет свежесть подтверждённой пустой выдачи до и после истечения срока.
     #[test]
