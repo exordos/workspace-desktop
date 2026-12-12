@@ -90,9 +90,7 @@ pub(in crate::gpui_client) fn attachment_card_focused(
                     TextRole::Label,
                     name.replace(['\r', '\n'], " "),
                 ))
-                .child(
-                    ellipsized_label(detail_palette, TextRole::Label, detail),
-                )
+                .child(ellipsized_label(detail_palette, TextRole::Label, detail))
                 .debug_selector(|| "mail-attachment-labels".into()),
         )
         .when(availability.1.is_none(), |card| {

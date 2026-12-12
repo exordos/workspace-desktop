@@ -431,16 +431,14 @@ fn visual_media_seeds() -> Vec<(
                     // Держим ширину узора постоянной, а высоту подбираем по метаданным,
                     // чтобы портретные fixture не выглядели как широкое фото с пустыми полями.
                     let pixel_width = 240_u32;
-                    let pixel_height = (pixel_width as f32 / ratio)
-                        .round()
-                        .clamp(48.0, 960.0) as u32;
+                    let pixel_height =
+                        (pixel_width as f32 / ratio).round().clamp(48.0, 960.0) as u32;
                     let mut pixels = RgbaImage::new(pixel_width, pixel_height);
                     for (x, y, pixel) in pixels.enumerate_pixels_mut() {
                         // Координаты рисунка заданы долями кадра, поэтому сюжет не меняется
                         // при переходе от широкого фото к высокому портрету.
                         let frame_height = pixel_height as f32;
-                        let wave = ((x as f32 / pixel_width as f32 * std::f32::consts::TAU)
-                            .sin()
+                        let wave = ((x as f32 / pixel_width as f32 * std::f32::consts::TAU).sin()
                             * frame_height
                             * 0.075) as i32;
                         let horizon = (frame_height * 0.59) as i32 + wave;
