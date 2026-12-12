@@ -339,11 +339,11 @@ impl CalendarView {
                     fields.end.clone().into_any_element(),
                 ))
         };
-        let body = body.children(self.create.notice.map(|key| {
+        let notice = self.create.notice.map(|key| {
             label(palette, TextRole::Caption, tr(key))
                 .text_color(palette.danger)
                 .debug_selector(|| "calendar-create-problem".into())
-        }));
+        });
         let close = cx.weak_entity();
         let mut cancel = Button::new("calendar-create-cancel", tr("calendar.create_cancel"));
         cancel.appearance = ButtonAppearance::Neutral;
@@ -358,8 +358,10 @@ impl CalendarView {
         let target = cx.weak_entity();
         let mut submit = Button::new("calendar-create-submit", tr(submit_label));
         submit.disabled = self.create.saving || !self.create.available;
-        let footer = div()
+        let actions = div()
             .flex()
+            .flex_wrap()
+            .justify_end()
             .gap(px(8.))
             .child(cancel.render(
                 palette,
@@ -375,6 +377,14 @@ impl CalendarView {
                     })
                     .debug_selector(|| "calendar-create-submit".into()),
             );
+        // Ошибка остаётся над кнопками, пока прокручиваются календарные поля.
+        let footer = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .children(notice)
+            .child(actions);
         Some(
             div()
                 .id("calendar-create-overlay")

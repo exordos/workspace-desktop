@@ -120,14 +120,44 @@ impl Fixture {
     }
 }
 
-/// Открывает форму штатной кнопкой и вводит заголовок события.
-fn fill_event_title(ui: &mut VisualTestContext) {
+/// Открывает форму штатной кнопкой и ждёт первый кадр.
+fn open_event_form(ui: &mut VisualTestContext) {
     click(ui, "calendar-create-event");
     until(ui, "появился заголовок формы", |ui| {
         ui.debug_bounds("calendar-create-title").is_some()
     });
+}
+
+/// Вводит заголовок через поле формы.
+fn fill_event_title(ui: &mut VisualTestContext) {
     click(ui, "calendar-create-title");
     ui.simulate_input(TITLE);
+}
+
+/// Прокручивает второй пикер до видимого поля минут и оставляет цифру в режиме ввода.
+fn type_pending_end_minute(ui: &mut VisualTestContext) {
+    let title = ui.debug_bounds("dialog-card-title").unwrap();
+    let footer = ui.debug_bounds("dialog-card-footer").unwrap();
+    // Между заголовком и кнопками находится прокручиваемое тело с отступами 16 px.
+    let top = title.bottom() + px(16.);
+    let bottom = footer.top() - px(16.);
+    let position = point(footer.left() + px(4.), top + (bottom - top) / 2.);
+    ui.simulate_event(ScrollWheelEvent {
+        position,
+        delta: ScrollDelta::Pixels(point(px(0.), px(-2000.))),
+        ..Default::default()
+    });
+    until(
+        ui,
+        "поле минут конца попало в видимую часть диалога",
+        |ui| {
+            // При совпадении селекторов карта GPUI хранит последние отрисованные часы.
+            ui.debug_bounds("time-picker-minute")
+                .is_some_and(|minute| minute.top() >= top && minute.bottom() <= bottom)
+        },
+    );
+    click(ui, "time-picker-minute");
+    ui.simulate_keystrokes("7");
 }
 
 /// Создаёт событие одним POST, сохраняет его после старого GET и тёплого возврата.
@@ -164,10 +194,23 @@ fn calendar_create_remains_visible_after_old_read_and_hot_reentry(cx: &mut TestA
 
     let date = calendar_state(ui, &client).current_date;
     let post = fixture.create.post_response.hold();
+    open_event_form(ui);
+    click(ui, "calendar-create-submit");
+    until(
+        ui,
+        "ошибка видна у кнопки без прокрутки",
+        |ui| {
+            let Some(problem) = ui.debug_bounds("calendar-create-problem") else {
+                return false;
+            };
+            let footer = ui.debug_bounds("dialog-card-footer").unwrap();
+            let submit = ui.debug_bounds("calendar-create-submit").unwrap();
+            problem.top() >= footer.top() && problem.bottom() <= submit.top()
+        },
+    );
+    assert_eq!(fixture.create.posts.load(Ordering::SeqCst), 0);
     fill_event_title(ui);
-    // В карте GPUI одинаковый селектор принадлежит последним отрисованным часам — полю конца.
-    click(ui, "time-picker-minute");
-    ui.simulate_keystrokes("7");
+    type_pending_end_minute(ui);
     // Нажимаем Save прямо во время однозначного ввода, без Enter и Tab.
     click(ui, "calendar-create-submit");
     until(
@@ -245,6 +288,7 @@ fn calendar_create_drops_late_confirmation_after_account_switch(cx: &mut TestApp
     });
 
     let post = fixture.create.post_response.hold();
+    open_event_form(ui);
     fill_event_title(ui);
     click(ui, "calendar-create-submit");
     until(
