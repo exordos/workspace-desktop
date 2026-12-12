@@ -9,7 +9,6 @@ use workspace_core::{
     bootstrap::{ChatList, ChatLists},
     context::{OwnerContext, SessionGeneration},
     messenger::{FolderSnapshot, catalog::Chat},
-    notification_target::NotificationTargetError,
     storage::HistoryScope,
     sync::SyncUpdate,
 };
@@ -210,17 +209,6 @@ pub enum NotificationRouteError {
     InactiveSession,   // Исходный вход более не доступен.
     TargetUnavailable, // Сообщение исчезло или идентификатор цели непригоден.
     LookupFailed,      // Локальная проверка цели не завершилась.
-}
-
-impl From<NotificationTargetError> for NotificationRouteError {
-    /// Сводит ошибку core к пользовательскому состоянию без деталей из сетевой среды.
-    fn from(error: NotificationTargetError) -> Self {
-        match error {
-            NotificationTargetError::Auth(_) => Self::InactiveSession,
-            NotificationTargetError::UnknownTarget => Self::TargetUnavailable,
-            NotificationTargetError::Storage(_) => Self::LookupFailed,
-        }
-    }
 }
 
 /// Действие над папками для одного входа, переданное фоновому исполнителю.

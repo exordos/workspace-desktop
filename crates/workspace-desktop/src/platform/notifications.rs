@@ -165,7 +165,7 @@ impl Notifications {
         false
     }
 
-    /// Отправляет уведомление с уникальным идентификатором. Успех означает, что ОС приняла запрос.
+    /// Показывает или заменяет уведомление с идентификатором группы. Успех означает, что ОС приняла запрос.
     pub fn show(
         &self,
         id: &str,
@@ -180,10 +180,10 @@ impl Notifications {
                 id,
                 title,
                 body,
-                Some(NotificationClick {
+                NotificationClick {
                     target: target.clone(),
                     generation,
-                }),
+                },
             )
         });
         #[cfg(target_os = "linux")]
@@ -224,5 +224,72 @@ impl Notifications {
             }
             Err(NotificationError::Unavailable)
         }
+    }
+    /// Убирает только указанный баннер о сообщениях из очереди и центра уведомлений.
+    pub fn remove(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static {
+        #[cfg(target_os = "macos")]
+        let removal = self.macos.as_ref().map(|center| center.remove(id));
+        #[cfg(target_os = "linux")]
+        let removal = self.linux.as_ref().map(|center| center.remove(id));
+        #[cfg(target_os = "windows")]
+        let removal = self.windows.as_ref().map(|center| center.remove(id));
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        let _ = id;
+
+        async move {
+            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            if let Some(removal) = removal {
+                return removal.await;
+            }
+            Err(NotificationError::Unavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+    use workspace_core::{
+        context::{AccountId, OwnerContext},
+        storage::HistoryScope,
+    };
+
+    use super::*;
+
+    /// Показывает, что недоступность центра одинаково завершает запросы показа и снятия.
+    #[test]
+    fn unavailable_notification_center_returns_errors_for_show_and_remove() {
+        let adapter = Notifications::default();
+        let target = NotificationTarget {
+            context: OwnerContext {
+                account_id: AccountId("account".into()),
+                server: "https://workspace.test".into(),
+                organization_id: "organization".into(),
+                project_id: "project".into(),
+                user_id: "user".into(),
+            },
+            scope: HistoryScope {
+                stream_id: Uuid::from_u128(1),
+                topic_id: None,
+            },
+            message_id: Uuid::from_u128(2).to_string(),
+        };
+        assert_eq!(
+            futures::executor::block_on(adapter.show(
+                "group",
+                "Новое сообщение",
+                "Тестовый аккаунт",
+                &target,
+                SessionGeneration(1)
+            )),
+            Err(NotificationError::Unavailable)
+        );
+        assert_eq!(
+            futures::executor::block_on(adapter.remove("group")),
+            Err(NotificationError::Unavailable)
+        );
     }
 }

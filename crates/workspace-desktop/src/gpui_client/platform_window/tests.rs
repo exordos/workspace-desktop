@@ -129,7 +129,7 @@ mod gpui_tests {
             generation: b.session.generation,
             target: NotificationTarget {
                 context: b.session.owner.clone(),
-                conversation_id: stream_id.to_string(),
+                scope: expected.scope,
                 message_id: message_id.to_string(),
             },
         };

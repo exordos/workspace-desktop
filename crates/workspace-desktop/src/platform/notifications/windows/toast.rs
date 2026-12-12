@@ -1,17 +1,9 @@
 //! Формирует XML баннера и хранит показанные уведомления вместе с их целями.
 //! Эти операции можно проверить без запуска WinRT.
 
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::collections::HashMap;
 
 use super::NotificationClick;
-
-/// Верхняя граница числа живых подписок, если Windows не сообщила о завершении.
-const MAX_PENDING: usize = 256;
-/// Запас времени для очистки подписки, если событие от Windows потерялось.
-const CALLBACK_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// Вставляет текст в шаблон Windows с двумя строками.
 pub(super) fn toast_xml(title: &str, body: &str) -> String {
@@ -40,63 +32,73 @@ fn append_xml_text(xml: &mut String, text: &str) {
     }
 }
 
-/// Держит ресурсы подписки и цель до завершения каждого баннера.
-struct PendingToast<T> {
-    _resource: T,             // Подписки и сам баннер живут до удаления записи.
-    click: NotificationClick, // Цель вместе с поколением входа.
-    expires_at: Instant,      // Момент резервной очистки при отсутствии события Windows.
+/// Держит последнюю версию баннера и её системный тег до закрытия группы.
+pub(super) struct PendingToast<T> {
+    pub(super) tag: String,           // Один тег Windows на все версии группы.
+    pub(super) resource: T,           // Живой баннер и подписки, нужные для клика и Hide.
+    revision: u64,                    // Номер версии, которую породило событие из Windows.
+    click: Option<NotificationClick>, // Цель до клика или отзыва.
 }
 
-/// Сопоставляет внутренние номера баннеров с их подписками и целями.
+/// Сопоставляет группы с системными баннерами текущего процесса.
 pub(super) struct PendingToasts<T> {
-    entries: BTreeMap<u64, PendingToast<T>>, // Номера растут в порядке отправки.
+    entries: HashMap<String, PendingToast<T>>, // Баннер по идентификатору группы.
 }
 
 impl<T> PendingToasts<T> {
-    /// Создаёт пустой список показанных баннеров.
+    /// Создаёт пустой список системных баннеров.
     pub(super) fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            entries: HashMap::new(),
         }
     }
 
-    /// Отправляет уже подписанный баннер и оставляет подписки только при успехе.
-    pub(super) fn deliver<E>(
+    /// Повторно использует тег группы или выделяет новый для первого баннера.
+    pub(super) fn tag(&self, group: &str) -> String {
+        self.entries.get(group).map_or_else(
+            || uuid::Uuid::new_v4().simple().to_string(),
+            |entry| entry.tag.clone(),
+        )
+    }
+
+    /// Сохраняет показанный баннер и освобождает подписки прежней версии.
+    pub(super) fn replace(
         &mut self,
-        id: u64,
+        group: String,
+        tag: String,
+        revision: u64,
         click: NotificationClick,
         resource: T,
-        show: impl FnOnce(&T) -> Result<(), E>,
-    ) -> Result<(), E> {
-        show(&resource)?;
-        if self.entries.len() >= MAX_PENDING {
-            self.entries.pop_first();
-        }
+    ) {
         self.entries.insert(
-            id,
+            group,
             PendingToast {
-                _resource: resource,
-                click,
-                expires_at: Instant::now() + CALLBACK_LIFETIME,
+                tag,
+                resource,
+                revision,
+                click: Some(click),
             },
         );
-        Ok(())
     }
 
-    /// Снимает подписки и возвращает точную цель только для первого события по номеру.
-    pub(super) fn finish(&mut self, id: u64) -> Option<NotificationClick> {
-        self.entries.remove(&id).map(|pending| pending.click)
+    /// Возвращает точную цель один раз и игнорирует запоздавшие события прежних версий.
+    pub(super) fn take_click(&mut self, group: &str, revision: u64) -> Option<NotificationClick> {
+        let entry = self.entries.get_mut(group)?;
+        (entry.revision == revision)
+            .then(|| entry.click.take())
+            .flatten()
     }
 
-    /// Удаляет просроченные подписки и сообщает, когда снова проверить список.
-    pub(super) fn expire(&mut self, now: Instant) -> Option<Duration> {
-        while let Some((_, entry)) = self.entries.first_key_value() {
-            if entry.expires_at > now {
-                return Some(entry.expires_at - now);
-            }
-            self.entries.pop_first();
-        }
-        None
+    /// Отзывает цель, сохраняя системный объект для Hide и тег для очистки.
+    pub(super) fn revoke(&mut self, group: &str) -> Option<&PendingToast<T>> {
+        let entry = self.entries.get_mut(group)?;
+        entry.click = None;
+        Some(entry)
+    }
+
+    /// Освобождает системные ресурсы группы после удаления записи Windows.
+    pub(super) fn remove(&mut self, group: &str) {
+        self.entries.remove(group);
     }
 }
 
@@ -107,6 +109,7 @@ mod tests {
     use workspace_core::{
         context::{AccountId, OwnerContext, SessionGeneration},
         notification_target::NotificationTarget,
+        storage::HistoryScope,
     };
 
     use super::*;
@@ -122,7 +125,10 @@ mod tests {
                     project_id: "project".into(),
                     user_id: "user".into(),
                 },
-                conversation_id: "conversation".into(),
+                scope: HistoryScope {
+                    stream_id: uuid::Uuid::nil(),
+                    topic_id: None,
+                },
                 message_id: message.into(),
             },
             generation: SessionGeneration(generation),
@@ -148,64 +154,50 @@ mod tests {
         );
     }
 
-    /// Событие возвращает только свою цель и освобождает ресурс ровно один раз.
+    /// Замена сохраняет системный тег, выдаёт только свежую цель и освобождает старую подписку.
     #[test]
-    fn finish_matches_exact_click_once() {
+    fn replacement_ignores_old_callbacks_and_matches_latest_click_once() {
         let dropped = Rc::new(Cell::new(0));
         let mut pending = PendingToasts::new();
-        let click = sample_click("message-a", 5);
-        let other_click = sample_click("message-b", 6);
-        for (id, target) in [(1, click.clone()), (2, other_click.clone())] {
-            pending
-                .deliver(id, target, Subscription(dropped.clone()), |_| {
-                    Ok::<_, ()>(())
-                })
-                .unwrap();
+        let tag = pending.tag("group");
+        let latest = sample_click("message-b", 6);
+        for (revision, click) in [(1, sample_click("message-a", 6)), (2, latest.clone())] {
+            pending.replace(
+                "group".into(),
+                tag.clone(),
+                revision,
+                click,
+                Subscription(dropped.clone()),
+            );
+            assert_eq!(pending.tag("group"), tag);
         }
-
-        assert_eq!(pending.finish(2), Some(other_click));
-        assert_eq!(pending.finish(2), None);
         assert_eq!(dropped.get(), 1);
-        assert_eq!(pending.finish(1), Some(click));
+        assert!(pending.take_click("group", 1).is_none());
+        assert_eq!(pending.take_click("group", 2), Some(latest));
+        assert!(pending.take_click("group", 2).is_none());
+        pending.remove("group");
         assert_eq!(dropped.get(), 2);
     }
 
-    /// Ошибка показа возвращается вызывающему коду и немедленно снимает подписку.
+    /// Отзыв убирает цель, оставляя объект и тег для удаления из Windows.
     #[test]
-    fn synchronous_show_failure_releases_subscription() {
+    fn revoke_keeps_resource_until_native_removal() {
         let dropped = Rc::new(Cell::new(0));
         let mut pending = PendingToasts::new();
-        let result = pending.deliver(
+        let tag = pending.tag("group");
+        pending.replace(
+            "group".into(),
+            tag.clone(),
             1,
-            sample_click("message", 5),
+            sample_click("message", 6),
             Subscription(dropped.clone()),
-            |_| Err("показ отклонён"),
         );
-
-        assert_eq!(result, Err("показ отклонён"));
-        assert_eq!(pending.finish(1), None);
+        let entry = pending.revoke("group").unwrap();
+        assert_eq!(entry.tag, tag);
+        assert!(Rc::ptr_eq(&entry.resource.0, &dropped));
+        assert!(pending.take_click("group", 1).is_none());
+        assert_eq!(dropped.get(), 0);
+        pending.remove("group");
         assert_eq!(dropped.get(), 1);
-    }
-
-    /// Уведомления без ответа освобождаются по сроку и при заполнении списка.
-    #[test]
-    fn orphaned_subscriptions_are_bounded_and_expire() {
-        let dropped = Rc::new(Cell::new(0));
-        let mut pending = PendingToasts::new();
-        for id in 0..=MAX_PENDING as u64 {
-            pending
-                .deliver(
-                    id,
-                    sample_click("message", 5),
-                    Subscription(dropped.clone()),
-                    |_| Ok::<_, ()>(()),
-                )
-                .unwrap();
-        }
-        assert_eq!(dropped.get(), 1);
-        assert_eq!(pending.finish(0), None);
-        assert!(pending.expire(Instant::now()).is_some());
-        assert_eq!(pending.expire(Instant::now() + CALLBACK_LIFETIME), None);
-        assert_eq!(dropped.get(), MAX_PENDING + 1);
     }
 }

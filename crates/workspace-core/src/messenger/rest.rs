@@ -486,30 +486,55 @@ impl RestClient {
         get_json(self.request(owner, token, MESSAGES_PATH)?.query(&query)).await
     }
 
-    /// Проверяет принадлежность к личному разговору и применяет настройки его уведомлений.
-    pub(super) async fn can_notify(
+    /// Проверяет разговор и тему, затем возвращает область разрешённого уведомления.
+    pub(super) async fn notification_scope(
         &self,
         owner: &OwnerContext,
         access_token: &str,
         incoming: &IncomingMessage,
-    ) -> Result<bool, SourceError> {
+        markdown: Option<&str>,
+    ) -> Result<Option<HistoryScope>, SourceError> {
+        let Some(markdown) = markdown else {
+            return Ok(None);
+        };
         let stream_path = format!("{STREAMS_PATH}/{}", incoming.stream);
         let stream: WireStream = get_json(self.request(owner, access_token, &stream_path)?).await?;
         if !stream.matches(owner, incoming) {
             return Err(SourceError::InvalidResponse);
         }
-        if !stream.private
-            || stream.is_archived
-            || stream.direct_user_uuid.as_deref().and_then(parse_uuid) != Some(incoming.author)
+        if stream.is_archived
+            || (stream.private
+                && stream.direct_user_uuid.as_deref().and_then(parse_uuid) != Some(incoming.author))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let topic_path = format!("{TOPICS_PATH}/{}", incoming.topic);
         let topic: WireTopic = get_json(self.request(owner, access_token, &topic_path)?).await?;
         if !topic.matches(owner, incoming.stream, incoming.topic) {
             return Err(SourceError::InvalidResponse);
         }
-        Ok(topic.notification_mode.allows(stream.notification_mode))
+        Ok(notification_scope_for(&stream, &topic, incoming, markdown))
+    }
+
+    /// Повторно проверяет тип и доступность разговора при открытии уведомления.
+    pub(super) async fn check_notification_access(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: HistoryScope,
+    ) -> Result<(), OpenHistoryError> {
+        let stream = self.stream_access(owner, token, scope.stream_id).await?;
+        if stream.is_archived
+            || stream.private != scope.topic_id.is_none()
+            || (stream.private && !stream.is_direct())
+        {
+            return Err(OpenHistoryError::AccessLost);
+        }
+        if let Some(topic_id) = scope.topic_id {
+            self.check_topic_access(owner, token, scope.stream_id, topic_id)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Подтверждает, что личный разговор виден владельцу токена.
@@ -1339,6 +1364,7 @@ struct WirePayload {
     is_own: Option<bool>,   // Признак, что владелец сам отправил сообщение.
     read: Option<bool>,     // Признак, что владелец уже прочитал сообщение.
     starred: Option<bool>,  // Личная отметка владельца, если журнал передал её.
+    mentioned: Option<bool>, // Сервер подтвердил прямое упоминание владельца.
     author_uuid: Option<String>, // Идентификатор автора сообщения.
     stream_uuid: Option<String>, // Идентификатор разговора.
     topic_uuid: Option<String>, // Идентификатор темы внутри разговора.
@@ -1580,6 +1606,7 @@ pub(super) struct IncomingMessage {
     pub(super) stream: Uuid, // Идентификатор разговора из события.
     topic: Uuid,             // Идентификатор темы, чьи настройки могут переопределить разговор.
     author: Uuid,            // Идентификатор автора. Для личного разговора это собеседник.
+    mentioned: bool,         // Сервер подтвердил прямое упоминание владельца.
 }
 
 impl IncomingMessage {
@@ -1599,6 +1626,7 @@ impl IncomingMessage {
             stream: parse_uuid(payload.stream_uuid.as_deref()?)?,
             topic: parse_uuid(payload.topic_uuid.as_deref()?)?,
             author,
+            mentioned: payload.mentioned == Some(true),
         })
     }
 }
@@ -1746,15 +1774,48 @@ impl WireTopic {
     }
 }
 
-impl TopicNotificationMode {
-    /// Решает, разрешают ли настройки уведомление о входящем личном сообщении.
-    fn allows(self, stream: StreamNotificationMode) -> bool {
-        match self {
-            Self::Mute => false,
-            Self::Default => !matches!(stream, StreamNotificationMode::Muted),
-            Self::Unmute | Self::Follow => true,
+/// Применяет настройки владельца к личке или точной теме канала.
+fn notification_scope_for(
+    stream: &WireStream,
+    topic: &WireTopic,
+    incoming: &IncomingMessage,
+    markdown: &str,
+) -> Option<HistoryScope> {
+    let allowed = match topic.notification_mode {
+        TopicNotificationMode::Mute => false,
+        TopicNotificationMode::Default => stream.notification_mode != StreamNotificationMode::Muted,
+        TopicNotificationMode::Unmute | TopicNotificationMode::Follow => true,
+    };
+    (allowed
+        && (stream.private
+            || topic.notification_mode == TopicNotificationMode::Follow
+            || stream.notification_mode == StreamNotificationMode::AllMessages
+            || incoming.mentioned
+            || has_wildcard_mention(markdown)))
+    .then_some(HistoryScope {
+        stream_id: incoming.stream,
+        topic_id: (!stream.private).then_some(incoming.topic),
+    })
+}
+
+/// Ищет массовую отметку по границам слова, как в политике Electron.
+fn has_wildcard_mention(markdown: &str) -> bool {
+    markdown.match_indices('@').any(|(index, _)| {
+        let prefix = markdown[..index].chars().next_back();
+        if !prefix.is_none_or(|ch| ch.is_whitespace() || "([{\"'.,!?;:".contains(ch)) {
+            return false;
         }
-    }
+        let suffix = &markdown[index + 1..];
+        ["all", "everyone", "channel"].into_iter().any(|word| {
+            suffix
+                .get(..word.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(word))
+                && !suffix[word.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    })
 }
 
 /// Проверяет поля владельца, когда сервер повторяет их в полезной нагрузке.
@@ -2374,6 +2435,82 @@ mod tests {
             project_id: "project".into(),
             user_id: "recipient".into(),
         }
+    }
+
+    /// Проверяет настройки тем, серверное упоминание и границы массовой отметки.
+    #[test]
+    fn notification_policy_returns_true_conversation_scope() {
+        let stream_id = Uuid::from_u128(101);
+        let topic_id = Uuid::from_u128(102);
+        let mut stream: WireStream = serde_json::from_value(json!({
+            "uuid": stream_id, "private": false, "is_archived": false,
+            "notification_mode": "mentions_only"
+        }))
+        .unwrap();
+        let mut topic: WireTopic = serde_json::from_value(json!({
+            "uuid": topic_id, "stream_uuid": stream_id, "notification_mode": "default"
+        }))
+        .unwrap();
+        let mut incoming = IncomingMessage {
+            stream: stream_id,
+            topic: topic_id,
+            author: Uuid::from_u128(103),
+            mentioned: false,
+        };
+        let channel = Some(HistoryScope {
+            stream_id,
+            topic_id: Some(topic_id),
+        });
+        let dm = Some(HistoryScope {
+            stream_id,
+            topic_id: None,
+        });
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            None
+        );
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "(@ALL)"),
+            channel
+        );
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "x@all @everyone_else"),
+            None
+        );
+        incoming.mentioned = true;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        stream.notification_mode = StreamNotificationMode::Muted;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            None
+        );
+        incoming.mentioned = false;
+        topic.notification_mode = TopicNotificationMode::Follow;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        stream.notification_mode = StreamNotificationMode::AllMessages;
+        topic.notification_mode = TopicNotificationMode::Default;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        topic.notification_mode = TopicNotificationMode::Mute;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "(@all)"),
+            None
+        );
+        stream.private = true;
+        stream.notification_mode = StreamNotificationMode::MentionsOnly;
+        topic.notification_mode = TopicNotificationMode::Default;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            dm
+        );
     }
 
     /// Создаёт позицию тестового журнала с заданным номером.

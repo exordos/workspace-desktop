@@ -1,10 +1,12 @@
-//! Перечитывает серверные флаги чтения в уже загруженном диапазоне истории.
+//! Перечитывает серверные флаги чтения в диапазоне истории и по UUID уведомлений.
+
+use std::collections::HashSet;
 
 use reqwest::StatusCode;
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{RestClient, check_status, matches_owner, request_error};
+use super::{RestClient, check_explicit_owner, check_status, matches_owner, request_error};
 use crate::{
     context::OwnerContext,
     messenger::history::OpenHistoryError,
@@ -25,6 +27,50 @@ struct WireReadRow {
 }
 
 impl RestClient {
+    /// Читает признаки только запрошенных размещений в группе текущего владельца.
+    pub(in crate::messenger) async fn notification_read_rows(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: HistoryScope,
+        ids: &[Uuid],
+    ) -> Result<Vec<HistoryReadRow>, OpenHistoryError> {
+        let mut confirmed = Vec::new();
+        for batch in ids.chunks(32) {
+            let rows = self.sidebar_messages(owner, token, batch).await?;
+            let mut seen = HashSet::new();
+            for row in rows {
+                let row: WireReadRow =
+                    serde_json::from_value(row).map_err(|_| SourceError::InvalidResponse)?;
+                if row.topic_uuid.is_nil()
+                    || !batch.contains(&row.uuid)
+                    || !seen.insert(row.uuid)
+                    || row.stream_uuid != scope.stream_id
+                    || scope.topic_id.is_some_and(|topic| row.topic_uuid != topic)
+                    || check_explicit_owner(
+                        owner,
+                        row.project_id.as_deref(),
+                        row.user_uuid.as_deref(),
+                    )
+                    .is_err()
+                {
+                    return Err(SourceError::InvalidResponse.into());
+                }
+                confirmed.push(HistoryReadRow {
+                    id: row.uuid,
+                    scope: HistoryScope {
+                        stream_id: row.stream_uuid,
+                        topic_id: Some(row.topic_uuid),
+                    },
+                    created_at: HistoryTime::parse(&row.created_at)
+                        .ok_or(SourceError::InvalidResponse)?,
+                    read: row.read,
+                });
+            }
+        }
+        Ok(confirmed)
+    }
+
     /// Возвращает страницу флагов и следующий маркер, не загружая реакции отдельно.
     pub(in crate::messenger) async fn history_read_page(
         &self,

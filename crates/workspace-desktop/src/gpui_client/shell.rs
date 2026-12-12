@@ -9,7 +9,7 @@ use workspace_core::{
     context::{AccountId, OwnerContext, SessionGeneration},
     messenger::{FolderSnapshot, activity::ActivityMessage, catalog::Chat},
     notification_target::NotificationTarget,
-    storage::HistoryScope,
+    storage::{HistoryScope, HistoryTime},
     sync::{SyncChange, SyncUpdate},
 };
 
@@ -28,7 +28,7 @@ pub enum ShellEffect {
     CloseConversation,                     // Снять экран истории при смене видимого входа.
     RetryCatalog(AccountSession),          // Повторить загрузку каталога указанного входа.
     ResolveNotification(NotificationRequest), // Проверить цель на рабочем потоке.
-    ShowNotification(NotificationClick),   // Попросить ОС показать баннер без текста сообщения.
+    ShowNotification(NotificationClick, Option<HistoryTime>), // Попросить ОС показать баннер без текста сообщения.
     ReloadConversation(ConversationAddress), // Перечитать историю после пропуска событий.
     ConversationUpdated(ConversationAddress, Box<SyncUpdate>), // Передать событие владельцу экрана истории.
 }
@@ -872,23 +872,22 @@ impl Shell {
                 return None;
             }
             SyncChange::MessengerReset => account.unread = None,
-            SyncChange::IncomingDirectMessage {
-                conversation_id,
+            SyncChange::IncomingMessage {
+                scope,
                 message_id,
+                created_at,
             } => {
-                return self
-                    .selected()
-                    .filter(|selected| selected.owner.account_id != update.context.account_id)
-                    .map(|_| {
-                        ShellEffect::ShowNotification(NotificationClick {
-                            target: NotificationTarget {
-                                context: update.context.clone(),
-                                conversation_id: conversation_id.clone(),
-                                message_id: message_id.clone(),
-                            },
-                            generation: update.generation,
-                        })
-                    });
+                return Some(ShellEffect::ShowNotification(
+                    NotificationClick {
+                        target: NotificationTarget {
+                            context: update.context.clone(),
+                            scope: *scope,
+                            message_id: message_id.clone(),
+                        },
+                        generation: update.generation,
+                    },
+                    created_at.clone(),
+                ));
             }
             _ => {}
         }
@@ -909,11 +908,10 @@ fn notification_session(click: &NotificationClick) -> AccountSession {
     }
 }
 
-/// Проверяет, что ответ относится к исходной цели личного сообщения.
+/// Проверяет, что ответ относится к исходному входу, области и сообщению.
 fn matches_notification(route: &ChatRoute, target: &NotificationTarget) -> bool {
     route.owner == target.context
-        && route.scope.topic_id.is_none()
-        && target.conversation_id.parse::<Uuid>() == Ok(route.scope.stream_id)
+        && route.scope == target.scope
         && matches!(route.entry, ChatEntry::Around(id) if target.message_id.parse::<Uuid>() == Ok(id))
 }
 

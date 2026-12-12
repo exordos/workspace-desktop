@@ -274,6 +274,43 @@ impl Storage {
         Ok(changed != 0)
     }
 
+    /// Сверяет точные размещения из баннера без открытого окна истории.
+    pub(crate) fn save_notification_read(
+        &self,
+        owner: &OwnerContext,
+        scope: HistoryScope,
+        before: HistoryReadFence,
+        messages: &[HistoryReadRow],
+    ) -> Result<bool, StorageError> {
+        let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_state(&transaction, owner)?.generation != before.generation {
+            return Ok(false);
+        }
+        let revision = advance(&transaction, owner, false)?;
+        let mut changed = false;
+        for row in messages {
+            if let Some(read) = row.read
+                && let Some(current) = history_message(&transaction, owner, row.id)?
+                && current.metadata.created_at == row.created_at
+                && message_scope(&current) == row.scope
+                && contains(scope, &current)
+            {
+                let accepted = write_read(
+                    &transaction,
+                    owner,
+                    row.id,
+                    read,
+                    revision,
+                    Some(before.revision),
+                )?;
+                changed |= accepted && current.read != row.read;
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
+    }
+
     /// Снимает список строк для сверки вместе с версией открытого окна перед сетью.
     pub(crate) fn prepare_history_read(
         &self,

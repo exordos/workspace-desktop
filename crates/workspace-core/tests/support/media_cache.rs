@@ -1543,7 +1543,10 @@ async fn media_access_works_after_opening_around_and_moves_to_blocking_reader() 
 
         let target = NotificationTarget {
             context: owner,
-            conversation_id: CHAT.to_string(),
+            scope: workspace_core::storage::HistoryScope {
+                stream_id: CHAT,
+                topic_id: None,
+            },
             message_id: NEWER.to_string(),
         };
         let direct = client

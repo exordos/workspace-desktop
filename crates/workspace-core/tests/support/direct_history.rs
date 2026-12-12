@@ -957,7 +957,10 @@ async fn direct_history_checks_access_and_isolates_sessions() {
             .unwrap();
     let target = NotificationTarget {
         context: second.clone(),
-        conversation_id: CHAT.to_string(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: CHAT,
+            topic_id: None,
+        },
         message_id: ANCHOR.to_string(),
     };
     let first_target = NotificationTarget {

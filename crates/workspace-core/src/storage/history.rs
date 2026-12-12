@@ -2092,6 +2092,122 @@ mod tests {
         }
     }
 
+    /// Старые записи остаются целями личного разговора после добавления колонки темы.
+    #[test]
+    fn notification_migration_preserves_direct_scope_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("notifications.sqlite3");
+        let (direct, topic) = scopes();
+        let owner = owner("account");
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let target = crate::notification_target::NotificationTarget {
+            context: owner.clone(),
+            scope: direct,
+            message_id: row.id.to_string(),
+        };
+        let storage = Storage::open(&db).unwrap();
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&Message {
+                    id: row.id.to_string(),
+                    body: row.body,
+                }),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                metadata: Some(&row.metadata),
+                notification_scope: Some(direct),
+                ..Default::default()
+            },
+        );
+        drop(storage);
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch("ALTER TABLE messenger_notification_targets DROP COLUMN topic_id")
+            .unwrap();
+        drop(connection);
+        let reopened = Storage::open(&db).unwrap();
+        assert!(reopened.contains_notification_target(&target).unwrap());
+        let forged = crate::notification_target::NotificationTarget {
+            scope: topic,
+            ..target
+        };
+        assert!(!reopened.contains_notification_target(&forged).unwrap());
+    }
+
+    /// Поздний ответ по UUID не отменяет более свежий флаг из журнала.
+    #[test]
+    fn notification_read_snapshot_cannot_override_newer_unread_event() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("account");
+        let (_, topic) = scopes();
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let message = Message {
+            id: row.id.to_string(),
+            body: row.body.clone(),
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&message),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                metadata: Some(&row.metadata),
+                notification_scope: Some(topic),
+                created_read: Some(false),
+                ..Default::default()
+            },
+        );
+        let older = storage.history_read_revision(&owner).unwrap();
+        event(
+            &storage,
+            &owner,
+            2,
+            EventWrite {
+                read_marks: Some(EventReadMarks {
+                    flags: &[(row.id, false)],
+                    scope: Some(topic),
+                }),
+                ..Default::default()
+            },
+        );
+        let server = [HistoryReadRow {
+            id: row.id,
+            scope: topic,
+            created_at: row.metadata.created_at,
+            read: Some(true),
+        }];
+        assert!(
+            !storage
+                .save_notification_read(&owner, topic, older, &server)
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .notification_messages_read(&owner, topic, &[row.id])
+                .unwrap()
+        );
+        let current = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            storage
+                .save_notification_read(&owner, topic, current, &server)
+                .unwrap()
+        );
+        assert!(
+            storage
+                .notification_messages_read(&owner, topic, &[row.id])
+                .unwrap()
+        );
+    }
+
     /// Возвращает тестовый стрим и его отдельную тему.
     fn scopes() -> (HistoryScope, HistoryScope) {
         let stream = HistoryScope {
@@ -3130,7 +3246,10 @@ mod tests {
                 }),
                 placement: Some(&placement),
                 metadata: Some(&service.metadata),
-                notification_conversation: Some(&placement.stream_id),
+                notification_scope: Some(HistoryScope {
+                    stream_id: placement.stream_id.parse().unwrap(),
+                    topic_id: None,
+                }),
                 ..Default::default()
             },
         );

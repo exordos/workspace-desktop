@@ -2,13 +2,17 @@
 
 use thiserror::Error;
 
-use crate::{auth::AuthError, context::OwnerContext, storage::StorageError};
+use crate::{
+    auth::AuthError,
+    context::OwnerContext,
+    storage::{HistoryScope, StorageError},
+};
 
 /// Адрес конкретного сообщения в контексте аккаунта, получившего уведомление.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NotificationTarget {
     pub context: OwnerContext, // Аккаунт и проект, которым принадлежит уведомление.
-    pub conversation_id: String, // Идентификатор разговора, подтверждённый при синхронизации.
+    pub scope: HistoryScope,   // Тема канала или весь стрим личного разговора.
     pub message_id: String,    // Идентификатор сообщения, о котором пришло уведомление.
 }
 

@@ -437,8 +437,13 @@ impl WindowPlatform {
         raise_window(app, platform.window, platform.native.clone(), operation());
     }
 
-    /// Просит macOS показать баннер с подписью аккаунта и исходной целью перехода.
-    pub fn show_notification(app: &mut App, click: NotificationClick, label: Option<&str>) {
+    /// Просит ОС показать или обновить баннер с подписью аккаунта и целью перехода.
+    pub fn show_notification(
+        app: &mut App,
+        id: &str,
+        click: NotificationClick,
+        label: Option<&str>,
+    ) {
         let Some(platform) = app
             .try_global::<Self>()
             .filter(|platform| !platform.quitting)
@@ -457,20 +462,33 @@ impl WindowPlatform {
             }
         }
         let AccountId(account) = &target.context.account_id;
-        let id = format!(
-            "{}/{}/{}",
-            account, target.context.project_id, target.message_id
-        );
         let label = label.unwrap_or_else(|| account.get(..8).unwrap_or(account));
         let (title, body) = notification_text(app, &target.context, label);
         let delivery = platform
             .notifications
-            .show(&id, title, &body, target, click.generation);
+            .show(id, title, &body, target, click.generation);
         let op_id = operation();
         log::debug!("op_id={op_id} event=workspace_notification_requested");
         app.spawn(async move |_| {
             let result = delivery.await;
             Self::notification_finished(op_id, result);
+        })
+        .detach();
+    }
+
+    /// Снимает баннер мессенджера независимо от того, успела ли ОС его показать.
+    pub(super) fn remove_notification(app: &mut App, id: &str) {
+        let Some(platform) = app.try_global::<Self>() else {
+            return;
+        };
+        let removal = platform.notifications.remove(id);
+        let op_id = operation();
+        log::debug!("op_id={op_id} event=workspace_notification_removal_requested");
+        app.spawn(async move |_| {
+            let status = Self::notification_result(&removal.await);
+            log::debug!(
+                "op_id={op_id} event=workspace_notification_removal_finished result={status}"
+            );
         })
         .detach();
     }

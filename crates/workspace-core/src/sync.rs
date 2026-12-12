@@ -134,9 +134,10 @@ pub enum SyncChange {
     OutboxChanged {
         scope: HistoryScope, // Исходная тема, очередь которой нужно перечитать.
     },
-    IncomingDirectMessage {
-        conversation_id: String, // Идентификатор личного разговора на сервере.
-        message_id: String,      // Идентификатор нового сообщения.
+    IncomingMessage {
+        scope: HistoryScope,             // Тема канала или весь стрим личного разговора.
+        message_id: String,              // Идентификатор нового сообщения.
+        created_at: Option<HistoryTime>, // Серверное время, если снимок его содержит.
     },
 }
 
@@ -173,13 +174,13 @@ pub enum Event {
         metadata: Option<HistoryMetadata>,   // Автор и время, если снимок пригоден для истории.
         read: Option<bool>,                  // Флаг чтения владельца в снимке.
     },
-    IncomingDirectMessage {
-        cursor: Cursor,          // Позиция нового события после готовности WebSocket.
-        message: Message,        // Входящее непрочитанное сообщение для локальной базы.
-        conversation_id: String, // Проверенный идентификатор личного разговора.
+    IncomingMessage {
+        cursor: Cursor,      // Позиция нового события после готовности WebSocket.
+        message: Message,    // Входящее непрочитанное сообщение для локальной базы.
+        scope: HistoryScope, // Область, подтверждённая для уведомления.
         placement: Option<MessagePlacement>, // Стрим и тема из снимка.
         metadata: Option<HistoryMetadata>, // Автор и время, если снимок пригоден для истории.
-        read: Option<bool>,      // Флаг чтения владельца в снимке.
+        read: Option<bool>,  // Флаг чтения владельца в снимке.
     },
     HistoryChanged {
         cursor: Cursor,        // Позиция изменения в журнале.
@@ -242,7 +243,7 @@ impl Event {
     pub fn cursor(&self) -> &Cursor {
         match self {
             Self::MessageCreated { cursor, .. }
-            | Self::IncomingDirectMessage { cursor, .. }
+            | Self::IncomingMessage { cursor, .. }
             | Self::HistoryChanged { cursor, .. }
             | Self::OwnMessageReactionChanged { cursor, .. }
             | Self::SidebarChanged { cursor, .. }
@@ -263,7 +264,7 @@ impl Event {
     /// Возвращает сообщение, если оно есть в событии.
     pub fn message(&self) -> Option<&Message> {
         match self {
-            Self::MessageCreated { message, .. } | Self::IncomingDirectMessage { message, .. } => {
+            Self::MessageCreated { message, .. } | Self::IncomingMessage { message, .. } => {
                 Some(message)
             }
             _ => None,
@@ -1522,6 +1523,40 @@ impl Sync {
         self.updates.subscribe()
     }
 
+    /// Сверяет подтверждённые флаги всех сообщений одной группы в действующей сессии.
+    pub fn notification_messages_read(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, SyncError> {
+        Ok(self.auth.with_active_generation(owner, generation, || {
+            self.storage
+                .notification_messages_read(owner, scope, message_ids)
+        })??)
+    }
+
+    /// Применяет точные серверные флаги, пока владелец и версия истории актуальны.
+    pub(crate) fn save_notification_read(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        before: HistoryReadFence,
+        messages: &[HistoryReadRow],
+    ) -> Result<(), SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            if self
+                .storage
+                .save_notification_read(owner, scope, before, messages)?
+            {
+                self.publish(owner, generation, SyncChange::HistoryReadChanged { scope });
+            }
+            Ok(())
+        })?
+    }
+
     /// Проверяет цель клика в действующей сессии и возвращает подтверждённый адрес сообщения.
     pub fn resolve_notification_target(
         &self,
@@ -1570,28 +1605,26 @@ impl Sync {
                 Event::UnreadChanged { count, .. } => Some(*count),
                 _ => None,
             };
-            let conversation = match &event {
-                Event::IncomingDirectMessage {
-                    conversation_id,
-                    message,
-                    ..
-                } if message.body.markdown().is_some() => Some(conversation_id.as_str()),
+            let notification_scope = match &event {
+                Event::IncomingMessage { scope, message, .. }
+                    if message.body.markdown().is_some() =>
+                {
+                    Some(*scope)
+                }
                 _ => None,
             };
             let placement = match &event {
                 Event::MessageCreated { placement, .. }
-                | Event::IncomingDirectMessage { placement, .. } => placement.as_ref(),
+                | Event::IncomingMessage { placement, .. } => placement.as_ref(),
                 _ => None,
             };
             let metadata = match &event {
                 Event::MessageCreated { metadata, .. }
-                | Event::IncomingDirectMessage { metadata, .. } => metadata.as_ref(),
+                | Event::IncomingMessage { metadata, .. } => metadata.as_ref(),
                 _ => None,
             };
             let created_read = match &event {
-                Event::MessageCreated { read, .. } | Event::IncomingDirectMessage { read, .. } => {
-                    *read
-                }
+                Event::MessageCreated { read, .. } | Event::IncomingMessage { read, .. } => *read,
                 _ => None,
             };
             let read_marks = match &event {
@@ -1657,7 +1690,7 @@ impl Sync {
                     EventWrite {
                         message: event.message(),
                         unread,
-                        notification_conversation: conversation,
+                        notification_scope,
                         placement,
                         metadata,
                         history,
@@ -1865,9 +1898,10 @@ impl Sync {
                 }
             }
             if saved.message_inserted
-                && let Event::IncomingDirectMessage {
+                && let Event::IncomingMessage {
                     message,
-                    conversation_id,
+                    scope,
+                    metadata,
                     ..
                 } = event
                 && message.body.markdown().is_some()
@@ -1875,9 +1909,10 @@ impl Sync {
                 self.publish(
                     owner,
                     generation,
-                    SyncChange::IncomingDirectMessage {
-                        conversation_id,
+                    SyncChange::IncomingMessage {
+                        scope,
                         message_id: message.id,
+                        created_at: metadata.map(|row| row.created_at),
                     },
                 );
             }
