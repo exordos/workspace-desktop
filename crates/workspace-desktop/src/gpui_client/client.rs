@@ -26,6 +26,7 @@ use workspace_core::{
     auth::SessionStatus,
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::UserProfile,
+    storage::HistoryScope,
 };
 
 use activity::FavoritesLoad;
@@ -48,8 +49,8 @@ use super::{
     },
     conversation::{
         Conversation, DetailsProfileAction, DetailsProfileIntent, HistoryTargetCleared,
-        OpenConversationReference, OpenDetailsTopic, OpenMessageTarget, PreparedMessageHistory,
-        ReadingAnchor,
+        OpenConversationReference, OpenDetailsTopic, OpenMemberDirect, OpenMessageTarget,
+        PreparedMessageHistory, ReadingAnchor,
     },
     mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
     next_control,
@@ -959,6 +960,13 @@ impl Client {
         ));
         cx.subscribe(
             &conversation,
+            |client, sender, target: &OpenMemberDirect, cx| {
+                client.open_member_direct(&sender, target, cx);
+            },
+        )
+        .detach();
+        cx.subscribe(
+            &conversation,
             |client, sender, target: &OpenMessageTarget, cx| {
                 if !client.workspace_allowed(cx) {
                     return;
@@ -1042,6 +1050,8 @@ impl Client {
             select_on_success: true,
         });
         self.sign_in = Some(form);
+        self.right_panel
+            .update(cx, |panel, _| panel.invalidate_visibility());
         self.sync_mail(cx);
         self.sync_calendar(cx);
         self.sync_conversation_avatar_visibility(cx);
@@ -1468,6 +1478,47 @@ impl Client {
             if let Some(conversation) = &self.conversation {
                 conversation.update(cx, Conversation::restore_open_details);
             }
+        }
+    }
+
+    /// Открывает личку, пока исходный разговор и карточка участника всё ещё видны.
+    fn open_member_direct(
+        &mut self,
+        source: &Entity<Conversation>,
+        target: &OpenMemberDirect,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace_allowed(cx)
+            || self.section != TopBarSection::Chats
+            || self.status().is_some()
+            || self.sign_in.is_some()
+            || self.licenses.is_some()
+            || self.conversation.as_ref() != Some(source)
+            || self.shell.conversation() != Some(&target.address)
+            || target.address.route.owner != target.session.owner
+            || target.address.generation != target.session.generation
+        {
+            return;
+        }
+        let Some(panel) = target.panel.upgrade() else {
+            return;
+        };
+        let host = self.right_panel.read(cx);
+        if host.current_conversation() != Some(&target.address)
+            || host.active_view_revision(panel.entity_id()).is_none()
+            || !panel.read(cx).can_open_member_direct(cx)
+        {
+            return;
+        }
+        let scope = HistoryScope {
+            stream_id: target.stream_id,
+            topic_id: None,
+        };
+        if let Some(effect) =
+            self.shell
+                .open_confirmed_chat(&target.session, scope, ChatEntry::Latest)
+        {
+            self.apply(Some(effect), cx);
         }
     }
 

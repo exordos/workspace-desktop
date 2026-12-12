@@ -68,7 +68,7 @@ use futures::channel::oneshot;
 use gpui::{
     AnyView, App, BackgroundExecutor, Context, Entity, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, ObjectFit, Pixels, Render, ScrollWheelEvent, StyleRefinement, StyledImage,
-    Subscription, Task, Window, canvas, div, img, prelude::*, px,
+    Subscription, Task, WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 use uuid::Uuid;
@@ -380,6 +380,16 @@ pub(super) struct OpenDetailsTopic {
 }
 
 impl EventEmitter<OpenDetailsTopic> for Conversation {}
+
+/// Подтверждённая личка и карточка участника, из которой началось открытие.
+pub(super) struct OpenMemberDirect {
+    pub panel: WeakEntity<ContactPanel>, // Экземпляр карточки, которому принадлежит ответ.
+    pub session: AccountSession,         // Вход, для которого Core подтвердил личку.
+    pub address: ConversationAddress,    // Исходный экран состава канала.
+    pub stream_id: Uuid,                 // UUID подтверждённого личного стрима.
+}
+
+impl EventEmitter<OpenMemberDirect> for Conversation {}
 
 /// Действие профиля, для которого нужен маршрут рабочего окна.
 #[derive(Clone, Copy)]
@@ -1095,6 +1105,25 @@ impl Conversation {
     /// Возвращает адрес, по которому оболочка доставляет события истории.
     pub fn address(&self) -> &ConversationAddress {
         &self.address
+    }
+
+    /// Передаёт оболочке цель, подтверждённую из карточки этого разговора.
+    fn confirm_member_direct(
+        &self,
+        panel: WeakEntity<ContactPanel>,
+        session: AccountSession,
+        address: ConversationAddress,
+        stream_id: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if self.address == address {
+            cx.emit(OpenMemberDirect {
+                panel,
+                session,
+                address,
+                stream_id,
+            });
+        }
     }
 
     /// Выбирает оформление чата с собой сразу после создания экрана.

@@ -1,4 +1,4 @@
-//! Открывает карточку собеседника из каталога, истории или состава канала.
+//! Открывает карточку собеседника и обрабатывает действия с профилем.
 
 use std::rc::Rc;
 
@@ -65,15 +65,25 @@ pub(in crate::gpui_client) enum ContactTarget {
     },
 }
 
+/// Состояние открытия переписки из карточки участника.
+enum MemberDirect {
+    Idle,         // Карточка готова открыть личный чат.
+    Pending(u64), // Запрос выполняется. Номер показа меняется, если карточку скрыли.
+    Failed,       // Запрос завершился ошибкой, можно нажать «Написать» снова.
+}
+
 /// Публичные сведения о контакте, открытые независимо от текущей переписки.
 pub(in crate::gpui_client) struct ContactPanel {
     request: ContactRequest,      // Исходный вход и действие открытия переписки.
+    runtime: RuntimeClient,       // Команда поиска или создания личного чата.
     host: WeakEntity<RightPanel>, // Панель, которая восстанавливает прежний экран.
     profile: Option<(Uuid, UserProfile)>, // Подтверждённый UUID и публичный профиль.
     avatars: AvatarImages,        // Общий кэш фотографии собеседника.
     copied: Option<usize>,        // Номер последнего скопированного поля.
     shared: bool,                 // Показывает подтверждение копирования ссылки.
     finished: bool,               // Запрос завершён. Без профиля отображается ошибка.
+    member_direct: MemberDirect,  // Состояние действия «Написать» для участника.
+    _open_direct: Option<Task<()>>, // Ожидает результат, пока жива эта карточка.
     _load: Task<()>,              // Закрытие карточки освобождает ожидающий запрос.
     _source: Option<Subscription>, // Сбрасывает сведения при изменении исходной строки.
 }
@@ -86,6 +96,12 @@ impl ContactPanel {
             .as_ref()
             .filter(|_| self.request.is_visible(app))
             .map(|(_, profile)| profile)
+    }
+
+    /// Показывает тесту, остался ли незавершённый запрос в этой карточке.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_direct_pending(&self) -> bool {
+        self.direct_pending()
     }
 
     /// Использует рамку общего правого стека и оставляет текущий маршрут.
@@ -172,8 +188,9 @@ impl ContactPanel {
                     }
                 })
             });
+        let profile_runtime = runtime.clone();
         let load = cx.spawn(async move |view, cx| {
-            let result = runtime
+            let result = profile_runtime
                 .request(move |services| async move {
                     match target {
                         ContactTarget::Direct(stream_id) => services
@@ -210,7 +227,7 @@ impl ContactPanel {
                     .filter(|_| view.request.is_visible(cx));
                 if let Some((user_id, _)) = &view.profile {
                     view.avatars
-                        .refresh([*user_id], &runtime, &view.request.session, cx);
+                        .refresh([*user_id], &profile_runtime, &view.request.session, cx);
                 }
                 view.finished = true;
                 log::debug!(
@@ -222,15 +239,103 @@ impl ContactPanel {
         });
         Self {
             request,
+            runtime,
             host,
             profile: None,
             avatars: AvatarImages::default(),
             copied: None,
             shared: false,
             finished: false,
+            member_direct: MemberDirect::Idle,
+            _open_direct: None,
             _load: load,
             _source: observe,
         }
+    }
+
+    /// Проверяет профиль участника и доступность его строки в исходном канале.
+    pub(in crate::gpui_client) fn can_open_member_direct(&self, app: &App) -> bool {
+        matches!(&self.request.target, ContactTarget::ChannelMember { user_id, .. }
+            if self.profile.as_ref().is_some_and(|(loaded_id, _)| loaded_id == user_id))
+            && self.request.is_visible(app)
+    }
+
+    /// Возвращает номер показа доступной карточки в исходном разговоре.
+    fn member_direct_revision(&self, cx: &Context<Self>) -> Option<u64> {
+        if !self.can_open_member_direct(cx) {
+            return None;
+        }
+        let ContactTarget::ChannelMember { address, .. } = &self.request.target else {
+            return None;
+        };
+        let host = self.host.upgrade()?;
+        let host = host.read(cx);
+        (host.current_conversation() == Some(address))
+            .then(|| host.active_view_revision(cx.entity_id()))
+            .flatten()
+    }
+
+    /// Проверяет, нужно ли блокировать повторное нажатие.
+    fn direct_pending(&self) -> bool {
+        matches!(self.member_direct, MemberDirect::Pending(_))
+    }
+
+    /// Освобождает кнопку и подтверждает, что результат относится к видимой карточке.
+    fn finish_member_direct(&mut self, failed: bool, cx: &mut Context<Self>) -> bool {
+        let MemberDirect::Pending(revision) = self.member_direct else {
+            return false;
+        };
+        let current = self.member_direct_revision(cx) == Some(revision);
+        self.member_direct = if failed && current {
+            MemberDirect::Failed
+        } else {
+            MemberDirect::Idle
+        };
+        cx.notify();
+        current
+    }
+
+    /// Ищет или создаёт личный чат и передаёт подтверждённый результат исходному разговору.
+    fn start_member_direct(&mut self, cx: &mut Context<Self>) {
+        if self.direct_pending() {
+            return;
+        }
+        let Some(revision) = self.member_direct_revision(cx) else {
+            return;
+        };
+        let (ContactTarget::ChannelMember { address, user_id }, Some(origin)) =
+            (&self.request.target, &self.request.origin)
+        else {
+            return;
+        };
+        let address = address.clone();
+        let user_id = *user_id;
+        let origin = origin.view.clone();
+        let session = self.request.session.clone();
+        let runtime = self.runtime.clone();
+        let op_id = Uuid::new_v4();
+        self.member_direct = MemberDirect::Pending(revision);
+        log::debug!("gpui_contact op_id={op_id} event=member_direct_started");
+        self._open_direct = Some(cx.spawn(async move |panel, cx| {
+            let stream_id = runtime
+                .new_chat_open_direct(session.clone(), user_id)
+                .await
+                .ok()
+                .and_then(Result::ok);
+            let current = panel
+                .update(cx, |panel, cx| panel.finish_member_direct(stream_id.is_none(), cx))
+                .unwrap_or(false);
+            log::debug!(
+                "gpui_contact op_id={op_id} event=member_direct_completed success={} current={current}",
+                stream_id.is_some()
+            );
+            if let Some(stream_id) = stream_id.filter(|_| current) {
+                let _ = origin.update(cx, |origin, cx| {
+                    origin.confirm_member_direct(panel, session, address, stream_id, cx);
+                });
+            }
+        }));
+        cx.notify();
     }
 
     /// Выполняет действие только в открытой карточке подтверждённого профиля.
@@ -252,6 +357,11 @@ impl ContactPanel {
                     self.shared = true;
                     cx.notify();
                 }
+            }
+            PanelAction::MessagePeer
+                if matches!(&self.request.target, ContactTarget::ChannelMember { .. }) =>
+            {
+                self.start_member_direct(cx);
             }
             PanelAction::MessagePeer if let Some(message) = &self.request.message => {
                 let _ = self.host.update(cx, |host, cx| host.pop(window, cx));
@@ -278,10 +388,13 @@ impl Render for ContactPanel {
                 self.avatars.image(*user_id, cx),
                 language,
             );
-            card.actions.message = if self.request.message.is_some() {
-                Availability::Enabled
-            } else {
-                Availability::Hidden
+            card.actions.message = match &self.request.target {
+                ContactTarget::ChannelMember { .. } if self.direct_pending() => {
+                    Availability::Disabled
+                }
+                ContactTarget::ChannelMember { .. } => Availability::Enabled,
+                _ if self.request.message.is_some() => Availability::Enabled,
+                _ => Availability::Hidden,
             };
             card.actions.share =
                 if sidebar_profile_link(&self.request.session.owner, *user_id).is_ok() {
@@ -320,6 +433,21 @@ impl Render for ContactPanel {
             .size_full()
             .overflow_y_scroll()
             .p(px(8.))
+            .when(
+                matches!(self.member_direct, MemberDirect::Failed)
+                    && self.can_open_member_direct(cx),
+                |panel| {
+                    panel.child(
+                        label(
+                            palette,
+                            TextRole::Body,
+                            language.tr("desktop.conversation.details.memberDirectFailed"),
+                        )
+                        .text_color(palette.danger)
+                        .debug_selector(|| "channel-member-contact-direct-failed".into()),
+                    )
+                },
+            )
             .child(body)
     }
 }

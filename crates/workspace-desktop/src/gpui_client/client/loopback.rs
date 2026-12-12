@@ -12,6 +12,7 @@ mod gallery;
 mod key_lifecycle;
 mod mail;
 mod media;
+mod member_direct;
 mod message_navigation;
 mod new_chats;
 mod polls;
@@ -409,6 +410,7 @@ struct Received {
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
     folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
+    member_direct: Option<member_direct::Fixture>, // Ответы поиска и создания лички из карточки участника.
 }
 
 impl Received {
@@ -776,6 +778,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         return response;
     }
     if let Some(fixture) = &state.new_chats
+        && fixture.handles(&request)
+    {
+        return fixture.response(request, user, peer).await;
+    }
+    if let Some(fixture) = &state.member_direct
         && fixture.handles(&request)
     {
         return fixture.response(request, user, peer).await;

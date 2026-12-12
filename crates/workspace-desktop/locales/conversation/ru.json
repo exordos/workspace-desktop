@@ -48,6 +48,7 @@
   "desktop.conversation.details.couldNotUpdateNotifications": "Не удалось изменить уведомления",
   "desktop.conversation.details.couldNotUpdateTheTopic": "Не удалось изменить тему",
   "desktop.conversation.details.loading": "Загружаем сведения…",
+  "desktop.conversation.details.memberDirectFailed": "Не удалось открыть личный чат. Попробуйте ещё раз.",
   "desktop.conversation.details.profileUnavailable": "Профиль недоступен",
   "desktop.conversation.details.unsupported": "Сведения для этого разговора недоступны",
   "desktop.conversation.encryptedChannel.couldNotConfirmChannelCreation": "Не удалось подтвердить создание",

@@ -169,7 +169,7 @@ async fn request_body(request: Request<Incoming>) -> Value {
 }
 
 /// Возвращает личку с представлением участников для текущего токена.
-fn direct_row(user: &str, peer: &str) -> Value {
+pub(super) fn direct_row(user: &str, peer: &str) -> Value {
     json!({
         "uuid": STREAM, "project_id": PROJECT, "user_uuid": user, "owner": user,
         "name": "Тестовая личка", "source_name": "native",

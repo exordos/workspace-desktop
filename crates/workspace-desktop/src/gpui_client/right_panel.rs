@@ -112,6 +112,7 @@ pub(super) struct RightPanel {
     modal: Option<Modal>,       // Модальное окно текущей страницы.
     account: Option<AccountSession>, // Текущий вход, включая его поколение.
     conversation: Option<ConversationAddress>, // Текущий адрес рабочего разговора.
+    visibility_revision: u64,   // Номер показа для проверки действий с поздним ответом.
     fallback: FocusHandle,      // Корень окна для возврата фокуса после смены маршрута.
     restore: Option<(FocusHandle, FocusHandle)>, // Удалённая область и безопасный фокус.
     end: FocusHandle,           // Точка после кнопок панели для обратного обхода в узком окне.
@@ -126,6 +127,7 @@ impl RightPanel {
             modal: None,
             account: None,
             conversation: None,
+            visibility_revision: 0,
             fallback,
             restore: None,
             end: cx.focus_handle(),
@@ -215,6 +217,21 @@ impl RightPanel {
     /// Проверяет, показан ли экран, например для подписи кнопки открытия.
     pub fn is_active(&self, key: &PanelKey) -> bool {
         self.entries.last().is_some_and(|entry| &entry.key == key)
+    }
+
+    /// Возвращает номер показа, если виден именно этот экземпляр экрана.
+    pub fn active_view_revision(&self, id: EntityId) -> Option<u64> {
+        (!self.has_modal()
+            && self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.body.entity_id() == id))
+        .then_some(self.visibility_revision)
+    }
+
+    /// Отмечает смену показа, в том числе когда всю панель закрывает другой экран окна.
+    pub(super) fn invalidate_visibility(&mut self) {
+        self.visibility_revision = self.visibility_revision.wrapping_add(1);
     }
 
     /// Проверяет, что экран есть в стеке, даже если его прикрыла другая панель.
@@ -626,13 +643,14 @@ impl RightPanel {
     }
 
     /// Перерисовывает окно сразу после дискретного перехода, даже если его фокус уже установлен.
-    fn visible_change(&self, event: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn visible_change(&mut self, event: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.changed(event, cx);
         window.refresh();
     }
 
     /// Обновляет разметку окна и кнопки, которые показывают состояние стека.
-    fn changed(&self, event: &str, cx: &mut Context<Self>) {
+    fn changed(&mut self, event: &str, cx: &mut Context<Self>) {
+        self.invalidate_visibility();
         log::debug!(
             "gpui_right_panel event={event} depth={}",
             self.entries.len()
