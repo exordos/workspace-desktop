@@ -8,7 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		80773ECAF582D340C7882F4F /* ServerAddressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3CF3B7318AC96A9E5DD2E6 /* ServerAddressTests.swift */; };
-		BE9E27DB7A8D23B7A37FB9F4 /* workspace_mobile.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B50B8A0479424E8C7F80C7 /* workspace_mobile.swift */; };
+		BE9E27DB7A8D23B7A37FB9F4 /* workspace_ios.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1B50B8A0479424E8C7F80C7 /* workspace_ios.swift */; };
 		FE8CA88C2785E7C6B3704A35 /* WorkspaceApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C12DA7A979EE5D37972FA7D /* WorkspaceApp.swift */; };
 		4247450C25E447DF83C0A59A /* WorkspaceSessionRoot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21870D3F8DE24BF7826E9825 /* WorkspaceSessionRoot.swift */; };
 		0DDA0AA6F58B97E05850A465 /* WorkspaceNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE9E59A520E4630611D57F30 /* WorkspaceNavigation.swift */; };
@@ -99,7 +99,7 @@
 		21870D3F8DE24BF7826E9825 /* WorkspaceSessionRoot.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceSessionRoot.swift; sourceTree = "<group>"; };
 		7913AD226E048D11148A44C9 /* WorkspaceTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = WorkspaceTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		8C5695A0746934236604C2E3 /* Workspace.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Workspace.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		A1B50B8A0479424E8C7F80C7 /* workspace_mobile.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = workspace_mobile.swift; path = WorkspaceBindings/workspace_mobile.swift; sourceTree = BUILT_PRODUCTS_DIR; };
+		A1B50B8A0479424E8C7F80C7 /* workspace_ios.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; name = workspace_ios.swift; path = WorkspaceBindings/workspace_ios.swift; sourceTree = BUILT_PRODUCTS_DIR; };
 		CF408AD7C9B66295D88513CE /* build-rust.sh */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.script.sh; path = "build-rust.sh"; sourceTree = "<group>"; };
 		EE9E59A520E4630611D57F30 /* WorkspaceNavigation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceNavigation.swift; sourceTree = "<group>"; };
 		F554E5DDF302F6356FB9D059 /* WorkspaceScreenLifecycle.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceScreenLifecycle.swift; sourceTree = "<group>"; };
@@ -199,7 +199,7 @@
 				96CA7F5A1252059AD50F08B5 /* Workspace */,
 				E2F70F02727FF791CFEFEB27 /* WorkspaceTests */,
 				CF408AD7C9B66295D88513CE /* build-rust.sh */,
-				A1B50B8A0479424E8C7F80C7 /* workspace_mobile.swift */,
+				A1B50B8A0479424E8C7F80C7 /* workspace_ios.swift */,
 			);
 			sourceTree = "<group>";
 		};
@@ -387,7 +387,7 @@
 			isa = PBXNativeTarget;
 			buildConfigurationList = EFDCD4CA547856FC32D82CA6 /* Build configuration list for PBXNativeTarget "Workspace" */;
 			buildPhases = (
-				A04CB8E6A3473B72463C678E /* Build workspace-mobile */,
+				A04CB8E6A3473B72463C678E /* Build workspace-ios */,
 				E5DA19D69A6DD5C759D9E1C4 /* Sources */,
 				0024528918E06A16041C29C8 /* Frameworks */,
 				9E61D55CAA574B917F9AADE7 /* Resources */,
@@ -468,7 +468,7 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		A04CB8E6A3473B72463C678E /* Build workspace-mobile */ = {
+		A04CB8E6A3473B72463C678E /* Build workspace-ios */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
@@ -478,14 +478,14 @@
 			);
 			inputPaths = (
 			);
-			name = "Build workspace-mobile";
+			name = "Build workspace-ios";
 			outputFileListPaths = (
 			);
 			outputPaths = (
-				"$(WORKSPACE_BINDINGS)/workspace_mobile.swift",
-				"$(WORKSPACE_BINDINGS)/workspace_mobileFFI.h",
-				"$(WORKSPACE_BINDINGS)/workspace_mobileFFI.modulemap",
-				"$(WORKSPACE_BINDINGS)/libworkspace_mobile.a",
+				"$(WORKSPACE_BINDINGS)/workspace_ios.swift",
+				"$(WORKSPACE_BINDINGS)/workspace_iosFFI.h",
+				"$(WORKSPACE_BINDINGS)/workspace_iosFFI.modulemap",
+				"$(WORKSPACE_BINDINGS)/libworkspace_ios.a",
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
@@ -578,7 +578,7 @@
 				CD3AA51F69CA4C34BFDEED28 /* WorkspaceFolderChannelScreen.swift in Sources */,
 				669816F704944450B2A1A450 /* WorkspaceFolderChannelLiveSource.swift in Sources */,
 				02AA9C0378794031B6DC64A0 /* WorkspaceFolderChannelPreview.swift in Sources */,
-				BE9E27DB7A8D23B7A37FB9F4 /* workspace_mobile.swift in Sources */,
+				BE9E27DB7A8D23B7A37FB9F4 /* workspace_ios.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -642,7 +642,7 @@
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
-				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(WORKSPACE_BINDINGS)/workspace_mobileFFI.modulemap\"";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(WORKSPACE_BINDINGS)/workspace_iosFFI.modulemap\"";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
@@ -706,7 +706,7 @@
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
-				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(WORKSPACE_BINDINGS)/workspace_mobileFFI.modulemap\"";
+				OTHER_SWIFT_FLAGS = "$(inherited) -Xcc \"-fmodule-map-file=$(WORKSPACE_BINDINGS)/workspace_iosFFI.modulemap\"";
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
@@ -746,7 +746,7 @@
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"\"$(WORKSPACE_BINDINGS)/libworkspace_mobile.a\"",
+					"\"$(WORKSPACE_BINDINGS)/libworkspace_ios.a\"",
 					"-framework",
 					Security,
 					"-framework",
@@ -793,7 +793,7 @@
 				MARKETING_VERSION = 0.1.0;
 				OTHER_LDFLAGS = (
 					"$(inherited)",
-					"\"$(WORKSPACE_BINDINGS)/libworkspace_mobile.a\"",
+					"\"$(WORKSPACE_BINDINGS)/libworkspace_ios.a\"",
 					"-framework",
 					Security,
 					"-framework",

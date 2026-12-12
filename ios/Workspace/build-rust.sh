@@ -22,12 +22,12 @@ if [[ "$CONFIGURATION" == Release ]]; then
     directory=release
 fi
 
-cargo build --locked -p workspace-mobile --lib --target "$target" --profile "$profile"
-library="$CARGO_TARGET_DIR/$target/$directory/libworkspace_mobile.a"
+cargo build --locked -p workspace-ios --lib --target "$target" --profile "$profile"
+library="$CARGO_TARGET_DIR/$target/$directory/libworkspace_ios.a"
 # Для генератора нужен SDK самого Mac, даже когда Xcode собирает симулятор.
 export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
-cargo build --locked -p workspace-mobile --features bindgen --bin workspace-bindgen
-"$CARGO_TARGET_DIR/debug/workspace-bindgen" generate --library "$library" \
+cargo build --locked -p workspace-ios --features bindgen --bin workspace-ios-bindgen
+"$CARGO_TARGET_DIR/debug/workspace-ios-bindgen" generate --library "$library" \
     --language swift --out-dir "$WORKSPACE_BINDINGS" --no-format
 # Обе сборки arm64, но библиотеку устройства нельзя использовать в симуляторе.
-ln -sf "$library" "$WORKSPACE_BINDINGS/libworkspace_mobile.a"
+ln -sf "$library" "$WORKSPACE_BINDINGS/libworkspace_ios.a"

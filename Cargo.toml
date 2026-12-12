@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/workspace-core", "crates/workspace-desktop", "crates/workspace-mobile"]
+members = ["crates/workspace-core", "crates/workspace-desktop", "crates/workspace-ios"]
 exclude = ["third_party/xattr-0.2.3"]
 resolver = "3"
 

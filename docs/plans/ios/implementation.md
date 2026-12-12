@@ -79,9 +79,9 @@ cargo build --locked -p workspace-core --target aarch64-apple-ios
 
 ### IOS-001. Собрать приложение и вызвать Rust
 
-Первая итерация в ветке `feat/ios-first-run` от `19ae8ab`. [Проект SwiftUI](../../../ios/Workspace/Workspace.xcodeproj) вызывает [адаптер Rust](../../../crates/workspace-mobile/src/lib.rs). [Скрипт Xcode](../../../ios/Workspace/build-rust.sh) собирает статическую библиотеку только для выбранной платформы и генерирует Swift через UniFFI 0.31.2. Минимальная версия для пробы — iOS 17.0 на arm64. Выбор версий для выпуска, упаковка XCFramework, Kotlin и проверка на реальном iPhone остаются открытыми.
+Первая итерация была в ветке `feat/ios-first-run` от `19ae8ab`. [Проект SwiftUI](../../../ios/Workspace/Workspace.xcodeproj) вызывал Rust-адаптер, который теперь находится в [`workspace-ios`](../../../crates/workspace-ios/src/lib.rs). [Скрипт Xcode](../../../ios/Workspace/build-rust.sh) собирает статическую библиотеку только для выбранной платформы и генерирует Swift через UniFFI 0.31.2. Минимальная версия для пробы — iOS 17.0 на arm64. Выбор версий для выпуска, упаковка XCFramework, будущая Android-проба и проверка на реальном iPhone остаются открытыми.
 
-- [ ] Проверить обе сборки ядра. Создать приложение SwiftUI в `ios/Workspace` с общей схемой `Workspace` и тестовыми целями. Добавить тонкий адаптер `crates/workspace-mobile`, зависящий от `workspace-core`. Desktop и GPUI в приложение не включать.
+- [ ] Проверить обе сборки ядра. Создать приложение SwiftUI в `ios/Workspace` с общей схемой `Workspace` и тестовыми целями. Добавить адаптер `crates/workspace-ios`, зависящий от `workspace-core`. Desktop и GPUI в приложение не включать.
 - [ ] Проверить UniFFI на [`WorkspaceIamHttp::normalize_server`](../../../crates/workspace-core/src/iam_http.rs) без сетевого запроса. Для `demo.example` экран показывает `https://demo.example`, для `http://demo.example` выводит понятное объяснение ошибки `InvalidServer`. Прогнать те же примеры в Kotlin на эмуляторе в рамках [общей пробы API](README.md#обмен-между-rust-swift-и-kotlin). Для запуска SwiftUI Android не требуется.
 - [ ] Собрать библиотеку отдельно для устройства и симулятора, попробовать [XCFramework](https://developer.apple.com/documentation/xcode/creating-a-multiplatform-binary-framework-bundle). Автоматизировать сборку и генерацию Swift-кода из одной ревизии. Зафиксировать версии, упаковку и команды после успешного запуска.
 
@@ -91,7 +91,7 @@ cargo build --locked -p workspace-core --target aarch64-apple-ios
 
 ### IOS-002. Пройти вход до списка чатов
 
-- [x] Подключить [вход](../features/foundation/accounts.md#auth-002) через [`Auth`](../../../crates/workspace-core/src/auth/mod.rs) и мобильный адаптер. Поддержать одноразовый код по запросу IAM, выбор проекта, отмену и повтор. Сохранение и восстановление описаны в IOS-005.
+- [x] Подключить [вход](../features/foundation/accounts.md#auth-002) через [`Auth`](../../../crates/workspace-core/src/auth/mod.rs) и адаптер iOS. Поддержать одноразовый код по запросу IAM, выбор проекта, отмену и повтор. Сохранение и восстановление описаны в IOS-005.
 - [x] Запустить [`bootstrap`](../../../crates/workspace-core/src/bootstrap.rs), подписаться на `ChatCatalog` и подключить его `retry`. Показать загрузку, пустой список, ошибку и [личные чаты](../features/messenger/navigation.md#msg-nav-001). Обновлять экран на главном потоке только для принятого владельца и поколения.
 - [ ] Проверить на стенде в штатном приложении, что после выбора проекта виден существующий чат.
 
@@ -152,4 +152,4 @@ cargo build --locked -p workspace-core --target aarch64-apple-ios
 
 ## После прототипа
 
-Следующий сценарий — ответить B текстом и проверить очередь при обрыве связи. Затем подключить вложения, пуши с открытием нужного чата и входящие звонки. Для пушей и звонков отдельно проверить доступные возможности команды Apple, серверную доставку и работу на заблокированном iPhone. Раздачу через TestFlight планировать отдельно от локальной установки.
+Продолжение ведём по [ближайшим сценариям дорожной карты](roadmap.md#ближайшие-сценарии). Для пушей и входящих звонков отдельно проверяем возможности команды Apple, серверную доставку и работу на заблокированном iPhone. Раздачу через TestFlight планируем отдельно от локальной установки.

@@ -8769,7 +8769,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "workspace-mobile"
+name = "workspace-ios"
 version = "0.1.0"
 dependencies = [
  "futures",

@@ -2,12 +2,15 @@
 
 - `crates/workspace-core` содержит контекст Workspace, авторизацию и тесты жизненного цикла сессии.
 - `crates/workspace-desktop` подключает системные адаптеры и содержит окно и компоненты GPUI.
+- `ios/Workspace` содержит приложение на SwiftUI, а `crates/workspace-ios` связывает Swift с общим `workspace-core` через UniFFI и подключает интеграцию iOS.
 - [Архитектура](docs/plans/workspace-desktop-architecture.md) и [контракт авторизации](docs/plans/modules/auth.md) описывают границы модулей.
 - [Дорожная карта](docs/plans/workspace-desktop-roadmap.md) ведёт от текущего блока к сценариям, контрактам и карточкам задач.
 
 ## Разработка фич
 
-При проектировании или реализации любой фичи используй [Workspace Desktop Feature](skills/workspace-desktop-feature/SKILL.md), даже если задача затрагивает только `workspace-core` или только `workspace-desktop`. До правок найди владельца поведения и проверь, что можно переиспользовать.
+- Для фич Desktop используй [Workspace Desktop Feature](skills/workspace-desktop-feature/SKILL.md), даже если задача затрагивает только `workspace-core` или только `workspace-desktop`.
+- Для фич iOS используй [Workspace iOS Feature](skills/workspace-ios-feature/SKILL.md), в том числе при изменениях общего ядра для сценария iOS.
+- До правок найди владельца поведения и проверь, что можно переиспользовать. Если меняется общая операция, проверь затронутые клиенты.
 
 Для поэтапного переноса фичи из Electron используй [шаблон промпта и маршрут переноса](docs/agents/workspace-desktop-feature-port.md). Веди карточку фичи в плане блока и обновляй её по итогам итерации.
 
@@ -40,6 +43,8 @@
 
 ## Работа с UI
 
+Для экранов iOS применяй [Workspace iOS Feature](skills/workspace-ios-feature/SKILL.md). Правила этого раздела относятся к Desktop.
+
 - Новые экраны и компоненты реализуй на **GPUI**. Выбирай срез по [плану UI-паритета](docs/plans/roadmap/gpui-ui-parity.md). Границы рабочего клиента описаны в [архитектуре](docs/plans/workspace-desktop-architecture.md).
 - Подписи, подсказки и ошибки интерфейса переводи через `rust-i18n`. Храни строки по ключам в [JSON-каталогах](crates/workspace-desktop/locales/README.md) и явно передавай язык аккаунта, к которому относится текст.
 - Для проектирования, реализации или ревью компонентов и экранов используй [Workspace Desktop UI](skills/workspace-desktop-ui/SKILL.md).
@@ -49,7 +54,7 @@
 
 ## Автотесты
 
-При изменении поведения, исправлении бага или работе с автотестами используй [Workspace Desktop Testing](skills/workspace-desktop-testing/SKILL.md).
+При изменении поведения Desktop, исправлении бага или работе с его автотестами используй [Workspace Desktop Testing](skills/workspace-desktop-testing/SKILL.md). Для iOS следуй [плану проверок iOS](docs/plans/ios/implementation.md#как-запускать-проверки-при-разработке).
 
 Для ручной проверки UI используй запущенный `cargo dev`, если он работает из нужного worktree, пересобрал последние правки и подходит по профилю и параметрам запуска. Для другого worktree или приёмки пакета используй сборку из нужного checkout. Переиспользуй `target` этого worktree для повторных прогонов. Созданный для задачи временный `target` убери после проверки и сохранения нужных журналов, если продолжение проверки его не требует. Подробности в [правилах запуска и сборки](skills/workspace-desktop-testing/SKILL.md#запуск-и-каталоги-сборки).
 
