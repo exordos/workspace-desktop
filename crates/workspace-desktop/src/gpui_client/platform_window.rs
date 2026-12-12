@@ -42,7 +42,7 @@ use crate::platform::notifications::{
 };
 #[cfg(target_os = "macos")]
 use crate::platform::{
-    tray::{Command, Tray},
+    tray::{Command, Section as TraySection, Tray},
     wake::WakeObserver,
 };
 #[cfg(target_os = "macos")]
@@ -158,6 +158,7 @@ impl WindowPlatform {
         runtime: RuntimeClient,
         mut on_click: impl FnMut(NotificationClick, &mut Window, &mut App) + 'static,
         #[cfg(target_os = "macos")] on_update_click: impl Fn(String, &mut App) + 'static,
+        #[cfg(target_os = "macos")] mut on_tray_section: impl FnMut(TraySection, &mut App) + 'static,
     ) -> gpui::Result<()> {
         if app.try_global::<Self>().is_some() {
             return Err(std::io::Error::other("Адаптеры окна уже подключены").into());
@@ -179,8 +180,9 @@ impl WindowPlatform {
         let (commands, mut menu) = mpsc::unbounded();
         #[cfg(target_os = "macos")]
         let tray = if std::env::var_os("WORKSPACE_DESKTOP_DISABLE_TRAY").is_none() {
-            let (show, quit) = menu_labels(Preferences::read(app).language);
-            Tray::install(main_thread, commands, show, quit)
+            let (show, messenger, calendar, mail, quit) =
+                menu_labels(Preferences::read(app).language);
+            Tray::install(main_thread, commands, show, messenger, calendar, mail, quit)
         } else {
             None
         };
@@ -224,6 +226,10 @@ impl WindowPlatform {
                 if app
                     .update(|app| match command {
                         Command::Show => Self::show_window(app),
+                        Command::OpenSection(section) => {
+                            Self::show_window(app);
+                            on_tray_section(section, app);
+                        }
                         Command::Quit => Self::request_quit(app),
                     })
                     .is_err()
@@ -295,14 +301,14 @@ impl WindowPlatform {
         app.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         app.on_action(|_: &Quit, app| Self::request_quit(app));
         #[cfg(target_os = "macos")]
-        bind_menu_labels(app, |app, show, quit| {
+        bind_menu_labels(app, |app, show, messenger, calendar, mail, quit| {
             set_app_menu(app, quit);
             if let Some(tray) = app
                 .try_global::<Self>()
                 .and_then(|platform| platform.tray.as_ref())
                 && let Some(main_thread) = macos::main_thread()
             {
-                tray.set_labels(main_thread, show, quit);
+                tray.set_labels(main_thread, show, messenger, calendar, mail, quit);
             }
         });
 
@@ -566,9 +572,20 @@ impl WindowPlatform {
 
 /// Получает тексты системных команд по языку выбранного входа.
 #[cfg(target_os = "macos")]
-fn menu_labels(language: Language) -> (&'static str, &'static str) {
+fn menu_labels(
+    language: Language,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     (
         language.tr("desktop.menu.showWindow"),
+        language.tr("desktop.menu.messenger"),
+        language.tr("desktop.menu.calendar"),
+        language.tr("desktop.menu.mail"),
         language.tr("desktop.menu.quit"),
     )
 }
@@ -577,19 +594,26 @@ fn menu_labels(language: Language) -> (&'static str, &'static str) {
 #[cfg(target_os = "macos")]
 fn bind_menu_labels(
     app: &mut App,
-    mut update: impl FnMut(&mut App, &'static str, &'static str) + 'static,
+    mut update: impl FnMut(
+        &mut App,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) + 'static,
 ) {
     let mut previous = Preferences::read(app).language;
-    let (show, quit) = menu_labels(previous);
-    update(app, show, quit);
+    let (show, messenger, calendar, mail, quit) = menu_labels(previous);
+    update(app, show, messenger, calendar, mail, quit);
     app.observe_global::<Preferences>(move |app| {
         let current = Preferences::read(app).language;
         if current == previous {
             return;
         }
         previous = current;
-        let (show, quit) = menu_labels(current);
-        update(app, show, quit);
+        let (show, messenger, calendar, mail, quit) = menu_labels(current);
+        update(app, show, messenger, calendar, mail, quit);
     })
     .detach();
 }

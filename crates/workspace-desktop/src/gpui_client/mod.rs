@@ -41,7 +41,7 @@ use platform_window::WindowPlatform;
 use runtime::{RuntimeClient, RuntimeEvents, StartupError};
 use sidebar::Sidebar;
 use sign_in::SignIn;
-use ui::WorkspaceAssets;
+use ui::{TopBarSection, WorkspaceAssets};
 
 actions!(
     workspace_focus,
@@ -131,6 +131,8 @@ fn run_in(
 
         let target = client.downgrade();
         #[cfg(target_os = "macos")]
+        let tray_target = target.clone();
+        #[cfg(target_os = "macos")]
         let update_target = target.clone();
         let _ = window.update(app, |_, window, cx| {
             cx.observe_window_activation(window, |_, window, cx| {
@@ -191,6 +193,15 @@ fn run_in(
                 let _ = update_target.update(app, |client, cx| {
                     client.update_notification_clicked(tag, cx);
                 });
+            },
+            #[cfg(target_os = "macos")]
+            move |section, app| {
+                let section = match section {
+                    crate::platform::tray::Section::Messenger => TopBarSection::Chats,
+                    crate::platform::tray::Section::Calendar => TopBarSection::Calendar,
+                    crate::platform::tray::Section::Mail => TopBarSection::Mail,
+                };
+                let _ = tray_target.update(app, |client, cx| client.open_section(section, cx));
             },
         )
         .is_err()

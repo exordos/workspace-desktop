@@ -87,8 +87,10 @@ mod gpui_tests {
         cx.update(|app| {
             Preferences::select(app, Some(&first));
             let updates = updates.clone();
-            bind_menu_labels(app, move |_, show, quit| {
-                updates.borrow_mut().push((show, quit))
+            bind_menu_labels(app, move |_, show, messenger, calendar, mail, quit| {
+                updates
+                    .borrow_mut()
+                    .push((show, messenger, calendar, mail, quit))
             });
         });
         cx.update(|app| Preferences::select(app, Some(&second)));
@@ -98,10 +100,10 @@ mod gpui_tests {
         assert_eq!(
             updates.borrow().as_slice(),
             &[
-                ("Показать окно", "Выход"),
-                ("Show window", "Quit"),
-                ("Показать окно", "Выход"),
-                ("Show window", "Quit"),
+                ("Показать окно", "Мессенджер", "Календарь", "Почта", "Выход"),
+                ("Show window", "Messenger", "Calendar", "Mail", "Quit"),
+                ("Показать окно", "Мессенджер", "Календарь", "Почта", "Выход"),
+                ("Show window", "Messenger", "Calendar", "Mail", "Quit"),
             ]
         );
     }

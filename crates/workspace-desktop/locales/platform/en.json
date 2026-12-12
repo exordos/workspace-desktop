@@ -1,5 +1,8 @@
 {
   "desktop.menu.showWindow": "Show window",
+  "desktop.menu.messenger": "Messenger",
+  "desktop.menu.calendar": "Calendar",
+  "desktop.menu.mail": "Mail",
   "desktop.menu.quit": "Quit",
   "desktop.window.minimize": "Minimize",
   "desktop.window.maximize": "Maximize",

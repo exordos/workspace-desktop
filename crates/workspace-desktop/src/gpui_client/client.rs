@@ -949,7 +949,7 @@ impl Client {
     }
 
     /// Меняет показанный раздел, сохраняя открытый разговор до возврата в мессенджер.
-    fn open_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
+    pub(super) fn open_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
         if self.status().is_none() && (self.licenses.take().is_some() || self.section != section) {
             self.message_navigation = None;
             self.section = section;
@@ -2308,6 +2308,27 @@ mod tests {
         click(ui, "workspace-top-bar-calendar");
         click(ui, "workspace-top-bar-mail");
         assert_eq!(ui.read(|app| client.read(app).section), TopBarSection::Mail);
+        let selected = ui.read(|app| client.read(app).shell.selected().cloned());
+        ui.update(|_, app| {
+            client.update(app, |view, cx| view.open_section(TopBarSection::Chats, cx));
+        });
+        assert_eq!(
+            ui.read(|app| client.read(app).section),
+            TopBarSection::Chats
+        );
+        assert_eq!(
+            ui.read(|app| client.read(app).shell.selected().cloned()),
+            selected
+        );
+        ui.update(|_, app| {
+            client.update(app, |view, cx| view.open_section(TopBarSection::Chats, cx));
+        });
+        assert_eq!(
+            ui.read(|app| client.read(app).shell.selected().cloned()),
+            selected
+        );
+        click(ui, "workspace-top-bar-calendar");
+        click(ui, "workspace-top-bar-mail");
         press_key(ui, "alt-left");
         assert_eq!(
             ui.read(|app| client.read(app).section),
