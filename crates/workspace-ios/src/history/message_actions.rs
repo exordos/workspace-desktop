@@ -4,15 +4,18 @@ use tokio::sync::oneshot;
 use workspace_core::{
     messenger::{
         history::OpenHistoryError,
-        message_actions::{MessageTarget, PlainEditError},
+        message_actions::{DeleteError, MessageTarget, PlainEditError, history_delete_target},
         reactions::{ReactionError, ReactionToggle},
         send::{DirectSendError, SendError},
     },
+    runtime::SourceError,
     storage::{HistoryMessage, MessageReaction},
     sync::SyncError,
 };
 
-use super::{MobileHistoryDelivery, MobileHistoryError, MobileHistoryStatus, Worker};
+use super::{
+    MobileHistoryDelivery, MobileHistoryError, MobileHistoryRow, MobileHistoryStatus, Worker,
+};
 
 /// Число реакций по одному эмодзи и выбор текущего пользователя.
 #[derive(uniffi::Record, Clone, Eq, PartialEq)]
@@ -42,10 +45,23 @@ pub enum MobileReactionToggle {
 
 /// Действие над сообщением, ожидающее в рабочем потоке открытой истории.
 pub(super) enum MessageAction {
+    CopyLink {
+        message_id: String, // UUID подтверждённой строки.
+        reply: oneshot::Sender<Result<String, MobileHistoryError>>, // Проверенный веб-адрес.
+    },
+    OpenQuote {
+        source_id: String,         // Публичный UUID оригинала.
+        quoted_id: Option<String>, // Подтверждённая строка с цитатой. None для композера.
+        reply: oneshot::Sender<Result<MobileHistoryRow, MobileHistoryError>>, // Подтверждённый оригинал.
+    },
     ToggleReaction {
         message_id: String, // Публичный UUID строки из снимка.
         emoji: String,      // Ключ эмодзи для Core.
         reply: oneshot::Sender<Result<MobileReactionToggle, MobileHistoryError>>, // Подтверждение Core.
+    },
+    Delete {
+        message_id: String, // Публичный UUID строки из подтверждения.
+        reply: oneshot::Sender<Result<(), MobileHistoryError>>, // Итог Core без изменения снимка.
     },
     EditText {
         message_id: String,                  // Публичный UUID строки из снимка.
@@ -58,7 +74,7 @@ pub(super) enum MessageAction {
 
 impl Worker {
     /// Ищет только показанную серверную строку этого окна и перечитывает её из Core.
-    fn message_action_target(
+    pub(super) fn message_action_target(
         &self,
         id: &str,
     ) -> Result<(MessageTarget, HistoryMessage), MobileHistoryError> {
@@ -120,12 +136,36 @@ impl Worker {
     /// Выполняет одно действие и возвращает точный итог владельцу открытого окна.
     pub(super) async fn apply_message_action(&self, action: MessageAction) {
         match action {
+            MessageAction::CopyLink { message_id, reply } => {
+                let result = self.copy_link(&message_id);
+                let _ = reply.send(result);
+            }
+            MessageAction::OpenQuote {
+                source_id,
+                quoted_id,
+                reply,
+            } => {
+                if !reply.is_closed() {
+                    let result = self.open_quote(&source_id, quoted_id.as_deref()).await;
+                    let _ = reply.send(result);
+                }
+            }
             MessageAction::ToggleReaction {
                 message_id,
                 emoji,
                 reply,
             } => {
                 let result = self.toggle_reaction(&message_id, &emoji).await;
+                let _ = reply.send(result);
+            }
+            MessageAction::Delete { message_id, reply } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let result = self.delete_message(&message_id).await;
+                log::debug!(
+                    "mobile_history event=message_delete_completed message_id={message_id} result={result:?}"
+                );
                 let _ = reply.send(result);
             }
             MessageAction::EditText {
@@ -146,6 +186,20 @@ impl Worker {
                 let _ = reply.send(result);
             }
         }
+    }
+
+    /// Строит ссылку только для текущей открытой нативной строки.
+    fn copy_link(&self, id: &str) -> Result<String, MobileHistoryError> {
+        let (_, row) = self.message_action_target(id)?;
+        if row.metadata.native_source == Some(false)
+            || !self.deletion_supported()
+            || *self.read_closed.borrow()
+            || self.visibility.borrow().is_none()
+        {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
+        workspace_core::messenger::references::message_permalink(&self.address.owner, row.id)
+            .ok_or(MobileHistoryError::MessageUnavailable)
     }
 
     /// Переключает реакцию штатной операцией Core для фактической темы сообщения.
@@ -179,6 +233,75 @@ impl Worker {
                 ReactionError::Rejected(403 | 404) => MobileHistoryError::MessageUnavailable,
                 _ => MobileHistoryError::ActionFailed,
             })
+    }
+
+    /// Разрешает удаление только в нативном разговоре из активного каталога Core.
+    pub(super) fn deletion_supported(&self) -> bool {
+        let address = &self.address;
+        self.services
+            .folders
+            .snapshot(&self.auth, &address.owner, address.generation)
+            .is_ok_and(|snapshot| {
+                snapshot.chats.iter().any(|chat| {
+                    chat.id == address.scope.stream_id
+                        && chat.metadata.native_markdown
+                        && (address.scope.topic_id.is_some() || chat.direct)
+                })
+            })
+    }
+
+    /// Проверяет подтверждённую строку ещё раз и передаёт удаление в Core.
+    async fn delete_message(&self, id: &str) -> Result<(), MobileHistoryError> {
+        let (_, row) = self.message_action_target(id)?;
+        if !self.deletion_supported() {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
+        let address = &self.address;
+        let target = history_delete_target(&address.owner, address.scope, &row)
+            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        let result = self
+            .services
+            .source
+            .delete_history_message(
+                &self.auth,
+                &address.owner,
+                address.generation,
+                target,
+                || {
+                    !*self.read_closed.borrow()
+                        && self.visibility.borrow().is_some()
+                        && self.deletion_supported()
+                        && self.message_action_target(id).is_ok_and(|(current, row)| {
+                            current == target
+                                && history_delete_target(&address.owner, address.scope, &row)
+                                    == Some(target)
+                        })
+                },
+            )
+            .await;
+        address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if *self.read_closed.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        if !address.visible(&self.auth) || self.visibility.borrow().is_none() {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        result.map_err(|error| match error {
+            DeleteError::Auth(_) => MobileHistoryError::SessionUnavailable,
+            DeleteError::AccessLost => MobileHistoryError::ConversationUnavailable,
+            DeleteError::Forbidden | DeleteError::Source(SourceError::Forbidden) => {
+                MobileHistoryError::DeleteForbidden
+            }
+            DeleteError::Unknown | DeleteError::AwaitingHistory => {
+                MobileHistoryError::ActionUnconfirmed
+            }
+            DeleteError::Rejected(_) | DeleteError::MutationRejected | DeleteError::Source(_) => {
+                MobileHistoryError::ActionFailed
+            }
+            _ => MobileHistoryError::MessageUnavailable,
+        })
     }
 
     /// Сверяет версию видимого редактора и передаёт исходник операции Core.

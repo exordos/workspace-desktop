@@ -5,6 +5,45 @@ import XCTest
 
 @MainActor
 final class WorkspaceFolderChannelTests: XCTestCase {
+    func testAssignmentListsOnlyCustomFoldersWithoutThatChat() {
+        let scopeID = scope()
+        let model = makeModel(scopeID: scopeID)
+        let row = WorkspaceFolderChannelRow.channel(channel())
+        let custom = WorkspaceFolderChannelFolder(id: activeFolder, title: "Work", unreadCount: nil, rows: [], isCustom: true)
+        let occupied = WorkspaceFolderChannelFolder(
+            id: .folder(UUID()), title: "Projects", unreadCount: nil, rows: [row], isCustom: true
+        )
+        let system = WorkspaceFolderChannelFolder(id: .allChats, title: "All chats", unreadCount: nil, rows: [])
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: [system, occupied, custom]))
+        XCTAssertEqual(model.availableFolders(for: row.id), [custom])
+    }
+
+    func testFolderCommandOnlyReachesSourceForMatchingGeneration() async {
+        let scopeID = scope()
+        let model = WorkspaceFolderChannelModel(scopeID: scopeID, source: .init(
+            subscribe: { throw CancellationError() },
+            retry: {},
+            execute: { _ in throw MobileFolderCommandError.InvalidTitle }
+        ))
+        let command = MobileFolderCommand.create(id: UUID().uuidString, title: "")
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: []))
+        XCTAssertTrue(model.canManageFolders)
+
+        do {
+            try await model.execute(command, scopeID: scope(generation: 2))
+            XCTFail("The stale generation must be rejected")
+        } catch {
+            XCTAssertEqual(error as? MobileFolderCommandError, .StaleSession)
+        }
+
+        do {
+            try await model.execute(command, scopeID: scopeID)
+            XCTFail("The source result must reach the current caller")
+        } catch {
+            XCTAssertEqual(error as? MobileFolderCommandError, .InvalidTitle)
+        }
+    }
+
     func testOpeningChannelAndSpecificTopicKeepsFolderAndOrder() throws {
         let scopeID = scope()
         let model = makeModel(scopeID: scopeID)
@@ -148,6 +187,34 @@ final class WorkspaceFolderChannelTests: XCTestCase {
         XCTAssertEqual(model.channel(id: stream.id), stream)
     }
 
+    func testCatalogSearchMatchesTopicsAndDirectPeer() {
+        let topic = WorkspaceFolderChannelTopic(id: UUID(), title: "Release Notes", preview: nil, lastMessageAt: nil, unreadCount: nil)
+        let channel = WorkspaceFolderChannelChannel(id: UUID(), title: "Engineering", preview: nil, lastMessageAt: nil, unreadCount: nil, topics: [topic])
+        var chat = WorkspaceChatListRow(id: UUID().uuidString, title: "Ada", preview: nil, lastMessageAt: nil)
+        chat.peerEmail = "ada@example.org"
+        XCTAssertTrue(workspaceCatalogSearchMatches(.channel(channel), query: "  NOTES "))
+        XCTAssertTrue(workspaceCatalogSearchMatches(.chat(chat, unreadCount: nil), query: "EXAMPLE.ORG"))
+        XCTAssertFalse(workspaceCatalogSearchMatches(.channel(channel), query: "missing"))
+        XCTAssertFalse(workspaceCatalogSearchMatches(.chat(chat, unreadCount: nil), query: "  "))
+    }
+
+    func testCatalogSearchSeparatesCurrentFolderWithoutDuplicates() {
+        let first = WorkspaceFolderChannelRow.chat(
+            WorkspaceChatListRow(id: UUID().uuidString, title: "Alpha", preview: nil, lastMessageAt: nil), unreadCount: nil
+        )
+        let second = WorkspaceFolderChannelRow.chat(
+            WorkspaceChatListRow(id: UUID().uuidString, title: "Alpine", preview: nil, lastMessageAt: nil), unreadCount: nil
+        )
+        let folder = WorkspaceFolderChannelFolder(id: .folder(UUID()), title: "Work", unreadCount: nil, rows: [first])
+        let all = WorkspaceFolderChannelFolder(id: .allChats, title: "All", unreadCount: nil, rows: [first, second])
+        let results = workspaceCatalogSearchSections(current: folder, all: all, query: "al")
+        XCTAssertEqual(results.inside, [first])
+        XCTAssertEqual(results.outside, [second])
+        let allResults = workspaceCatalogSearchSections(current: all, all: all, query: "al")
+        XCTAssertEqual(allResults.inside, [first, second])
+        XCTAssertTrue(allResults.outside.isEmpty)
+    }
+
     func testHistoryRouteSeparatesTopicsAndDirectChat() {
         let scopeID = scope()
         let stream = channel()
@@ -279,6 +346,84 @@ final class WorkspaceFolderChannelTests: XCTestCase {
         XCTAssertNil(inbox.requestID(for: scopeID))
     }
 
+    func testTopicRetryKeepsIdentityForAmbiguousFailureAndSeparatesRoutes() async throws {
+        let scopeID = scope()
+        let first = channel()
+        let second = channel()
+        let recorder = TopicAttemptRecorder(errors: [.Unavailable, .Unavailable, .Rejected, .Unavailable])
+        let model = WorkspaceFolderChannelModel(scopeID: scopeID, source: .init(
+            subscribe: { throw CancellationError() }, retry: {},
+            createTopic: { stream, id, name in try await recorder.create(stream, id, name) }
+        ))
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: [
+            .init(id: .allChats, title: "All", unreadCount: nil, rows: [.channel(first), .channel(second)])
+        ]))
+        for (stream, name) in [(first.id, "  Plan  "), (second.id, "Plan"), (first.id, "Plan"), (first.id, "Plan")] {
+            do { try await model.createTopic(streamID: stream, name: name) } catch { }
+        }
+        let calls = await recorder.calls
+        XCTAssertEqual(calls.count, 4)
+        XCTAssertEqual(calls[0].name, "Plan")
+        XCTAssertNotEqual(calls[0].id, calls[1].id)
+        XCTAssertEqual(calls[0].id, calls[2].id)
+        XCTAssertNotEqual(calls[2].id, calls[3].id)
+        do {
+            try await model.createTopic(streamID: UUID(), name: "Plan")
+            XCTFail("Unknown channel must be rejected")
+        } catch { XCTAssertEqual(error as? MobileDirectChatError, .StaleSession) }
+    }
+
+    func testCancelledCallerKeepsPendingTopicAttemptForReopenedForm() async throws {
+        let scopeID = scope()
+        let stream = channel()
+        let gate = PendingTopicAttempt()
+        let model = WorkspaceFolderChannelModel(scopeID: scopeID, source: .init(
+            subscribe: { throw CancellationError() }, retry: {},
+            createTopic: { _, id, _ in try await gate.create(id) }
+        ))
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: [
+            .init(id: .allChats, title: "All", unreadCount: nil, rows: [.channel(stream)])
+        ]))
+        let dismissed = Task { try await model.createTopic(streamID: stream.id, name: "Plan") }
+        await gate.waitUntilStarted()
+        dismissed.cancel()
+        await gate.fail()
+        _ = try? await dismissed.value
+        do { try await model.createTopic(streamID: stream.id, name: " Plan ") } catch { }
+        let ids = await gate.ids
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertEqual(ids[0], ids[1])
+    }
+
+    func testCancelledSuccessfulTopicAttemptIsReusedUntilSnapshotContainsIt() async throws {
+        let scopeID = scope()
+        let stream = channel()
+        let gate = PendingTopicAttempt()
+        let model = WorkspaceFolderChannelModel(scopeID: scopeID, source: .init(
+            subscribe: { throw CancellationError() }, retry: {},
+            createTopic: { _, id, _ in try await gate.create(id) }
+        ))
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: [
+            .init(id: .allChats, title: "All", unreadCount: nil, rows: [.channel(stream)])
+        ]))
+        let dismissed = Task { try await model.createTopic(streamID: stream.id, name: "Plan") }
+        await gate.waitUntilStarted()
+        dismissed.cancel()
+        await gate.succeed()
+        try await dismissed.value
+        try await model.createTopic(streamID: stream.id, name: " Plan ")
+        let ids = await gate.ids
+        XCTAssertEqual(ids.count, 1)
+        let reflected = WorkspaceFolderChannelChannel(id: stream.id, title: stream.title, preview: nil,
+            lastMessageAt: nil, unreadCount: nil, topics: stream.topics + [
+                .init(id: ids[0], title: "Plan", preview: nil, lastMessageAt: nil, unreadCount: nil)
+            ])
+        model.apply(.init(scopeID: scopeID, status: .ready, folders: [
+            .init(id: .allChats, title: "All", unreadCount: nil, rows: [.channel(reflected)])
+        ]))
+        XCTAssertEqual(model.channel(id: stream.id)?.topics.last?.id, ids[0])
+    }
+
     private let activeFolder: WorkspaceFolderChannelFolder.ID = .folder(UUID())
 
     private func channel() -> WorkspaceFolderChannelChannel {
@@ -300,5 +445,42 @@ final class WorkspaceFolderChannelTests: XCTestCase {
             projectID: "project",
             userID: "user"
         ), generation: generation)
+    }
+}
+
+private actor TopicAttemptRecorder {
+    struct Call { let stream: UUID; let id: UUID; let name: String }
+    private var errors: [MobileDirectChatError]
+    private(set) var calls: [Call] = []
+    init(errors: [MobileDirectChatError]) { self.errors = errors }
+    func create(_ stream: UUID, _ id: UUID, _ name: String) throws {
+        calls.append(.init(stream: stream, id: id, name: name))
+        if !errors.isEmpty { throw errors.removeFirst() }
+    }
+}
+
+private actor PendingTopicAttempt {
+    private(set) var ids: [UUID] = []
+    private var started: CheckedContinuation<Void, Never>?
+    private var pending: CheckedContinuation<Void, any Error>?
+    func waitUntilStarted() async {
+        if !ids.isEmpty { return }
+        await withCheckedContinuation { started = $0 }
+    }
+    func create(_ id: UUID) async throws {
+        ids.append(id)
+        started?.resume()
+        started = nil
+        if ids.count == 1 {
+            try await withCheckedThrowingContinuation { pending = $0 }
+        } else { throw MobileDirectChatError.Unavailable }
+    }
+    func succeed() {
+        pending?.resume()
+        pending = nil
+    }
+    func fail() {
+        pending?.resume(throwing: MobileDirectChatError.Unavailable)
+        pending = nil
     }
 }

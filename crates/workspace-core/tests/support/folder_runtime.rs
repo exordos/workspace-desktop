@@ -22,7 +22,10 @@ use tokio_tungstenite::tungstenite::Message as Frame;
 use uuid::Uuid;
 use workspace_core::{
     auth::Auth,
-    messenger::{FolderSnapshot, MessengerSource, SOURCE_ID, folders::FolderKind},
+    messenger::{
+        FolderSnapshot, MessengerSource, SOURCE_ID,
+        folders::{FolderChanges, FolderKind},
+    },
     runtime::Runtime,
     storage::Storage,
     sync::Sync,
@@ -58,11 +61,13 @@ pub(super) struct Api {
     send_ready: Notify,                       // Разрешение объявить журнал догнанным.
     connections: AtomicUsize,                 // Номер WebSocket для проверки позиции при открытии.
     pages: AtomicUsize,                       // Число первых страниц папок.
-    fail_page: AtomicBool,                    // Вторая страница падает после успешной первой.
-    page_failed: Notify,                      // Сбой второй страницы дошёл до сервера.
-    stale_started: Notify,                    // Начался запрос снимка, который будет удалён.
-    release_stale: Notify,                    // Разрешение вернуть снимок после удаления.
-    replay: AtomicBool,                       // В журнале появился ответ, пропущенный WebSocket.
+    renamed: AtomicBool, // Команда принята, но GET папки можно временно уронить.
+    fail_renamed: AtomicBool, // Сбой точечного GET после принятия команды.
+    fail_page: AtomicBool, // Вторая страница падает после успешной первой.
+    page_failed: Notify, // Сбой второй страницы дошёл до сервера.
+    stale_started: Notify, // Начался запрос снимка, который будет удалён.
+    release_stale: Notify, // Разрешение вернуть снимок после удаления.
+    replay: AtomicBool,  // В журнале появился ответ, пропущенный WebSocket.
 }
 
 impl Api {
@@ -74,6 +79,8 @@ impl Api {
             send_ready: Notify::new(),
             connections: AtomicUsize::new(0),
             pages: AtomicUsize::new(0),
+            renamed: AtomicBool::new(false),
+            fail_renamed: AtomicBool::new(false),
             fail_page: AtomicBool::new(false),
             page_failed: Notify::new(),
             stale_started: Notify::new(),
@@ -90,7 +97,7 @@ impl Api {
         method: &str,
         headers: &str,
     ) {
-        assert_eq!(method, "GET");
+        assert!(matches!(method, "GET" | "PUT"));
         let path = request.path();
         let query: std::collections::HashMap<_, _> = request.query_pairs().collect();
         if path.ends_with("/events/ws") {
@@ -128,7 +135,11 @@ impl Api {
                     json!([
                         folder(
                             CUSTOM,
-                            "Рабочая",
+                            if self.renamed.load(SeqCst) {
+                                "Новое имя"
+                            } else {
+                                "Рабочая"
+                            },
                             vec![
                                 item(CUSTOM, KNOWN_CHAT, 51, false),
                                 item(CUSTOM, UNKNOWN_CHAT, 52, true),
@@ -156,12 +167,21 @@ impl Api {
             self.release_stale.notified().await;
             folder(TO_REMOVE, "Старый ответ", vec![])
         } else if path.ends_with(&format!("/folders/{CUSTOM}")) {
-            let title = if self.replay.load(SeqCst) {
-                "После догонки"
+            if method == "PUT" {
+                self.renamed.store(true, SeqCst);
+                self.fail_renamed.store(true, SeqCst);
+                folder(CUSTOM, "Новое имя", vec![])
+            } else if self.fail_renamed.load(SeqCst) {
+                status = "500 Internal Server Error";
+                Value::Null
             } else {
-                "После WebSocket"
-            };
-            folder(CUSTOM, title, vec![item(CUSTOM, KNOWN_CHAT, 51, true)])
+                let title = if self.replay.load(SeqCst) {
+                    "После догонки"
+                } else {
+                    "После WebSocket"
+                };
+                folder(CUSTOM, title, vec![item(CUSTOM, KNOWN_CHAT, 51, true)])
+            }
         } else if path.ends_with("/streams/") {
             json!([{
                 "uuid":KNOWN_CHAT, "name":"Канал", "project_id":PROJECT, "user_uuid":A,
@@ -344,6 +364,38 @@ async fn sync_folders_after_ready_and_recover_from_delayed_responses() {
         |s| !s.needs_refresh,
     )
     .await;
+
+    folders
+        .update_folder(
+            &auth,
+            &owner,
+            generation,
+            CUSTOM,
+            FolderChanges {
+                title: Some("Новое имя".into()),
+                ..FolderChanges::default()
+            },
+        )
+        .await
+        .unwrap();
+    let failed = wait_snapshot(
+        &read,
+        &mut changes,
+        "сбой после принятия команды не опубликован",
+        |snapshot| snapshot.needs_refresh && folders.refresh_failed(&owner, generation),
+    )
+    .await;
+    assert_eq!(failed.folders, initial.folders);
+    api.fail_renamed.store(false, SeqCst);
+    folders.retry(&auth, &owner, generation).unwrap();
+    let recovered = wait_snapshot(
+        &read,
+        &mut changes,
+        "ручной повтор не сверил принятую команду",
+        |snapshot| !snapshot.needs_refresh && !folders.refresh_failed(&owner, generation),
+    )
+    .await;
+    assert_eq!(recovered.folders.unwrap()[1].title, "Новое имя");
 
     api.socket
         .send(SocketCommand::Event(folder_event(9, "updated", TO_REMOVE)))

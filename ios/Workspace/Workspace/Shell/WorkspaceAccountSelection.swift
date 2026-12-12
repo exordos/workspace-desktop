@@ -13,9 +13,29 @@ struct WorkspaceAccountSelection {
     }
 
     /// Обновляет список и сохраняет текущий контекст при временном сбое той же сессии.
-    mutating func update(_ snapshots: [SessionSnapshot]) {
+    mutating func update(_ snapshots: [SessionSnapshot], preferredAccountID: String? = nil) {
         activeSessions = snapshots.filter { $0.status == .active }
-        if let active {
+        if addIntent != nil {
+            // До подтверждения формы виден только прежний вход. При замене проекта
+            // в том же слоте старое поколение уже нельзя показывать.
+            visible = visible.flatMap { previous in
+                snapshots.first {
+                    $0.owner == previous.owner && $0.generation == previous.generation &&
+                        ($0.status == .active || $0.status == .temporarilyUnavailable)
+                }
+            }
+            return
+        }
+
+        let preferred = snapshots.first { $0.owner.accountId == preferredAccountID }
+        if let preferred, preferred.status == .active {
+            visible = preferred
+            selectedOwner = preferred.owner
+        } else if visible == nil, let preferred,
+                  preferred.status == .restoring || preferred.status == .signingOut {
+            // Ждём завершения восстановления или выхода сохранённого входа.
+            return
+        } else if let active {
             visible = active
         } else if let previous = visible, let unavailable = snapshots.first(where: {
             $0.owner == previous.owner && $0.generation == previous.generation && $0.status == .temporarilyUnavailable
@@ -35,6 +55,11 @@ struct WorkspaceAccountSelection {
         visible = session
         addIntent = nil
         return true
+    }
+
+    /// Находит активную сессию, показанную в строке переключателя.
+    func switchTarget(from id: WorkspaceSignedInScope.ID) -> SessionSnapshot? {
+        activeSessions.first { scopeID(for: $0) == id }
     }
 
     /// Выдаёт цель выхода, только пока на экране тот же владелец и поколение.

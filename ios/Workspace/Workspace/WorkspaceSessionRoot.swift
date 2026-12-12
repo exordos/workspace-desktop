@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 import SwiftUI
 
 /// Оболочка приложения открывает системный профиль до показа формы входа.
@@ -18,6 +19,8 @@ struct WorkspaceSessionRoot: View {
                 signedIn(context.scope, auth: context.auth, owner: context.owner)
             } else if session.hasPendingLogout {
                 status(error("Couldn’t finish signing out", retry: session.retryLogout))
+            } else if session.addition != nil {
+                status(.loading(title: String(localized: "Confirming your session")))
             } else if session.isRestoring {
                 status(.loading(title: String(localized: "Restoring your session")))
             } else if session.restoreFailed {
@@ -26,14 +29,20 @@ struct WorkspaceSessionRoot: View {
                 WorkspaceAuthFlow(coordinator: coordinator, needsReauthentication: session.needsReauthentication)
             }
         }
-        .sheet(isPresented: Binding(
-            get: { session.accountsPresented },
-            set: { if !$0 { session.dismissAccounts() } }
-        )) {
-            accounts
+        .sheet(item: Binding(
+            get: { session.accountSheet },
+            set: { if $0 == nil { session.dismissAccounts() } }
+        )) { sheet in
+            accounts(sheetID: sheet.id)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             foreground.update(phase, wake: session.wakeRealtime)
+        }
+        .alert("Couldn’t save your account selection", isPresented: Binding(
+            get: { session.selectionSaveFailed },
+            set: { if !$0 { session.clearSelectionError() } }
+        )) {
+            Button("OK", role: .cancel, action: session.clearSelectionError)
         }
         .onOpenURL(perform: session.receiveTopicLink)
         .task(id: session.openRequest) { await session.run() }
@@ -41,25 +50,39 @@ struct WorkspaceSessionRoot: View {
 
     /// Показывает ошибку рядом с рабочими разделами, сохраняя их текущий экран.
     private func signedIn(_ scope: WorkspaceSignedInScope, auth: MobileAuth, owner: OwnerContext) -> some View {
-        WorkspaceSignedInContent(
+        let presentationID = session.presentation.id
+        return WorkspaceSignedInContent(
             scope: scope,
             chatSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             historySource: { .live(auth: auth, owner: owner, route: $0) },
+            mentionSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
+            draftsSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             folderSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             mailSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             calendarSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             sections: [.messenger, .calendar, .mail, .project],
             topicLinkID: session.topicLinks.requestID(for: scope.id),
-            takeTopicLink: { id, folders in session.takeTopicLink(id, scopeID: scope.id, folders: folders) },
-            onSignOut: session.canSignOut(from: scope.id) ? { session.signOut(from: scope.id) } : nil,
-            onShowAccounts: session.showAccounts
+            takeTopicLink: { id, folders in
+                session.takeTopicLink(id, scopeID: scope.id, presentationID: presentationID, folders: folders)
+            },
+            onSignOut: session.canSignOut(from: scope.id) ? {
+                session.signOut(from: scope.id, presentationID: presentationID)
+            } : nil,
+            onShowAccounts: { session.showAccounts(presentationID: presentationID) }
         )
+        .environment(\.workspaceDirectChatSource, .live(auth: auth, owner: owner, generation: scope.id.generation))
+        .id(presentationID)
         .safeAreaInset(edge: .top, spacing: 0) {
             if session.hasPendingLogout {
                 recoveryBanner("Couldn’t finish signing out", retrying: false, retry: session.retryLogout)
             } else if session.needsVisibleSessionRetry {
                 recoveryBanner("Workspace connection interrupted", retrying: session.isRestoring) {
-                    session.retryVisibleSession(scope.id)
+                    session.retryVisibleSession(scope.id, presentationID: presentationID)
+                }
+            } else if session.foregroundFailure == presentationID {
+                recoveryBanner("Couldn’t reconnect Workspace", retrying: false) {
+                    guard session.presentation.id == presentationID else { return }
+                    session.wakeRealtime()
                 }
             }
         }
@@ -89,7 +112,7 @@ struct WorkspaceSessionRoot: View {
     }
 
     /// Форма добавления использует тот же путь входа внутри открытого листа.
-    private var accounts: some View {
+    private func accounts(sheetID: UUID) -> some View {
         VStack(spacing: 0) {
             HStack {
                 Spacer()
@@ -114,7 +137,7 @@ struct WorkspaceSessionRoot: View {
                 WorkspaceAccountSwitcher(
                     rows: session.accountRows,
                     selectedID: session.selectedOwner,
-                    onSelect: session.selectAccount,
+                    onSelect: { session.selectAccount($0, sheetID: sheetID) },
                     onAdd: session.beginAdd
                 )
             }
@@ -157,6 +180,19 @@ struct WorkspaceForegroundRecovery {
     }
 }
 
+/// Отличает повторный показ того же входа после смены аккаунта или выхода.
+struct WorkspaceAccountPresentation {
+    private(set) var id = UUID()
+    private var scopeID: WorkspaceSignedInScope.ID?
+
+    /// Отзывает действия и локальную навигацию прежнего экрана.
+    mutating func update(_ scopeID: WorkspaceSignedInScope.ID?) {
+        guard self.scopeID != scopeID else { return }
+        self.scopeID = scopeID
+        id = UUID()
+    }
+}
+
 /// Хранит состояние оболочки. Право открыть проект определяет только снимок Rust.
 @MainActor
 @Observable
@@ -167,7 +203,12 @@ private final class WorkspaceSessionCoordinator {
     private(set) var isLoggingOut = false
     private(set) var authFlow: WorkspaceAuthCoordinator?
 
+    private static let log = Logger(subsystem: "com.exordos.workspace", category: "Session")
     private(set) var topicLinks = WorkspaceTopicLinkInbox()
+    private(set) var presentation = WorkspaceAccountPresentation()
+    private(set) var selectionSaveFailed = false
+    private(set) var foregroundFailure: UUID?
+    private var preferredAccountID: String?
     private var initialRestorePending = true
     private var auth: MobileAuth?
     private var snapshots: [SessionSnapshot] = []
@@ -176,8 +217,14 @@ private final class WorkspaceSessionCoordinator {
     private var selection = WorkspaceAccountSelection()
     private var primaryFlowID = UUID()
     private var labels: [WorkspaceSignedInScope.ID: AccountLabels] = [:]
-    private(set) var accountsPresented = false
+    private(set) var accountSheet: AccountSheet?
+    var accountsPresented: Bool { accountSheet != nil }
     private(set) var addition: Addition?
+
+    /// Отличает повторное открытие листа для того же экрана.
+    struct AccountSheet: Identifiable {
+        let id = UUID()
+    }
 
     struct Addition {
         let id: UUID
@@ -201,9 +248,11 @@ private final class WorkspaceSessionCoordinator {
     func takeTopicLink(
         _ id: UUID,
         scopeID: WorkspaceSignedInScope.ID,
+        presentationID: UUID,
         folders: WorkspaceFolderChannelModel
     ) -> WorkspaceFolderChannelTopicSelection? {
-        guard let context = signedIn, context.scope.id == scopeID, !isLoggingOut else { return nil }
+        guard presentation.id == presentationID, let context = signedIn,
+              context.scope.id == scopeID, !isLoggingOut else { return nil }
         return topicLinks.take(id, scopeID: scopeID, folders: folders) { url in
             try? context.auth.resolveWorkspaceTopicLink(
                 owner: context.owner, generation: scopeID.generation, url: url.absoluteString
@@ -219,8 +268,14 @@ private final class WorkspaceSessionCoordinator {
     }
 
     /// Применяет изменения входа до следующего кадра, включая переключения между аккаунтами.
-    private func updateTopicLinkSession() {
-        topicLinks.update(topicLinkSession)
+    private func updatePresentation() {
+        let session = topicLinkSession
+        if case let .scoped(scopeID) = session {
+            presentation.update(scopeID)
+        } else {
+            presentation.update(nil)
+        }
+        topicLinks.update(session)
     }
 
     var accountRows: [WorkspaceAccountSwitcher.Row] {
@@ -228,7 +283,8 @@ private final class WorkspaceSessionCoordinator {
             let scope = scope(for: snapshot)
             let host = URL(string: snapshot.owner.server)?.host ?? snapshot.owner.server
             return .init(
-                id: snapshot.owner,
+                id: scope.id,
+                owner: snapshot.owner,
                 title: labels[scope.id]?.organization ?? host,
                 subtitle: scope.projectName
             )
@@ -239,10 +295,10 @@ private final class WorkspaceSessionCoordinator {
         return rows.map { row in
             let key = AccountLabels(organization: row.title, project: row.subtitle)
             guard let matches = groups[key], matches.count > 1, let project = row.subtitle else { return row }
-            let user = row.id.userId
-            let distinctUser = matches.filter { $0.id.userId == user }.count == 1
+            let user = row.owner.userId
+            let distinctUser = matches.filter { $0.owner.userId == user }.count == 1
             var labeled = row
-            labeled.subtitle = "\(project) · \(distinctUser ? user : row.id.accountId)"
+            labeled.subtitle = "\(project) · \(distinctUser ? user : row.owner.accountId)"
             return labeled
         }
     }
@@ -252,9 +308,10 @@ private final class WorkspaceSessionCoordinator {
     }
 
     /// Открывает список только вместе с подтверждённой оболочкой.
-    func showAccounts() {
-        guard signedIn != nil else { return }
-        accountsPresented = true
+    func showAccounts(presentationID: UUID) {
+        guard presentation.id == presentationID, signedIn != nil, !isLoggingOut,
+              accountSheet == nil else { return }
+        accountSheet = AccountSheet()
     }
 
     /// Отменяет намерение даже при системном закрытии листа жестом.
@@ -263,17 +320,42 @@ private final class WorkspaceSessionCoordinator {
             selection.cancelAdd(addition.id)
             addition.flow.dismiss()
             self.addition = nil
+            selection.update(snapshots, preferredAccountID: preferredAccountID)
+            updatePresentation()
         }
-        accountsPresented = false
+        accountSheet = nil
     }
 
-    /// Повторно проверяет наличие выбранного аккаунта по актуальному снимку.
-    func selectAccount(_ owner: OwnerContext) {
-        guard accountsPresented, let auth else { return }
+    /// Подтверждает точное поколение строки только в том листе, где её показали.
+    func selectAccount(_ id: WorkspaceSignedInScope.ID, sheetID: UUID) {
+        guard accountSheet?.id == sheetID, addition == nil, let auth, !isLoggingOut else { return }
         refresh(using: auth)
-        if selection.select(owner) {
-            updateTopicLinkSession()
-            dismissAccounts()
+        guard accountSheet?.id == sheetID, addition == nil,
+              let target = selection.switchTarget(from: id) else { return }
+        if savePreferred(target, using: auth) {
+            selection.select(target.owner)
+            updatePresentation()
+        }
+        dismissAccounts()
+    }
+
+    /// Убирает сообщение, оставляя возможность снова выбрать аккаунт.
+    func clearSelectionError() {
+        selectionSaveFailed = false
+    }
+
+    /// Сохраняет выбор по точному снимку и запоминает его для следующих обновлений.
+    @discardableResult
+    private func savePreferred(_ session: SessionSnapshot, using auth: MobileAuth) -> Bool {
+        do {
+            try auth.savePreferredAccount(owner: session.owner, generation: session.generation)
+            preferredAccountID = session.owner.accountId
+            Self.log.info("Saved account selection")
+            return true
+        } catch {
+            Self.log.error("Could not save account selection")
+            selectionSaveFailed = true
+            return false
         }
     }
 
@@ -303,8 +385,7 @@ private final class WorkspaceSessionCoordinator {
 
     /// Возвращает данные для разделов и их подписок из одного подтверждённого снимка.
     var signedIn: (scope: WorkspaceSignedInScope, auth: MobileAuth, owner: OwnerContext)? {
-        guard let auth, let visible = selection.visible,
-              logoutTarget?.owner != visible.owner else { return nil }
+        guard let auth, let visible = selection.visible, logoutTarget == nil else { return nil }
         return (scope(for: visible), auth, visible.owner)
     }
 
@@ -319,17 +400,26 @@ private final class WorkspaceSessionCoordinator {
         let request = openRequest
         isRestoring = true
         do {
-            let profile = try await Task.detached {
-                try MobileAuth(
+            let (profile, preferred) = try await Task.detached {
+                let profile = try MobileAuth(
                     applicationSupportPath: URL.applicationSupportDirectory.path,
                     cachesPath: URL.cachesDirectory.path
                 )
+                return (profile, Result { try profile.preferredAccount() })
             }.value
             defer { profile.close() }
             guard !Task.isCancelled, request == openRequest else { return }
 
             let subscription = try profile.subscribeToSessions()
             auth = profile
+            switch preferred {
+            case let .success(accountID):
+                preferredAccountID = accountID
+                Self.log.info("Opened profile, has saved selection: \(accountID != nil)")
+            case .failure:
+                preferredAccountID = nil
+                Self.log.error("Could not read saved account selection")
+            }
             resetAuthFlow(using: profile)
             await withTaskCancellationHandler {
                 async let initialRestore: Void = restore(using: profile)
@@ -350,22 +440,34 @@ private final class WorkspaceSessionCoordinator {
             snapshots = []
             logoutTarget = nil
             selection = WorkspaceAccountSelection()
+            preferredAccountID = nil
+            selectionSaveFailed = false
             labels = [:]
             isLoggingOut = false
             initialRestorePending = false
-            updateTopicLinkSession()
+            updatePresentation()
             openFailed = !Task.isCancelled
         } catch {
             guard !Task.isCancelled, request == openRequest else { return }
             openFailed = true
             initialRestorePending = false
-            updateTopicLinkSession()
+            updatePresentation()
         }
     }
 
     /// Передаёт сигнал текущему профилю без пересоздания экрана и подписок.
     func wakeRealtime() {
-        try? auth?.wakeRealtime()
+        do {
+            if let context = signedIn {
+                try context.auth.resumeMessenger(owner: context.owner, generation: context.scope.id.generation)
+            } else {
+                try auth?.wakeRealtime()
+            }
+            foregroundFailure = nil
+        } catch {
+            Self.log.error("Workspace foreground synchronization could not start")
+            foregroundFailure = presentation.id
+        }
     }
 
     /// Повторяет открытие профиля после системной ошибки.
@@ -398,10 +500,10 @@ private final class WorkspaceSessionCoordinator {
     }
 
     /// Повторяет обновление только для поколения, показанного на рабочем экране.
-    func retryVisibleSession(_ id: WorkspaceSignedInScope.ID) {
+    func retryVisibleSession(_ id: WorkspaceSignedInScope.ID, presentationID: UUID) {
         guard let auth, !isRestoring else { return }
         refresh(using: auth)
-        guard let target = selection.visible, target.status == .temporarilyUnavailable,
+        guard presentation.id == presentationID, let target = selection.visible, target.status == .temporarilyUnavailable,
               scope(for: target).id == id else { return }
         startSessionRetry(target, using: auth)
     }
@@ -423,10 +525,10 @@ private final class WorkspaceSessionCoordinator {
     }
 
     /// Передаёт выход только для владельца и поколения, показанных при нажатии.
-    func signOut(from id: WorkspaceSignedInScope.ID) {
+    func signOut(from id: WorkspaceSignedInScope.ID, presentationID: UUID) {
         guard let auth, !isLoggingOut else { return }
         refresh(using: auth)
-        guard !hasPendingLogout, let target = selection.logoutTarget(from: id) else { return }
+        guard presentation.id == presentationID, !hasPendingLogout, let target = selection.logoutTarget(from: id) else { return }
         startLogout(target, using: auth)
     }
 
@@ -447,7 +549,7 @@ private final class WorkspaceSessionCoordinator {
     private func startLogout(_ target: SessionSnapshot, using auth: MobileAuth) {
         logoutTarget = target
         isLoggingOut = true
-        updateTopicLinkSession()
+        updatePresentation()
         dismissAccounts()
         resetAuthFlow(using: auth)
         Task { await logout(target, using: auth) }
@@ -465,28 +567,53 @@ private final class WorkspaceSessionCoordinator {
         }
         refresh(using: auth)
         initialRestorePending = false
-        updateTopicLinkSession()
+        updatePresentation()
         isRestoring = false
     }
 
     /// При незавершённой очистке оставляет возможность повторить выход по свежему снимку.
     private func logout(_ target: SessionSnapshot, using auth: MobileAuth) async {
+        var signedOut = false
         do {
             try await auth.logout(owner: target.owner, generation: target.generation)
             guard self.auth === auth else { return }
             logoutTarget = nil
+            signedOut = true
+            Self.log.info("Confirmed sign out")
         } catch {
             guard self.auth === auth else { return }
+            Self.log.error("Could not confirm sign out")
+        }
+        let needsFallback = signedOut && (preferredAccountID == nil || preferredAccountID == target.owner.accountId)
+        if signedOut {
+            do {
+                preferredAccountID = try auth.preferredAccount()
+            } catch {
+                Self.log.error("Could not read saved account selection after sign out")
+            }
         }
         refresh(using: auth)
+        if needsFallback, preferredAccountID == nil, let fallback = selection.active {
+            do {
+                preferredAccountID = try auth.saveFallbackAccount(
+                    owner: fallback.owner,
+                    generation: fallback.generation
+                )
+                refresh(using: auth)
+            } catch {
+                Self.log.error("Could not save fallback account after sign out")
+                selectionSaveFailed = true
+            }
+        }
         isLoggingOut = false
+        updatePresentation()
     }
 
     /// Берёт последний снимок, чтобы задержанное уведомление не вернуло старый экран.
     private func refresh(using auth: MobileAuth) {
         guard let latest = try? auth.sessionSnapshot() else { return }
         snapshots = latest
-        selection.update(latest)
+        selection.update(latest, preferredAccountID: preferredAccountID)
         let currentIDs = Set(latest.map { scope(for: $0).id })
         labels = labels.filter { currentIDs.contains($0.key) }
         if let logoutTarget, !snapshots.contains(where: {
@@ -495,8 +622,12 @@ private final class WorkspaceSessionCoordinator {
             self.logoutTarget = nil
         }
         if let addition, let id = addition.flow.signedInScopeID {
-            if selection.promoteAdded(addition.id, scope: id) {
-                saveLabels(from: addition.flow, for: id)
+            var promoted = selection
+            if promoted.promoteAdded(addition.id, scope: id), let target = promoted.active {
+                if savePreferred(target, using: auth) {
+                    selection = promoted
+                    saveLabels(from: addition.flow, for: id)
+                }
                 dismissAccounts()
             } else if selection.addedRetryTarget(addition.id, scope: id, snapshots: latest) == nil {
                 dismissAccounts()
@@ -506,12 +637,15 @@ private final class WorkspaceSessionCoordinator {
         if let flow = authFlow, let id = flow.signedInScopeID,
            let session = selection.activeSessions.first(where: { scope(for: $0).id == id }) {
             saveLabels(from: flow, for: id)
-            if addition == nil { selection.select(session.owner) }
+            if addition == nil {
+                savePreferred(session, using: auth)
+                selection.select(session.owner)
+            }
             resetAuthFlow(using: auth)
         }
 
-        updateTopicLinkSession()
-        if signedIn == nil, accountsPresented {
+        updatePresentation()
+        if signedIn == nil, accountsPresented, addition == nil {
             dismissAccounts()
         }
     }

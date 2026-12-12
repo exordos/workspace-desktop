@@ -37,6 +37,7 @@ pub type ChatLists = HashMap<OwnerContext, ChatList>;
 struct CatalogRetry {
     owner: OwnerContext,           // Аккаунт и проект, для которых открыт каталог.
     generation: SessionGeneration, // Вход, который запросил повтор.
+    refresh_ready: bool,           // При возврате приложения обновляем и успешный каталог.
     published: Option<oneshot::Sender<bool>>, // true после публикации состояния нового запроса.
 }
 
@@ -59,6 +60,19 @@ impl ChatCatalog {
             .try_send(CatalogRetry {
                 owner,
                 generation,
+                refresh_ready: false,
+                published: None,
+            })
+            .is_ok()
+    }
+
+    /// Ставит сверку каталога действующего входа в очередь после возврата приложения.
+    pub fn refresh(&self, owner: OwnerContext, generation: SessionGeneration) -> bool {
+        self.retry
+            .try_send(CatalogRetry {
+                owner,
+                generation,
+                refresh_ready: true,
                 published: None,
             })
             .is_ok()
@@ -73,6 +87,7 @@ impl ChatCatalog {
             .try_send(CatalogRetry {
                 owner,
                 generation,
+                refresh_ready: false,
                 published: Some(published),
             })
             .is_err()
@@ -157,7 +172,7 @@ impl CatalogStartup {
                     }
                 }
                 request = retry.recv() => {
-                    let Some(CatalogRetry { owner, generation, published }) = request else { return; };
+                    let Some(CatalogRetry { owner, generation, refresh_ready, published }) = request else { return; };
                     let mut accepted = false;
                     if let Some(list) = current.get_mut(&owner)
                         && list.generation == generation
@@ -165,7 +180,9 @@ impl CatalogStartup {
                             session.context == owner && session.generation == generation
                             && session.status == SessionStatus::Active)
                     {
-                        if list.status == ChatListStatus::Failed {
+                        if list.status == ChatListStatus::Failed
+                            || (refresh_ready && list.status == ChatListStatus::Ready)
+                        {
                             list.status = ChatListStatus::Loading;
                             pending.push(load(&catalog, auth, session));
                         }

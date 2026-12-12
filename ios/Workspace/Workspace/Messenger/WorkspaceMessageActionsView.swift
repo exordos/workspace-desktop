@@ -71,6 +71,7 @@ struct WorkspaceMessageActionsMenu: View {
     let actions: WorkspaceMessageActions
     let pending: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let chooseReaction: () -> Void
 
     var body: some View {
         if actions.allowsReactions && !actions.quickEmoji.isEmpty {
@@ -89,6 +90,14 @@ struct WorkspaceMessageActionsMenu: View {
                         )
                     }
                 }
+                Button(action: chooseReaction) {
+                    Label("More reactions", systemImage: "face.smiling")
+                }
+            }
+        }
+        if actions.canCopyLink {
+            Button { perform(.init(target: actions.target, action: .copyLink)) } label: {
+                Label("Copy link", systemImage: "link")
             }
         }
         if let request = actions.editRequest {
@@ -98,6 +107,46 @@ struct WorkspaceMessageActionsMenu: View {
                 Label("Edit", systemImage: "pencil")
             }
             .disabled(pending.contains(request))
+        }
+        if let request = actions.deleteRequest {
+            Button(role: .destructive) {
+                perform(request)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .disabled(pending.contains(request))
+        }
+    }
+}
+
+/// Системный лист выбора реакции из общего каталога.
+struct WorkspaceReactionPicker: View {
+    let select: (WorkspaceMessageReactionEmoji) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: 8)) {
+                    ForEach(WorkspaceMessageReactionEmoji.catalog.filter {
+                        query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) || $0.glyph.contains(query)
+                    }) { emoji in
+                        Button {
+                            select(emoji)
+                            dismiss()
+                        } label: {
+                            Text(emoji.glyph).font(.title2).frame(minWidth: 40, minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(emoji.name))
+                    }
+                }.padding()
+            }
+            .searchable(text: $query, prompt: Text("Search reactions"))
+            .navigationTitle(Text("Reactions"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } } }
         }
     }
 }

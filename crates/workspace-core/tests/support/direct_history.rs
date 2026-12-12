@@ -33,7 +33,7 @@ use workspace_core::{
     runtime::{EventSource, SourceSession},
     storage::{
         Cursor, HistoryChange, HistoryEdge, HistoryPageEdges, HistoryPageOutcome,
-        HistoryPageTarget, HistoryScope, MessageBody, Storage,
+        HistoryPageTarget, HistoryScope, MessageBody, MessagePlacement, Storage,
     },
     sync::{Event, Sync, SyncChange},
 };
@@ -98,6 +98,8 @@ struct HistoryApi {
     older_pages: AtomicUsize, // Число запросов к старому краю.
     newer_mode: AtomicUsize, // 0 — конец, 1 — сбой, 2 — задержка, 3 — продолжение темы.
     newer_pages: AtomicUsize, // Число запросов к новому краю.
+    catch_up_mode: AtomicUsize, // 1 — REST ещё не видит событие, 2 — сообщение появилось.
+    catch_up_pages: AtomicUsize, // Число запросов во время сверки открытого окна.
     release: Notify,         // Можно вернуть задержанный ответ.
     topic_realtime: AtomicUsize, // 1 — включить отдельный сценарий событий двух тем.
     messenger_flood: AtomicUsize, // 1 — включить догрузку и повторы потока из 1000 событий.
@@ -341,7 +343,27 @@ async fn reply(socket: TcpStream, tls: TlsAcceptor, api: Arc<HistoryApi>) {
         assert_eq!(query["stream_uuid"], CHAT.to_string());
         assert_eq!(query["page_limit"], "50");
         assert_eq!(query["sort_key"], "created_at");
-        if query
+        let catch_up = api.catch_up_mode.load(Relaxed);
+        if catch_up != 0 {
+            api.catch_up_pages.fetch_add(1, Relaxed);
+            assert_eq!(query["sort_dir"], "asc");
+            match query["page_marker"].as_ref() {
+                "deleted-marker" => ("404 Not Found", Value::Null),
+                value if value == NEWER.to_string() => {
+                    let mut live = message(LIVE, user);
+                    live["created_at"] = json!("2026-01-01T13:00:00Z");
+                    (
+                        "200 OK",
+                        if catch_up == 1 {
+                            json!([])
+                        } else {
+                            json!([live])
+                        },
+                    )
+                }
+                value => panic!("неожиданный маркер сверки: {value}"),
+            }
+        } else if query
             .get("page_marker")
             .is_some_and(|value| value == &NEWER.to_string())
         {
@@ -897,6 +919,110 @@ async fn newer_history_extends_only_the_current_edge() {
         sync.history_windows(&fresh, current, stream).unwrap(),
         before
     );
+    worker.abort();
+}
+
+/// Проверяет сверку длинного окна при удалении маркера и задержке REST.
+#[tokio::test]
+async fn foreground_rechecks_new_edge_without_reloading_retained_history() {
+    let api = Arc::new(HistoryApi::default());
+    let (server, worker) = serve(api.clone()).await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let owner = fixture.login_at(&server, "first");
+    let generation = fixture.auth.snapshot()[0].generation;
+    let sync = Sync::new(
+        fixture.auth.clone(),
+        Arc::new(Storage::in_memory().unwrap()),
+    );
+    let source =
+        MessengerSource::with_private_ca(CertificateDer::from_pem_slice(CA).unwrap().as_ref())
+            .unwrap();
+    let scope = HistoryScope {
+        stream_id: CHAT,
+        topic_id: None,
+    };
+    let latest = source
+        .load_latest_history(&sync, &owner, generation, scope)
+        .await
+        .unwrap();
+    let mut retained = latest.messages.clone();
+    for index in 100..300 {
+        let mut old = latest.messages[0].clone();
+        old.id = Uuid::from_u128(index);
+        retained.push(old);
+    }
+    let guard = sync
+        .prepare_history_page(&owner, generation, scope, HistoryPageTarget::New)
+        .unwrap()
+        .unwrap();
+    let older_edge = HistoryEdge::More(OLDER.to_string());
+    let HistoryPageOutcome::Saved(id) = sync
+        .save_history_page(
+            guard,
+            &retained,
+            HistoryPageEdges::New {
+                older: older_edge.clone(),
+                newer: HistoryEdge::More("deleted-marker".into()),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("окно не сохранено")
+    };
+
+    let recheck = || source.refresh_history_newer(&sync, &owner, generation, scope, id);
+    api.catch_up_mode.store(1, Relaxed);
+    let stale = recheck().await.unwrap();
+    assert_eq!(stale.id, id);
+    assert_eq!(stale.newer, HistoryEdge::End);
+    assert_eq!(stale.messages.len(), retained.len());
+    assert_eq!(api.catch_up_pages.load(Relaxed), 2);
+
+    api.catch_up_mode.store(2, Relaxed);
+    let fresh = recheck().await.unwrap();
+    assert_eq!(fresh.id, id);
+    assert_eq!(fresh.older, older_edge);
+    assert_eq!(fresh.messages.len(), retained.len() + 1);
+    assert_eq!(fresh.messages.last().unwrap().id, LIVE);
+    assert_eq!(api.catch_up_pages.load(Relaxed), 3);
+    assert_eq!(
+        sync.history_windows(&owner, generation, scope)
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // После удаления темы прямое окно стрима теряет границы, сам чат остаётся доступен.
+    sync.apply(
+        &owner,
+        generation,
+        "messenger",
+        Event::HistoryChanged {
+            cursor: Cursor {
+                epoch_generation: "test".into(),
+                epoch_version: 1,
+            },
+            change: HistoryChange::RemoveTopic(MessagePlacement {
+                stream_id: CHAT.to_string(),
+                topic_id: TOPIC.to_string(),
+            }),
+        },
+    )
+    .unwrap();
+    assert!(
+        sync.history_windows(&owner, generation, scope)
+            .unwrap()
+            .iter()
+            .find(|window| window.id == id)
+            .unwrap()
+            .needs_refresh
+    );
+    api.catch_up_mode.store(0, Relaxed);
+    let recovered = recheck().await.unwrap();
+    assert_ne!(recovered.id, id);
+    assert_eq!(recovered.newer, HistoryEdge::End);
+    assert_eq!(recovered.messages, latest.messages);
+    assert_eq!(api.catch_up_pages.load(Relaxed), 3);
     worker.abort();
 }
 

@@ -4,14 +4,15 @@ import SwiftUI
 struct WorkspaceAccountSwitcher: View {
     /// Отображаемые данные одного владельца активной сессии.
     struct Row: Identifiable {
-        let id: OwnerContext // Полный контекст действия и идентификатор строки.
+        let id: WorkspaceSignedInScope.ID // Контекст и поколение показанной строки.
+        let owner: OwnerContext // Владелец для отметки текущего аккаунта.
         let title: String // Подтверждённое имя или адрес организации.
         var subtitle: String? = nil // Уточнение, если доступно из контекста.
     }
 
     let rows: [Row] // Активные аккаунты в порядке профиля.
     let selectedID: OwnerContext? // Владелец, чьи данные открыты в оболочке.
-    let onSelect: (OwnerContext) -> Void // Выбор аккаунта.
+    let onSelect: (WorkspaceSignedInScope.ID) -> Void // Выбор аккаунта.
     let onAdd: () -> Void // Открытие формы добавления организации.
 
     /// Собирает список и оставляет открытие формы родительскому экрану.
@@ -50,7 +51,7 @@ struct WorkspaceAccountSwitcher: View {
 
     /// Отмечает текущий аккаунт галочкой и системным признаком выбора.
     private func accountButton(_ row: Row) -> some View {
-        let isSelected = row.id == selectedID
+        let isSelected = row.owner == selectedID
         return Button {
             onSelect(row.id)
         } label: {
@@ -93,8 +94,9 @@ struct WorkspaceAccountSwitcher: View {
         projectId: "team",
         userId: "user"
     )
+    let scope = WorkspaceSignedInScope(context: owner, generation: 1, projectName: nil)
     WorkspaceAccountSwitcher(
-        rows: [.init(id: owner, title: "Workspace", subtitle: "workspace.example")],
+        rows: [.init(id: scope.id, owner: owner, title: "Workspace", subtitle: "workspace.example")],
         selectedID: owner,
         onSelect: { _ in },
         onAdd: {}

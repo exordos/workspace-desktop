@@ -981,13 +981,11 @@ impl RestClient {
             .send()
             .await
             .map_err(request_error)?;
-        if matches!(
-            response.status(),
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ) {
-            return Err(OpenHistoryError::AccessLost);
+        match response.status() {
+            StatusCode::FORBIDDEN => return Err(OpenHistoryError::AccessLost),
+            StatusCode::NOT_FOUND => return Err(OpenHistoryError::MessageMissing),
+            status => check_status(status)?,
         }
-        check_status(response.status())?;
         Ok(self
             .decode_history_page(response, owner, token, scope)
             .await?)

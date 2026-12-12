@@ -194,7 +194,7 @@ async fn fetch(
             };
             match result {
                 // Один 404 страницы также может означать исчезновение маркера.
-                Err(OpenHistoryError::AccessLost) => {
+                Err(OpenHistoryError::AccessLost | OpenHistoryError::MessageMissing) => {
                     source
                         .verify_conversation_access(sync, owner, generation, scope)
                         .await?;

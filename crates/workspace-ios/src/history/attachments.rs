@@ -95,34 +95,55 @@ impl AttachmentTransfer {
         self.stop.send_replace(true);
     }
 
-    /// Собирает тело и передаёт владение файлом только после записи очереди.
-    pub(super) fn commit(
-        &self,
+    /// Передаёт все квитанции одной записи очереди или сохраняет их при ошибке.
+    pub(super) fn commit_group(
+        transfers: &[Arc<Self>],
         address: &Arc<Address>,
         target: &CurrentPlainSendTarget,
         markdown: String,
         save: impl FnOnce(&CurrentPlainSendTarget, String) -> Result<String, MobileHistoryError>,
     ) -> Result<String, MobileHistoryError> {
-        let mut receipt = self.receipt.lock().unwrap();
-        if *self.stop.borrow()
-            || !Arc::ptr_eq(&self.address, address)
-            || !target.same_destination(&self.target)
-        {
-            return Err(MobileHistoryError::ComposerUnavailable);
+        // Повторный дескриптор нельзя запереть дважды и передать очереди дважды.
+        for (index, transfer) in transfers.iter().enumerate() {
+            if transfers[..index]
+                .iter()
+                .any(|other| Arc::ptr_eq(other, transfer))
+            {
+                return Err(MobileHistoryError::ComposerUnavailable);
+            }
         }
-        let attachment = receipt
-            .as_ref()
-            .ok_or(MobileHistoryError::ComposerUnavailable)?;
-        let markdown = if markdown.trim().is_empty() {
-            attachment.markdown.clone()
+        let mut receipts = transfers
+            .iter()
+            .map(|transfer| transfer.receipt.lock().unwrap())
+            .collect::<Vec<_>>();
+        for (transfer, receipt) in transfers.iter().zip(&receipts) {
+            if *transfer.stop.borrow()
+                || !Arc::ptr_eq(&transfer.address, address)
+                || receipt.is_none()
+            {
+                return Err(MobileHistoryError::ComposerUnavailable);
+            }
+            if !target.same_destination(&transfer.target) {
+                return Err(MobileHistoryError::DraftDestinationChanged);
+            }
+        }
+        let links = receipts
+            .iter()
+            .map(|receipt| receipt.as_ref().unwrap().markdown.as_str())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let body = if links.is_empty() {
+            markdown
+        } else if markdown.trim().is_empty() {
+            links
         } else {
-            // Отдельный абзац отделяет ссылку от текста черновика.
-            format!("{}\n\n{}", attachment.markdown, markdown.trim())
+            format!("{}\n\n{}", links, markdown.trim())
         };
-        let id = save(&self.target, markdown)?;
-        // Распоряжаться файлом может только очередь. Отмена, ожидающая замок, не получит квитанцию.
-        receipt.take();
-        self.stop.send_replace(true);
+        let id = save(target, body)?;
+        for (transfer, receipt) in transfers.iter().zip(&mut receipts) {
+            receipt.take();
+            transfer.stop.send_replace(true);
+        }
         Ok(id)
     }
 }
@@ -244,11 +265,63 @@ impl MobileHistorySubscription {
         upload: Arc<MobileAttachmentUpload>,
         markdown: String,
     ) -> Result<String, MobileHistoryError> {
+        self.send_attachment_draft(upload, markdown, None, None)
+            .await
+    }
+
+    /// Ставит несколько подтверждённых файлов в одну запись очереди.
+    pub async fn send_attachments_draft(
+        &self,
+        uploads: Vec<Arc<MobileAttachmentUpload>>,
+        markdown: String,
+        draft: Option<super::MobileTextDraftVersion>,
+        reply_source: Option<String>,
+    ) -> Result<String, MobileHistoryError> {
+        if uploads.is_empty()
+            || uploads
+                .iter()
+                .any(|upload| !Arc::ptr_eq(&self.address, &upload.transfer.address))
+        {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let source = reply_source
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| MobileHistoryError::MessageUnavailable)
+            })
+            .transpose()?;
+        self.request_send(
+            markdown,
+            uploads
+                .into_iter()
+                .map(|upload| upload.transfer.clone())
+                .collect(),
+            draft,
+            source,
+        )
+        .await
+    }
+
+    /// Ставит файл в очередь вместе с версией текста, переданной редактором.
+    pub async fn send_attachment_draft(
+        &self,
+        upload: Arc<MobileAttachmentUpload>,
+        markdown: String,
+        draft: Option<super::MobileTextDraftVersion>,
+        reply_source: Option<String>,
+    ) -> Result<String, MobileHistoryError> {
         if !Arc::ptr_eq(&self.address, &upload.transfer.address) {
             return Err(MobileHistoryError::ConversationUnavailable);
         }
         let transfer = upload.transfer.clone();
-        self.request_send(markdown, Some(transfer)).await
+        let source = reply_source
+            .map(|id| {
+                id.parse()
+                    .map_err(|_| MobileHistoryError::MessageUnavailable)
+            })
+            .transpose()?;
+        self.request_send(markdown, vec![transfer], draft, source)
+            .await
     }
 }
 
@@ -383,7 +456,7 @@ impl AttachmentTransfer {
             () = async {
                 while address.confirmed(auth, || ()).is_some() && sessions.next().await.is_some() {}
             } => {},
-            () = Worker::wait_for_revocation(address, changes) => {},
+            () = Worker::wait_for_revocation(address, None, changes) => {},
             () = Worker::wait_for_topic_loss(address, auth, folders) => {},
         }
     }

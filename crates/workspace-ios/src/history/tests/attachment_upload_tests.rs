@@ -212,6 +212,61 @@ async fn attachment_receipt_stays_with_draft_until_queue_accepts() {
     );
 }
 
+/// Два файла остаются в черновике после ошибки и попадают в одну запись при повторе.
+#[tokio::test]
+async fn attachment_group_queues_once_after_failed_attempt() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let history = ready(&api, &mobile, &alice, current, ALICE).await;
+    let first = Fixture::new();
+    let second = Fixture::new();
+    first.write(BYTES);
+    second.write(BYTES);
+    let a = first.upload(&history, 3).unwrap();
+    confirm_upload(&api).await;
+    assert_eq!(
+        terminal(&a).await.status,
+        MobileAttachmentUploadStatus::Ready
+    );
+    let b = second.upload(&history, 3).unwrap();
+    let request = receive_upload(&api).await;
+    let second_file = "00000000-0000-0000-0000-00000000000f";
+    let body = format!(
+        r#"{{"uuid":"{second_file}","stream_uuid":"{CHAT}","user_uuid":"{ALICE}","name":"файл.txt","content_type":"text/plain","size_bytes":3,"hash":"{HASH}"}}"#
+    );
+    Api::reply(request, "201 Created", None, &body).await;
+    assert_eq!(
+        terminal(&b).await.status,
+        MobileAttachmentUploadStatus::Ready
+    );
+    let (rejected, ()) = tokio::join!(
+        history.send_attachments_draft(vec![a.clone(), b.clone()], "a".repeat(100_000), None, None),
+        api.allow_target(ALICE, TOPIC, "native")
+    );
+    assert_eq!(rejected, Err(MobileHistoryError::InvalidMessage));
+    assert!(
+        sync.outbox(&alice, SessionGeneration(current), history.address.scope)
+            .unwrap()
+            .is_empty()
+    );
+    let (queued, ()) = tokio::join!(
+        history.send_attachments_draft(vec![a.clone(), b.clone()], "текст".into(), None, None),
+        api.allow_target(ALICE, TOPIC, "native")
+    );
+    let queue = sync
+        .outbox(&alice, SessionGeneration(current), history.address.scope)
+        .unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].snapshot.public_id.to_string(), queued.unwrap());
+    let markdown = queue[0].snapshot.body.markdown().unwrap();
+    let references = workspace_core::messenger::references::media_references(markdown);
+    assert_eq!(references.len(), 2);
+    assert_eq!(references[0].file_id.to_string(), FILE);
+    assert_eq!(references[1].file_id.to_string(), second_file);
+    assert!(markdown.contains("текст"));
+}
+
 /// Удаляет сверенную временную квитанцию после отмены и оставляет очередь пустой.
 #[tokio::test]
 async fn cancel_ready_attachment_discards_only_known_receipt() {

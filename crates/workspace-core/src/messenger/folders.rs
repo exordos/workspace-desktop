@@ -13,7 +13,7 @@ use crate::{
     storage::{Storage, StorageError},
 };
 
-use super::rest::RestClient;
+use super::{folder_sync::RefreshState, rest::RestClient};
 
 /// Устойчивый серверный UUID «Все чаты».
 pub const ALL_CHATS_ID: Uuid = Uuid::nil();
@@ -113,14 +113,23 @@ pub enum FolderError {
 /// Загружает серверные папки и выполняет команды от имени выбранной сессии.
 #[derive(Clone)]
 pub struct Folders {
-    rest: Arc<RestClient>,            // Общий HTTPS-клиент мессенджера.
-    pub(super) storage: Arc<Storage>, // Снимки и очередь сверок хранятся в общей базе.
+    rest: Arc<RestClient>,                 // Общий HTTPS-клиент мессенджера.
+    pub(super) refresh: Arc<RefreshState>, // Сбой сверки текущего входа и сигнал ручного повтора.
+    pub(super) storage: Arc<Storage>,      // Снимки и очередь сверок хранятся в общей базе.
 }
 
 impl Folders {
     /// Подключает клиент и хранилище текущего профиля.
-    pub(super) fn new(rest: Arc<RestClient>, storage: Arc<Storage>) -> Self {
-        Self { rest, storage }
+    pub(super) fn new(
+        rest: Arc<RestClient>,
+        storage: Arc<Storage>,
+        refresh: Arc<RefreshState>,
+    ) -> Self {
+        Self {
+            rest,
+            storage,
+            refresh,
+        }
     }
 
     /// Читает все страницы папок для действующего входа.

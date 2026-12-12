@@ -32,17 +32,17 @@ struct WorkspaceAttachmentPicker: View {
                 set: { isPresented = $0 }
             ),
             allowedContentTypes: [.data],
-            allowsMultipleSelection: false
+            allowsMultipleSelection: true
         ) { result in
             guard let presentedSelection, presentedSelection == selection else { return }
             selection = nil
             switch result {
             case let .success(urls):
-                guard let url = urls.first else {
+                guard !urls.isEmpty else {
                     model.cancelSelection(presentedSelection)
                     return
                 }
-                Task { await model.stageSelection(url, selection: presentedSelection) }
+                Task { await model.stageSelections(urls, selection: presentedSelection) }
             case .failure:
                 model.selectionFailed(presentedSelection)
             }
@@ -57,20 +57,44 @@ struct WorkspaceAttachmentPicker: View {
 /// Показывает подготовку, имя готового файла или безопасное описание ошибки.
 struct WorkspaceAttachmentDraftNotice: View {
     let model: WorkspaceAttachmentDraftModel
+    var parentQueueing = false
 
     var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            WorkspaceSingleAttachmentNotice(model: model, parentQueueing: parentQueueing, remove: model.removeFirst)
+            ForEach(model.additional, id: \.identity) { child in
+                WorkspaceSingleAttachmentNotice(model: child, parentQueueing: parentQueueing || model.isQueueing) {
+                    model.removeAdditional(child)
+                }
+            }
+        }
+    }
+
+}
+
+private struct WorkspaceSingleAttachmentNotice: View {
+    let model: WorkspaceAttachmentDraftModel
+    let parentQueueing: Bool
+    let remove: () -> Void
+
+    @ViewBuilder var body: some View {
         if let draft = model.draft {
             VStack(alignment: .leading, spacing: 2) {
                 WorkspaceAttachmentDraftRow(
                     filename: draft.filename,
-                    removalDisabled: model.isQueueing,
-                    remove: model.remove
+                    removalDisabled: parentQueueing || model.isQueueing,
+                    remove: remove
                 )
                 if let progress = model.progress {
                     ProgressView(value: progress)
                         .accessibilityLabel("Uploading file")
                 } else if let failure = model.failure {
                     failureNotice(failure)
+                    if failure == .uploadFailed {
+                        Button("Retry upload", action: model.retryUpload)
+                            .disabled(!model.isAvailable || parentQueueing)
+                            .accessibilityIdentifier("workspace.composer.retry-upload")
+                    }
                 }
             }
         } else if model.isStaging {
@@ -78,12 +102,19 @@ struct WorkspaceAttachmentDraftNotice: View {
                 ProgressView()
                 Text("Preparing file…").font(.footnote)
                 Spacer()
-                Button("Cancel", action: model.remove)
+                Button("Cancel", action: remove)
                     .font(.footnote)
                     .frame(minHeight: 44)
             }
         } else if let failure = model.failure {
-            failureNotice(failure)
+            HStack {
+                failureNotice(failure)
+                if model.canRetryPreparation {
+                    Button("Try again", action: model.retryPreparation)
+                        .disabled(!model.isAvailable || parentQueueing)
+                }
+                Button("Remove", action: remove).disabled(parentQueueing)
+            }
         }
     }
 
@@ -130,7 +161,7 @@ private extension WorkspaceAttachmentDraftFailure {
         case .empty: "This file is empty."
         case .tooLarge: "This file is too large to attach."
         case .unreadable: "Couldn’t open this file. Try choosing it again."
-        case .uploadFailed: "Couldn’t upload the file. Remove it and try attaching it again."
+        case .uploadFailed: "Couldn’t upload the file. Try again."
         }
     }
 }

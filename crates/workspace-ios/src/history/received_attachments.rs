@@ -150,6 +150,7 @@ struct PreviewRoute {
     snapshots: watch::Receiver<MobileHistorySnapshot>, // Убирает копию, когда ссылка исчезла из окна.
     message_id: String,                                // Подтверждённая строка окна.
     attachment_id: String,                             // Прямая ссылка именно в этой строке.
+    gallery: Option<(watch::Receiver<u64>, u64)>, // Поколение выданного списка, если источник — галерея.
 }
 
 impl PreviewRoute {
@@ -162,14 +163,22 @@ impl PreviewRoute {
             && {
                 let snapshot = self.snapshots.borrow();
                 snapshot.status != MobileHistoryStatus::AccessLost
-                    && snapshot.rows.iter().any(|row| {
-                        row.id == self.message_id
-                            && row.delivery == MobileHistoryDelivery::Confirmed
-                            && row
-                                .received_attachments
-                                .iter()
-                                .any(|item| item.id == self.attachment_id)
-                    })
+                    && (self
+                        .gallery
+                        .as_ref()
+                        .map(|(epoch, expected)| {
+                            epoch.has_changed().is_ok() && *epoch.borrow() == *expected
+                        })
+                        .unwrap_or_else(|| {
+                            snapshot.rows.iter().any(|row| {
+                                row.id == self.message_id
+                                    && row.delivery == MobileHistoryDelivery::Confirmed
+                                    && row
+                                        .received_attachments
+                                        .iter()
+                                        .any(|item| item.id == self.attachment_id)
+                            })
+                        }))
             }
     }
 
@@ -289,6 +298,7 @@ impl MobileHistorySubscription {
             snapshots: self.snapshots.clone(),
             message_id: message_id.to_string(),
             attachment_id: attachment_id.to_string(),
+            gallery: None,
         };
         if !route.current() {
             return Err(Unavailable);
@@ -320,6 +330,62 @@ impl MobileHistorySubscription {
                     access,
                     message_id,
                     attachment_id,
+                    None,
+                    sender,
+                ));
+            })
+            .map_err(|_| Failed)?;
+        receiver.await.map_err(|_| Failed)?
+    }
+    /// Открывает только запись ранее выданной страницы файлов этой подписки.
+    pub async fn open_gallery_file(
+        &self,
+        message_id: String,
+        file_id: String,
+    ) -> Result<Arc<MobileReceivedAttachmentLease>, MobileReceivedAttachmentError> {
+        use MobileReceivedAttachmentError::{Busy, Failed, Unavailable};
+        let message_id: Uuid = message_id.parse().map_err(|_| Unavailable)?;
+        let attachment_id: Uuid = file_id.parse().map_err(|_| Unavailable)?;
+        let (reply, grant) = oneshot::channel();
+        self.gallery
+            .try_send(super::gallery::GalleryRequest::Open {
+                message_id,
+                file_id: attachment_id,
+                reply,
+            })
+            .map_err(|error| match error {
+                tokio::sync::mpsc::error::TrySendError::Full(_) => Busy,
+                tokio::sync::mpsc::error::TrySendError::Closed(_) => Unavailable,
+            })?;
+        let (access, item, epoch) = grant.await.ok().flatten().ok_or(Unavailable)?;
+        let route = PreviewRoute {
+            auth: self.auth.clone(),
+            address: self.address.clone(),
+            closed: self.close.subscribe(),
+            snapshots: self.snapshots.clone(),
+            message_id: message_id.to_string(),
+            attachment_id: attachment_id.to_string(),
+            gallery: Some((self.gallery_epoch.clone(), epoch)),
+        };
+        if !route.current() {
+            return Err(Unavailable);
+        }
+        let (sender, receiver) = oneshot::channel();
+        let services = self.services.clone();
+        let runtime = Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| Failed)?;
+        thread::Builder::new()
+            .name("mobile-gallery-preview".into())
+            .spawn(move || {
+                runtime.block_on(prepare_and_watch(
+                    route,
+                    services,
+                    access,
+                    message_id,
+                    attachment_id,
+                    Some(item),
                     sender,
                 ));
             })
@@ -335,6 +401,7 @@ async fn prepare_and_watch(
     access: MediaAccess,
     message_id: Uuid,
     attachment_id: Uuid,
+    gallery_item: Option<workspace_core::storage::media::MediaHistoryItem>,
     mut sender: oneshot::Sender<
         Result<Arc<MobileReceivedAttachmentLease>, MobileReceivedAttachmentError>,
     >,
@@ -349,7 +416,12 @@ async fn prepare_and_watch(
         biased;
         _ = sender.closed() => return,
         _ = route.revoked() => Err(Unavailable),
-        opened = services.source.open_media(&services.sync, &access, message_id, attachment_id) => {
+        opened = async {
+            match gallery_item.as_ref() {
+                Some(item) => services.source.open_gallery_media(&services.sync, &access, false, item).await,
+                None => services.source.open_media(&services.sync, &access, message_id, attachment_id).await,
+            }
+        } => {
             opened.map_err(MobileReceivedAttachmentError::from)
         }
     };

@@ -20,6 +20,15 @@ final class WorkspaceMessageActionsTests: XCTestCase {
         XCTAssertNil(message(isOwn: false, allowed: false).toggle(emoji))
     }
 
+    func testCatalogChoiceUsesCoreIdentityAndRespectsPermissions() throws {
+        let selected = try XCTUnwrap(WorkspaceMessageReactionEmoji.catalog.first { $0.id == "rocket" })
+        XCTAssertEqual(selected.glyph, "🚀")
+        XCTAssertEqual(message(isOwn: false).toggle(selected)?.action, .reaction(emojiID: "rocket", add: true))
+        XCTAssertNil(message(isOwn: false, allowed: false).toggle(selected))
+        XCTAssertNil(message(isOwn: false).toggle(.init(id: "not_a_known_reaction", glyph: "?", name: "?")))
+        XCTAssertEqual(WorkspaceMessageReactionEmoji(serverID: "rocket").glyph, "🚀")
+    }
+
     func testPendingReactionBelongsOnlyToSameTargetAndEmoji() throws {
         let actions = message(isOwn: true)
         let request = try XCTUnwrap(actions.toggle(emoji))

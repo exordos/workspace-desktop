@@ -22,6 +22,19 @@ const BASE: [(&str, &str); 6] = [
 ];
 const POPULAR_LIMIT: usize = 5;
 
+/// Возвращает основной каталог реакций в порядке Core, без псевдонимов.
+pub fn reaction_catalog() -> Vec<(&'static str, &'static str)> {
+    include_str!("quick_reactions/emoji.tsv")
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split('\t');
+            let glyph = columns.next()?;
+            let name = columns.next()?;
+            Some((name, glyph))
+        })
+        .collect()
+}
+
 /// Снимок дневных счётчиков для одного владельца. Подходит для повторного расчёта после полуночи.
 #[derive(Clone, Debug, Default)]
 pub struct QuickReactionUsage {

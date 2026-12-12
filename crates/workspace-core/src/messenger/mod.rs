@@ -25,6 +25,7 @@ pub mod reactions;
 pub mod read;
 pub mod references;
 mod rest;
+pub mod search;
 pub mod send;
 pub mod sidebar_actions;
 mod socket;
@@ -66,6 +67,7 @@ pub struct MessengerSource {
     rest: Arc<RestClient>,        // Общий HTTP-клиент для чтения страниц журнала.
     connector: Option<Connector>, // Настройки TLS для сервера с частным центром сертификации.
     route: WorkspaceRoute,        // Маршрут HTTPS и WebSocket для этого запуска.
+    folder_refresh: Arc<folder_sync::RefreshState>, // Сбои сверки и ручной повтор по владельцу.
     catalog_refresh: Arc<catalog::RefreshGates>, // Общие запросы каталога одного владельца.
     chat_encryption: Option<encrypted_send::ChatEncryption>, // Локальные ключи этого профиля.
     self_chat_requests: activity::SelfChatRequests, // Общий запрос «Избранного» одного входа.
@@ -73,6 +75,7 @@ pub struct MessengerSource {
     star_requests: message_actions::StarRequests, // Активные команды личных отметок.
     read_requests: read::ReadRequests, // Заявки на чтение в исходных сессиях и темах.
     zulip_updates: external_accounts::ZulipUpdateRequests, // Текущие обновления данных Zulip по входам.
+    history_deletions: message_actions::HistoryDeletions,  // Удаления до сверки истории.
 }
 
 impl MessengerSource {
@@ -88,7 +91,7 @@ impl MessengerSource {
 
     /// Даёт доступ к снимкам и командам папок через общий клиент Messenger.
     pub fn folders(&self, storage: Arc<crate::storage::Storage>) -> folders::Folders {
-        folders::Folders::new(self.rest.clone(), storage)
+        folders::Folders::new(self.rest.clone(), storage, self.folder_refresh.clone())
     }
 
     /// Получает объявленную сервером HTTPS-ссылку регистрации, доступную до входа.
@@ -115,6 +118,7 @@ impl MessengerSource {
             rest: Arc::new(RestClient::with_route(None, &route)?),
             connector: None,
             route,
+            folder_refresh: Arc::default(),
             catalog_refresh: Arc::default(),
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
@@ -122,6 +126,7 @@ impl MessengerSource {
             star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
+            history_deletions: message_actions::HistoryDeletions::default(),
         })
     }
 
@@ -140,6 +145,7 @@ impl MessengerSource {
             rest: Arc::new(RestClient::new(Some(certificate_der))?),
             connector: Some(Connector::Rustls(Arc::new(tls))),
             route: WorkspaceRoute::default(),
+            folder_refresh: Arc::default(),
             catalog_refresh: Arc::default(),
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
@@ -147,6 +153,7 @@ impl MessengerSource {
             star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
+            history_deletions: message_actions::HistoryDeletions::default(),
         })
     }
 }
