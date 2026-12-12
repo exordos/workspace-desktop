@@ -28,7 +28,7 @@ use workspace_core::{
 };
 
 use activity::FavoritesLoad;
-use calendar::LiveCalendar;
+use calendar::{LiveCalendar, PendingCalDav};
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
@@ -164,6 +164,7 @@ pub(super) struct Client {
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
+    calendar_attempts: HashMap<AccountSession, PendingCalDav>, // Только UUID попыток живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
@@ -426,6 +427,7 @@ impl Client {
             sidebar,
             mail: None,
             calendar: None,
+            calendar_attempts: HashMap::new(),
             mail_feedback: None,
             mail_background,
             sidebar_visible: true,
@@ -1071,13 +1073,18 @@ impl Client {
 
     /// Создаёт Calendar экран только для активного входа и видимого календарного раздела.
     fn sync_calendar(&mut self, cx: &mut Context<Self>) {
+        self.calendar_attempts.retain(|session, _| {
+            self.shell.accounts().iter().any(|account| {
+                &account.session == session && account.status != SessionStatus::SigningOut
+            })
+        });
         let visible = self.section == TopBarSection::Calendar
             && self.sign_in.is_none()
             && self.licenses.is_none()
             && self.status().is_none()
             && self.selected_session_status() == Some(SessionStatus::Active);
         let Some(session) = self.shell.selected().filter(|_| visible) else {
-            self.calendar = None;
+            self.close_calendar(cx);
             return;
         };
         let language = super::preferences::Preferences::read(cx).language;
@@ -1089,9 +1096,23 @@ impl Client {
             calendar.update(cx, |page, cx| page.set_language(language, cx));
             return;
         }
+        let session = session.clone();
+        self.close_calendar(cx);
+        let pending = self
+            .calendar_attempts
+            .entry(session.clone())
+            .or_default()
+            .clone();
         let runtime = self.runtime.clone();
-        let page = cx.new(|cx| LiveCalendar::new(runtime, session.clone(), language, cx));
+        let page = cx.new(|cx| LiveCalendar::new(runtime, session, language, pending, cx));
         self.calendar = Some(page);
+    }
+
+    /// Очищает ввод и останавливает запросы скрытой страницы; UUID остаётся у входа.
+    fn close_calendar(&mut self, cx: &mut Context<Self>) {
+        if let Some(calendar) = self.calendar.take() {
+            calendar.update(cx, |page, cx| page.close(cx));
+        }
     }
 
     /// Читает состояние выбранной сессии из полного снимка авторизации.

@@ -347,3 +347,70 @@ fn unused_fixture_id() -> Uuid {
 }
 
 mod interaction;
+
+/// После отправки, закрытия формы и сброса входа пароль отсутствует даже в сохранённом экране.
+#[gpui::test]
+fn caldav_discards_password_after_submit_close_and_reset(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+
+    use super::{CalendarCaldavIntent, CalendarCaldavState};
+
+    let (view, ui) = cx.add_window_view(|_, cx| CalendarView::new(state(day(2026, 12, 12)), cx));
+    let submitted = Rc::new(Cell::new(0));
+    let received = Rc::clone(&submitted);
+    ui.update(|_, app| {
+        app.subscribe(&view, move |_, intent: &CalendarCaldavIntent, _| {
+            if let CalendarCaldavIntent::Create(credentials) = intent {
+                assert!(credentials.borrow_mut().take().is_some());
+                received.set(received.get() + 1);
+            }
+        })
+        .detach();
+    });
+    ui.simulate_resize(size(px(1500.), px(900.)));
+    ui.run_until_parked();
+    let click = |ui: &mut gpui::VisualTestContext, selector| {
+        let bounds = ui.debug_bounds(selector).expect(selector);
+        ui.simulate_click(bounds.center(), Modifiers::none());
+        ui.run_until_parked();
+    };
+    let enter = |ui: &mut gpui::VisualTestContext, selector, value: &str| {
+        click(ui, selector);
+        ui.simulate_input(value);
+        ui.run_until_parked();
+    };
+    let password_is_empty =
+        |ui: &gpui::VisualTestContext| ui.read(|app| view.read(app).caldav.password_is_empty(app));
+
+    click(ui, "calendar-caldav-open");
+    enter(
+        ui,
+        "calendar-caldav-url",
+        "https://calendar.example.test/dav",
+    );
+    enter(ui, "calendar-caldav-username", "synthetic-login");
+    enter(ui, "calendar-caldav-password", "synthetic-password");
+    assert!(!password_is_empty(ui));
+    click(ui, "calendar-caldav-submit");
+    assert_eq!(submitted.get(), 1);
+    assert!(password_is_empty(ui));
+    click(ui, "calendar-caldav-submit");
+    assert_eq!(submitted.get(), 1);
+
+    ui.update(|_, app| {
+        view.update(app, |view, cx| {
+            view.set_caldav_state(CalendarCaldavState::default(), cx);
+        });
+    });
+    ui.run_until_parked();
+    enter(ui, "calendar-caldav-password", "synthetic-close");
+    assert!(!password_is_empty(ui));
+    click(ui, "calendar-caldav-close");
+    assert!(password_is_empty(ui));
+
+    click(ui, "calendar-caldav-open");
+    enter(ui, "calendar-caldav-password", "synthetic-reset");
+    assert!(!password_is_empty(ui));
+    ui.update(|_, app| view.update(app, CalendarView::reset_caldav));
+    assert!(password_is_empty(ui));
+}

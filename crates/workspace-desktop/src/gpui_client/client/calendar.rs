@@ -1,8 +1,12 @@
 //! Привязывает GPUI календарь к выбранному входу и читает данные из Core.
 //! Здесь отсекаются запоздавшие ответы, рассчитываются локальные границы и переводятся ошибки.
 
+mod caldav;
+
 use std::collections::{HashMap, HashSet};
 
+use caldav::CaldavPage;
+pub(super) use caldav::PendingCalDav;
 use chrono::{Duration, NaiveDate};
 use gpui::{AppContext, Context, Entity, Render, Subscription, Task, Window, prelude::*};
 use uuid::Uuid;
@@ -19,8 +23,8 @@ use crate::platform::message_time::{
 use crate::gpui_client::{
     Language,
     calendar::{
-        CalendarEvent, CalendarIntent, CalendarMode, CalendarSource, CalendarState, CalendarView,
-        LoadState, visible_range,
+        CalendarCaldavIntent, CalendarEvent, CalendarIntent, CalendarMode, CalendarSource,
+        CalendarState, CalendarView, LoadState, visible_range,
     },
     contracts::AccountSession,
     runtime::{RequestError, RuntimeClient},
@@ -56,15 +60,18 @@ pub(in crate::gpui_client) struct LiveCalendar {
     range_clock: u64,               // Возраст записей кэша.
     catalog_loaded: bool,           // Получен ли каталог для фильтрации событий.
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
+    caldav: CaldavPage,             // Состояние подключений и задачи видимой страницы.
     _view_subscription: Subscription, // Доставляет намерения экрана этому владельцу.
+    _caldav_subscription: Subscription, // Принимает действия формы с отдельным временем жизни секрета.
 }
 
 impl LiveCalendar {
     /// Создаёт экран для одного поколения входа и начинает читать каталог с периодом.
-    pub(in crate::gpui_client) fn new(
+    pub(super) fn new(
         runtime: RuntimeClient,
         session: AccountSession,
         language: Language,
+        pending: PendingCalDav,
         cx: &mut Context<Self>,
     ) -> Self {
         let now = current_local_datetime();
@@ -86,6 +93,10 @@ impl LiveCalendar {
         let subscription = cx.subscribe(&view, |page, _, intent: &CalendarIntent, cx| {
             page.handle_intent(intent.clone(), cx);
         });
+        let caldav_subscription =
+            cx.subscribe(&view, |page, _, intent: &CalendarCaldavIntent, cx| {
+                page.handle_caldav_intent(intent, cx);
+            });
         let mut page = Self {
             runtime,
             session,
@@ -101,7 +112,9 @@ impl LiveCalendar {
             range_clock: 0,
             catalog_loaded: false,
             catalog_error: None,
+            caldav: CaldavPage::new(pending),
             _view_subscription: subscription,
+            _caldav_subscription: caldav_subscription,
         };
         page.load_calendar_directory(cx);
         page.load_schedule(cx, true);
@@ -111,6 +124,15 @@ impl LiveCalendar {
     /// Возвращает владельца страницы, чтобы оболочка могла проверить активный вход.
     pub(in crate::gpui_client) fn session(&self) -> &AccountSession {
         &self.session
+    }
+
+    /// Отменяет работу страницы, если раздел скрыли или сменили аккаунт.
+    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
+        self.caldav.cancel();
+        self.catalog_task.take();
+        self.range_tasks.clear();
+        self.details_task.take();
+        self.view.update(cx, |view, cx| view.reset_caldav(cx));
     }
 
     /// Переводит новую загрузку по диапазону, не запрашивая повторно те же границы.
@@ -169,7 +191,7 @@ impl LiveCalendar {
         self.publish(cx);
     }
 
-    /// Загружает каталог один раз, сохраняя локальную видимость календарей.
+    /// Читает каталог, сохраняя локальную видимость известных календарей.
     fn load_calendar_directory(&mut self, cx: &mut Context<Self>) {
         if self.catalog_task.is_some() {
             return;
@@ -216,6 +238,15 @@ impl LiveCalendar {
                 page.catalog_task = None;
             });
         }));
+    }
+
+    /// Начинает свежую загрузку каталога и текущего окна после ручного обновления.
+    fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
+        self.catalog_task.take();
+        self.range_tasks.clear();
+        self.ranges.clear();
+        self.load_calendar_directory(cx);
+        self.load_schedule(cx, true);
     }
 
     /// Читает видимый период и соседние недели, сохраняя общие запросы при свайпе.

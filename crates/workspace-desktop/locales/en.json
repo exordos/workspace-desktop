@@ -26,6 +26,30 @@
     "retry": "Retry",
     "close": "Close",
     "event_missing": "Event details are unavailable",
+    "caldav": {
+      "title": "CalDAV connections",
+      "url": "HTTPS URL",
+      "url_hint": "https://calendar.example.com/",
+      "username": "Login",
+      "password": "Password",
+      "connect": "Connect",
+      "refresh": "Refresh",
+      "loading": "Loading connections…",
+      "creating": "Connecting…",
+      "empty": "No CalDAV connections",
+      "forbidden": "You do not have permission to create CalDAV connections.",
+      "validation": "Check the HTTPS URL, login and password. The URL must not contain credentials, a query or a fragment.",
+      "unknown": "Could not confirm the connection. Enter the same details and try again.",
+      "failed": "Could not create the connection.",
+      "status": {
+        "new": "Waiting for the first import",
+        "syncing": "Syncing",
+        "active": "Active",
+        "error": "Sync error",
+        "disabled": "Disabled",
+        "unknown": "Unknown status"
+      }
+    },
     "error": {
       "sessionUnavailable": "The calendar session is unavailable",
       "forbidden": "You do not have access to this calendar",

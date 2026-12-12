@@ -1,5 +1,5 @@
-//! Читает календари и события одного владельца через Workspace REST API.
-//! Здесь описаны read-only модели, UTC окна и проверки поколения сессии.
+//! Читает календари и события и управляет подключениями CalDAV одного владельца.
+//! Здесь описаны модели чтения, UTC окна и проверки поколения сессии.
 
 use std::collections::HashSet;
 
@@ -14,6 +14,10 @@ use crate::{
     context::{OwnerContext, SessionGeneration},
     workspace_direct::{WorkspaceRoute, https_origin},
 };
+
+mod caldav;
+
+pub use caldav::{CalDavConnection, CalDavError, CalDavStatus};
 
 const CALENDARS_PATH: &str = "/api/workspace/v1/calendar/calendars/";
 const EVENTS_PATH: &str = "/api/workspace/v1/calendar/events/";

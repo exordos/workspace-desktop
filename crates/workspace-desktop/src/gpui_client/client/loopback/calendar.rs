@@ -1,6 +1,8 @@
 //! Проверяет штатный Calendar раздел через GPUI, Core и локальный HTTPS.
 //! Управляемый сервер привязывает каталоги и ответы периода к текущему аккаунту.
 
+mod caldav;
+
 use std::collections::{HashMap, HashSet};
 
 use crate::gpui_client::calendar::LoadState;
@@ -63,6 +65,7 @@ pub(super) struct Fixture {
     requests: Mutex<Vec<(String, String, String)>>, // Владелец и UTC границы каждого периода.
     last_event: Mutex<HashMap<(String, Uuid), Value>>, // События для чтения карточек по UUID.
     delayed: Option<Delayed>, // Необязательный ответ A, который ждёт управления теста.
+    caldav: Option<caldav::Fixture>, // Подключения и управляемый импорт для сценариев CalDAV.
 }
 
 impl Fixture {
@@ -127,8 +130,11 @@ impl Fixture {
         request: Request<Incoming>,
         owner: &str,
     ) -> Response<Full<Bytes>> {
-        assert_eq!(request.method(), Method::GET);
         let path = request.uri().path();
+        if path.starts_with(caldav::ACCOUNTS) {
+            return self.caldav.as_ref().unwrap().respond(request, owner).await;
+        }
+        assert_eq!(request.method(), Method::GET);
         if path == CALENDARS {
             let (id, count) = if owner == USER {
                 (A_CALENDAR, &self.catalog_a)
@@ -137,13 +143,18 @@ impl Fixture {
                 (B_CALENDAR, &self.catalog_b)
             };
             count.fetch_add(1, Ordering::SeqCst);
-            return json_response(
-                StatusCode::OK,
-                json!([{
-                    "uuid": Uuid::from_u128(id), "name": "Workspace", "primary": true,
-                    "read_only": false, "project_id": PROJECT,
-                }]),
-            );
+            let mut rows = vec![json!({
+                "uuid": Uuid::from_u128(id), "name": "Workspace", "primary": true,
+                "read_only": false, "project_id": PROJECT,
+            })];
+            if let Some(connection) = self.imported_connection(owner) {
+                rows.push(json!({
+                    "uuid": Uuid::from_u128(caldav::CALENDAR), "name": "Imported Calendar",
+                    "primary": false, "read_only": true, "project_id": PROJECT,
+                    "external_account_uuid": connection,
+                }));
+            }
+            return json_response(StatusCode::OK, json!(rows));
         }
         if path == EVENTS {
             return self.events(&request, owner).await;
@@ -240,13 +251,33 @@ impl Fixture {
         } else {
             self.completed_b.fetch_add(1, Ordering::SeqCst);
         }
-        json_response(StatusCode::OK, json!([row]))
+        let mut rows = vec![row];
+        if self.imported_connection(owner).is_some() {
+            rows.push(event_row(
+                caldav::CALENDAR,
+                caldav::EVENT + request_number as u128,
+                &(start + Duration::hours(2)),
+                &(end + Duration::hours(2)),
+                owner,
+            ));
+        }
+        json_response(StatusCode::OK, json!(rows))
+    }
+
+    /// Показывает импорт только после первого обновления внешнего подключения A.
+    fn imported_connection(&self, owner: &str) -> Option<Uuid> {
+        self.caldav
+            .as_ref()
+            .and_then(|fixture| fixture.imported(owner))
     }
 }
 
-/// Проверяет, что URI принадлежит read-only Workspace Calendar API.
+/// Направляет чтение календаря и операции CalDAV в одну локальную фикстуру.
 pub(super) fn handles(path: &str) -> bool {
-    path == CALENDARS || path == EVENTS || path.starts_with(EVENTS)
+    path == CALENDARS
+        || path == EVENTS
+        || path.starts_with(EVENTS)
+        || path.starts_with(caldav::ACCOUNTS)
 }
 
 /// Создаёт DTO встречи с текущими границами синтетического периода.

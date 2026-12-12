@@ -10,6 +10,13 @@ use gpui::{
 };
 use uuid::Uuid;
 
+mod caldav;
+use caldav::CaldavPanel;
+pub(super) use caldav::{
+    CalendarCaldavConnection, CalendarCaldavCredentials, CalendarCaldavError, CalendarCaldavIntent,
+    CalendarCaldavState, CalendarCaldavStatus,
+};
+
 /// Число соседних недель, которые календарь держит вокруг выбранной.
 pub(super) const WEEK_BUFFER_WEEKS: i32 = 2;
 
@@ -221,6 +228,7 @@ fn event_tile_interaction(
 pub struct CalendarView {
     state: CalendarState, // Последний снимок, переданный владельцем данных.
     date_picker: Entity<DatePicker>, // Общий UI-кит выбора дня.
+    caldav: CaldavPanel,  // Форма подключения и безопасный снимок статусов.
     mode_filters: FilterGroup, // Общий ряд кнопок вида с клавиатурным фокусом.
     week_scroll: ScrollHandle, // Единая вертикальная прокрутка всех часовых шкал.
     week_horizontal_scroll: ScrollHandle, // Совмещает заголовки и тело всех недель окна.
@@ -232,6 +240,7 @@ pub struct CalendarView {
 }
 
 impl EventEmitter<CalendarIntent> for CalendarView {}
+impl EventEmitter<CalendarCaldavIntent> for CalendarView {}
 
 impl CalendarView {
     /// Создаёт экран со снимком данных и отправляет выбранную дату наружу.
@@ -265,6 +274,7 @@ impl CalendarView {
         let week_horizontal_scroll = ScrollHandle::new();
         week_horizontal_scroll.set_offset(point(px(-840. * WEEK_BUFFER_WEEKS as f32), px(0.)));
         Self {
+            caldav: CaldavPanel::new(state.language, cx),
             state,
             date_picker,
             mode_filters: FilterGroup::new(3, cx),
@@ -283,6 +293,7 @@ impl CalendarView {
         let date = state.current_date;
         let highlight_week = state.mode == CalendarMode::Week;
         let navigation_changed = date != self.state.current_date || state.mode != self.state.mode;
+        self.caldav.set_language(state.language, cx);
         self.state = state;
         if navigation_changed {
             self.week_scroll_revision
@@ -297,6 +308,16 @@ impl CalendarView {
             picker.set_highlight_week(highlight_week, cx);
         });
         cx.notify();
+    }
+
+    /// Обновляет список и ход подключения отдельно от расписания.
+    pub(super) fn set_caldav_state(&mut self, state: CalendarCaldavState, cx: &mut Context<Self>) {
+        self.caldav.set_state(state, cx);
+    }
+
+    /// Очищает форму и статусы при уходе из календаря или смене входа.
+    pub(super) fn reset_caldav(&mut self, cx: &mut Context<Self>) {
+        self.caldav.reset(cx);
     }
 
     /// Возвращает текущий снимок, чтобы галерея или владелец могли его прочитать.
@@ -572,13 +593,18 @@ impl CalendarView {
                     .h(px(40.))
                     .rounded(px(8.))
             })
-            .child(div().w_full().child(self.date_picker.clone()))
+            .child(self.caldav.entry(self.state.language, palette, cx))
+            .when(self.caldav.is_open(), |sidebar| {
+                sidebar.child(self.caldav.render(self.state.language, palette, cx))
+            })
+            .when(!self.caldav.is_open(), |sidebar| {
+                sidebar.child(div().w_full().child(self.date_picker.clone()))
+            })
             .child(div().mt(px(4.)).flex().flex_col().gap(px(8.)).child(label(
                 palette,
                 TextRole::Heading,
                 self.state.language.tr("calendar.calendars"),
             )))
-            .overflow_y_scroll()
             .child(
                 div()
                     .flex()
@@ -622,6 +648,7 @@ impl CalendarView {
                             })
                     })),
             )
+            .overflow_y_scroll()
     }
 
     /// Показывает список событий выбранного дня и выделяет пустое, загружаемое и ошибочное состояния.
