@@ -10,6 +10,7 @@ mod key_inbox;
 mod mail_background;
 mod message_navigation;
 mod new_chats;
+mod notification_groups;
 mod notifications;
 mod preference_runtime;
 mod system_badge;
@@ -34,6 +35,7 @@ use calendar::{CalendarAttempts, CalendarPageSnapshot, LiveCalendar};
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
+use notification_groups::NotificationGroups;
 use notifications::NotificationInbox;
 
 use super::{
@@ -199,6 +201,7 @@ pub(super) struct Client {
     profile_details: Option<UserProfile>,     // Подтверждённое имя и статус шапки.
     labels: HashMap<AccountId, String>,       // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
+    notification_groups: NotificationGroups, // Группы системных баннеров по владельцу и области.
     notification_inbox: NotificationInbox, // Действия, которые ожидают решения в боксе.
     toasts: Entity<ToastHost>, // Краткие сообщения поверх рабочей области.
     updates: Entity<updates::UpdateCheck>, // Проверка версии общая для всех аккаунтов окна.
@@ -479,6 +482,7 @@ impl Client {
             profile_details: None,
             labels: options.labels,
             top_bar,
+            notification_groups: NotificationGroups::default(),
             notification_inbox: NotificationInbox::default(),
             toasts,
             updates,
@@ -722,6 +726,7 @@ impl Client {
             }
             _ => {}
         }
+        self.sync_notification_groups(&event, cx);
         let effect = self.shell.handle_runtime(event);
         self.apply(effect, cx);
         #[cfg(target_os = "macos")]
@@ -826,9 +831,8 @@ impl Client {
                 })
                 .detach();
             }
-            Some(ShellEffect::ShowNotification(click)) => {
-                let label = self.labels.get(&click.target.context.account_id);
-                WindowPlatform::show_notification(cx, click, label.map(String::as_str));
+            Some(ShellEffect::ShowNotification(click, created_at)) => {
+                self.show_message_notification(click, created_at, cx);
             }
             Some(ShellEffect::ReloadConversation(address)) => {
                 if let Some(conversation) = &self.conversation {
@@ -1359,15 +1363,20 @@ impl Client {
         }
     }
 
+    /// Проверяет, видна ли история под слоями рабочего окна.
+    fn conversation_read_surface_visible(&self, window: &Window, app: &gpui::App) -> bool {
+        self.section == TopBarSection::Chats
+            && self.licenses.is_none()
+            && self.sign_in.is_none()
+            && self.status().is_none()
+            && !self.right_panel.read(app).blocks_reading(window)
+            && !self.sidebar.read(app).folder_dialog().read(app).is_open()
+    }
+
     /// Передаёт истории, осталась ли она открытой и видимой под слоями рабочего окна.
     fn sync_conversation_read_visibility(&self, window: &Window, cx: &mut Context<Self>) {
         if let Some(conversation) = &self.conversation {
-            let visible = self.section == TopBarSection::Chats
-                && self.licenses.is_none()
-                && self.sign_in.is_none()
-                && self.status().is_none()
-                && !self.right_panel.read(cx).blocks_reading(window)
-                && !self.sidebar.read(cx).folder_dialog().read(cx).is_open();
+            let visible = self.conversation_read_surface_visible(window, cx);
             let address = self.shell.conversation();
             conversation.update(cx, |view, cx| {
                 view.set_read_surface_visible(visible && address == Some(view.address()), cx);
@@ -1785,6 +1794,7 @@ impl Client {
 impl Render for Client {
     /// Показывает форму входа или рабочую область с выбранным аккаунтом.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notification_groups.window = Some(window.window_handle());
         if !self.workspace_allowed(cx) {
             let palette = Palette::for_window(window, cx);
             let locale = super::preferences::Preferences::read(cx).language;

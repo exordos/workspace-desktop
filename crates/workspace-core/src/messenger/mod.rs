@@ -271,25 +271,26 @@ impl Connection {
                         {
                             match timeout(
                                 NOTIFICATION_LOOKUP_TIMEOUT,
-                                self.rest.can_notify(
+                                self.rest.notification_scope(
                                     &self.session.context,
                                     &self.session.access_token,
                                     &incoming,
+                                    message.body.markdown(),
                                 ),
                             )
                             .await
                             {
-                                Ok(Ok(true)) => {
-                                    return Ok(Some(Event::IncomingDirectMessage {
+                                Ok(Ok(Some(scope))) => {
+                                    return Ok(Some(Event::IncomingMessage {
                                         cursor: cursor.clone(),
                                         message: message.clone(),
-                                        conversation_id: incoming.stream.to_string(),
+                                        scope,
                                         placement: placement.clone(),
                                         metadata: metadata.clone(),
                                         read: *read,
                                     }));
                                 }
-                                Ok(Ok(false)) => {}
+                                Ok(Ok(None)) => {}
                                 Ok(Err(error)) => log::debug!(
                                     "Messenger notification metadata unavailable: {error}"
                                 ),

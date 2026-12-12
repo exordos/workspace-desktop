@@ -48,6 +48,7 @@ use workspace_core::{
         MessengerSource,
         encryption::{EncryptionActivation, EncryptionSession, MessageEncryption},
         folders::Folders,
+        history::OpenHistoryError,
     },
     runtime::{Runtime, RuntimeError},
     storage::{HistoryScope, Storage, media::MediaCachePolicy},
@@ -586,28 +587,63 @@ impl RuntimeClient {
         .await
     }
 
-    /// Проверяет сохранённую цель через Sync и сохраняет ревизию исходного клика.
+    /// Сверяет точные UUID баннера с подтверждённым чтением в Core.
+    pub(super) async fn notification_messages_read(
+        &self,
+        session: AccountSession,
+        scope: HistoryScope,
+        messages: Vec<Uuid>,
+        verify_on_server: bool,
+    ) -> bool {
+        self.request(move |services| async move {
+            if verify_on_server {
+                return services
+                    .messenger
+                    .reconcile_notification_read(
+                        &services.sync,
+                        &session.owner,
+                        session.generation,
+                        scope,
+                        &messages,
+                    )
+                    .await
+                    .unwrap_or(false);
+            }
+            services
+                .sync
+                .notification_messages_read(&session.owner, session.generation, scope, &messages)
+                .unwrap_or(false)
+        })
+        .await
+        .unwrap_or(false)
+    }
+
+    /// Проверяет, что сообщение осталось в исходной области и доступно тому же входу.
     pub async fn resolve_notification(&self, request: NotificationRequest) -> NotificationReply {
         let click = request.click.clone();
         let result = self
             .request(move |services| async move {
-                let target = services
-                    .sync
-                    .resolve_notification_target(click.target, click.generation)?;
-                let stream_id = target
-                    .conversation_id
-                    .parse()
-                    .map_err(|_| NotificationRouteError::TargetUnavailable)?;
+                let target = click.target;
                 let message_id = target
                     .message_id
                     .parse()
                     .map_err(|_| NotificationRouteError::TargetUnavailable)?;
+                services
+                    .messenger
+                    .open_notification_history_with_media(&services.sync, &target, click.generation)
+                    .await
+                    .map_err(|error| match error {
+                        OpenHistoryError::Auth(_) => NotificationRouteError::InactiveSession,
+                        OpenHistoryError::AccessLost
+                        | OpenHistoryError::MessageMissing
+                        | OpenHistoryError::InvalidTarget => {
+                            NotificationRouteError::TargetUnavailable
+                        }
+                        _ => NotificationRouteError::LookupFailed,
+                    })?;
                 Ok(ChatRoute {
                     owner: target.context,
-                    scope: HistoryScope {
-                        stream_id,
-                        topic_id: None,
-                    },
+                    scope: target.scope,
                     entry: ChatEntry::Around(message_id),
                 })
             })

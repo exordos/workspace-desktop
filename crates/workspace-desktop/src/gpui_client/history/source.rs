@@ -265,7 +265,7 @@ async fn around(
     } else {
         let target = NotificationTarget {
             context: route.owner.clone(),
-            conversation_id: route.scope.stream_id.to_string(),
+            scope: route.scope,
             message_id: id.to_string(),
         };
         source

@@ -16,6 +16,7 @@ mod media;
 mod member_direct;
 mod message_navigation;
 mod new_chats;
+mod notification_groups;
 mod polls;
 mod position;
 mod reactions;
@@ -177,9 +178,9 @@ impl SecretStore for LocalSecrets {
         unreachable!()
     }
 
-    /// В этом прогоне нет выхода из аккаунта.
+    /// Синтетический маркер не занимает места в системном хранилище.
     fn remove(&self, _: &str) -> Result<(), StoreError> {
-        unreachable!()
+        Ok(())
     }
 }
 
@@ -395,6 +396,7 @@ struct Received {
     encryption_live: Option<broadcast::Sender<RecoverySignal>>, // Правки шифротекста через настоящий WSS.
     history_position: Option<position::Fixture>, // Длинная личка и управляемая догрузка старой страницы.
     message_navigation: Option<message_navigation::Fixture>, // Цели перехода и задержка страницы истории.
+    notification_groups: Option<notification_groups::Fixture>, // Живые сообщения, флаги и счётчики баннеров.
     read_boundary: Option<read_boundary::Fixture>, // Серверная граница чтения и отложенные счётчики.
     reactions: Option<reactions::Fixture>,         // Реакция в истории и её серверные команды.
     sent: Mutex<Vec<(Uuid, &'static str)>>, // Публичный UUID и тема принятого POST в порядке поступления.
@@ -564,6 +566,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             .unwrap();
         let two_accounts = state.delayed.is_some()
             || state.shared.is_some()
+            || state.notification_groups.is_some()
             || state.recovery.is_some()
             || state.topic.is_some()
             || state.protected_wire.is_some()
@@ -631,6 +634,9 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         {
             live = Some((fixture.live.subscribe(), false));
         }
+        if let Some(fixture) = &state.notification_groups {
+            live = Some((fixture.events(user).subscribe(), false));
+        }
         let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
         let accept = derive_accept_key(key.as_bytes());
         let upgrade = hyper::upgrade::on(&mut request);
@@ -681,6 +687,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         "Bearer local-user" => (USER, PEER),
         "Bearer local-peer"
             if state.shared.is_some()
+                || state.notification_groups.is_some()
                 || state.delayed.is_some()
                 || state.recovery.is_some()
                 || state.topic.is_some()
@@ -694,6 +701,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
+    if let Some(fixture) = &state.notification_groups
+        && let Some(response) = fixture.response(&request, user)
+    {
+        return response;
+    }
     if let Some(calendar) = &state.calendar
         && calendar::handles(&request)
     {

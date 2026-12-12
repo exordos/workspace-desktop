@@ -656,21 +656,84 @@ impl MessengerSource {
         target: &NotificationTarget,
         generation: SessionGeneration,
     ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
-        let owner = &target.context;
-        let stream_id = target
-            .conversation_id
-            .parse()
-            .map_err(|_| OpenHistoryError::InvalidTarget)?;
-        let anchor_id: Uuid = target
+        if target.scope.topic_id.is_some() {
+            return Err(OpenHistoryError::InvalidTarget);
+        }
+        let anchor_id = target
             .message_id
             .parse()
             .map_err(|_| OpenHistoryError::InvalidTarget)?;
-        let scope = HistoryScope {
-            stream_id,
-            topic_id: None,
-        };
-        self.open_anchor_history(sync, owner, generation, scope, anchor_id)
-            .await
+        self.open_anchor_history(
+            sync,
+            &target.context,
+            generation,
+            target.scope,
+            anchor_id,
+            false,
+        )
+        .await
+    }
+
+    /// Сверяет флаги точных сообщений баннера, когда событие чтения само их не содержало.
+    pub async fn reconcile_notification_read(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, OpenHistoryError> {
+        if sync.notification_messages_read(owner, generation, scope, message_ids)? {
+            return Ok(true);
+        }
+        if message_ids.is_empty() {
+            return Ok(false);
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let before = auth
+            .with_active_generation(owner, generation, || {
+                sync.storage().history_read_revision(owner)
+            })?
+            .map_err(SyncError::from)?;
+        let result = self
+            .rest
+            .notification_read_rows(owner, &token, scope, message_ids)
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        sync.save_notification_read(owner, generation, scope, before, &result?)?;
+        Ok(sync.notification_messages_read(owner, generation, scope, message_ids)?)
+    }
+
+    /// Открывает подтверждённую цель уведомления с повторной проверкой доступа и размещения.
+    pub async fn open_notification_history_with_media(
+        &self,
+        sync: &Sync,
+        target: &NotificationTarget,
+        generation: SessionGeneration,
+    ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
+        use crate::notification_target::NotificationTargetError;
+        sync.resolve_notification_target(target.clone(), generation)
+            .map_err(|error| match error {
+                NotificationTargetError::Auth(error) => OpenHistoryError::Auth(error),
+                NotificationTargetError::Storage(error) => OpenHistoryError::Sync(error.into()),
+                NotificationTargetError::UnknownTarget => OpenHistoryError::MessageMissing,
+            })?;
+        let anchor_id = target
+            .message_id
+            .parse()
+            .map_err(|_| OpenHistoryError::InvalidTarget)?;
+        self.open_anchor_history(
+            sync,
+            &target.context,
+            generation,
+            target.scope,
+            anchor_id,
+            true,
+        )
+        .await
     }
 
     /// Открывает окно известной темы вокруг сообщения после проверки доступа.
@@ -703,7 +766,7 @@ impl MessengerSource {
             stream_id,
             topic_id: Some(topic_id),
         };
-        self.open_anchor_history(sync, owner, generation, scope, anchor_id)
+        self.open_anchor_history(sync, owner, generation, scope, anchor_id, false)
             .await
     }
 
@@ -715,6 +778,7 @@ impl MessengerSource {
         generation: SessionGeneration,
         scope: HistoryScope,
         anchor_id: Uuid,
+        from_notification: bool,
     ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
         let media_access = MediaAccess::capture(sync, owner, generation, scope);
         let auth = sync.auth();
@@ -725,17 +789,12 @@ impl MessengerSource {
             .prepare_history_page(owner, generation, scope, HistoryPageTarget::New)?
             .ok_or(OpenHistoryError::StaleWindow)?;
         let verified = async {
-            match scope.topic_id {
-                Some(topic) => {
-                    self.rest
-                        .check_topic_access(owner, &token, scope.stream_id, topic)
-                        .await?
-                }
-                None => {
-                    self.rest
-                        .check_direct_access(owner, &token, scope.stream_id)
-                        .await?
-                }
+            if from_notification {
+                self.rest
+                    .check_notification_access(owner, &token, scope)
+                    .await?;
+            } else {
+                self.rest.check_history_scope(owner, &token, scope).await?;
             }
             self.rest
                 .history_anchor(owner, &token, scope, anchor_id)

@@ -129,7 +129,7 @@ mod gpui_tests {
             generation: b.session.generation,
             target: NotificationTarget {
                 context: b.session.owner.clone(),
-                conversation_id: stream_id.to_string(),
+                scope: expected.scope,
                 message_id: message_id.to_string(),
             },
         };
@@ -183,4 +183,29 @@ mod gpui_tests {
             );
         });
     }
+}
+
+/// Повтор использует прежний ID, не затрагивая соседнюю или новую группу.
+#[test]
+fn notification_removal_retries_only_the_revoked_id() {
+    use super::retry_notification_removal;
+    use crate::platform::notifications::NotificationError;
+    use std::{collections::HashSet, future::ready};
+
+    let mut visible = HashSet::from(["old", "other", "new"]);
+    let mut attempts = 0;
+    let result = futures::executor::block_on(retry_notification_removal(
+        "old",
+        Err(NotificationError::Unavailable),
+        |id| {
+            assert_eq!(id, "old");
+            attempts += 1;
+            visible.remove(id);
+            ready(Ok(()))
+        },
+        |_| ready(()),
+    ));
+    assert_eq!(result, Ok(()));
+    assert_eq!(attempts, 1);
+    assert_eq!(visible, HashSet::from(["other", "new"]));
 }

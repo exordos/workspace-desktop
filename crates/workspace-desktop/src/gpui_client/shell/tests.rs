@@ -287,7 +287,7 @@ fn click(session: &AccountSession) -> NotificationClick {
     NotificationClick {
         target: NotificationTarget {
             context: session.owner.clone(),
-            conversation_id: STREAM.to_string(),
+            scope: route(session, ChatEntry::Around(MESSAGE)).scope,
             message_id: MESSAGE.to_string(),
         },
         generation: session.generation,
@@ -679,13 +679,14 @@ fn background_badge_and_valid_notification_preserve_context_until_confirmed() {
     let banner = sync(
         &mut shell,
         &b.session,
-        SyncChange::IncomingDirectMessage {
-            conversation_id: STREAM.to_string(),
+        SyncChange::IncomingMessage {
+            scope: route(&b.session, ChatEntry::Around(MESSAGE)).scope,
             message_id: MESSAGE.to_string(),
+            created_at: None,
         },
     );
     assert!(
-        matches!(banner, Some(ShellEffect::ShowNotification(banner)) if banner == click(&b.session))
+        matches!(banner, Some(ShellEffect::ShowNotification(banner, None)) if banner == click(&b.session))
     );
     let request = request(&mut shell, &b.session);
     assert_eq!(shell.conversation(), Some(&route_a));
@@ -871,6 +872,43 @@ fn invalid_notification_reports_error_without_replacing_open_conversation() {
         Some(NotificationRouteError::LookupFailed)
     );
     assert_eq!(shell.conversation(), Some(&route_a));
+}
+
+/// Проверяет точную тему клика и сохраняет старый разговор при подмене темы.
+#[test]
+fn topic_notification_cannot_open_another_topic() {
+    let (mut shell, a, b) = setup();
+    let route_a = open_sidebar(&mut shell, &a.session);
+    let mut click = click(&b.session);
+    click.target.scope.topic_id = Some(Uuid::from_u128(22));
+    let pending = |shell: &mut Shell, click| {
+        let Some(ShellEffect::ResolveNotification(request)) =
+            shell.handle_action(ShellAction::NotificationClicked(click))
+        else {
+            panic!("Цель баннера не передана на проверку");
+        };
+        request
+    };
+
+    let mut resolved = route(&b.session, ChatEntry::Around(MESSAGE));
+    resolved.scope.topic_id = Some(Uuid::from_u128(13));
+    let request = pending(&mut shell, click.clone());
+    assert!(
+        shell
+            .handle_notification_reply(NotificationReply {
+                request,
+                result: Ok(resolved.clone()),
+            })
+            .is_none()
+    );
+    assert_eq!(shell.conversation(), Some(&route_a));
+
+    resolved.scope = click.target.scope;
+    let request = pending(&mut shell, click);
+    assert!(matches!(shell.handle_notification_reply(NotificationReply {
+        request,
+        result: Ok(resolved.clone()),
+    }), Some(ShellEffect::OpenConversation(address)) if address.route == resolved));
 }
 
 /// Изменения истории идут только в текущий вход и адрес, а при пропуске запрашивается перечитывание.

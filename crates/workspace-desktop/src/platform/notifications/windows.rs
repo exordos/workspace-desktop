@@ -4,7 +4,6 @@
 use std::{
     sync::{Arc, Mutex, Weak, mpsc as std_mpsc},
     thread,
-    time::Instant,
 };
 
 use futures::{
@@ -15,8 +14,8 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     Foundation::TypedEventHandler,
     UI::Notifications::{
-        NotificationSetting, ToastDismissedEventArgs, ToastFailedEventArgs, ToastNotification,
-        ToastNotificationManager, ToastNotifier,
+        NotificationSetting, ToastDismissalReason, ToastDismissedEventArgs, ToastFailedEventArgs,
+        ToastNotification, ToastNotificationManager, ToastNotifier,
     },
     Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
     core::{HSTRING, IInspectable},
@@ -29,6 +28,7 @@ use super::{
 
 /// Совпадает с System.AppUserModel.ID ярлыка, который устанавливает MSI.
 const APP_USER_MODEL_ID: &str = "Exordos.WorkspaceDesktop";
+const MESSAGE_GROUP: &str = "messages";
 
 /// Хранит подключение к фоновому потоку и отдаёт оболочке канал кликов.
 pub(super) struct Center {
@@ -43,13 +43,15 @@ type Response<T> = oneshot::Sender<Result<T, NotificationError>>;
 enum Command {
     Permission(Response<NotificationPermission>), // Ответ на запрос системных настроек.
     Show(ShowCommand),                            // Новый баннер и его цель.
-    Activated(u64),                               // Внутренний номер нажатого баннера.
-    Dismissed(u64),                               // Внутренний номер закрытого баннера.
-    Failed(u64, NotificationError),               // Внутренний номер и ошибка позднего отказа.
+    Remove(String, Response<()>),                 // Идентификатор группы и ответ на закрытие.
+    Activated(String, u64),                       // Внутренний номер нажатого баннера.
+    Dismissed(String, u64),                       // Внутренний номер закрытого баннера.
+    Failed(String, u64, NotificationError),       // Внутренний номер и ошибка позднего отказа.
 }
 
 /// Содержит всё, что нужно потоку WinRT для показа одного баннера.
 struct ShowCommand {
+    group: String,            // Идентификатор группы сообщений.
     title: String,            // Заголовок баннера.
     body: String,             // Текст баннера.
     click: NotificationClick, // Цель и поколение входа.
@@ -92,19 +94,25 @@ impl Center {
     /// Ставит баннер в очередь и асинхронно возвращает результат отправки.
     pub(super) fn show(
         &self,
-        _id: &str,
+        id: &str,
         title: &str,
         body: &str,
         click: NotificationClick,
     ) -> BoxFuture<'static, Result<(), NotificationError>> {
         self.request(|response| {
             Command::Show(ShowCommand {
+                group: id.to_owned(),
                 title: title.to_owned(),
                 body: body.to_owned(),
                 click,
                 response,
             })
         })
+    }
+
+    /// Передаёт запрос на закрытие баннера и очистку записи Windows.
+    pub(super) fn remove(&self, id: &str) -> BoxFuture<'static, Result<(), NotificationError>> {
+        self.request(|response| Command::Remove(id.to_owned(), response))
     }
 
     /// Возвращает недоступность центра, если поток закрылся до ответа.
@@ -153,53 +161,81 @@ fn run_worker(
     let _apartment = Apartment::initialize()?;
     let mut pending = PendingToasts::new();
     let mut next_id = 0;
-    loop {
-        let command = match pending.expire(Instant::now()) {
-            Some(timeout) => commands.recv_timeout(timeout),
-            None => commands
-                .recv()
-                .map_err(|_| std_mpsc::RecvTimeoutError::Disconnected),
-        };
+    for command in commands {
         match command {
-            Ok(Command::Permission(response)) => {
-                // Действие «Открыть настройки» в оболочке предусмотрено только для macOS.
+            Command::Permission(response) => {
                 let result = enabled_notifier().map(|_| NotificationPermission::Enabled);
                 let _ = response.send(result);
             }
-            Ok(Command::Show(command)) => {
+            Command::Show(command) => {
                 next_id += 1;
                 deliver(command, next_id, &events, &mut pending);
             }
-            Ok(Command::Activated(id)) => {
-                if let Some(click) = pending.finish(id)
+            Command::Remove(group, response) => {
+                let _ = response.send(remove_group(&mut pending, &group));
+            }
+            Command::Activated(group, id) => {
+                if let Some(click) = pending.take_click(&group, id)
                     && let Err(error) = clicks.try_send(click)
                     && error.is_full()
                 {
                     log::warn!("Очередь кликов по уведомлениям Windows заполнена");
                 }
             }
-            Ok(Command::Dismissed(id)) => {
-                pending.finish(id);
+            Command::Dismissed(group, id) => {
+                pending.finish(&group, id);
             }
-            Ok(Command::Failed(id, error)) => {
-                pending.finish(id);
+            Command::Failed(group, id, error) => {
+                pending.finish(&group, id);
                 log::warn!("Windows отклонила отправленное уведомление: {error}");
             }
-            Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std_mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
         }
     }
+    Ok(())
 }
 
 /// Проверяет, разрешает ли Windows показывать баннеры для ярлыка приложения.
 fn enabled_notifier() -> Result<ToastNotifier, NotificationError> {
-    let notifier =
-        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
-            .map_err(system_error)?;
+    let notifier = notifier()?;
     if notifier.Setting().map_err(system_error)? != NotificationSetting::Enabled {
         return Err(NotificationError::PermissionDenied);
     }
     Ok(notifier)
+}
+
+/// Выбирает системный центр по идентификатору ярлыка, в том числе для удаления.
+fn notifier() -> Result<ToastNotifier, NotificationError> {
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(APP_USER_MODEL_ID))
+        .map_err(system_error)
+}
+
+/// Убирает видимый баннер и его точную запись из центра уведомлений.
+fn remove_group(
+    pending: &mut PendingToasts<ToastSubscriptions>,
+    group: &str,
+) -> Result<(), NotificationError> {
+    let Some(entry) = pending.revoke(group) else {
+        return Ok(());
+    };
+    let hide = match &entry.resource {
+        Some(resource) => {
+            notifier().and_then(|notifier| notifier.Hide(&resource.toast).map_err(system_error))
+        }
+        None => Ok(()),
+    };
+    let clear = ToastNotificationManager::History()
+        .and_then(|history| {
+            history.RemoveGroupedTagWithId(
+                &HSTRING::from(&entry.tag),
+                &HSTRING::from(MESSAGE_GROUP),
+                &HSTRING::from(APP_USER_MODEL_ID),
+            )
+        })
+        .map_err(system_error);
+    if clear.is_ok() && hide.is_ok() {
+        pending.remove(group);
+    }
+    clear.and(hide)
 }
 
 /// Показывает подписанный баннер и сообщает результат вызова Show.
@@ -209,18 +245,36 @@ fn deliver(
     events: &Weak<std_mpsc::Sender<Command>>,
     pending: &mut PendingToasts<ToastSubscriptions>,
 ) {
+    // Отзываем старую цель даже при отказе Windows показать её замену.
+    let previous = pending.revoke(&command.group).and_then(|entry| {
+        entry
+            .resource
+            .as_ref()
+            .map(|resource| resource.toast.clone())
+    });
     let result = (|| {
         let notifier = enabled_notifier()?;
         let xml = XmlDocument::new().map_err(system_error)?;
         xml.LoadXml(&HSTRING::from(toast_xml(&command.title, &command.body)))
             .map_err(system_error)?;
         let toast = ToastNotification::CreateToastNotification(&xml).map_err(system_error)?;
-        let subscriptions =
-            ToastSubscriptions::subscribe(toast, id, events).map_err(system_error)?;
+        let tag = pending.tag(&command.group);
+        toast.SetTag(&HSTRING::from(&tag)).map_err(system_error)?;
+        toast
+            .SetGroup(&HSTRING::from(MESSAGE_GROUP))
+            .map_err(system_error)?;
+        let subscriptions = ToastSubscriptions::subscribe(toast, &command.group, id, events)
+            .map_err(system_error)?;
+        // Скрываем текущий баннер, а новый Show заменяет запись с тем же тегом в центре.
+        if let Some(old) = previous
+            && let Err(error) = notifier.Hide(&old)
+        {
+            log::debug!("Windows не скрыла предыдущую версию баннера: {error}");
+        }
         // События из Show идут в очередь и будут прочитаны после сохранения цели.
-        pending.deliver(id, command.click, subscriptions, |subscriptions| {
-            notifier.Show(&subscriptions.toast).map_err(system_error)
-        })
+        notifier.Show(&subscriptions.toast).map_err(system_error)?;
+        pending.replace(command.group, tag, id, command.click, subscriptions);
+        Ok(())
     })();
     let _ = command.response.send(result);
 }
@@ -237,6 +291,7 @@ impl ToastSubscriptions {
     /// Регистрирует обработчики до показа баннера и ставит события в очередь.
     fn subscribe(
         toast: ToastNotification,
+        group: &str,
         id: u64,
         events: &Weak<std_mpsc::Sender<Command>>,
     ) -> windows::core::Result<Self> {
@@ -247,26 +302,45 @@ impl ToastSubscriptions {
             failed: None,
         };
         let activation_events = events.clone();
+        let activation_group = group.to_owned();
         let activated = TypedEventHandler::<ToastNotification, IInspectable>::new(move |_, _| {
-            send_event(&activation_events, Command::Activated(id));
+            send_event(
+                &activation_events,
+                Command::Activated(activation_group.clone(), id),
+            );
             Ok(())
         });
         subscriptions.activated = Some(subscriptions.toast.Activated(&activated)?);
         let dismissal_events = events.clone();
+        let dismissal_group = group.to_owned();
         let dismissed =
-            TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |_, _| {
-                send_event(&dismissal_events, Command::Dismissed(id));
+            TypedEventHandler::<ToastNotification, ToastDismissedEventArgs>::new(move |_, args| {
+                // Истечение показа оставляет кликабельную запись в центре уведомлений.
+                if args
+                    .ok()
+                    .and_then(|args| args.Reason())
+                    .is_ok_and(|reason| reason != ToastDismissalReason::TimedOut)
+                {
+                    send_event(
+                        &dismissal_events,
+                        Command::Dismissed(dismissal_group.clone(), id),
+                    );
+                }
                 Ok(())
             });
         subscriptions.dismissed = Some(subscriptions.toast.Dismissed(&dismissed)?);
         let failure_events = events.clone();
+        let failure_group = group.to_owned();
         let failed =
             TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, args| {
                 let error = match args.ok().and_then(|args| args.ErrorCode()) {
                     Ok(code) => NotificationError::System(format!("WinRT HRESULT {code}")),
                     Err(error) => system_error(error),
                 };
-                send_event(&failure_events, Command::Failed(id, error));
+                send_event(
+                    &failure_events,
+                    Command::Failed(failure_group.clone(), id, error),
+                );
                 Ok(())
             });
         subscriptions.failed = Some(subscriptions.toast.Failed(&failed)?);

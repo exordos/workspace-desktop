@@ -213,7 +213,7 @@ pub(crate) struct EventWrite<'a> {
     pub metadata: Option<&'a HistoryMetadata>,       // Автор и серверное время нового сообщения.
     pub placement: Option<&'a MessagePlacement>,     // Стрим и тема нового сообщения.
     pub unread: Option<u32>,                         // Подтверждённый счётчик.
-    pub notification_conversation: Option<&'a str>,  // Разговор для цели баннера.
+    pub notification_scope: Option<HistoryScope>,    // Область уведомления.
     pub history: Option<&'a HistoryChange>,          // Правка или удаление.
     pub created_read: Option<bool>,                  // Флаг в снимке нового сообщения.
     pub read_marks: Option<EventReadMarks<'a>>,      // Точные флаги и область события.
@@ -442,6 +442,7 @@ impl Storage {
                 user_id TEXT NOT NULL,
                 message_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL,
+                topic_id TEXT,
                 PRIMARY KEY (account_id, server, organization_id, project_id, user_id, message_id)
             );
             CREATE TABLE IF NOT EXISTS messenger_catalog (
@@ -484,6 +485,16 @@ impl Storage {
         }
         transaction.execute_batch("CREATE INDEX IF NOT EXISTS sync_messages_by_placement
             ON sync_messages (account_id, server, organization_id, project_id, user_id, stream_id, topic_id)")?;
+        // Старые цели относятся к целому стриму личного разговора.
+        let has_notification_topic: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messenger_notification_targets') WHERE name = 'topic_id')",
+            [], |row| row.get(0),
+        )?;
+        if !has_notification_topic {
+            transaction.execute_batch(
+                "ALTER TABLE messenger_notification_targets ADD COLUMN topic_id TEXT",
+            )?;
+        }
         history::initialize(&transaction)?;
         key_messages::initialize(&transaction)?;
         key_lifecycle::initialize(&transaction)?;
@@ -515,7 +526,9 @@ impl Storage {
                  JOIN sync_messages USING (account_id, server, organization_id, project_id, user_id, message_id)
                  WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
                    AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
-                   AND target.conversation_id = ?7
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND sync_messages.stream_id = ?7
+                   AND (?8 IS NULL OR sync_messages.topic_id = ?8)
              )",
             params![
                 owner.account_id.0,
@@ -524,10 +537,54 @@ impl Storage {
                 owner.project_id,
                 owner.user_id,
                 target.message_id,
-                target.conversation_id,
+                target.scope.stream_id.to_string(),
+                target.scope.topic_id.map(|id| id.to_string()),
             ],
             |row| row.get(0),
         )?)
+    }
+
+    /// Сверяет флаги и принадлежность точных сообщений группе под одной блокировкой.
+    pub(crate) fn notification_messages_read(
+        &self,
+        owner: &OwnerContext,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let mut query = connection.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM messenger_notification_targets AS target
+                 JOIN sync_messages AS message USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
+                   AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND message.stream_id = ?7 AND (?8 IS NULL OR message.topic_id = ?8)
+                   AND flags.is_read = 1
+             )",
+        )?;
+        let stream = scope.stream_id.to_string();
+        let topic = scope.topic_id.map(|id| id.to_string());
+        for id in message_ids {
+            let read = query.query_row(
+                params![
+                    owner.account_id.0,
+                    owner.server,
+                    owner.organization_id,
+                    owner.project_id,
+                    owner.user_id,
+                    id.to_string(),
+                    stream,
+                    topic
+                ],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !read {
+                return Ok(false);
+            }
+        }
+        Ok(!message_ids.is_empty())
     }
 
     /// Читает позицию указанного источника для аккаунта и проекта. `None`, если её ещё нет.
@@ -899,8 +956,8 @@ impl Storage {
                     owner.user_id,
                     message.id,
                     body,
-                    change.placement.map(|address| address.stream_id.as_str()).or(change.notification_conversation),
-                    change.placement.map(|address| &address.topic_id),
+                    change.placement.map(|address| address.stream_id.clone()).or_else(|| change.notification_scope.map(|scope| scope.stream_id.to_string())),
+                    change.placement.map(|address| address.topic_id.clone()).or_else(|| change.notification_scope.and_then(|scope| scope.topic_id).map(|id| id.to_string())),
                     change.metadata.and_then(|metadata| metadata.author_id).map(|id| id.to_string()),
                     change.metadata.map(|metadata| metadata.created_at.as_str()),
                     change.metadata.and_then(|metadata| metadata.updated_at.as_ref()).map(HistoryTime::as_str),
@@ -963,14 +1020,13 @@ impl Storage {
         };
         // Цель уведомления доступна вместе с новым сообщением и его курсором.
         if message_inserted
-            && let (Some(message), Some(conversation_id)) =
-                (change.message, change.notification_conversation)
+            && let (Some(message), Some(scope)) = (change.message, change.notification_scope)
             && message.body.markdown().is_some()
         {
             transaction.execute(
                 "INSERT INTO messenger_notification_targets
-                 (account_id, server, organization_id, project_id, user_id, message_id, conversation_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, server, organization_id, project_id, user_id, message_id, conversation_id, topic_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     owner.account_id.0,
                     owner.server,
@@ -978,7 +1034,8 @@ impl Storage {
                     owner.project_id,
                     owner.user_id,
                     message.id,
-                    conversation_id,
+                    scope.stream_id.to_string(),
+                    scope.topic_id.map(|id| id.to_string()),
                 ],
             )?;
         }
@@ -1311,9 +1368,9 @@ fn apply_history(
                 connection.execute(
                     "DELETE FROM messenger_notification_targets WHERE account_id = ?1 AND server = ?2
                      AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5
-                     AND message_id = ?6 AND conversation_id <> ?7",
+                     AND message_id = ?6 AND (conversation_id <> ?7 OR (topic_id IS NOT NULL AND topic_id <> ?8))",
                     params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id,
-                        owner.user_id, message.id, address.stream_id],
+                        owner.user_id, message.id, address.stream_id, address.topic_id],
                 )?;
             }
             return Ok(());

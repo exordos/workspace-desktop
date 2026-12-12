@@ -16,8 +16,8 @@ mod windows_frame;
 #[cfg(target_os = "windows")]
 mod windows_icon;
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{future::Future, path::Path, time::Duration};
 
 use futures::StreamExt;
 #[cfg(target_os = "macos")]
@@ -48,6 +48,27 @@ use crate::platform::{
 #[cfg(target_os = "macos")]
 use macos::NativeWindow;
 use window_size::{SizeObserver, SizeWriter};
+
+/// Повторяет снятие только того ID, который был отозван первым запросом.
+async fn retry_notification_removal<F, P>(
+    id: &str,
+    mut result: Result<(), NotificationError>,
+    mut remove: impl FnMut(&str) -> F,
+    mut pause: impl FnMut(Duration) -> P,
+) -> Result<(), NotificationError>
+where
+    F: Future<Output = Result<(), NotificationError>>,
+    P: Future<Output = ()>,
+{
+    for delay in [Duration::from_millis(250), Duration::from_millis(750)] {
+        if result.is_ok() {
+            break;
+        }
+        pause(delay).await;
+        result = remove(id).await;
+    }
+    result
+}
 
 /// Подключает обновление значка главного окна при смене системной темы.
 pub(super) fn install_app_icon(window: &mut Window, app: &mut App) {
@@ -437,8 +458,13 @@ impl WindowPlatform {
         raise_window(app, platform.window, platform.native.clone(), operation());
     }
 
-    /// Просит macOS показать баннер с подписью аккаунта и исходной целью перехода.
-    pub fn show_notification(app: &mut App, click: NotificationClick, label: Option<&str>) {
+    /// Просит ОС показать или обновить баннер с подписью аккаунта и целью перехода.
+    pub fn show_notification(
+        app: &mut App,
+        id: &str,
+        click: NotificationClick,
+        label: Option<&str>,
+    ) {
         let Some(platform) = app
             .try_global::<Self>()
             .filter(|platform| !platform.quitting)
@@ -457,20 +483,55 @@ impl WindowPlatform {
             }
         }
         let AccountId(account) = &target.context.account_id;
-        let id = format!(
-            "{}/{}/{}",
-            account, target.context.project_id, target.message_id
-        );
         let label = label.unwrap_or_else(|| account.get(..8).unwrap_or(account));
         let (title, body) = notification_text(app, &target.context, label);
         let delivery = platform
             .notifications
-            .show(&id, title, &body, target, click.generation);
+            .show(id, title, &body, target, click.generation);
         let op_id = operation();
         log::debug!("op_id={op_id} event=workspace_notification_requested");
         app.spawn(async move |_| {
             let result = delivery.await;
             Self::notification_finished(op_id, result);
+        })
+        .detach();
+    }
+
+    /// Снимает баннер мессенджера независимо от того, успела ли ОС его показать.
+    pub(super) fn remove_notification(app: &mut App, id: &str) {
+        let Some(platform) = app.try_global::<Self>() else {
+            return;
+        };
+        let removal = platform.notifications.remove(id);
+        let op_id = operation();
+        log::debug!("op_id={op_id} event=workspace_notification_removal_requested");
+        let id = id.to_owned();
+        app.spawn(async move |cx| {
+            let result = retry_notification_removal(
+                &id,
+                removal.await,
+                |id| {
+                    let retry = cx
+                        .update(|app| {
+                            app.try_global::<Self>()
+                                .map(|platform| platform.notifications.remove(id))
+                        })
+                        .ok()
+                        .flatten();
+                    async move {
+                        match retry {
+                            Some(removal) => removal.await,
+                            None => Err(NotificationError::Unavailable),
+                        }
+                    }
+                },
+                |delay| cx.background_executor().timer(delay),
+            )
+            .await;
+            let status = Self::notification_result(&result);
+            log::debug!(
+                "op_id={op_id} event=workspace_notification_removal_finished result={status}"
+            );
         })
         .detach();
     }

@@ -20,7 +20,10 @@ use workspace_core::auth::{
 use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
 use workspace_core::notification_target::{NotificationTarget, NotificationTargetError};
 use workspace_core::runtime::{EventSource, EventStream, Runtime, SourceError, SourceSession};
-use workspace_core::storage::{Cursor, Message, MessageBody, Storage};
+use workspace_core::storage::{
+    Cursor, HistoryMetadata, HistoryScope, HistoryTime, Message, MessageBody, MessagePlacement,
+    Storage,
+};
 use workspace_core::sync::{
     ApplyOutcome, AvatarUpdate, Event, Sync as EventSync, SyncChange, SyncUpdate,
 };
@@ -1278,14 +1281,17 @@ fn messenger_updates_are_committed_deduplicated_and_scoped_to_the_session() {
     assert_eq!(sync.unread(&second).unwrap(), Some(29));
     assert!(updates.try_recv().is_err());
 
-    let live = |version| Event::IncomingDirectMessage {
+    let live = |version| Event::IncomingMessage {
         read: None,
         cursor: cursor(version),
         message: Message {
             id: "direct-message".into(),
             body: MessageBody::Markdown("hello".into()),
         },
-        conversation_id: "conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(100),
+            topic_id: None,
+        },
         placement: None,
         metadata: None,
     };
@@ -1296,9 +1302,13 @@ fn messenger_updates_are_committed_deduplicated_and_scoped_to_the_session() {
         SyncUpdate {
             context: second.clone(),
             generation: second_generation,
-            change: SyncChange::IncomingDirectMessage {
-                conversation_id: "conversation".into(),
-                message_id: "direct-message".into()
+            change: SyncChange::IncomingMessage {
+                scope: workspace_core::storage::HistoryScope {
+                    stream_id: uuid::Uuid::from_u128(100),
+                    topic_id: None
+                },
+                message_id: "direct-message".into(),
+                created_at: None,
             },
         }
     );
@@ -1400,11 +1410,14 @@ fn notification_target_requires_matching_session_conversation_and_message() {
         &second,
         second_generation,
         "messenger",
-        Event::IncomingDirectMessage {
+        Event::IncomingMessage {
             read: None,
             cursor,
             message,
-            conversation_id: "direct-conversation".into(),
+            scope: workspace_core::storage::HistoryScope {
+                stream_id: uuid::Uuid::from_u128(101),
+                topic_id: None,
+            },
             placement: None,
             metadata: None,
         },
@@ -1413,7 +1426,10 @@ fn notification_target_requires_matching_session_conversation_and_message() {
 
     let target = NotificationTarget {
         context: second.clone(),
-        conversation_id: "direct-conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(101),
+            topic_id: None,
+        },
         message_id: "direct-message".into(),
     };
     assert_eq!(
@@ -1442,7 +1458,10 @@ fn notification_target_requires_matching_session_conversation_and_message() {
     ));
     for wrong_target in [
         NotificationTarget {
-            conversation_id: "other-conversation".into(),
+            scope: workspace_core::storage::HistoryScope {
+                stream_id: uuid::Uuid::from_u128(102),
+                topic_id: None,
+            },
             ..target.clone()
         },
         NotificationTarget {
@@ -1462,6 +1481,162 @@ fn notification_target_requires_matching_session_conversation_and_message() {
     assert!(matches!(
         sync.resolve_notification_target(target, second_generation),
         Err(NotificationTargetError::Auth(AuthError::SessionUnavailable))
+    ));
+}
+
+/// Подтверждённое сетевое чтение закрывает только группу с точно прочитанными UUID.
+#[test]
+fn notification_flags_require_every_delivery_in_the_exact_topic_and_owner() {
+    use uuid::Uuid;
+
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let owner = fixture.login("a");
+    let other = fixture.login("b");
+    let generation = |owner: &OwnerContext| {
+        fixture
+            .auth
+            .snapshot()
+            .iter()
+            .find(|session| session.context == *owner)
+            .unwrap()
+            .generation
+    };
+    let active = generation(&owner);
+    let sync = EventSync::new(
+        fixture.auth.clone(),
+        Arc::new(Storage::in_memory().unwrap()),
+    );
+    let stream = Uuid::from_u128(10);
+    let topic = Uuid::from_u128(11);
+    let first = Uuid::from_u128(12);
+    let second = Uuid::from_u128(13);
+    let scope = HistoryScope {
+        stream_id: stream,
+        topic_id: Some(topic),
+    };
+    let other_scope = HistoryScope {
+        stream_id: stream,
+        topic_id: Some(Uuid::from_u128(14)),
+    };
+    let cursor = |epoch_version| Cursor {
+        epoch_generation: "epoch".into(),
+        epoch_version,
+    };
+    for (number, id) in [(1, first), (2, second)] {
+        sync.apply(
+            &owner,
+            active,
+            "messenger",
+            Event::IncomingMessage {
+                cursor: cursor(number),
+                message: Message {
+                    id: id.to_string(),
+                    body: MessageBody::Markdown("text".into()),
+                },
+                scope,
+                placement: Some(MessagePlacement {
+                    stream_id: stream.to_string(),
+                    topic_id: topic.to_string(),
+                }),
+                metadata: (id == second).then(|| HistoryMetadata {
+                    author_id: Some(Uuid::from_u128(21)),
+                    created_at: HistoryTime::parse("2026-01-01T10:00:00Z").unwrap(),
+                    updated_at: None,
+                    native_source: Some(true),
+                }),
+                read: Some(false),
+            },
+        )
+        .unwrap();
+    }
+    let ids = [first, second];
+    assert!(
+        !sync
+            .notification_messages_read(&owner, active, scope, &ids)
+            .unwrap()
+    );
+    let mut updates = sync.subscribe();
+    for (version, id) in [(3, first), (4, second)] {
+        sync.apply(
+            &owner,
+            active,
+            "messenger",
+            Event::HistoryRead {
+                cursor: cursor(version),
+                flags: vec![(id, true)],
+                scope: (id == second).then_some(scope),
+                revalidate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            updates.try_recv().unwrap().change,
+            SyncChange::ActivityChanged
+        );
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SyncUpdate {
+                context: owner.clone(),
+                generation: active,
+                change: SyncChange::HistoryReadChanged { scope },
+            },
+        );
+        assert!(updates.try_recv().is_err());
+        assert_eq!(
+            sync.notification_messages_read(&owner, active, scope, &ids)
+                .unwrap(),
+            id == second
+        );
+    }
+    sync.apply(
+        &owner,
+        active,
+        "messenger",
+        Event::HistoryRead {
+            cursor: cursor(5),
+            flags: vec![(first, false)],
+            scope: Some(other_scope),
+            revalidate: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        updates.try_recv().unwrap().change,
+        SyncChange::ActivityChanged
+    );
+    assert!(updates.try_recv().is_err());
+    assert!(
+        sync.notification_messages_read(&owner, active, scope, &[first])
+            .unwrap()
+    );
+
+    assert!(
+        !sync
+            .notification_messages_read(&owner, active, other_scope, &ids)
+            .unwrap()
+    );
+    assert!(
+        !sync
+            .notification_messages_read(&other, generation(&other), scope, &ids)
+            .unwrap()
+    );
+    let target = NotificationTarget {
+        context: owner,
+        scope,
+        message_id: first.to_string(),
+    };
+    assert_eq!(
+        sync.resolve_notification_target(target.clone(), active)
+            .unwrap(),
+        target
+    );
+    let forged = NotificationTarget {
+        scope: other_scope,
+        ..target
+    };
+    assert!(matches!(
+        sync.resolve_notification_target(forged, active),
+        Err(NotificationTargetError::UnknownTarget)
     ));
 }
 
@@ -1525,14 +1700,17 @@ async fn runtime_replays_event_after_cursor_write_failure() {
     let send_b = connected.remove(&b.account_id).unwrap();
     let fault = rusqlite::Connection::open(&path).unwrap();
     fault.execute_batch("CREATE TRIGGER fail_cursor_replay BEFORE UPDATE ON sync_cursors WHEN NEW.epoch_version = 8 BEGIN SELECT RAISE(ABORT, 'test cursor write failure'); END;").unwrap();
-    let event = Event::IncomingDirectMessage {
+    let event = Event::IncomingMessage {
         read: None,
         cursor: cursor(8),
         message: Message {
             id: "replayed".into(),
             body: MessageBody::Markdown("for B".into()),
         },
-        conversation_id: "conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(100),
+            topic_id: None,
+        },
         placement: None,
         metadata: None,
     };
@@ -1571,9 +1749,13 @@ async fn runtime_replays_event_after_cursor_write_failure() {
         SyncUpdate {
             context: b.clone(),
             generation: generations[&b.account_id],
-            change: SyncChange::IncomingDirectMessage {
-                conversation_id: "conversation".into(),
-                message_id: "replayed".into()
+            change: SyncChange::IncomingMessage {
+                scope: workspace_core::storage::HistoryScope {
+                    stream_id: uuid::Uuid::from_u128(100),
+                    topic_id: None
+                },
+                message_id: "replayed".into(),
+                created_at: None,
             }
         }
     );
