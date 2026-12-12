@@ -54,6 +54,6 @@ Core запоминает локальную ревизию подтверждё
 
 [Тесты Core](../../../../crates/workspace-core/tests/support/external_accounts.rs) покрывают DELETE без тела, общий резерв с PUT, отказы, сверку пагинации и возврат к профилю A. Отдельный тест задерживает старый GET, подтверждает отвязку и проверяет восстановленный сервером UUID. Команда для повтора — `cargo test -p workspace-core --lib --test auth_lifecycle external_accounts`.
 
-[Тест GPUI](../../../../crates/workspace-desktop/src/gpui_client/client/loopback/external_accounts/unlink.rs) открывает штатный профиль и проверяет отмену, отказ, потерянный ответ, возврат к профилю A, повторный клик и обновление списка после `204`. Команда для повтора — `cargo test -p workspace-desktop --features gpui-test --lib profile_unlinks_existing_zulip`.
+[Тест GPUI](../../../../crates/workspace-desktop/src/gpui_client/client/loopback/external_accounts/unlink.rs) открывает штатный профиль и проверяет отмену, отказ, потерянный ответ, возврат к профилю A, повторный клик и обновление списка после `204`. Второй тест удерживает DELETE, переключает A → B → A и проверяет, что поздний `204` обновляет заново открытый список A и сохраняет новый диалог. Команда для повтора обоих сценариев — `cargo test -p workspace-desktop --features gpui-test --lib external_accounts::unlink::`.
 
 Локальные тестовые аккаунты получили `403` на чтение коллекции. IAM запущенного стенда выдал только `workspace.*.*`, а контроллер проверяет конкретное право. Отвязка реального подключения не выполнялась.

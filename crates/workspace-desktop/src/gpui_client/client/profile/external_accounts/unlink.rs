@@ -139,6 +139,7 @@ impl Unlink {
         let host = self.host.clone();
         let runtime = self.runtime.clone();
         let session = self.session.clone();
+        let request_session = session.clone();
         let account = self.account.clone();
         let checking = matches!(self.action, Action::Check);
         let modal_id = cx.entity_id();
@@ -153,8 +154,8 @@ impl Unlink {
                             .messenger
                             .reconcile_zulip_unlink(
                                 &services.auth,
-                                &session.owner,
-                                session.generation,
+                                &request_session.owner,
+                                request_session.generation,
                                 &account,
                             )
                             .await
@@ -163,8 +164,8 @@ impl Unlink {
                             .messenger
                             .unlink_zulip_account(
                                 &services.auth,
-                                &session.owner,
-                                session.generation,
+                                &request_session.owner,
+                                request_session.generation,
                                 &account,
                             )
                             .await
@@ -174,14 +175,20 @@ impl Unlink {
             log::debug!("zulip unlink finished op_id={op_id} outcome={result:?}");
             let _ = cx.update(|window, app| {
                 if matches!(result, Ok(Ok(ZulipUnlinkOutcome::Unlinked))) {
-                    let _ = page.update(app, ExternalAccounts::reload_after_unlink);
+                    let _ = page.update(app, |page, cx| {
+                        page.saving = false;
+                        cx.notify();
+                    });
                     let _ = host.update(app, |host, cx| {
+                        // За время запроса пользователь мог заново открыть профиль того же входа.
+                        if let Some(current) = host.view_for_account::<ExternalAccounts>(&session) {
+                            host.restore_modal_focus_to_header(|opener| {
+                                current.read(cx).owns_row_focus(opener)
+                            });
+                            current.update(cx, ExternalAccounts::reload_after_unlink);
+                        }
                         if host.modal_has_entity(modal_id) {
                             host.close_modal(window, cx);
-                            // Кнопка отвязанной строки исчезла. Фокус остаётся в панели.
-                            if let Some((_, close)) = host.keyboard_area() {
-                                window.focus(&close);
-                            }
                         }
                     });
                     return;

@@ -13,15 +13,16 @@ const STILL_LINKED: &str = "profile-zulip-unlink-still-linked";
 
 /// Управляет отказом, неопределённым ответом и подтверждением DELETE.
 pub(super) struct Fixture {
-    deletes: AtomicUsize,                          // Считает запросы удаления для A.
-    fail_read: AtomicBool,                         // Срывает ближайшее чтение текущего владельца.
+    direct_success: bool,  // Первый DELETE может сразу ждать подтверждения.
+    deletes: AtomicUsize,  // Считает запросы удаления для A.
+    fail_read: AtomicBool, // Срывает ближайшее чтение текущего владельца.
     release: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает последний DELETE.
-    removed: AtomicBool,                           // Подключение A отвязано на сервере.
-    refreshed: AtomicUsize,                        // Чтения списка после подтверждённой отвязки.
+    removed: AtomicBool,   // Подключение A отвязано на сервере.
+    refreshed: AtomicUsize, // Чтения списка после подтверждённой отвязки.
 }
 
 /// Готовит локальные данные без изменения настоящей связи с Zulip.
-fn server() -> (Server, oneshot::Sender<()>) {
+fn server(direct_success: bool) -> (Server, oneshot::Sender<()>) {
     let (release, wait) = oneshot::channel();
     let server = Server::serve(Received {
         external_accounts: Some(super::Fixture {
@@ -30,6 +31,7 @@ fn server() -> (Server, oneshot::Sender<()>) {
             updated: AtomicBool::new(false),
             refreshed: AtomicUsize::new(0),
             unlink: Some(Fixture {
+                direct_success,
                 deletes: AtomicUsize::new(0),
                 fail_read: AtomicBool::new(false),
                 release: Mutex::new(Some(wait)),
@@ -66,13 +68,16 @@ impl Fixture {
         assert_eq!(owner, USER, "отвязка A должна использовать сессию A");
         let body = request.into_body().collect().await.unwrap().to_bytes();
         assert!(body.is_empty(), "DELETE не должен содержать тело");
-        match self.deletes.fetch_add(1, Ordering::SeqCst) {
-            0 => json_response(StatusCode::FORBIDDEN, Value::Null),
-            1 => {
+        match (
+            self.direct_success,
+            self.deletes.fetch_add(1, Ordering::SeqCst),
+        ) {
+            (false, 0) => json_response(StatusCode::FORBIDDEN, Value::Null),
+            (false, 1) => {
                 self.fail_read.store(true, Ordering::SeqCst);
                 json_response(StatusCode::SERVICE_UNAVAILABLE, Value::Null)
             }
-            2 => {
+            (false, 2) | (true, 0) => {
                 let release = self.release.lock().unwrap().take().unwrap();
                 release.await.unwrap();
                 self.removed.store(true, Ordering::SeqCst);
@@ -104,10 +109,22 @@ fn open_unlink(ui: &mut VisualTestContext, client: &Entity<Client>, selector: &'
     });
 }
 
+/// Проверяет, что клавиатурный фокус вернулся в заголовок открытого списка.
+fn is_panel_close_focused(ui: &mut VisualTestContext, client: &Entity<Client>) -> bool {
+    ui.update(|window, app| {
+        client
+            .read(app)
+            .right_panel
+            .read(app)
+            .keyboard_area()
+            .is_some_and(|(_, close)| window.focused(app) == Some(close))
+    })
+}
+
 /// Проходит отмену, отказ, потерю ответа, сверку после смены профиля и подтверждение.
 #[gpui::test]
 fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut TestAppContext) {
-    let (server, release) = server();
+    let (server, release) = server(false);
     let fixture = server
         .state
         .external_accounts
@@ -192,19 +209,67 @@ fn profile_unlinks_existing_zulip_after_confirmation_and_reconciliation(cx: &mut
                 && fixture.refreshed.load(Ordering::SeqCst) > 0
         },
     );
-    let focus_in_panel = ui.update(|window, app| {
-        client
-            .read(app)
-            .right_panel
-            .read(app)
-            .keyboard_area()
-            .is_some_and(|(_, close)| window.focused(app) == Some(close))
-    });
-    assert!(
-        focus_in_panel,
-        "фокус должен остаться на кнопке закрытия панели"
-    );
+    assert!(is_panel_close_focused(ui, &client));
     assert_eq!(fixture.deletes.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Применяет поздний 204 к новой странице A, сохраняя диалог, открытый после переключения.
+#[gpui::test]
+fn profile_refreshes_reopened_zulip_list_after_late_unlink(cx: &mut TestAppContext) {
+    let (server, release) = server(true);
+    let fixture = server
+        .state
+        .external_accounts
+        .as_ref()
+        .unwrap()
+        .unlink
+        .as_ref()
+        .unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, client, ui, owner_a, owner_b) = open_workspace(cx, &server, profile.path());
+    open_connections(ui);
+    open_unlink(ui, &client, UNLINK_A);
+    click(ui, SUBMIT);
+    until(
+        ui,
+        "сервер удерживает DELETE профиля A",
+        |_| fixture.deletes.load(Ordering::SeqCst) == 1,
+    );
+
+    switch_with_open_editor(ui, &client, &owner_b);
+    open_connections(ui);
+    open_unlink(ui, &client, UNLINK_B);
+    assert_eq!(page_state(ui, &client), Some((None, false)));
+    assert!(ui.debug_bounds(UNKNOWN).is_none());
+    click(ui, CANCEL);
+
+    click_account(&client, ui, &owner_a);
+    open_connections(ui);
+    open_unlink(ui, &client, UNLINK_A);
+    assert_eq!(page_state(ui, &client), Some((None, false)));
+    assert!(ui.debug_bounds(UNKNOWN).is_some());
+    release.send(()).unwrap();
+    until(
+        ui,
+        "поздний 204 обновил открытый заново список A",
+        |ui| {
+            page_state(ui, &client) == Some((Some("profile-zulip-unlinked"), true))
+                && ui.debug_bounds(UNLINK_A).is_none()
+                && fixture.refreshed.load(Ordering::SeqCst) > 0
+        },
+    );
+    assert!(
+        has_modal(ui, &client),
+        "старый ответ не закрывает новый диалог"
+    );
+    click(ui, CANCEL);
+    assert!(is_panel_close_focused(ui, &client));
+    assert_eq!(fixture.deletes.load(Ordering::SeqCst), 1);
+
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

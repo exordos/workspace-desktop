@@ -28,6 +28,7 @@ pub(super) struct ExternalAccounts {
     session: AccountSession,      // Вход, которому принадлежат запросы этой страницы.
     focus: FocusHandle,           // Фокус кнопки повтора чтения.
     state: LoadState,             // Результат последнего чтения.
+    load_revision: u64,           // Номер последнего запроса списка.
     saving: bool,                 // Команда уже отправлена, даже если оверлей закрыли.
     notice: Option<(&'static str, &'static str)>, // Подпись результата записи и её метка в тестах.
 }
@@ -63,12 +64,13 @@ impl ExternalAccounts {
         session: AccountSession,
         cx: &mut Context<Self>,
     ) -> Self {
-        let page = Self {
+        let mut page = Self {
             host,
             runtime,
             session,
             focus: cx.focus_handle().tab_stop(true),
             state: LoadState::Loading,
+            load_revision: 0,
             saving: false,
             notice: None,
         };
@@ -77,7 +79,9 @@ impl ExternalAccounts {
     }
 
     /// Читает страницы по серверному маркеру, не показывая пользователю счётчик страниц.
-    fn load(&self, cx: &Context<Self>) {
+    fn load(&mut self, cx: &Context<Self>) {
+        self.load_revision = self.load_revision.wrapping_add(1);
+        let revision = self.load_revision;
         let runtime = self.runtime.clone();
         let session = self.session.clone();
         cx.spawn(async move |view, cx| {
@@ -104,6 +108,10 @@ impl ExternalAccounts {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                // Ответ старого чтения может ещё содержать уже отвязанную запись.
+                if view.load_revision != revision {
+                    return;
+                }
                 view.state = match result {
                     Ok(Ok(accounts)) => LoadState::Ready(
                         accounts
@@ -203,9 +211,17 @@ impl ExternalAccounts {
         cx.notify();
     }
 
+    /// Проверяет, принадлежит ли кнопка открытия диалога строке обновляемого списка.
+    fn owns_row_focus(&self, opener: &FocusHandle) -> bool {
+        let LoadState::Ready(rows) = &self.state else {
+            return false;
+        };
+        rows.iter()
+            .any(|row| row.focus == *opener || row.unlink_focus == *opener)
+    }
+
     /// Обновляет список после отвязки и убирает кнопки старого снимка на время чтения.
     fn reload_after_unlink(&mut self, cx: &mut Context<Self>) {
-        self.saving = false;
         self.notice = Some(("desktop.profile.zulipUnlinked", "profile-zulip-unlinked"));
         self.state = LoadState::Loading;
         self.load(cx);
