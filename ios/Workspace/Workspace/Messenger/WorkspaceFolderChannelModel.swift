@@ -70,6 +70,7 @@ struct WorkspaceFolderChannelChannel: Identifiable, Equatable, Sendable {
     let lastMessageAt: Date?
     let unreadCount: UInt64?
     let topics: [WorkspaceFolderChannelTopic]
+    var author: String? = nil
 }
 
 /// Данные строки темы. Отсутствие счётчика означает неизвестное значение.
@@ -79,6 +80,8 @@ struct WorkspaceFolderChannelTopic: Identifiable, Equatable, Sendable {
     let preview: String?
     let lastMessageAt: Date?
     let unreadCount: UInt64?
+    var author: String? = nil
+    var color: UInt32? = nil
     var notificationMode: MobileTopicNotificationMode? = nil
     var notificationChoices: [MobileTopicNotificationMode] = []
 }

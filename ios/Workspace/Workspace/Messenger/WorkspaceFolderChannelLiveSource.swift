@@ -90,6 +90,13 @@ private extension WorkspaceFolderChannelFolder {
     }
 }
 
+private func workspacePreviewAuthor(_ author: MobilePreviewAuthor) -> String {
+    switch author {
+    case .own: String(localized: "You")
+    case let .named(name): name
+    }
+}
+
 private extension WorkspaceFolderChannelRow {
     /// Сохраняет разные маршруты личных чатов и каналов.
     init?(mobile: MobileFolderRow) {
@@ -111,7 +118,8 @@ private extension WorkspaceFolderChannelRow {
                 preview: mobile.preview,
                 lastMessageAt: date,
                 unreadCount: mobile.unread,
-                topics: mobile.topics.compactMap(WorkspaceFolderChannelTopic.init(mobile:))
+                topics: mobile.topics.compactMap(WorkspaceFolderChannelTopic.init(mobile:)),
+                author: mobile.author.map(workspacePreviewAuthor)
             ))
         }
     }
@@ -127,6 +135,8 @@ private extension WorkspaceFolderChannelTopic {
             preview: mobile.preview,
             lastMessageAt: mobile.lastMessageAt.flatMap(workspaceMessengerDate),
             unreadCount: mobile.unread,
+            author: mobile.author.map(workspacePreviewAuthor),
+            color: mobile.color,
             notificationMode: mobile.notificationMode,
             notificationChoices: mobile.notificationChoices
         )

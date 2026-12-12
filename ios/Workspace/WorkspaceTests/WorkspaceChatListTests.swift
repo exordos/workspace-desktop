@@ -1,9 +1,17 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import Workspace
 
 @MainActor
 final class WorkspaceChatListTests: XCTestCase {
+    func testMessengerListFontsAreRegistered() throws {
+        for name in ["Inter-Regular", "Inter-Medium"] {
+            let font = try XCTUnwrap(UIFont(name: name, size: 14), "Шрифт списка должен быть доступен приложению")
+            XCTAssertEqual(font.fontName, name)
+        }
+    }
+
     func testOnlyReadySnapshotConfirmsEmptyList() async throws {
         let feed = TestChatListFeed()
         let scopeID = scope()
