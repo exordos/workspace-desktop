@@ -107,22 +107,67 @@ pub(in crate::storage) fn apply_read_event(
         return Ok(Vec::new());
     }
     let revision = advance(connection, owner, false)?;
+    // Для сигнала чтения достаточно размещения. История может ещё не иметь времени и тела.
+    let mut placement = connection.prepare_cached(
+        "SELECT message.stream_id, message.topic_id, flags.is_read
+         FROM sync_messages AS message
+         LEFT JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         WHERE message.account_id = ?1 AND message.server = ?2 AND message.organization_id = ?3
+           AND message.project_id = ?4 AND message.user_id = ?5 AND message.message_id = ?6
+           AND message.stream_id IS NOT NULL AND message.topic_id IS NOT NULL",
+    )?;
     let mut scopes = std::collections::HashSet::new();
     for &(id, read) in flags {
-        if message_revision(connection, owner, &id.to_string())?.deleted {
+        let message_id = id.to_string();
+        if message_revision(connection, owner, &message_id)?.deleted {
             continue;
         }
-        let current = history_message(connection, owner, id)?;
-        if let Some(message) = &current
-            && scope.is_some_and(|scope| !contains(scope, message))
+        let current = placement
+            .query_row(
+                params![
+                    owner.account_id.0,
+                    owner.server,
+                    owner.organization_id,
+                    owner.project_id,
+                    owner.user_id,
+                    message_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(stream, topic, previous)| {
+                let stream_id =
+                    Uuid::parse_str(&stream).map_err(|_| StorageError::InvalidHistoryPage)?;
+                let topic_id =
+                    Uuid::parse_str(&topic).map_err(|_| StorageError::InvalidHistoryPage)?;
+                Ok::<_, StorageError>((
+                    HistoryScope {
+                        stream_id,
+                        topic_id: Some(topic_id),
+                    },
+                    previous,
+                ))
+            })
+            .transpose()?;
+        if let Some((address, _)) = current
+            && scope.is_some_and(|scope| {
+                scope.stream_id != address.stream_id
+                    || scope.topic_id.is_some() && scope.topic_id != address.topic_id
+            })
         {
             continue;
         }
         write_read(connection, owner, id, read, revision, None)?;
-        if let Some(message) = current
-            && message.read != Some(read)
+        if let Some((address, previous)) = current
+            && previous != Some(read)
         {
-            scopes.insert(message_scope(&message));
+            scopes.insert(address);
         }
     }
     let mut scopes: Vec<_> = scopes.into_iter().collect();

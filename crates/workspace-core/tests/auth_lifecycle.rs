@@ -1538,7 +1538,7 @@ fn notification_flags_require_every_delivery_in_the_exact_topic_and_owner() {
                     stream_id: stream.to_string(),
                     topic_id: topic.to_string(),
                 }),
-                metadata: Some(HistoryMetadata {
+                metadata: (id == second).then(|| HistoryMetadata {
                     author_id: Some(Uuid::from_u128(21)),
                     created_at: HistoryTime::parse("2026-01-01T10:00:00Z").unwrap(),
                     updated_at: None,
@@ -1555,6 +1555,7 @@ fn notification_flags_require_every_delivery_in_the_exact_topic_and_owner() {
             .notification_messages_read(&owner, active, scope, &ids)
             .unwrap()
     );
+    let mut updates = sync.subscribe();
     for (version, id) in [(3, first), (4, second)] {
         sync.apply(
             &owner,
@@ -1563,17 +1564,52 @@ fn notification_flags_require_every_delivery_in_the_exact_topic_and_owner() {
             Event::HistoryRead {
                 cursor: cursor(version),
                 flags: vec![(id, true)],
-                scope: Some(scope),
+                scope: (id == second).then_some(scope),
                 revalidate: false,
             },
         )
         .unwrap();
+        assert_eq!(
+            updates.try_recv().unwrap().change,
+            SyncChange::ActivityChanged
+        );
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SyncUpdate {
+                context: owner.clone(),
+                generation: active,
+                change: SyncChange::HistoryReadChanged { scope },
+            },
+        );
+        assert!(updates.try_recv().is_err());
         assert_eq!(
             sync.notification_messages_read(&owner, active, scope, &ids)
                 .unwrap(),
             id == second
         );
     }
+    sync.apply(
+        &owner,
+        active,
+        "messenger",
+        Event::HistoryRead {
+            cursor: cursor(5),
+            flags: vec![(first, false)],
+            scope: Some(other_scope),
+            revalidate: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        updates.try_recv().unwrap().change,
+        SyncChange::ActivityChanged
+    );
+    assert!(updates.try_recv().is_err());
+    assert!(
+        sync.notification_messages_read(&owner, active, scope, &[first])
+            .unwrap()
+    );
+
     assert!(
         !sync
             .notification_messages_read(&owner, active, other_scope, &ids)
