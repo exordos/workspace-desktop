@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 use workspace_core::{
     auth::SessionStatus,
-    bootstrap::{ChatList, ChatLists},
+    bootstrap::{ChatList, ChatListStatus, ChatLists},
     context::{AccountId, OwnerContext, SessionGeneration},
     messenger::{FolderSnapshot, activity::ActivityMessage, catalog::Chat},
     notification_target::NotificationTarget,
@@ -31,6 +31,13 @@ pub enum ShellEffect {
     ShowNotification(NotificationClick),   // Попросить ОС показать баннер без текста сообщения.
     ReloadConversation(ConversationAddress), // Перечитать историю после пропуска событий.
     ConversationUpdated(ConversationAddress, Box<SyncUpdate>), // Передать событие владельцу экрана истории.
+}
+
+/// Описывает, что должна сделать очередь с ещё не обработанной ссылкой.
+pub(super) enum DeepLinkResolution {
+    Pending(Option<AccountSession>), // Ждёт вход или каталог; Some фиксирует поколение владельца.
+    Rejected,                        // Цель отсутствует, контекст изменился или выбор неоднозначен.
+    Opened(ShellEffect),             // Цель проверена и готова к обычному переходу.
 }
 
 /// Хранит состояние окна независимо от фонового исполнителя и разметки GPUI.
@@ -131,57 +138,127 @@ impl Shell {
                     .then_some(ShellEffect::RetryCatalog(session))
             }
             ShellAction::NotificationClicked(click) => self.request_notification(click),
-            ShellAction::OpenDeepLink(target) => self.open_deep_link(target),
+            ShellAction::OpenDeepLink(target) => match self.resolve_deep_link(&target, None) {
+                DeepLinkResolution::Opened(effect) => Some(effect),
+                DeepLinkResolution::Pending(_) | DeepLinkResolution::Rejected => None,
+            },
         }
     }
 
-    /// Открывает только существующую цель в одном активном входе с точными организацией и проектом.
-    fn open_deep_link(&mut self, target: DeepLinkTarget) -> Option<ShellEffect> {
+    /// Ждёт загрузку точного входа и каталога, не перепривязывая ссылку к новому поколению.
+    pub(super) fn resolve_deep_link(
+        &mut self,
+        target: &DeepLinkTarget,
+        expected: Option<&AccountSession>,
+    ) -> DeepLinkResolution {
         let matches = self
             .accounts
             .iter()
             .filter(|account| {
                 let owner = &account.session.owner;
-                account.status == SessionStatus::Active
-                    && owner.organization_id == target.organization_id
+                matches!(
+                    account.status,
+                    SessionStatus::Active
+                        | SessionStatus::Restoring
+                        | SessionStatus::TemporarilyUnavailable
+                ) && owner.organization_id == target.organization_id
                     && owner.project_id == target.project_id
             })
             .collect::<Vec<_>>();
-        let [account] = matches.as_slice() else {
-            log::debug!("event=deeplink_rejected reason=missing_or_ambiguous_target");
-            return None;
+        let session = if let Some(expected) = expected {
+            let Some(account) = matches.iter().find(|account| account.session == *expected) else {
+                log::debug!("event=deeplink_rejected reason=session_changed");
+                return DeepLinkResolution::Rejected;
+            };
+            if matches.len() > 1 {
+                let active = matches
+                    .iter()
+                    .filter(|account| account.status == SessionStatus::Active)
+                    .count();
+                if active > 1
+                    || matches.iter().any(|account| {
+                        account.session != *expected
+                            && account.status == SessionStatus::TemporarilyUnavailable
+                    })
+                {
+                    log::debug!("event=deeplink_rejected reason=ambiguous_context");
+                    return DeepLinkResolution::Rejected;
+                }
+                return DeepLinkResolution::Pending(Some(expected.clone()));
+            }
+            account.session.clone()
+        } else {
+            match matches.as_slice() {
+                [] => {
+                    log::debug!("event=deeplink_rejected reason=context_unavailable");
+                    return DeepLinkResolution::Rejected;
+                }
+                [account] => account.session.clone(),
+                accounts => {
+                    let active = accounts
+                        .iter()
+                        .filter(|account| account.status == SessionStatus::Active)
+                        .collect::<Vec<_>>();
+                    if active.len() > 1
+                        || accounts
+                            .iter()
+                            .any(|account| account.status == SessionStatus::TemporarilyUnavailable)
+                    {
+                        log::debug!("event=deeplink_rejected reason=ambiguous_context");
+                        return DeepLinkResolution::Rejected;
+                    }
+                    return DeepLinkResolution::Pending(
+                        active.first().map(|account| account.session.clone()),
+                    );
+                }
+            }
         };
-        let session = account.session.clone();
-        let chats = session.catalog_chats(
-            self.catalogs
-                .get(&session.owner)
-                .filter(|catalog| catalog.generation == session.generation),
-            self.folders.get(&session.owner).map(Arc::as_ref),
-        );
-        if !chats.is_some_and(|chats| {
-            chats.iter().any(|chat| {
-                chat.id == target.stream_id
-                    && target
-                        .topic_id
-                        .is_none_or(|topic_id| chat.topics.iter().any(|topic| topic.id == topic_id))
-            })
-        }) {
-            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
-            return None;
+        match self
+            .accounts
+            .iter()
+            .find(|account| account.session == session)
+            .map(|account| account.status)
+        {
+            Some(SessionStatus::Restoring) => {
+                return DeepLinkResolution::Pending(Some(session));
+            }
+            Some(SessionStatus::Active) => {}
+            _ => return DeepLinkResolution::Rejected,
         }
+        let Some(catalog) = self.catalogs.get(&session.owner) else {
+            return DeepLinkResolution::Pending(Some(session));
+        };
+        if catalog.generation != session.generation || catalog.status == ChatListStatus::Loading {
+            return DeepLinkResolution::Pending(Some(session));
+        }
+        let Some(chats) = session.catalog_chats(
+            Some(catalog),
+            self.folders.get(&session.owner).map(Arc::as_ref),
+        ) else {
+            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
+            return DeepLinkResolution::Rejected;
+        };
+        let reference = match target.topic_id {
+            Some(topic_id) => ConversationReference::Topic {
+                stream_id: Some(target.stream_id),
+                topic_id,
+            },
+            None => ConversationReference::Stream(target.stream_id),
+        };
+        let Some(scope) = reference_scope(chats, reference) else {
+            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
+            return DeepLinkResolution::Rejected;
+        };
         let route = ChatRoute {
             owner: session.owner.clone(),
-            scope: HistoryScope {
-                stream_id: target.stream_id,
-                topic_id: target.topic_id,
-            },
+            scope,
             entry: ChatEntry::Latest,
         };
         self.begin_navigation();
         self.preferred = None;
         self.selected = Some(session.clone());
         log::debug!("gpui_shell op_id={} event=deeplink_opened", self.revision.0);
-        Some(self.open_conversation(route, session.generation))
+        DeepLinkResolution::Opened(self.open_conversation(route, session.generation))
     }
 
     /// Применяет снимки и обновления после их доставки на поток окна.

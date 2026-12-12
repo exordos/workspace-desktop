@@ -61,8 +61,15 @@ fn deep_link_opens_an_existing_stream_without_a_topic() {
                 id: STREAM,
                 name: "Канал".into(),
                 direct: false,
-                topics: Vec::new(),
-                metadata: Default::default(),
+                topics: vec![Topic {
+                    id: DIRECT_TOPIC,
+                    name: "Общая тема".into(),
+                    metadata: Default::default(),
+                }],
+                metadata: workspace_core::messenger::catalog::ChatMetadata {
+                    default_topic_id: Some(DIRECT_TOPIC),
+                    ..Default::default()
+                },
             }])),
         },
     )])));
@@ -76,9 +83,107 @@ fn deep_link_opens_an_existing_stream_without_a_topic() {
         shell.handle_action(ShellAction::OpenDeepLink(target)),
         Some(ShellEffect::OpenConversation(address))
             if address.route.scope.stream_id == STREAM
-                && address.route.scope.topic_id.is_none()
+                && address.route.scope.topic_id == Some(DIRECT_TOPIC)
                 && address.route.entry == ChatEntry::Latest
     ));
+}
+
+/// Оставляет ссылку в ожидании при пустом каталоге и открывает её после свежего снимка.
+#[test]
+fn deep_link_waits_for_a_loading_catalog_then_uses_its_default_topic() {
+    let active = account("delayed", 7);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![active.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        active.session.owner.clone(),
+        ChatList {
+            generation: active.session.generation,
+            status: ChatListStatus::Loading,
+            chats: None,
+        },
+    )])));
+    let before = shell.selected().cloned();
+    let revision = shell.revision;
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    let DeepLinkResolution::Pending(Some(expected)) = shell.resolve_deep_link(&target, None) else {
+        panic!("ссылка ждёт каталог")
+    };
+    assert_eq!(shell.selected().cloned(), before);
+    assert_eq!(shell.revision, revision);
+
+    let channel = Chat {
+        id: STREAM,
+        name: "Канал".into(),
+        direct: false,
+        topics: vec![Topic {
+            id: DIRECT_TOPIC,
+            name: "Общая тема".into(),
+            metadata: Default::default(),
+        }],
+        metadata: workspace_core::messenger::catalog::ChatMetadata {
+            default_topic_id: Some(DIRECT_TOPIC),
+            ..Default::default()
+        },
+    };
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        active.session.owner.clone(),
+        ChatList {
+            generation: active.session.generation,
+            status: ChatListStatus::Ready,
+            chats: Some(Arc::new([channel])),
+        },
+    )])));
+    let DeepLinkResolution::Opened(ShellEffect::OpenConversation(address)) =
+        shell.resolve_deep_link(&target, Some(&expected))
+    else {
+        panic!("свежий каталог открывает цель")
+    };
+    assert_eq!(address.route.scope.topic_id, Some(DIRECT_TOPIC));
+    assert_eq!(address.route.entry, ChatEntry::Latest);
+}
+
+/// Отбрасывает ожидающую ссылку после смены поколения её уже выбранного входа.
+#[test]
+fn deep_link_does_not_move_to_a_new_session_generation() {
+    let first = account("generation", 1);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![first.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        first.session.owner.clone(),
+        ChatList {
+            generation: first.session.generation,
+            status: ChatListStatus::Loading,
+            chats: None,
+        },
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    let DeepLinkResolution::Pending(Some(expected)) = shell.resolve_deep_link(&target, None) else {
+        panic!("ссылка ждёт каталог")
+    };
+    let next = account("generation", 2);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![next.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        next.session.owner.clone(),
+        direct_catalog(&next.session, None),
+    )])));
+    let before = shell.selected().cloned();
+    let revision = shell.revision;
+    assert!(matches!(
+        shell.resolve_deep_link(&target, Some(&expected)),
+        DeepLinkResolution::Rejected
+    ));
+    assert_eq!(shell.selected().cloned(), before);
+    assert_eq!(shell.revision, revision);
 }
 
 /// Оставляет экран без изменений при неоднозначном аккаунте или недоступном разговоре.

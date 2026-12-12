@@ -203,12 +203,17 @@ pub(super) struct Client {
     restore_focus: Option<ReturnFocus>, // После закрытия формы вернуть фокус в рабочую область.
     ready: bool,             // Рабочий поток открыл профиль и подготовил подписки.
     received_accounts: bool, // Пришёл первый снимок аккаунтов, может быть пустым.
-    received_catalogs: bool, // Пришёл первый снимок доступности разговоров.
-    pending_deep_links: VecDeque<DeepLinkTarget>, // Ссылки ждут готовности аккаунтов и каталогов.
+    pending_deep_links: VecDeque<PendingDeepLink>, // Ссылки ждут готовности входа и каталога.
     startup_error: Option<StartupError>, // Безопасная причина сбоя открытия профиля.
     stopped: bool,           // Фоновая работа завершилась с ошибкой.
     _sidebar_subscription: Subscription, // Направляет команды каталога в оболочку.
     runtime_events: Option<Task<()>>, // Подписка живёт столько же, сколько окно.
+}
+
+/// Хранит цель, ожидающую доступный каталог без привязки к следующему поколению сессии.
+struct PendingDeepLink {
+    target: DeepLinkTarget,          // Проверенная цель из URL.
+    session: Option<AccountSession>, // Уже выбранный точный вход; смена поколения отменяет цель.
 }
 
 impl Client {
@@ -460,7 +465,6 @@ impl Client {
             restore_focus: None,
             ready: false,
             received_accounts: false,
-            received_catalogs: false,
             pending_deep_links: VecDeque::new(),
             startup_error: None,
             stopped: false,
@@ -530,22 +534,37 @@ impl Client {
             log::debug!("event=deeplink_rejected reason=invalid_url");
             return;
         };
-        self.pending_deep_links.push_back(target);
+        self.pending_deep_links.push_back(PendingDeepLink {
+            target,
+            session: None,
+        });
         self.open_ready_deep_links(cx);
     }
 
     /// Открывает ожидающие цели только после первых снимков авторизации и каталогов.
     #[cfg(target_os = "macos")]
     fn open_ready_deep_links(&mut self, cx: &mut Context<Self>) {
-        if !self.ready
-            || !self.workspace_allowed(cx)
-            || !self.received_accounts
-            || !self.received_catalogs
-        {
+        if !self.ready || !self.workspace_allowed(cx) || !self.received_accounts {
             return;
         }
-        while let Some(target) = self.pending_deep_links.pop_front() {
-            self.handle_action(ShellAction::OpenDeepLink(target), cx);
+        let count = self.pending_deep_links.len();
+        for _ in 0..count {
+            let Some(mut pending) = self.pending_deep_links.pop_front() else {
+                break;
+            };
+            match self
+                .shell
+                .resolve_deep_link(&pending.target, pending.session.as_ref())
+            {
+                super::shell::DeepLinkResolution::Pending(session) => {
+                    pending.session = session;
+                    self.pending_deep_links.push_back(pending);
+                }
+                super::shell::DeepLinkResolution::Rejected => {
+                    log::debug!("event=deeplink_discarded reason=target_unavailable");
+                }
+                super::shell::DeepLinkResolution::Opened(effect) => self.apply(Some(effect), cx),
+            }
         }
     }
 
@@ -589,7 +608,6 @@ impl Client {
                 );
             }
             RuntimeEvent::Catalog(catalogs) => {
-                self.received_catalogs = true;
                 let ready = catalogs
                     .values()
                     .filter(|catalog| {
