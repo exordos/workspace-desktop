@@ -1,0 +1,250 @@
+#if DEBUG
+import SwiftUI
+
+/// Начинает проверку в каталоге, не открывая рабочий профиль.
+struct WorkspaceHistoryFixture: View {
+    var body: some View {
+        let scope = WorkspaceSignedInScope(
+            context: .init(
+                accountId: "history-fixture",
+                organizationId: "history-fixture",
+                server: "https://workspace.example",
+                projectId: "design",
+                userId: "example-user"
+            ),
+            generation: 1,
+            projectName: "Design"
+        )
+        WorkspaceSignedInContent(
+            scope: scope,
+            chatSource: .fixture(scopeID: scope.id),
+            historySource: {
+                .fixture(
+                    route: $0,
+                    initialFailure: ProcessInfo.processInfo.arguments.contains("--history-fixture-retry"),
+                    attachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-attachments"),
+                    receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment")
+                )
+            },
+            sections: [.messenger, .project]
+        )
+    }
+}
+
+extension WorkspaceHistorySource {
+    /// Первый чат содержит две страницы, второй подтверждает пустую историю.
+    static func fixture(
+        route: WorkspaceHistoryRoute,
+        initialFailure: Bool = false,
+        attachments: Bool = false,
+        receivedAttachments: Bool = false
+    ) -> Self {
+        let policy: WorkspaceAttachmentPolicy? = attachments ? .init(maxBytes: 25 * 1024 * 1024) : nil
+        return Self(attachmentPolicy: policy) {
+            let fixture = HistoryFixtureFeed(route: route, receivedAttachments: receivedAttachments)
+            await fixture.start(failed: initialFailure)
+            let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
+            if attachments {
+                startUpload = { staged in HistoryFixtureUpload.start(staged, destination: fixture) }
+            } else {
+                startUpload = nil
+            }
+            return WorkspaceHistorySubscription(
+                next: {
+                    var iterator = fixture.feed.stream.makeAsyncIterator()
+                    return await iterator.next()
+                },
+                close: { fixture.feed.continuation.finish() },
+                loadOlder: { await fixture.loadOlder() },
+                retry: { await fixture.start(failed: false) },
+                sendText: { try await fixture.sendText($0) },
+                toggleReaction: { try await fixture.toggleReaction(id: $0, emojiID: $1) },
+                startAttachmentUpload: startUpload,
+                receivedAttachmentPreview: receivedAttachments ? .init(acquire: { target in
+                    try await fixture.preview(target)
+                }) : nil,
+                editText: { try await fixture.editText(id: $0, expectedBody: $1, expectedUpdatedAt: $2, text: $3) }
+            )
+        }
+    }
+}
+
+/// Имитирует загрузку обычного вложения.
+private enum HistoryFixtureUpload {
+    static func start(_ staged: WorkspaceStagedAttachment, destination: HistoryFixtureFeed) -> WorkspaceAttachmentUpload {
+        let filename = staged.filename
+        let byteCount = staged.byteCount
+        let stream = AsyncStream<WorkspaceAttachmentUploadUpdate>.makeStream()
+        let worker = Task {
+            defer { stream.continuation.finish() }
+            for step in 0..<4 {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+                stream.continuation.yield(.uploading(loadedBytes: byteCount * UInt64(step) / 4, totalBytes: byteCount))
+            }
+            stream.continuation.yield(.ready)
+        }
+        return .init(
+            next: {
+                var iterator = stream.stream.makeAsyncIterator()
+                return await iterator.next()
+            },
+            cancel: {
+                worker.cancel()
+                stream.continuation.finish()
+            },
+            send: { markdown in
+                let body = markdown.isEmpty ? filename : "\(markdown)\n\(filename)"
+                return try await destination.sendText(body)
+            }
+        )
+    }
+}
+
+/// Посылает полное окно в том же порядке, что и ядро.
+private actor HistoryFixtureFeed {
+    let feed = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
+    private static let attachment = WorkspaceReceivedAttachment(id: "fixture-received-file", displayName: "Project brief.txt")
+    private let route: WorkspaceHistoryRoute
+    private let receivedAttachments: Bool
+    private var hasOlderPage = true
+    private var status: WorkspaceHistorySnapshot.Status = .loading
+    private var outgoing: [WorkspaceHistoryRow] = []
+    private var changedRows: [String: WorkspaceHistoryRow] = [:]
+    private var visibleRows: [WorkspaceHistoryRow] = []
+
+    init(route: WorkspaceHistoryRoute, receivedAttachments: Bool) {
+        self.route = route
+        self.receivedAttachments = receivedAttachments
+    }
+
+    /// Отдаёт временную копию только для ссылки из текущего снимка фикстуры.
+    func preview(_ target: WorkspaceReceivedAttachmentTarget) throws -> WorkspaceReceivedAttachmentLease {
+        guard target.route == route, status == .ready,
+              let row = visibleRows.first(where: { $0.id == target.messageID }),
+              let attachment = row.receivedAttachments.first(where: { $0.id == target.referenceID }) else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let url = directory.appendingPathComponent(attachment.displayName)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            let bytes = Data("Synthetic attachment preview.".utf8)
+            try bytes.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        return .init(fileURL: url, release: { try? FileManager.default.removeItem(at: directory) })
+    }
+
+    /// Показывает ошибку или последнюю страницу чата.
+    func start(failed: Bool) {
+        publish(status: failed ? .failed : .ready)
+    }
+
+    /// Добавляет ранние сообщения в начало окна.
+    func loadOlder() {
+        hasOlderPage = false
+        publish(status: .ready)
+    }
+
+    /// Имитирует приём в очередь и доставку под тем же UUID внутри локальной фикстуры.
+    func sendText(_ markdown: String) throws -> String {
+        guard status == .ready else { throw WorkspaceTextComposerFailure.unavailable }
+        let id = UUID().uuidString
+        outgoing.append(.init(
+            id: id, body: markdown, sentAt: nil, direction: .outgoing, delivery: .waiting
+        ))
+        publish(status: .ready)
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .sending)
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .confirmed)
+        }
+        return id
+    }
+
+    private func updateDelivery(_ id: String, to delivery: WorkspaceHistoryRow.Delivery) {
+        guard let index = outgoing.firstIndex(where: { $0.id == id }) else { return }
+        let row = outgoing[index]
+        outgoing[index] = .init(
+            id: row.id,
+            body: row.body,
+            sentAt: delivery == .confirmed ? Date() : nil,
+            direction: row.direction,
+            delivery: delivery,
+            editable: delivery == .confirmed && row.receivedAttachments.isEmpty,
+            receivedAttachments: row.receivedAttachments
+        )
+        publish(status: status)
+    }
+
+    /// Меняет реакцию в синтетическом снимке для проверки обоих направлений.
+    func toggleReaction(id: String, emojiID: String) throws {
+        guard status == .ready, var row = visibleRows.first(where: { $0.id == id }),
+              row.delivery == .confirmed else { throw WorkspaceMessageActionFailure.unavailable }
+        let current = row.reactions.first { $0.id == emojiID }
+        let isOwn = current?.isOwn == true
+        let count = (current?.count ?? 0) + (isOwn ? -1 : 1)
+        row.reactions.removeAll { $0.id == emojiID }
+        if count > 0 {
+            row.reactions.append(.init(emoji: .init(serverID: emojiID), count: count, isOwn: !isOwn))
+        }
+        changedRows[id] = row
+        publish(status: status)
+    }
+
+    /// Правит одну синтетическую строку с проверкой исходного текста и версии.
+    func editText(id: String, expectedBody: String, expectedUpdatedAt: String?, text: String) throws {
+        guard status == .ready, let row = visibleRows.first(where: { $0.id == id }), row.editable else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        guard row.body == expectedBody, row.updatedAt == expectedUpdatedAt else {
+            throw WorkspaceMessageActionFailure.stale
+        }
+        changedRows[id] = .init(
+            id: row.id, body: text, sentAt: row.sentAt, direction: row.direction, delivery: row.delivery,
+            reactions: row.reactions, editable: true, updatedAt: UUID().uuidString
+        )
+        publish(status: status)
+    }
+
+    /// Идентификаторы строк второй страницы совпадают при повторной публикации.
+    private func publish(status: WorkspaceHistorySnapshot.Status) {
+        self.status = status
+        let populatedRoute = switch route.conversation {
+        case let .direct(chatID): chatID.rawValue == "fixture-1"
+        case .topic: true
+        }
+        let hasMessages = populatedRoute && status == .ready
+        let rows: [WorkspaceHistoryRow] = hasMessages ? ((hasOlderPage ? 21 : 1)...40).map { number in
+            let body = switch number {
+            case 39: "I’ll send the review notes here."
+            case 40: "The build is ready for review."
+            default: "Example message \(number)"
+            }
+            return WorkspaceHistoryRow(
+                id: "fixture-message-\(number)",
+                body: body,
+                sentAt: Date(timeIntervalSince1970: 1_767_264_000 + Double(number * 60)),
+                direction: number.isMultiple(of: 2) ? .incoming : .outgoing,
+                delivery: .confirmed,
+                reactions: number == 40 ? [.init(emoji: .init(serverID: "thumbs_up"), count: 2, isOwn: false)] : [],
+                editable: !number.isMultiple(of: 2),
+                receivedAttachments: number == 40 && receivedAttachments ? [Self.attachment] : []
+            )
+        } : []
+        visibleRows = (rows + outgoing).map { changedRows[$0.id] ?? $0 }
+        feed.continuation.yield(.init(
+            route: route,
+            status: status,
+            older: hasMessages && hasOlderPage ? .available : .end,
+            composer: status == .ready ? .ready : .checking,
+            rows: visibleRows
+        ))
+    }
+}
+#endif

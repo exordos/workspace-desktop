@@ -42,6 +42,13 @@ pub enum ReactionError {
     Rejected(u16), // Мутация отклонена сервером.
 }
 
+/// Ограничивает проверку серверной строки форматом, который умеет показывать клиент.
+#[derive(Clone, Copy)]
+enum ReactionTarget {
+    Supported(MessageTarget), // Markdown или защищённое сообщение.
+    Markdown(MessageTarget),  // Только открытая строка.
+}
+
 impl MessengerSource {
     /// Переключает факт текущего пользователя в точном размещении открытой истории.
     pub async fn toggle_message_reaction(
@@ -53,6 +60,52 @@ impl MessengerSource {
         target: MessageTarget,
         emoji: &str,
     ) -> Result<ReactionToggle, ReactionError> {
+        self.toggle_reaction(
+            auth,
+            sync,
+            owner,
+            generation,
+            ReactionTarget::Supported(target),
+            emoji,
+        )
+        .await
+    }
+
+    /// Переключает реакцию только если сервер всё ещё подтверждает открытый Markdown.
+    pub async fn toggle_markdown_message_reaction(
+        &self,
+        auth: &Auth,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        emoji: &str,
+    ) -> Result<ReactionToggle, ReactionError> {
+        self.toggle_reaction(
+            auth,
+            sync,
+            owner,
+            generation,
+            ReactionTarget::Markdown(target),
+            emoji,
+        )
+        .await
+    }
+
+    /// Использует общий запрос реакции с нужной проверкой формата исходной строки.
+    async fn toggle_reaction(
+        &self,
+        auth: &Auth,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        placement: ReactionTarget,
+        emoji: &str,
+    ) -> Result<ReactionToggle, ReactionError> {
+        let (target, markdown_only) = match placement {
+            ReactionTarget::Supported(target) => (target, false),
+            ReactionTarget::Markdown(target) => (target, true),
+        };
         let emoji = emoji.trim();
         if !target.is_valid() || !valid_reaction_emoji(emoji) {
             return Err(ReactionError::InvalidInput);
@@ -64,7 +117,10 @@ impl MessengerSource {
         let token = auth
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
-        let validated = self.rest.check_reaction_target(owner, &token, target).await;
+        let validated = self
+            .rest
+            .check_reaction_target(owner, &token, target, markdown_only)
+            .await;
         auth.with_active_generation(owner, generation, || ())?;
         validated?;
 

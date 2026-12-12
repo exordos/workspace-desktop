@@ -27,19 +27,19 @@ use crate::{
         message_actions::{MessageTarget, PollVote},
         quick_reactions::{self, QuickReactionUsage},
         quote::QuoteSourceFence,
-        send::PlainSendTarget,
+        send::{CurrentPlainSendTarget, PlainSendTarget},
     },
     notification_target::{NotificationTarget, NotificationTargetError},
     storage::{
         AvatarEvent, ConfirmedEdit, Cursor, DeliveryStatus, DraftAccess, DraftOpening, DraftScope,
-        DraftVersion, DraftWriteOutcome, EncryptedEditVersion, EventReadMarks, EventWrite,
-        FolderChange, HistoryChange, HistoryMessage, HistoryMetadata, HistoryPageEdges,
-        HistoryPageGuard, HistoryPageOutcome, HistoryPageTarget, HistoryReadFence,
-        HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryStarFence, HistoryTime,
-        HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage,
-        KeyServicePayload, Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft,
-        PollCreationChange, PollVoteFence, PreparedSend, PreparedSendBody, StarCheck,
-        StarConfirmation, StarEvent, Storage, StorageError,
+        DraftVersion, DraftWriteOutcome, EventReadMarks, EventWrite, FolderChange, HistoryChange,
+        HistoryMessage, HistoryMetadata, HistoryPageEdges, HistoryPageGuard, HistoryPageOutcome,
+        HistoryPageTarget, HistoryReadFence, HistoryReadGuard, HistoryReadRow, HistoryScope,
+        HistoryStarFence, HistoryTime, HistoryWindow, KeyRequestCursor, KeyRequestPage,
+        KeyResponseCursor, KeyResponsePage, KeyServicePayload, Message, MessageBody,
+        MessageEditVersion, MessagePlacement, OutboxEntry, PlaintextDraft, PollCreationChange,
+        PollVoteFence, PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent,
+        Storage, StorageError,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -318,6 +318,12 @@ pub(crate) struct ForwardPermit<'a> {
     pub originals: &'a [(HistoryMessage, QuoteSourceFence)], // Тела и ревизии проверенных оригиналов.
     pub streams: &'a FragmentOriginsPermit, // Разрешения чатов источников и получателя.
     pub destination_revision: i64,          // Версия доступа к точной теме назначения.
+}
+
+/// Дополнительные условия, проверяемые под блокировкой Auth при записи тела.
+enum SendPermit<'a> {
+    Plain(&'a DraftAccess), // Ревизия отзыва проверенной темы обычного сообщения.
+    Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
 }
 
 /// Проверяет право сессии на запись и передаёт события в хранилище.
@@ -984,24 +990,24 @@ impl Sync {
     }
 
     /// Закрепляет действующую версию строки, которую показал редактор, перед PUT.
-    pub(crate) fn prepare_encrypted_edit(
+    pub(crate) fn prepare_message_edit(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
         expected: &HistoryMessage,
-    ) -> Result<Option<EncryptedEditVersion>, SyncError> {
+    ) -> Result<Option<MessageEditVersion>, SyncError> {
         Ok(self.auth.with_active_generation(owner, generation, || {
-            self.storage.prepare_encrypted_edit(owner, expected)
+            self.storage.prepare_message_edit(owner, expected)
         })??)
     }
 
     /// Публикует подтверждённую правку точной строки без продвижения курсора журнала.
-    pub(crate) fn confirm_encrypted_edit(
+    pub(crate) fn confirm_message_edit(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
         expected: &HistoryMessage,
-        version: EncryptedEditVersion,
+        version: MessageEditVersion,
         confirmed: &HistoryMessage,
     ) -> Result<bool, SyncError> {
         self.auth.with_active_generation(owner, generation, || {
@@ -1009,7 +1015,7 @@ impl Sync {
                 owner,
                 || {
                     self.storage
-                        .confirm_encrypted_edit(owner, expected, version, confirmed)
+                        .confirm_message_edit(owner, expected, version, confirmed)
                 },
                 |origin, _, outcome| {
                     *outcome == ConfirmedEdit::Applied && origin.id == confirmed.id
@@ -1384,6 +1390,30 @@ impl Sync {
         )
     }
 
+    /// Готовит проверенный открытый текст, пока точная тема сохраняет выданный доступ.
+    pub fn prepare_current_plain_send(
+        &self,
+        target: &CurrentPlainSendTarget,
+        markdown: String,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, access) = target.parts();
+        if markdown.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || (has_protected_draft(&markdown) && !target.literal_markers_allowed())
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        let (owner, generation, scope) = target.address();
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            None,
+            Some(SendPermit::Plain(access)),
+        )
+    }
+
     /// Сохраняет одну пересылку, пока каждый оригинал и тема назначения доступны.
     pub(crate) fn prepare_forward(
         &self,
@@ -1399,7 +1429,7 @@ impl Sync {
             scope,
             PreparedSendBody::Markdown(markdown),
             None,
-            Some(permit),
+            Some(SendPermit::Forward(permit)),
         )
     }
 
@@ -1411,7 +1441,7 @@ impl Sync {
         scope: DraftScope,
         body: PreparedSendBody,
         draft: Option<(&DraftAccess, DraftVersion)>,
-        forward: Option<ForwardPermit<'_>>,
+        permit: Option<SendPermit<'_>>,
     ) -> Result<PreparedSend, PrepareSendError> {
         let DraftScope {
             stream_id,
@@ -1419,7 +1449,7 @@ impl Sync {
         } = scope;
         self.auth
             .with_active_generation(owner, generation, || {
-                let save = || {
+                let save = |access: Option<&DraftAccess>| {
                     let canonical_id = uuid::Uuid::new_v4();
                     let message = PreparedSend {
                         canonical_id,
@@ -1430,7 +1460,7 @@ impl Sync {
                     };
                     if !self
                         .storage
-                        .save_prepared_send_with_draft(owner, &message, draft)
+                        .save_prepared_send_with_access(owner, &message, draft, access)
                         .map_err(SyncError::from)?
                     {
                         return Err(PrepareSendError::IdCollision);
@@ -1438,8 +1468,9 @@ impl Sync {
                     self.publish_send(owner, generation, &message);
                     Ok(message)
                 };
-                match forward {
-                    Some(permit) => permit
+                match permit {
+                    Some(SendPermit::Plain(access)) => save(Some(access)),
+                    Some(SendPermit::Forward(permit)) => permit
                         .streams
                         .with_current(|| {
                             // Auth держит блокировку владельца до сохранения. События истории
@@ -1461,10 +1492,10 @@ impl Sync {
                                     return Err(PrepareSendError::SourceChanged);
                                 }
                             }
-                            save()
+                            save(None)
                         })
                         .ok_or(PrepareSendError::SourceChanged)?,
-                    None => save(),
+                    None => save(None),
                 }
             })
             .map_err(SyncError::from)?

@@ -1,0 +1,411 @@
+import SwiftUI
+
+@main
+struct WorkspaceApp: App {
+    var body: some Scene {
+        WindowGroup {
+            #if DEBUG
+            if ProcessInfo.processInfo.arguments.contains("--design-system") {
+                designSystem
+            } else if ProcessInfo.processInfo.arguments.contains("--server-address-probe") {
+                LaunchProbe()
+            } else if ProcessInfo.processInfo.arguments.contains("--signed-in-shell") {
+                WorkspaceSignedInShellPreview()
+            } else if ProcessInfo.processInfo.arguments.contains("--folder-channel-fixture")
+                        || WorkspaceFolderChannelFixture.usesTopicLinkFixture {
+                WorkspaceFolderChannelFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--history-fixture") {
+                WorkspaceHistoryFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--audio-call-fixture") {
+                WorkspaceAudioCallFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--calendar-fixture") {
+                WorkspaceCalendarFixtureScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--mail-fixture") {
+                WorkspaceMailFixtureScreen()
+            } else if ProcessInfo.processInfo.arguments.contains("--auth-fixture") {
+                WorkspaceFixtureAuthFlow(configuration: .init(
+                    preconfigured: .init(title: "Example Workspace", origin: "workspace.example")
+                ))
+            } else {
+                WorkspaceSessionRoot()
+            }
+            #else
+            WorkspaceSessionRoot()
+            #endif
+        }
+    }
+
+    #if DEBUG
+    /// Открывает образцы компонентов для проверки в симуляторе.
+    private var designSystem: some View {
+        TabView {
+            WorkspaceTokensPreview()
+                .tabItem { Label("Основы", systemImage: "paintpalette") }
+            WorkspaceAuthControlsPreview()
+                .tabItem { Label("Поля и кнопки", systemImage: "rectangle.and.pencil.and.ellipsis") }
+            WorkspaceListComponentsPreview()
+                .tabItem { Label("Списки", systemImage: "list.bullet") }
+        }
+    }
+    #endif
+}
+
+/// Подключает экраны первого входа к координатору и к системной навигации.
+struct WorkspaceAuthFlow: View {
+    let coordinator: WorkspaceAuthCoordinator
+    var configuration = WorkspaceOrganizationScreen.Configuration()
+    var needsReauthentication = false
+
+    var body: some View {
+        NavigationStack(path: Binding(
+            get: { coordinator.navigationPath },
+            set: { coordinator.applyNavigationPath($0) }
+        )) {
+            organization
+                .safeAreaInset(edge: .top) {
+                    if needsReauthentication {
+                        Text("Your session expired. Sign in again.")
+                            .foregroundStyle(WorkspaceColors.secondaryText)
+                            .padding(WorkspaceMetrics.Auth.horizontalInset)
+                    }
+                }
+                .navigationDestination(for: WorkspaceAuthDestination.self) { destination in
+                    switch destination {
+                    case .credentials: credentials
+                    case .otp: otp
+                    case .projects: projects
+                    }
+                }
+        }
+    }
+
+    private var organization: some View {
+        @Bindable var coordinator = coordinator
+        return WorkspaceOrganizationScreen(
+            address: $coordinator.address,
+            configuration: configuration,
+            state: organizationState,
+            onSelect: { coordinator.selectOrganization($0) }
+        )
+    }
+
+    @ViewBuilder
+    private var credentials: some View {
+        @Bindable var coordinator = coordinator
+        if let origin = coordinator.organizationOrigin {
+            WorkspaceCredentialsScreen(
+                organization: .init(title: coordinator.organizationName, origin: origin),
+                email: $coordinator.email,
+                password: $coordinator.password,
+                state: credentialsState,
+                onSubmit: { coordinator.submitCredentials(email: $0, password: $1) },
+                onLeaveOrganization: { coordinator.goBack() }
+            )
+        }
+    }
+
+    private var otp: some View {
+        @Bindable var coordinator = coordinator
+        return WorkspaceOTPScreen(
+            code: $coordinator.otp,
+            state: coordinator.otpState,
+            onSubmit: { coordinator.submitOTP() },
+            onGoBack: { coordinator.goBack() }
+        )
+    }
+
+    private var projects: some View {
+        WorkspaceProjectScreen(
+            projects: coordinator.projects,
+            state: coordinator.projectState,
+            canGoBack: coordinator.canGoBack,
+            onSelect: { coordinator.selectProject($0) },
+            onRetry: { coordinator.retryProject() },
+            onBack: { coordinator.goBack() }
+        )
+    }
+
+    private var organizationState: WorkspaceOrganizationScreen.State {
+        switch coordinator.organizationState {
+        case .ready: .ready
+        case .checking: .checking
+        case .invalidAddress:
+            .invalidAddress(message: String(localized: "Enter a valid organization address."))
+        case .unavailable:
+            .unavailable(message: String(localized: "Check the address and try again.")) {
+                coordinator.retryOrganization()
+            }
+        }
+    }
+
+    private var credentialsState: WorkspaceCredentialsScreen.State {
+        switch coordinator.credentialsState {
+        case .ready: .ready
+        case .submitting: .submitting
+        case .invalidCredentials: .invalidCredentials
+        case .noProjects: .noProjects
+        case .unavailable:
+            .unavailable(message: String(localized: "Couldn’t sign in. Try again."))
+        }
+    }
+}
+
+/// Подключает к оболочке корни доступных разделов текущего проекта.
+struct WorkspaceSignedInContent: View {
+    let scope: WorkspaceSignedInScope
+    let chatSource: WorkspaceChatListSource
+    let historySource: (WorkspaceHistoryRoute) -> WorkspaceHistorySource
+    var folderSource: WorkspaceFolderChannelSource?
+    var mailSource: WorkspaceMailSource?
+    var calendarSource: WorkspaceCalendarSource?
+    var sections: [WorkspaceSignedInSection] = [.messenger, .project]
+    var topicLinkID: UUID?
+    var takeTopicLink: ((UUID, WorkspaceFolderChannelModel) -> WorkspaceFolderChannelTopicSelection?)?
+    var onSignOut: (() -> Void)?
+    var onShowAccounts: (() -> Void)?
+
+    var body: some View {
+        WorkspaceSignedInCatalog(content: self)
+            .id(scope.id)
+    }
+}
+
+/// Держит подписку на папки над стеком, пока открыт текущий вход.
+private struct WorkspaceSignedInCatalog: View {
+    let content: WorkspaceSignedInContent
+    @State private var folders: WorkspaceFolderChannelModel?
+
+    init(content: WorkspaceSignedInContent) {
+        self.content = content
+        _folders = State(initialValue: content.folderSource.map {
+            WorkspaceFolderChannelModel(scopeID: content.scope.id, source: $0)
+        })
+    }
+
+    var body: some View {
+        if let folders {
+            shell.modifier(WorkspaceFolderChannelObservation(model: folders))
+        } else {
+            shell
+        }
+    }
+
+    private var shell: some View {
+        WorkspaceSignedInShell(
+            scope: content.scope,
+            sections: content.sections,
+            topicLinkID: folders != nil && folders?.status != .loading ? content.topicLinkID : nil,
+            takeTopicLink: { id in
+                guard let folders else { return nil }
+                return content.takeTopicLink?(id, folders)
+            }
+        ) { section in
+            switch section {
+            case .project:
+                WorkspaceProjectSummary(
+                    scope: content.scope,
+                    onSignOut: content.onSignOut,
+                    onShowAccounts: content.onShowAccounts
+                )
+            case .messenger:
+                messenger
+            case .mail:
+                if let source = content.mailSource {
+                    WorkspaceMailScreen(scopeID: content.scope.id, source: source)
+                }
+            case .calendar:
+                if let source = content.calendarSource {
+                    WorkspaceCalendarScreen(scopeID: content.scope.id, source: source)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var messenger: some View {
+        let scopeID = content.scope.id
+        if let folders {
+            WorkspaceFolderChannelScreen(
+                scopeID: scopeID,
+                model: folders,
+                initialCatalog: {
+                    WorkspaceChatListScreen(
+                        scopeID: scopeID,
+                        source: content.chatSource,
+                        historySource: content.historySource,
+                        registersHistory: false
+                    )
+                },
+                topicDestination: { selection in
+                    topicHistory(selection)
+                }
+            )
+            .workspaceDirectHistory(scopeID: scopeID, source: content.historySource)
+        } else {
+            WorkspaceChatListScreen(scopeID: scopeID, source: content.chatSource, historySource: content.historySource)
+        }
+    }
+
+    /// Показывает одну тему с названием её канала в системной панели.
+    private func topicHistory(_ selection: WorkspaceFolderChannelTopicSelection) -> some View {
+        let route = WorkspaceHistoryRoute(
+            scopeID: selection.scopeID,
+            streamID: selection.streamID,
+            topicID: selection.topicID
+        )
+        return WorkspaceHistoryScreen(route: route, title: selection.topicTitle, source: content.historySource(route))
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    VStack(spacing: 0) {
+                        Text(verbatim: selection.channelTitle)
+                            .font(WorkspaceType.label)
+                            .lineLimit(1)
+                        Text("# \(selection.topicTitle)")
+                            .font(WorkspaceType.caption)
+                            .foregroundStyle(WorkspaceColors.secondaryText)
+                            .lineLimit(1)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityAddTraits(.isHeader)
+                }
+            }
+    }
+}
+
+#if DEBUG
+/// Прогоняет сценарий первого входа с ответами из памяти.
+private struct WorkspaceFixtureAuthFlow: View {
+    @State private var coordinator = WorkspaceAuthCoordinator(worker: .fixture)
+    let configuration: WorkspaceOrganizationScreen.Configuration
+
+    var body: some View {
+        if let scope = WorkspaceSignedInScope(fixture: coordinator) {
+            WorkspaceSignedInContent(
+                scope: scope,
+                chatSource: .fixture(scopeID: scope.id),
+                historySource: { .fixture(route: $0) }
+            )
+        } else {
+            WorkspaceAuthFlow(coordinator: coordinator, configuration: configuration)
+        }
+    }
+}
+#endif
+
+#if DEBUG
+/// Проба нормализации адреса через Rust. Доступна по аргументу запуска.
+struct LaunchProbe: View {
+    @State private var navigation = WorkspaceNavigation()
+    @FocusState private var editing: Bool
+
+    var body: some View {
+        @Bindable var navigation = navigation
+        NavigationStack(path: $navigation.path) {
+            Form {
+                Section("Адрес организации") {
+                    TextField("demo.example", text: $navigation.address)
+                        .accessibilityIdentifier("server")
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .focused($editing)
+                        .onSubmit(check)
+                    Button("Проверить адрес", action: check)
+                        .accessibilityIdentifier("check")
+                }
+                Section {
+                    Text("Введите адрес для проверки")
+                        .foregroundStyle(.secondary)
+                } header: {
+                    Text("Ответ workspace-core")
+                } footer: {
+                    Text("SwiftUI → Rust · Без подключения к серверу")
+                }
+            }
+            .navigationTitle("Workspace")
+            .navigationDestination(for: WorkspaceRoute.self) { route in
+                switch route {
+                case .serverCheck:
+                    Form {
+                        Section {
+                            serverStatus(for: route)
+                        } header: {
+                            Text("Ответ workspace-core")
+                        } footer: {
+                            Text("SwiftUI → Rust · Без подключения к серверу")
+                        }
+                    }
+                    .navigationTitle("Проверка адреса")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .task(id: route) { await navigation.checkServer(for: route) }
+                    .onDisappear { navigation.stop(for: route) }
+                }
+            }
+        }
+    }
+
+    /// Скрывает клавиатуру и открывает результат для введённого адреса.
+    private func check() {
+        editing = false
+        navigation.openServerCheck(address: navigation.address)
+    }
+
+    /// Показывает состояние текущего запроса и передаёт повтор в навигацию.
+    @ViewBuilder
+    private func serverStatus(for route: WorkspaceRoute) -> some View {
+        switch navigation.serverPhase(for: route) {
+        case .loading:
+            WorkspaceScreenStatus(state: .loading(title: "Проверяем адрес"))
+        case .empty:
+            WorkspaceScreenStatus(state: .empty(title: "Адрес ещё не проверен", message: nil))
+        case .error:
+            WorkspaceScreenStatus(state: .error(
+                title: "Некорректный адрес",
+                message: nil,
+                retryTitle: "Повторить"
+            ) {
+                navigation.retryServerCheck(for: route)
+            })
+        case .ready(let origin):
+            Label(origin, systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+        }
+    }
+}
+
+#Preview {
+    LaunchProbe()
+}
+
+#endif
+
+#if DEBUG
+private extension WorkspaceAuthWorker {
+    /// Даёт пройти те же экраны с управляемыми ответами без сети и хранилища.
+    static let fixture = Self(
+        checkOrganization: { address in
+            guard address == "workspace.example" || address == "https://workspace.example" else {
+                throw OrganizationCheckError.InvalidAddress
+            }
+            return .init(origin: "https://workspace.example", name: "Example Workspace")
+        },
+        begin: { _, email, password, code in
+            guard ["member@example.com", "otp@example.com"].contains(email),
+                  password == "example" else { throw LoginError.InvalidCredentials }
+            if email == "otp@example.com" {
+                guard let code else { throw LoginError.OtpRequired }
+                guard code == "123456" else { throw LoginError.InvalidOtp }
+            }
+            return .init(attemptId: 1, projects: [
+                .init(id: "design", name: "Design", organizationId: "example"),
+                .init(id: "engineering", name: "Engineering", organizationId: "example"),
+            ])
+        },
+        complete: { _, projectID in
+            .init(accountId: "example-account", organizationId: "example",
+                  server: "https://workspace.example", projectId: projectID, userId: "example-user")
+        },
+        cancel: { _ in }
+    )
+}
+#endif

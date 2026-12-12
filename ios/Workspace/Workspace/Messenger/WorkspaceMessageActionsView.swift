@@ -1,0 +1,144 @@
+import SwiftUI
+
+/// Показывает подтверждённые реакции под сообщением.
+struct WorkspaceMessageReactionChips: View {
+    let actions: WorkspaceMessageActions
+    let pending: Set<WorkspaceMessageActions.Request>
+    let perform: (WorkspaceMessageActions.Request) -> Void
+
+    var body: some View {
+        if !actions.reactions.isEmpty {
+            ViewThatFits(in: .horizontal) {
+                chips.fixedSize(horizontal: true, vertical: false)
+                ScrollView(.horizontal) { chips }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .scrollIndicators(.hidden)
+            }
+        }
+    }
+
+    /// Укладывает компактные чипы в ряд, который при необходимости можно прокрутить.
+    private var chips: some View {
+        HStack(spacing: 4) {
+            ForEach(actions.reactions) { reaction in
+                chip(reaction)
+            }
+        }
+    }
+
+    /// Показывает счётчик даже без разрешения изменить реакцию.
+    @ViewBuilder
+    private func chip(_ reaction: WorkspaceMessageReaction) -> some View {
+        let label = HStack(spacing: 4) {
+            Text(reaction.emoji.glyph)
+            Text(reaction.count, format: .number)
+                .monospacedDigit()
+        }
+        .font(.caption)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
+        .foregroundStyle(WorkspaceColors.primaryText)
+        .background(
+            reaction.isOwn ? WorkspaceColors.Chat.accent.opacity(0.35) : WorkspaceColors.Chat.rowFill,
+            in: Capsule()
+        )
+        .frame(minWidth: 44, minHeight: 44)
+        .contentShape(Rectangle())
+
+        if let request = actions.toggle(reaction.emoji) {
+            Button {
+                perform(request)
+            } label: {
+                label
+            }
+            .buttonStyle(.plain)
+            .disabled(actions.isReactionPending(reaction.id, in: pending))
+            .accessibilityLabel(Text(reaction.emoji.name))
+            .accessibilityValue(Text(reaction.accessibilityValue))
+            .accessibilityHint(reaction.isOwn ? Text("Remove reaction") : Text("Add reaction"))
+            .accessibilityAddTraits(reaction.isOwn ? .isSelected : [])
+        } else {
+            label
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(Text(reaction.emoji.name))
+                .accessibilityValue(Text(reaction.accessibilityValue))
+        }
+    }
+}
+
+/// Содержимое системного контекстного меню для строки истории.
+struct WorkspaceMessageActionsMenu: View {
+    let actions: WorkspaceMessageActions
+    let pending: Set<WorkspaceMessageActions.Request>
+    let perform: (WorkspaceMessageActions.Request) -> Void
+
+    var body: some View {
+        if actions.allowsReactions && !actions.quickEmoji.isEmpty {
+            Section {
+                ForEach(actions.quickEmoji) { emoji in
+                    if let request = actions.toggle(emoji) {
+                        Button {
+                            perform(request)
+                        } label: {
+                            Text("\(emoji.glyph) \(emoji.name)")
+                        }
+                        .disabled(actions.isReactionPending(emoji.id, in: pending))
+                        .accessibilityHint(
+                            request.action == .reaction(emojiID: emoji.id, add: false)
+                                ? Text("Remove reaction") : Text("Add reaction")
+                        )
+                    }
+                }
+            }
+        }
+        if let request = actions.editRequest {
+            Button {
+                perform(request)
+            } label: {
+                Label("Edit", systemImage: "pencil")
+            }
+            .disabled(pending.contains(request))
+        }
+    }
+}
+
+/// Показывает исходное сообщение над полем и позволяет вернуться к черновику.
+struct WorkspaceMessageEditBanner: View {
+    let mode: WorkspaceMessageEditMode
+    let cancel: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Editing message")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(WorkspaceColors.Chat.accent)
+                Text(mode.originalText)
+                    .font(.subheadline)
+                    .foregroundStyle(WorkspaceColors.primaryText)
+                    .lineLimit(1)
+            }
+            .padding(.leading, 8)
+            .overlay(alignment: .leading) {
+                Capsule()
+                    .fill(WorkspaceColors.Chat.accent)
+                    .frame(width: 2)
+                    .accessibilityHidden(true)
+            }
+
+            Spacer(minLength: 0)
+
+            Button(action: cancel) {
+                Image(systemName: "xmark")
+                    .font(.subheadline)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(WorkspaceColors.secondaryText)
+            .accessibilityLabel(Text("Cancel editing"))
+        }
+        .padding(.horizontal, 8)
+        .background(WorkspaceColors.Chat.rowFill, in: RoundedRectangle(cornerRadius: 8))
+    }
+}

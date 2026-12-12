@@ -42,8 +42,9 @@ use workspace_core::{
         Cursor, DeliveryStatus, HistoryChange, HistoryEdge, HistoryMessage, HistoryMetadata,
         HistoryPageEdges, HistoryPageOutcome, HistoryPageTarget, HistoryScope, HistoryTime,
         Message, MessageBody, MessagePlacement, PreparedSend, PreparedSendBody, SendBlock, Storage,
+        StorageError,
     },
-    sync::{Event, HistoryRevocation, Sync, SyncChange},
+    sync::{Event, HistoryRevocation, PrepareSendError, Sync, SyncChange, SyncError},
 };
 
 use super::{CA, CHAT, Fixture, HistoryApi, HttpsSocket, OTHER_TOPIC, TOPIC, serve, upgrade};
@@ -1122,6 +1123,145 @@ async fn message_star_drops_receipt_after_session_generation_changes() {
     assert_eq!(current.messages[0].starred, Some(false));
 }
 
+/// Проверяет исходную версию, защиту формата и запись одной подтверждённой правки в историю.
+#[tokio::test]
+async fn plain_edit_uses_exact_owner_source_and_updates_history() {
+    use workspace_core::messenger::message_actions::PlainEditError;
+
+    let mut test = Test::new().await;
+    *test.api.access.lock().unwrap() = Access::NativeMarkdown;
+    let (_, sync) = test.open();
+    let session = test.session();
+    let owner = &session.context;
+    let generation = session.generation;
+    let id = Uuid::from_u128(903);
+    let target = MessageTarget {
+        scope: SCOPE,
+        topic_id: TOPIC,
+        message_id: id,
+    };
+    let original = json!({
+        "uuid": id, "stream_uuid": CHAT, "topic_uuid": TOPIC,
+        "project_id": "project", "user_uuid": B, "author_uuid": B, "source_name": "native",
+        "created_at": "2026-01-01T10:00:00Z", "payload": {"kind": "markdown", "content": "исходный текст"},
+        "starred": true,
+    });
+    let mut newer = original.clone();
+    newer["updated_at"] = json!("2026-01-01T10:01:00Z");
+    test.api.lookups.lock().unwrap().insert(id, newer);
+    test.api.history.lock().unwrap().push(original.clone());
+    let window = test
+        .source
+        .load_latest_history(&sync, owner, generation, SCOPE)
+        .await
+        .unwrap();
+    let expected = &window.messages[0];
+    assert!(matches!(
+        test.source
+            .edit_plain_message(
+                &sync,
+                owner,
+                generation,
+                target,
+                expected,
+                ":::скрытый черновик"
+            )
+            .await,
+        Err(PlainEditError::InvalidText)
+    ));
+    let lookup_count = test.api.lookup_count.load(Relaxed);
+    test.api.temporary_topic_failure.store(true, Relaxed);
+    assert!(matches!(
+        test.source
+            .edit_plain_message(&sync, owner, generation, target, expected, "правка")
+            .await,
+        Err(PlainEditError::Target(_))
+    ));
+    assert_eq!(test.api.lookup_count.load(Relaxed), lookup_count);
+    assert!(matches!(
+        test.source
+            .edit_plain_message(&sync, owner, generation, target, expected, "правка")
+            .await,
+        Err(PlainEditError::Stale)
+    ));
+    test.no_post(Duration::from_millis(100)).await;
+
+    test.api
+        .lookups
+        .lock()
+        .unwrap()
+        .insert(id, original.clone());
+    let mut changes = sync.subscribe();
+    let edit = test.source.edit_plain_message(
+        &sync,
+        owner,
+        generation,
+        target,
+        expected,
+        "  **точная правка**  ",
+    );
+    let reply = async {
+        let put = timeout(Duration::from_secs(3), test.requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(put.bearer, B.to_string());
+        assert_eq!(
+            put.body,
+            json!({"payload": {"kind": "markdown", "content": "  **точная правка**  "}})
+        );
+        let mut updated = original;
+        updated["payload"] = put.body["payload"].clone();
+        updated["updated_at"] = json!("2026-01-01T10:02:00Z");
+        // Квитанция правки не обновляет личную отметку.
+        updated["starred"] = json!(false);
+        put.reply.send(Some(("200 OK", updated))).unwrap();
+        Ok::<(), PlainEditError>(())
+    };
+    tokio::try_join!(edit, reply).unwrap();
+    let change = timeout(Duration::from_secs(3), changes.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(change.context, *owner);
+    assert_eq!(change.generation, generation);
+    assert_eq!(
+        change.change,
+        SyncChange::HistoryMessageChanged { message_id: id }
+    );
+    let latest = sync
+        .refresh_history_window(owner, generation, SCOPE, window.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(latest.messages[0].starred, Some(true));
+    assert_eq!(
+        latest.messages[0].body.markdown(),
+        Some("  **точная правка**  ")
+    );
+    assert_eq!(
+        latest.messages[0]
+            .metadata
+            .updated_at
+            .as_ref()
+            .unwrap()
+            .as_str(),
+        "2026-01-01T10:02:00.000000Z"
+    );
+    // Реплика истории всё ещё возвращает исходную строку после подтверждения PUT.
+    assert!(matches!(
+        test.source
+            .load_latest_history(&sync, owner, generation, SCOPE)
+            .await,
+        Err(workspace_core::messenger::history::OpenHistoryError::StaleWindow)
+    ));
+    let preserved = sync
+        .refresh_history_window(owner, generation, SCOPE, window.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(preserved.messages, latest.messages);
+    test.no_post(Duration::from_millis(100)).await;
+}
+
 /// Тестовый стенд с двумя входами и SQLite на диске для перезапуска.
 struct Test {
     api: Arc<Api>,                           // Управление ответами локального Workspace.
@@ -2065,6 +2205,47 @@ async fn late_confirmation_closes_encrypted_retry_before_reclaim_after_restart()
     test.no_post(Duration::from_millis(100)).await;
     stop.send(()).unwrap();
     runtime.await.unwrap();
+}
+
+/// Отзыв между успешным REST и SQLite не оставляет строку очереди или события её записи.
+#[tokio::test]
+async fn revoked_plain_send_target_cannot_write_outbox() {
+    let test = Test::new().await;
+    let (storage, sync) = test.open();
+    let generation = test.session().generation;
+    let target = test
+        .source
+        .resolve_current_plain_send(&sync, &test.b, generation, SCOPE)
+        .await
+        .unwrap();
+    sync.apply(
+        &test.b,
+        generation,
+        workspace_core::messenger::SOURCE_ID,
+        Event::HistoryChanged {
+            cursor: Cursor {
+                epoch_generation: "test".into(),
+                epoch_version: 1,
+            },
+            change: HistoryChange::RemoveTopic(MessagePlacement {
+                stream_id: CHAT.to_string(),
+                topic_id: TOPIC.to_string(),
+            }),
+        },
+    )
+    .unwrap();
+    let mut changes = sync.subscribe();
+    assert!(matches!(
+        sync.prepare_current_plain_send(&target, "отменённая отправка".into()),
+        Err(PrepareSendError::Sync(SyncError::Storage(
+            StorageError::StaleDraftAccess
+        )))
+    ));
+    assert!(storage.pending_sends(&test.b).unwrap().is_empty());
+    assert!(matches!(
+        changes.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
 }
 
 /// Проверяет явный адрес для пустого чата и безопасный отказ независимо от чтения.

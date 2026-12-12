@@ -1,6 +1,8 @@
-//! Проверяет публичный запрос ссылки регистрации через локальный HTTPS-сервер.
+//! Проверяет публичные настройки организации через локальный HTTPS-сервер.
 
 use std::sync::Arc;
+
+use tokio::task::JoinHandle;
 
 use rustls::{
     ServerConfig,
@@ -13,16 +15,20 @@ use tokio::{
     time::{Duration, timeout},
 };
 use tokio_rustls::TlsAcceptor;
-use workspace_core::{messenger::MessengerSource, runtime::SourceError};
+use workspace_core::{
+    messenger::{MessengerSource, OrganizationSettings},
+    runtime::SourceError,
+};
 
 const CA: &[u8] = include_bytes!("../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../tests/fixtures/tls/localhost-key.pem");
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Публичный GET не передаёт токены, принимает безопасную ссылку и останавливается на редиректе.
-#[tokio::test]
-async fn reads_advertised_registration_without_authentication_or_redirects() {
+/// Запускает HTTPS-ответы по очереди и проверяет каждый публичный запрос.
+async fn serve_public_settings(
+    bodies: &'static [&'static str],
+) -> (MessengerSource, String, JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server = format!("https://{}", listener.local_addr().unwrap());
     let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -36,16 +42,7 @@ async fn reads_advertised_registration_without_authentication_or_redirects() {
         .unwrap();
     let tls = TlsAcceptor::from(Arc::new(config));
     let fixture = tokio::spawn(async move {
-        for body in [
-            r#"{"registration_url":" https://accounts.example.test/join?source=desktop#form "}"#,
-            r#"{"registration_url":42}"#,
-            r#"{"registration_url":"https://user:secret@accounts.example.test/join"}"#,
-            r#"{"registration_url":"https://@accounts.example.test/join"}"#,
-            r#"{"registration_url":"http://accounts.example.test/join"}"#,
-            r#"{"registration_url":"//accounts.example.test/join"}"#,
-            r#"{"branding":"Test Workspace"}"#,
-            "",
-        ] {
+        for body in bodies {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(tls.accept(socket).await.unwrap());
             let mut line = String::new();
@@ -89,6 +86,23 @@ async fn reads_advertised_registration_without_authentication_or_redirects() {
     let client =
         MessengerSource::with_private_ca(CertificateDer::from_pem_slice(CA).unwrap().as_ref())
             .unwrap();
+    (client, server, fixture)
+}
+
+/// Публичный GET не передаёт токены, принимает безопасную ссылку и останавливается на редиректе.
+#[tokio::test]
+async fn reads_advertised_registration_without_authentication_or_redirects() {
+    let (client, server, fixture) = serve_public_settings(&[
+        r#"{"registration_url":" https://accounts.example.test/join?source=desktop#form "}"#,
+        r#"{"registration_url":42}"#,
+        r#"{"registration_url":"https://user:secret@accounts.example.test/join"}"#,
+        r#"{"registration_url":"https://@accounts.example.test/join"}"#,
+        r#"{"registration_url":"http://accounts.example.test/join"}"#,
+        r#"{"registration_url":"//accounts.example.test/join"}"#,
+        r#"{"branding":"Test Workspace"}"#,
+        "",
+    ])
+    .await;
     let registration = || async {
         timeout(TIMEOUT, client.registration_url(&server))
             .await
@@ -104,5 +118,36 @@ async fn reads_advertised_registration_without_authentication_or_redirects() {
         assert_eq!(registration().await, Ok(None));
     }
     assert_eq!(registration().await, Err(SourceError::InvalidResponse));
+    timeout(TIMEOUT, fixture).await.unwrap().unwrap();
+}
+
+/// Принимает название из успешного ответа, отклоняет неверную схему и редирект.
+#[tokio::test]
+async fn verifies_organization_without_authentication_or_redirects() {
+    let (client, server, fixture) = serve_public_settings(&[
+        r#"{"result":"success","realm_name":" Test Workspace "}"#,
+        r#"{"result":"error","realm_name":"Test Workspace"}"#,
+        r#"{"realm_name":"Test Workspace"}"#,
+        r#"{"result":"success","realm_name":"  "}"#,
+        r#"{"result":"success","realm_name":42}"#,
+        r#"{"result":"success"}"#,
+        "{",
+        "",
+    ])
+    .await;
+    let settings = || async {
+        timeout(TIMEOUT, client.organization_settings(&server))
+            .await
+            .expect("дождаться проверки организации")
+    };
+    assert_eq!(
+        settings().await,
+        Ok(OrganizationSettings {
+            name: "Test Workspace".into()
+        })
+    );
+    for _ in 0..7 {
+        assert_eq!(settings().await, Err(SourceError::InvalidResponse));
+    }
     timeout(TIMEOUT, fixture).await.unwrap().unwrap();
 }

@@ -456,8 +456,28 @@ impl Storage {
         message: &PreparedSend,
         draft: Option<(&DraftAccess, DraftVersion)>,
     ) -> Result<bool, StorageError> {
+        self.save_prepared_send_with_access(owner, message, draft, None)
+    }
+
+    /// Сверяет отзыв темы и записывает снимок в одной транзакции очереди.
+    pub(crate) fn save_prepared_send_with_access(
+        &self,
+        owner: &OwnerContext,
+        message: &PreparedSend,
+        draft: Option<(&DraftAccess, DraftVersion)>,
+        access: Option<&DraftAccess>,
+    ) -> Result<bool, StorageError> {
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(access) = access {
+            if !access.belongs_to(owner)
+                || access.scope().stream_id != message.stream_id
+                || access.scope().topic_id != message.topic_id
+            {
+                return Err(StorageError::StaleDraftAccess);
+            }
+            access.verify(&transaction)?;
+        }
         let (markdown, ciphertext, key_id, device_id) = match &message.body {
             PreparedSendBody::Markdown(markdown) => (markdown.as_str(), None, None, None),
             PreparedSendBody::Encrypted {

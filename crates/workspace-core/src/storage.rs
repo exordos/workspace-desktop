@@ -21,8 +21,8 @@ pub use drafts::{
 };
 pub use folders::FolderChange;
 pub(crate) use history::{
-    ConfirmedEdit, EncryptedEditVersion, HistoryPageGuard, HistoryReadFence, HistoryReadGuard,
-    HistoryReadRow, HistoryStarFence, PollCreationChange, PollVoteFence, StarCheck,
+    ConfirmedEdit, HistoryPageGuard, HistoryReadFence, HistoryReadGuard, HistoryReadRow,
+    HistoryStarFence, MessageEditVersion, PollCreationChange, PollVoteFence, StarCheck,
     StarConfirmation, StarEvent,
 };
 pub use history::{

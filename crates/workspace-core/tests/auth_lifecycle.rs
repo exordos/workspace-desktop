@@ -17,7 +17,7 @@ use workspace_core::auth::{
     AccountRecord, AccountStore, Auth, AuthError, Clock, IamClient, IamError, IamProject, IamToken,
     SecretStore, Service, SessionStatus, StoreError,
 };
-use workspace_core::context::{AccountId, OwnerContext};
+use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
 use workspace_core::notification_target::{NotificationTarget, NotificationTargetError};
 use workspace_core::runtime::{EventSource, EventStream, Runtime, SourceError, SourceSession};
 use workspace_core::storage::{Cursor, Message, MessageBody, Storage};
@@ -664,6 +664,84 @@ fn restore_is_independent_and_detects_rejected_credentials() {
         block_on(restarted.access_token(&wrong_context, Service::Messenger)),
         Err(AuthError::SessionUnavailable)
     );
+}
+
+/// Проверяет, что повтор обновляет только выбранное поколение без фоновой очистки других аккаунтов.
+#[test]
+fn retry_session_only_refreshes_the_requested_generation() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let fixture = Fixture::new(move |user, attempt| {
+        recorded.lock().unwrap().push(user.to_owned());
+        if attempt <= 2 {
+            Err(IamError::Temporary)
+        } else {
+            Ok(project_token(user, "restored", None))
+        }
+    });
+    let a = fixture.login("a");
+    let b = fixture.login("b");
+    let restarted = fixture.restart();
+    block_on(restarted.restore()).unwrap();
+
+    let leaving = restarted
+        .begin_login(SERVER, "leaving", "password", None)
+        .unwrap();
+    let leaving = restarted.complete_login(leaving.id, "project").unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        restarted.logout(&leaving.account_id),
+        Err(AuthError::LogoutPending)
+    );
+    let snapshot = || restarted.snapshot();
+    let before = snapshot();
+    let session_for = |owner: &OwnerContext| {
+        before
+            .iter()
+            .find(|session| &session.context == owner)
+            .unwrap()
+    };
+    let a_before = session_for(&a);
+    let b_before = session_for(&b);
+    let leaving_before = session_for(&leaving);
+    assert_eq!(a_before.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(b_before.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(leaving_before.status, SessionStatus::SigningOut);
+
+    let mut wrong_owner = b.clone();
+    wrong_owner.project_id = "other-project".into();
+    for (owner, generation) in [
+        (&b, SessionGeneration(b_before.generation.0 + 1)),
+        (&wrong_owner, b_before.generation),
+        (&leaving, leaving_before.generation),
+    ] {
+        assert_eq!(
+            block_on(restarted.retry_session(owner, generation)),
+            Err(AuthError::SessionUnavailable)
+        );
+    }
+    assert_eq!(snapshot(), before);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    fixture.clock.advance(2);
+    block_on(restarted.retry_session(&b, b_before.generation)).unwrap();
+    let after = snapshot();
+    assert!(after.contains(a_before));
+    assert!(after.contains(leaving_before));
+    assert!(after.iter().any(|session| {
+        session.context == b
+            && session.generation == b_before.generation
+            && session.status == SessionStatus::Active
+    }));
+    assert_eq!(requests.lock().unwrap()[2..], ["b"]);
+    assert_eq!(
+        block_on(restarted.retry_session(&b, b_before.generation)),
+        Err(AuthError::SessionUnavailable)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 /// Проверяет, что параллельные запросы делят обновление и сохраняют замену токена один раз даже при отмене ожидания.

@@ -1,0 +1,85 @@
+//! Связывает мобильные приложения с общим ядром. Здесь проверка адреса, вход, список чатов и личная переписка через UniFFI.
+
+mod calendar;
+mod catalog;
+mod folders;
+mod history;
+mod incoming_links;
+#[cfg(target_os = "ios")]
+mod keychain;
+mod login;
+#[cfg(test)]
+mod login_storage;
+mod mail;
+mod mobile_auth;
+mod organization;
+mod profile_runtime;
+mod session;
+
+pub use calendar::{
+    MobileCalendarError, MobileCalendarEvent, MobileCalendarEventRef, MobileCalendarRow,
+};
+pub use catalog::{
+    MobileChatList, MobileChatListStatus, MobileChatListSubscription, MobileChatRow,
+};
+pub use folders::{
+    MobileFolder, MobileFolderRow, MobileFolderRowKind, MobileFolderSnapshot, MobileFolderStatus,
+    MobileFolderSubscription, MobileFolderTopic,
+};
+pub use history::{
+    MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
+    MobileAttachmentUploadStatus, MobileComposerAvailability, MobileHistoryDelivery,
+    MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder, MobileHistoryRow,
+    MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription, MobileMessageReaction,
+    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
+    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, mobile_attachment_max_bytes,
+};
+pub use incoming_links::MobileWorkspaceTopicLink;
+pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};
+pub use mail::{
+    MobileMailCursor, MobileMailError, MobileMailInbox, MobileMailMessage, MobileMailMessageRef,
+    MobileMailPage, MobileMailRow,
+};
+pub use mobile_auth::MobileAuth;
+pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
+pub use session::{SessionError, SessionSnapshot, SessionStatus, SessionSubscription};
+
+use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
+
+uniffi::setup_scaffolding!();
+
+/// Результат локальной проверки адреса для Swift и Kotlin.
+#[derive(uniffi::Enum, Debug, PartialEq, Eq)]
+pub enum ServerAddress {
+    Valid { origin: String }, // Нормализованный адрес сервера, который вернул IAM.
+    InvalidServer,            // Адрес не прошёл проверку ядра.
+}
+
+/// Использует ту же проверку, что и вход в Desktop. Запрос к серверу не отправляется.
+#[uniffi::export]
+pub fn normalize_server(address: String) -> ServerAddress {
+    match WorkspaceIamHttp::new().normalize_server(&address) {
+        Ok(origin) => ServerAddress::Valid { origin },
+        Err(_) => ServerAddress::InvalidServer,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Сверяет оба варианта мобильного ответа с контрактом входа.
+    #[test]
+    fn exposes_normalized_origin_and_invalid_server() {
+        assert_eq!(
+            normalize_server("demo.example".into()),
+            ServerAddress::Valid {
+                origin: "https://demo.example".into()
+            }
+        );
+        assert_eq!(
+            normalize_server("http://demo.example".into()),
+            ServerAddress::InvalidServer
+        );
+    }
+}

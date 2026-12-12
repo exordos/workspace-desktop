@@ -47,6 +47,11 @@ impl WorkspaceRoute {
             builder = builder
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(certificate);
+        } else {
+            #[cfg(target_os = "ios")]
+            {
+                builder = builder.use_preconfigured_tls(ios_http1_tls());
+            }
         }
         #[cfg(target_os = "macos")]
         if let Self::Direct(interface) = self {
@@ -64,6 +69,8 @@ impl WorkspaceRoute {
         if let Self::Direct(interface) = self {
             return builder.no_proxy().interface(&interface.0);
         }
+        #[cfg(target_os = "ios")]
+        let builder = builder.use_preconfigured_tls(ios_http1_tls());
         builder
     }
 
@@ -85,8 +92,28 @@ impl WorkspaceRoute {
             )
             .await;
         }
+        #[cfg(target_os = "ios")]
+        let connector = connector.or_else(|| Some(Connector::Rustls(ios_http1_tls().into())));
         connect_async_tls_with_config(request, Some(config), false, connector).await
     }
+}
+
+/// Настраивает TLS для HTTP/1.1 и WSS с проверкой сертификатов через системное хранилище iOS.
+#[cfg(target_os = "ios")]
+fn ios_http1_tls() -> rustls::ClientConfig {
+    use rustls_platform_verifier::BuilderVerifierExt;
+
+    // На iOS Security.framework проверяет цепочку и имя сервера с системными настройками доверия.
+    let mut tls = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::ring::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .expect("ring поддерживает стандартные версии TLS")
+    .with_platform_verifier()
+    .expect("системная проверка iOS настраивается без дополнительных корней")
+    .with_no_client_auth();
+    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls
 }
 
 /// Проверяет, что адрес аккаунта задаёт корень HTTPS-сервера Workspace.
@@ -173,11 +200,91 @@ async fn connect_bound(address: SocketAddr, interface: NonZeroU32) -> io::Result
     socket.connect(address).await
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Системная проверка отклоняет частный CA, а явный CA разрешает тот же WSS.
+    #[tokio::test]
+    async fn private_websocket_ca_overrides_system_trust() {
+        use rustls::{
+            ClientConfig, RootCertStore, ServerConfig,
+            crypto::ring,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        };
+        use std::{io::ErrorKind, sync::Arc};
+        use tokio::{net::TcpListener, time::timeout};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_tungstenite::{accept_async, tungstenite::client::IntoClientRequest};
+
+        let cert = CertificateDer::from_pem_slice(include_bytes!(
+            "../../../tests/fixtures/tls/localhost.pem"
+        ))
+        .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../../tests/fixtures/tls/localhost-key.pem"
+        ))
+        .unwrap();
+        let ca =
+            CertificateDer::from_pem_slice(include_bytes!("../../../tests/fixtures/tls/ca.pem"))
+                .unwrap();
+        let provider = Arc::new(ring::default_provider());
+        let server = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}/events", listener.local_addr().unwrap());
+        let mut roots = RootCertStore::empty();
+        roots.add(ca).unwrap();
+        let private_tls = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let route = WorkspaceRoute::System;
+        let server = async {
+            let (default, _) = listener.accept().await.unwrap();
+            assert!(acceptor.accept(default).await.is_err());
+            let (explicit, _) = listener.accept().await.unwrap();
+            let trusted = acceptor.accept(explicit).await.unwrap();
+            accept_async(trusted).await.unwrap();
+        };
+        let client = async {
+            let untrusted = route
+                .websocket(
+                    url.as_str().into_client_request().unwrap(),
+                    WebSocketConfig::default(),
+                    None,
+                )
+                .await
+                .expect_err("частный CA отсутствует в системном доверии");
+            // На iOS отказ должен прийти из проверки цепочки, а не из загрузки корней.
+            assert!(
+                matches!(untrusted, Error::Io(error) if error.kind() == ErrorKind::InvalidData)
+            );
+            route
+                .websocket(
+                    url.into_client_request().unwrap(),
+                    WebSocketConfig::default(),
+                    Some(Connector::Rustls(Arc::new(private_tls))),
+                )
+                .await
+                .unwrap();
+        };
+        timeout(Duration::from_secs(5), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .expect("проверка WSS с системным и частным доверием");
+    }
+
     /// Ошибочный интерфейс отклоняется при включении режима.
+    #[cfg(target_os = "macos")]
     #[test]
     fn rejects_invalid_interface() {
         assert!(WorkspaceRoute::direct("").is_err());
@@ -185,6 +292,7 @@ mod tests {
     }
 
     /// Фиксирует интерфейс исходящего TCP для обоих семейств адресов.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn connects_through_selected_interface() {
         use socket2::SockRef;

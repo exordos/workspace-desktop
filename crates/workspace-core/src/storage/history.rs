@@ -142,7 +142,7 @@ impl HistoryMessage {
 
 /// Локальные версии канонической строки, полученные перед подтверждённой серверной правкой.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct EncryptedEditVersion {
+pub(crate) struct MessageEditVersion {
     generation: i64, // Версия сброса журнала или отзыва доступа.
     revision: i64,   // Последнее изменение именно этой строки.
 }
@@ -612,33 +612,30 @@ impl Storage {
     }
 
     /// Закрепляет действующую строку редактора непосредственно перед отправкой PUT.
-    pub(crate) fn prepare_encrypted_edit(
+    pub(crate) fn prepare_message_edit(
         &self,
         owner: &OwnerContext,
         expected: &HistoryMessage,
-    ) -> Result<Option<EncryptedEditVersion>, StorageError> {
+    ) -> Result<Option<MessageEditVersion>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        encrypted_edit_version(&connection, owner, expected)
+        message_edit_version(&connection, owner, expected)
     }
 
     /// Применяет подтверждённое тело, пока строка и её доступ совпадают с началом операции.
-    pub(crate) fn confirm_encrypted_edit(
+    pub(crate) fn confirm_message_edit(
         &self,
         owner: &OwnerContext,
         expected: &HistoryMessage,
-        version: EncryptedEditVersion,
+        version: MessageEditVersion,
         confirmed: &HistoryMessage,
     ) -> Result<ConfirmedEdit, StorageError> {
-        let (
-            MessageBody::Encrypted {
-                key_id: old_key, ..
-            },
-            MessageBody::Encrypted {
-                key_id: new_key, ..
-            },
-        ) = (&expected.body, &confirmed.body)
-        else {
-            return Ok(ConfirmedEdit::Stale);
+        let same_format = match (&expected.body, &confirmed.body) {
+            (MessageBody::Markdown(_), MessageBody::Markdown(_)) => true,
+            (
+                MessageBody::Encrypted { key_id: old, .. },
+                MessageBody::Encrypted { key_id: new, .. },
+            ) => old == new,
+            _ => false,
         };
         if expected.id != confirmed.id
             || expected.stream_id != confirmed.stream_id
@@ -647,18 +644,18 @@ impl Storage {
             || expected.metadata.created_at != confirmed.metadata.created_at
             || confirmed.metadata.updated_at.is_none()
             || confirmed.metadata.updated_at < expected.metadata.updated_at
-            || old_key != new_key
+            || !same_format
         {
             return Ok(ConfirmedEdit::Stale);
         }
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if encrypted_edit_version(&transaction, owner, confirmed)?
+        if message_edit_version(&transaction, owner, confirmed)?
             .is_some_and(|present| present.generation == version.generation)
         {
             return Ok(ConfirmedEdit::Present);
         }
-        if encrypted_edit_version(&transaction, owner, expected)? != Some(version) {
+        if message_edit_version(&transaction, owner, expected)? != Some(version) {
             return Ok(ConfirmedEdit::Stale);
         }
         let revision = advance(&transaction, owner, false)?;
@@ -953,9 +950,16 @@ impl Storage {
             if (stored.deleted && !verified) || stored.revision > guard.revision {
                 return Ok(HistoryPageOutcome::Stale);
             }
-            if matches!(message.body, MessageBody::Encrypted { .. })
-                && let Some(current) = history_message(&transaction, owner, message.id)?
-                && current.metadata.updated_at > message.metadata.updated_at
+            if matches!(
+                message.body,
+                MessageBody::Markdown(_) | MessageBody::Encrypted { .. }
+            ) && let Some(current) = history_message(&transaction, owner, message.id)?
+                && (current.metadata.updated_at > message.metadata.updated_at
+                    || (current.metadata.updated_at.is_some()
+                        && current.metadata.updated_at == message.metadata.updated_at
+                        && matches!((&current.body, &message.body),
+                            (MessageBody::Markdown(kept), MessageBody::Markdown(incoming))
+                            if kept != incoming)))
             {
                 // После подтверждённого PUT реплика чтения ещё может вернуть прежнюю правку.
                 return Ok(HistoryPageOutcome::Stale);
@@ -1035,17 +1039,23 @@ impl Storage {
                 {
                     return Err(StorageError::InvalidHistoryPage);
                 }
-                let boundary = match direction {
-                    HistoryDirection::Older => (&window.first, keys.last()),
-                    HistoryDirection::Newer => (&window.last, keys.first()),
-                };
-                if let (Some(previous), Some(nearest)) = boundary
-                    && match direction {
-                        HistoryDirection::Older => nearest >= previous,
-                        HistoryDirection::Newer => nearest <= previous,
+                let extends = |key: &OrderKey| match direction {
+                    HistoryDirection::Older => {
+                        window.first.as_ref().is_none_or(|first| key < first)
                     }
-                {
-                    return Err(StorageError::InvalidHistoryPage);
+                    HistoryDirection::Newer => window.last.as_ref().is_none_or(|last| key > last),
+                };
+                // Сервер может повторить уже видимые строки на стыке страниц. Внутренние
+                // пропуски нельзя заполнить ответом, который подтверждает только внешний край.
+                for (_, id) in keys.iter().filter(|key| !extends(key)) {
+                    let already_in_window = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM history_members WHERE window_id = ?1 AND message_id = ?2)",
+                        params![window_id, id],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !already_in_window {
+                        return Err(StorageError::InvalidHistoryPage);
+                    }
                 }
                 let edge = EdgeRecord::from(&edge);
                 let (columns, key) = match direction {
@@ -1060,6 +1070,7 @@ impl Storage {
                         keys.last(),
                     ),
                 };
+                let key = key.filter(|key| extends(key));
                 transaction.execute(
                     &format!("UPDATE history_windows SET {columns} WHERE id = ?6"),
                     params![
@@ -1719,24 +1730,24 @@ pub(super) fn catalog_hint_allowed(
     )?)
 }
 
-/// Сверяет точный зашифрованный снимок и возвращает его версии под блокировкой базы.
-fn encrypted_edit_version(
+/// Сверяет точный снимок сообщения и возвращает его версии под блокировкой базы.
+fn message_edit_version(
     connection: &Connection,
     owner: &OwnerContext,
     expected: &HistoryMessage,
-) -> Result<Option<EncryptedEditVersion>, StorageError> {
-    if !matches!(expected.body, MessageBody::Encrypted { .. }) {
-        return Ok(None);
-    }
+) -> Result<Option<MessageEditVersion>, StorageError> {
     let revision = message_revision(connection, owner, &expected.id.to_string())?;
     if revision.deleted
         || revision.media_projection == MEDIA_PROJECTION_CONFLICT
-        || history_message(connection, owner, expected.id)?
-            .is_none_or(|current| !current.same_content(expected))
+        || history_message(connection, owner, expected.id)?.is_none_or(|current| {
+            !current.same_content(expected)
+                || (expected.body.markdown().is_some()
+                    && current.metadata.native_source != expected.metadata.native_source)
+        })
     {
         return Ok(None);
     }
-    Ok(Some(EncryptedEditVersion {
+    Ok(Some(MessageEditVersion {
         generation: read_state(connection, owner)?.generation,
         revision: revision.revision,
     }))
@@ -2791,7 +2802,7 @@ mod tests {
         };
         let id = new_window(&storage, &owner, topic, std::slice::from_ref(&original));
         let start = storage
-            .prepare_encrypted_edit(&owner, &original)
+            .prepare_message_edit(&owner, &original)
             .unwrap()
             .unwrap();
         let quote = storage.quote_source_revision(&owner, original.id).unwrap();
@@ -2819,7 +2830,7 @@ mod tests {
         confirmed.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:06Z");
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &original, start, &confirmed)
+                .confirm_message_edit(&owner, &original, start, &confirmed)
                 .unwrap(),
             ConfirmedEdit::Applied
         ));
@@ -2847,7 +2858,7 @@ mod tests {
         };
         new_window(&storage, &owner, topic, std::slice::from_ref(&original));
         let start = storage
-            .prepare_encrypted_edit(&owner, &original)
+            .prepare_message_edit(&owner, &original)
             .unwrap()
             .unwrap();
         let mut confirmed = original.clone();
@@ -2883,7 +2894,7 @@ mod tests {
         new_window(&storage, &owner, topic, std::slice::from_ref(&newer));
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &original, start, &confirmed)
+                .confirm_message_edit(&owner, &original, start, &confirmed)
                 .unwrap(),
             ConfirmedEdit::Stale
         ));
@@ -2896,7 +2907,7 @@ mod tests {
             newer.body
         );
         let post = storage
-            .prepare_encrypted_edit(&owner, &newer)
+            .prepare_message_edit(&owner, &newer)
             .unwrap()
             .unwrap();
         event(
@@ -2910,7 +2921,7 @@ mod tests {
         );
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &newer, post, &newer)
+                .confirm_message_edit(&owner, &newer, post, &newer)
                 .unwrap(),
             ConfirmedEdit::Stale
         ));
@@ -3401,18 +3412,39 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
+        // Посторонняя строка внутри окна и повтор того же маркера не подтверждают страницу.
+        for (page, edge) in [
+            (vec![older.clone(), newer.clone()], HistoryEdge::End),
+            (vec![base.clone()], HistoryEdge::More("older".into())),
+        ] {
+            assert!(matches!(
+                storage.save_history_page(
+                    &owner_a,
+                    prepare(HistoryDirection::Older),
+                    &page,
+                    HistoryPageEdges::Extend(edge)
+                ),
+                Err(StorageError::InvalidHistoryPage)
+            ));
+        }
         let older_guard = prepare(HistoryDirection::Older);
         let same_edge = prepare(HistoryDirection::Older);
         let newer_guard = prepare(HistoryDirection::Newer);
         assert_eq!(older_guard.marker(), Some("older"));
         assert_eq!(newer_guard.marker(), Some("newer"));
-        for (guard, item) in [(older_guard, older.clone()), (newer_guard, newer.clone())] {
+        for (guard, page) in [
+            (
+                older_guard,
+                vec![older.clone(), changed.clone(), tie.clone()],
+            ),
+            (newer_guard, vec![newer.clone()]),
+        ] {
             assert_eq!(
                 storage
                     .save_history_page(
                         &owner_a,
                         guard,
-                        &[item],
+                        &page,
                         HistoryPageEdges::Extend(HistoryEdge::End)
                     )
                     .unwrap(),
@@ -3449,6 +3481,94 @@ mod tests {
         assert_eq!(
             storage.history_windows(&owner_b, stream).unwrap()[0].messages,
             [base]
+        );
+    }
+
+    /// Страница отклоняет прежнее тело даже с меткой подтверждённого PUT и принимает правку из журнала.
+    #[test]
+    fn history_page_keeps_confirmed_markdown_until_newer_revision() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("A");
+        let (_, scope) = scopes();
+        let mut original = message(scope, 18, "2026-01-02T03:04:05Z");
+        original.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:07Z");
+        let window_id = new_window(&storage, &owner, scope, std::slice::from_ref(&original));
+        let version = storage
+            .prepare_message_edit(&owner, &original)
+            .unwrap()
+            .unwrap();
+        let mut confirmed = original.clone();
+        confirmed.body = MessageBody::Markdown("текст из PUT".into());
+        assert!(matches!(
+            storage
+                .confirm_message_edit(&owner, &original, version, &confirmed)
+                .unwrap(),
+            ConfirmedEdit::Applied
+        ));
+
+        let save_page = |message: &HistoryMessage| {
+            let guard = storage
+                .prepare_history_page(&owner, scope, HistoryPageTarget::New)
+                .unwrap()
+                .unwrap();
+            storage
+                .save_history_page(
+                    &owner,
+                    guard,
+                    std::slice::from_ref(message),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End,
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(save_page(&original), HistoryPageOutcome::Stale);
+        assert_eq!(
+            storage
+                .history_window(&owner, scope, window_id)
+                .unwrap()
+                .unwrap()
+                .messages,
+            [confirmed.clone()]
+        );
+        let mut older = original;
+        older.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:06Z");
+        assert_eq!(save_page(&older), HistoryPageOutcome::Stale);
+        assert!(matches!(
+            save_page(&confirmed),
+            HistoryPageOutcome::Saved(_)
+        ));
+
+        let mut newer = confirmed;
+        newer.body = MessageBody::Markdown("новая правка из журнала".into());
+        newer.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:08Z");
+        let change = HistoryChange::Edit {
+            message: Message {
+                id: newer.id.to_string(),
+                body: newer.body.clone(),
+            },
+            placement: None,
+            reactions: None,
+            starred: None,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                history: Some(&change),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(save_page(&newer), HistoryPageOutcome::Saved(_)));
+        assert_eq!(
+            storage
+                .history_window(&owner, scope, window_id)
+                .unwrap()
+                .unwrap()
+                .messages,
+            [newer]
         );
     }
 

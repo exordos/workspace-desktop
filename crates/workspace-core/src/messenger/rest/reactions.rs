@@ -56,12 +56,13 @@ impl RestClient {
         owner: &OwnerContext,
         token: &str,
         target: MessageTarget,
+        markdown_only: bool,
     ) -> Result<(), ReactionError> {
         let row = self
             .history_anchor_row(owner, token, Some(target.scope), target.message_id)
             .await?;
         if row.topic_uuid != target.topic_id
-            || !matches!(row.payload.kind.as_str(), "markdown" | "e2ee")
+            || !(row.payload.kind == "markdown" || (!markdown_only && row.payload.kind == "e2ee"))
             || row.into_history(owner, target.scope.stream_id)?.is_none()
         {
             return Err(ReactionError::InvalidInput);
