@@ -257,6 +257,7 @@ fn open_window<'a>(
 /// Проверяет авто-прочтение, повтор звезды, ручное изменение, папку и перенос.
 #[gpui::test]
 fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
+    let clock = cx.background_executor.clone();
     let server = Server::serve(Received {
         mail: Some(super::Fixture {
             writing: Some(Fixture::new(None)),
@@ -281,6 +282,7 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
         ui,
         "письмо открыто и отмечено на сервере",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             with_page(ui, &client, LiveMail::tested_message_status) == Some((true, false, inbox))
                 && with_page(ui, &client, |page| page.tested_folder_unread(inbox)) == Some(0)
         },
@@ -314,6 +316,7 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
         ui,
         "ручная отметка вернула непрочитанное письмо",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             with_page(ui, &client, LiveMail::tested_message_status) == Some((false, false, inbox))
                 && with_page(ui, &client, |page| page.tested_folder_unread(inbox)) == Some(1)
         },
@@ -367,6 +370,7 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
         ui,
         "после переноса подтверждены обе папки, письмо осталось открыто",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             with_page(ui, &client, LiveMail::tested_message_status) == Some((false, false, archive))
                 && with_page(ui, &client, |page| page.tested_folder_unread(inbox)) == Some(0)
                 && with_page(ui, &client, |page| page.tested_folder_unread(archive)) == Some(1)
@@ -379,6 +383,7 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
         ui,
         "в исходной папке больше нет перенесённого письма",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             with_page(ui, &client, LiveMail::tested_reading).is_none()
                 && with_page(ui, &client, LiveMail::tested_list_ready)
                 && with_page(ui, &client, LiveMail::tested_row_ids).is_empty()
@@ -393,6 +398,7 @@ fn confirms_mail_mutations_and_keeps_the_open_body(cx: &mut TestAppContext) {
 /// Проверяет размещение иконок массовых действий и выполнение команд через почтовый API.
 #[gpui::test]
 fn mail_bulk_toolbar_stays_in_bounds_and_runs_actions(cx: &mut TestAppContext) {
+    let clock = cx.background_executor.clone();
     let server = Server::serve(Received {
         mail: Some(super::Fixture {
             writing: Some(Fixture::new(None)),
@@ -466,6 +472,7 @@ fn mail_bulk_toolbar_stays_in_bounds_and_runs_actions(cx: &mut TestAppContext) {
         ui,
         "архив подтверждён и строка исчезла из входящих",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             fixture.records.lock().unwrap().folder == ARCHIVE
                 && with_page(ui, &client, LiveMail::tested_list_ready)
                 && with_page(ui, &client, LiveMail::tested_row_ids).is_empty()
@@ -595,6 +602,7 @@ fn mail_trash_restore_and_confirmed_delete_share_the_reader(cx: &mut TestAppCont
 /// Проверяет, что начатая отметка переживает уход со страницы и обновляет новую.
 #[gpui::test]
 fn applies_confirmed_mail_write_after_leaving_and_reopening_section(cx: &mut TestAppContext) {
+    let clock = cx.background_executor.clone();
     let (release, waiting) = oneshot::channel();
     let server = Server::serve(Received {
         mail: Some(super::Fixture {
@@ -640,6 +648,7 @@ fn applies_confirmed_mail_write_after_leaving_and_reopening_section(cx: &mut Tes
         ui,
         "завершение прежней команды обновило новую страницу",
         |ui| {
+            clock.advance_clock(Duration::from_millis(120));
             with_page(ui, &client, |page| page.tested_folder_unread(inbox)) == Some(0)
                 && with_page(ui, &client, LiveMail::tested_list_ready)
         },

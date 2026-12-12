@@ -4,9 +4,14 @@
 mod attachments;
 mod background;
 mod compose;
+mod warm_restore;
 mod write;
 
 use gpui::{ScrollDelta, ScrollWheelEvent, point};
+use workspace_core::{
+    mail::{MailChange, MailChangeKind, MailResource},
+    sync::{SyncChange, SyncUpdate},
+};
 
 use super::*;
 
@@ -24,7 +29,6 @@ const NEXT: u128 = LAST + 1;
 const FIRST_ROW: &str = "mail-row-00000000-0000-0000-0000-000000000384";
 const LAST_ROW: &str = "mail-row-00000000-0000-0000-0000-0000000003a1";
 const NEXT_ROW: &str = "mail-row-00000000-0000-0000-0000-0000000003a2";
-const OLD_ROW: &str = "mail-row-00000000-0000-0000-0000-0000000003a3";
 const NEW_ROW: &str = "mail-row-00000000-0000-0000-0000-0000000003a4";
 const PEER_ROW: &str = "mail-row-00000000-0000-0000-0000-0000000003a5";
 const WORKSPACE_FOLDER: &str = "mail-folder-00000000-0000-0000-0000-000000000324";
@@ -42,7 +46,9 @@ pub(super) struct Fixture {
     compose: Option<compose::Fixture>, // Серверный редактор, черновики и очередь SMTP.
     attachments: Option<attachments::Fixture>, // Метаданные и файлы открытого письма.
     background: Option<background::Fixture>, // Управляемая сводка входящих для двух входов.
+    warm: Option<warm_restore::Fixture>, // Управляет сверкой тёплого списка.
     connect_mode: AtomicBool,          // Пустой каталог для проверки подключения в UI.
+    connect_directory_gets: AtomicUsize, // Чтения списка ящиков в сценарии подключения.
     connected_mailbox: Mutex<Option<Value>>, // Только ответ локального API, без пароля.
     connect_posts: AtomicUsize,        // Число POST, включая запрос с потерянным ответом.
     lost_connect: AtomicBool,          // Сервер сохранил ящик, но не подтвердил запись.
@@ -73,6 +79,9 @@ impl Fixture {
         request: Request<Incoming>,
         owner: &str,
     ) -> Response<Full<Bytes>> {
+        if let Some(warm) = &self.warm {
+            warm.count_directory(&request, owner);
+        }
         if request.method() == Method::POST && request.uri().path() == BOXES {
             assert!(self.connect_mode.load(Ordering::SeqCst));
             let body = request.into_body().collect().await.unwrap().to_bytes();
@@ -108,6 +117,9 @@ impl Fixture {
             return json_response(StatusCode::OK, json!([draft]));
         }
         if request.uri().path() == FOLDERS && query_value(&request, "kind") == Some("inbox") {
+            if let Some(warm) = &self.warm {
+                return warm.summary();
+            }
             return self.background.as_ref().map_or_else(
                 || json_response(StatusCode::OK, json!([])),
                 |fixture| fixture.summary(owner),
@@ -137,6 +149,7 @@ impl Fixture {
         match request.uri().path() {
             BOXES => {
                 if self.connect_mode.load(Ordering::SeqCst) {
+                    self.connect_directory_gets.fetch_add(1, Ordering::SeqCst);
                     if self.lost_connect.load(Ordering::SeqCst)
                         && self.confirm_mode.load(Ordering::SeqCst) < 2
                     {
@@ -165,7 +178,11 @@ impl Fixture {
             FOLDERS => {
                 let local = json!({"uuid": WORKSPACE, "project_id": PROJECT,
                     "name": "Local folders", "kind": "custom", "unread_count": 2 });
-                let items = if owner == USER {
+                let has_external_folders = self
+                    .warm
+                    .as_ref()
+                    .is_none_or(|warm| !warm.removed_external_folders.load(Ordering::SeqCst));
+                let items = if owner == USER && has_external_folders {
                     json!([
                         {"uuid": ARCHIVE, "project_id": PROJECT, "external_account_uuid": MAILBOX,
                          "name": "Archive", "kind": "archive", "unread_count": 1},
@@ -246,6 +263,9 @@ impl Fixture {
             };
         }
         self.first.fetch_add(1, Ordering::SeqCst);
+        if let Some(warm) = &self.warm {
+            return warm.list(folder).await;
+        }
         if let Some(delayed) = &self.delayed {
             let wait = delayed.wait.lock().unwrap().take();
             let id = if let Some(wait) = wait {
@@ -387,6 +407,7 @@ fn opens_workspace_drafts_without_mailboxes(cx: &mut TestAppContext) {
 /// Открывает подключение из пустой почты и показывает подтверждённое состояние.
 #[gpui::test]
 fn connects_mailbox_from_empty_mail_and_shows_server_status(cx: &mut TestAppContext) {
+    let clock = cx.background_executor.clone();
     let server = empty_mail_server();
     let fixture = server.state.mail.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
@@ -423,6 +444,61 @@ fn connects_mailbox_from_empty_mail_and_shows_server_status(cx: &mut TestAppCont
     assert_eq!(row["status"], "syncing");
     assert!(row.to_string().contains("new@fixture.test"));
     assert!(!row.to_string().contains("loopback-secret"));
+
+    let reads = fixture.connect_directory_gets.load(Ordering::SeqCst);
+    assert_eq!(reads, 1);
+    let id = row["uuid"].as_str().unwrap().parse().unwrap();
+    click(ui, "workspace-top-bar-chats");
+    until(
+        ui,
+        "почтовая страница закрыта до фоновой сверки",
+        |ui| ui.read(|app| client.read(app).mail.is_none()),
+    );
+    fixture.connected_mailbox.lock().unwrap().as_mut().unwrap()["status"] = json!("active");
+    ui.update(|_, app| {
+        client.update(app, |client, cx| {
+            let session = client.shell.selected().unwrap().clone();
+            client.handle_runtime(
+                RuntimeEvent::Sync(SyncUpdate {
+                    context: session.owner,
+                    generation: session.generation,
+                    change: SyncChange::MailChanged(MailChange {
+                        resource: MailResource::Mailbox,
+                        id,
+                        kind: MailChangeKind::Updated,
+                        folder_id: None,
+                        mailbox_id: Some(id),
+                    }),
+                }),
+                cx,
+            );
+        });
+    });
+    assert_eq!(fixture.connect_directory_gets.load(Ordering::SeqCst), reads);
+
+    open_mail(ui);
+    assert_eq!(
+        with_page(ui, &client, |page| page
+            .tested_mailbox_status("new@fixture.test")),
+        Some(workspace_core::mail::MailboxStatus::Syncing)
+    );
+    until(
+        ui,
+        "одна сверка показала готовый ящик после возврата",
+        |ui| {
+            clock.advance_clock(Duration::from_millis(120));
+            with_page(ui, &client, |page| {
+                page.tested_mailbox_status("new@fixture.test")
+            }) == Some(workspace_core::mail::MailboxStatus::Active)
+        },
+    );
+    clock.advance_clock(Duration::from_millis(120));
+    ui.run_until_parked();
+    assert_eq!(
+        fixture.connect_directory_gets.load(Ordering::SeqCst),
+        reads + 1
+    );
+    assert_eq!(fixture.connect_posts.load(Ordering::SeqCst), 1);
 }
 
 /// Заполняет форму вымышленными параметрами через обычный ввод.
@@ -746,7 +822,10 @@ fn ignores_delayed_mail_after_account_and_session_changes(cx: &mut TestAppContex
         "теперь видна почта папки Workspace аккаунта B",
         |ui| ui.debug_bounds(PEER_ROW).is_some(),
     );
-    assert!(ui.debug_bounds(OLD_ROW).is_none());
+    assert_eq!(
+        with_page(ui, &client, LiveMail::tested_row_ids),
+        [Uuid::from_u128(NEXT + 3)]
+    );
     click_account_button(&client, ui, &a_id);
     until(
         ui,
@@ -782,6 +861,34 @@ fn ignores_delayed_mail_after_account_and_session_changes(cx: &mut TestAppContex
         assert_eq!(page.tested_row_ids(), [Uuid::from_u128(NEXT + 2)]);
     });
 
+    click(ui, "workspace-top-bar-chats");
+    until(
+        ui,
+        "готовый список A остался за закрытой страницей",
+        |ui| ui.read(|app| client.read(app).mail.is_none()),
+    );
+    click_account_button(&client, ui, &b_id);
+    open_mail(ui);
+    assert!(with_page(ui, &client, |page| {
+        page.session().owner.account_id == b_id
+            && !page.tested_row_ids().contains(&Uuid::from_u128(NEXT + 2))
+    }));
+    until(
+        ui,
+        "после смены входа снова видна только почта B",
+        |ui| {
+            ui.debug_bounds(PEER_ROW).is_some()
+                && with_page(ui, &client, LiveMail::tested_row_ids) == [Uuid::from_u128(NEXT + 3)]
+        },
+    );
+    click_account_button(&client, ui, &a_id);
+    open_mail(ui);
+    until(
+        ui,
+        "смена входа сбросила тёплый снимок A",
+        |ui| fixture.first.load(Ordering::SeqCst) == 3 && ui.debug_bounds(NEW_ROW).is_some(),
+    );
+
     let mut accounts = ui.read(|app| client.read(app).shell.accounts().to_vec());
     let selected = accounts
         .iter()
@@ -808,7 +915,7 @@ fn ignores_delayed_mail_after_account_and_session_changes(cx: &mut TestAppContex
         ui,
         "активация того же поколения перечитала почту",
         |ui| {
-            fixture.first.load(Ordering::SeqCst) == 3
+            fixture.first.load(Ordering::SeqCst) == 4
                 && with_page(ui, &client, LiveMail::tested_row_ids) == [Uuid::from_u128(NEXT + 2)]
         },
     );

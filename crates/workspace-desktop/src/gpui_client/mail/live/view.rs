@@ -410,6 +410,20 @@ impl LiveMail {
                 },
             ));
         }
+        let empty = || {
+            self.notice(
+                "mail-list-empty",
+                if self.unread_only {
+                    "mail.page.noUnread"
+                } else {
+                    "mail.inbox.empty"
+                },
+                palette,
+            )
+        };
+        if self.rows.is_empty() && self.loaded_pages > 0 && matches!(self.list, Load::Failed(_)) {
+            list = list.child(empty());
+        }
         let footer = match self.list {
             Load::Loading => self.notice("mail-list-loading", "mail.page.loadingMessages", palette),
             Load::Failed(problem) => {
@@ -426,20 +440,16 @@ impl LiveMail {
                     &self.list_focus,
                     palette,
                     move |_, app| {
-                        let _ = view.update(app, |page, cx| page.load_list(request, cx));
+                        let _ = view.update(app, |page, cx| {
+                            if page.reconciliation.active.is_none() {
+                                page.load_list(request, cx);
+                            }
+                        });
                     },
                 )
             }
-            Load::Ready if self.rows.is_empty() => self.notice(
-                "mail-list-empty",
-                if self.unread_only {
-                    "mail.page.noUnread"
-                } else {
-                    "mail.inbox.empty"
-                },
-                palette,
-            ),
-            Load::Ready if self.next.is_some() => {
+            Load::Ready if self.rows.is_empty() => empty(),
+            Load::Ready if self.next.is_some() && self.reconciliation.active.is_none() => {
                 let view = cx.weak_entity();
                 div().py(px(12.)).child(command(
                     "mail-load-more",

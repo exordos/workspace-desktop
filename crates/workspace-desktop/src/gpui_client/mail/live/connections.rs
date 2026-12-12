@@ -165,23 +165,23 @@ impl LiveMail {
         cx: &mut Context<Self>,
     ) {
         let saved = self.runtime.mailbox_attempt(&self.session);
+        let result = Problem::result(result);
+        if matches!(result, Ok(_) | Err(Problem::Unknown)) {
+            self.refresh_after_write(true, cx);
+        }
         let Some(form) = self
             .connections
             .form
             .as_mut()
             .filter(|form| form.entity.entity_id() == id)
         else {
-            if matches!(result, Ok(Ok(_))) {
-                self.refresh_folder_snapshot(true, cx);
-            }
             return;
         };
         form.pending = false;
-        match Problem::result(result) {
+        match result {
             Ok(mailbox) => {
                 self.apply_mailbox_reply(mailbox, cx);
                 self.close_mailbox_form(cx);
-                self.refresh_folder_snapshot(true, cx);
             }
             Err(problem) => {
                 let key = match problem {
@@ -230,7 +230,7 @@ impl LiveMail {
     }
 
     /// Закрывает форму и стирает временный пароль.
-    fn close_mailbox_form(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_mailbox_form(&mut self, cx: &mut Context<Self>) {
         if let Some(form) = self.connections.form.take() {
             form.entity.update(cx, |form, cx| form.clear_secret(cx));
             self.connections.closing = Some(form.entity);

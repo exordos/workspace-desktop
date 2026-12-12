@@ -51,7 +51,7 @@ use super::{
         OpenConversationReference, OpenDetailsTopic, OpenMessageTarget, PreparedMessageHistory,
         ReadingAnchor,
     },
-    mail::{LiveMail, LiveMailSendFeedback},
+    mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
     next_control,
     platform_window::{WindowPlatform, header::WindowHeader},
     previous_control,
@@ -164,6 +164,7 @@ pub(super) struct Client {
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
+    mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
     calendar_attempts: HashMap<AccountSession, PendingCalDav>, // Только UUID попыток живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
@@ -275,6 +276,7 @@ impl Client {
             }
             if blocked {
                 client.policy_was_blocked = true;
+                client.sync_mail(cx);
                 if client.policy_initial_released && !client.policy_shutdown_started {
                     client.policy_shutdown_started = true;
                     let runtime = client.runtime.clone();
@@ -438,6 +440,7 @@ impl Client {
             policy_runtime_stopped: false,
             sidebar,
             mail: None,
+            mail_snapshot: None,
             calendar: None,
             calendar_attempts: HashMap::new(),
             mail_feedback: None,
@@ -1069,15 +1072,29 @@ impl Client {
 
     /// Жизнь страницы ограничена видимым маршрутом и активным поколением входа.
     fn sync_mail(&mut self, cx: &mut Context<Self>) {
+        let active = self.selected_session_status() == Some(SessionStatus::Active)
+            && self.status().is_none()
+            && self.workspace_allowed(cx);
+        let session = self.shell.selected().filter(|_| active).cloned();
+        if self
+            .mail_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| Some(snapshot.session()) != session.as_ref())
+        {
+            self.mail_snapshot = None;
+        }
         let visible = self.section == TopBarSection::Mail
             && self.sign_in.is_none()
-            && self.licenses.is_none()
-            && self.status().is_none()
-            && self.selected_session_status() == Some(SessionStatus::Active);
-        let Some(session) = self.shell.selected().filter(|_| visible) else {
+            && self.licenses.is_none();
+        let Some(session) = session.filter(|_| visible) else {
             self.mail_feedback = None;
             if let Some(mail) = self.mail.take() {
+                let owner = mail.read(cx).session();
+                let can_save = active
+                    && self.shell.selected() == Some(owner)
+                    && self.mail_snapshot_allowed(owner);
                 mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+                self.mail_snapshot = can_save.then(|| mail.read(cx).snapshot()).flatten();
             }
             return;
         };
@@ -1085,7 +1102,7 @@ impl Client {
         if let Some(mail) = self
             .mail
             .as_ref()
-            .filter(|mail| mail.read(cx).session() == session)
+            .filter(|mail| mail.read(cx).session() == &session)
         {
             mail.update(cx, |page, cx| page.set_language(language, cx));
             return;
@@ -1093,10 +1110,10 @@ impl Client {
         if let Some(mail) = self.mail.take() {
             mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
         }
-        let session = session.clone();
         let runtime = self.runtime.clone();
+        let snapshot = self.mail_snapshot.take();
         // Новое представление имеет свои задачи и не принимает ответы прежнего входа.
-        let mail = cx.new(|cx| LiveMail::new(runtime, session, language, cx));
+        let mail = cx.new(|cx| LiveMail::new(runtime, session, language, snapshot, cx));
         self.mail_feedback = Some(cx.subscribe(
             &mail,
             |client, source, feedback: &LiveMailSendFeedback, cx| {

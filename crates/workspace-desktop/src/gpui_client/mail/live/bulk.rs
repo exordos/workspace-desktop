@@ -277,8 +277,7 @@ impl LiveMail {
             let _ = view.update(cx, |page, cx| {
                 page.bulk.running = false;
                 page.bulk.result = Some(result);
-                page.refresh_folders(cx);
-                page.load_list(ListRequest::Refresh, cx);
+                page.refresh_after_write(false, cx);
                 cx.notify();
             });
         })

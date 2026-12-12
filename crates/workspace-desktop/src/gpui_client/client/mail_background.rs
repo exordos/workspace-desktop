@@ -1,5 +1,5 @@
 //! Обновляет почтовую сводку каждого действующего входа и видимый экран после событий.
-//! Собирает близкие изменения в один запрос и отбрасывает ответы прежних входов.
+//! Помечает скрытый снимок отдельно от сводки и отбрасывает ответы прежних входов.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -39,12 +39,12 @@ pub(super) struct MailBackground {
 #[derive(Default)]
 struct AccountMail {
     count: Option<u64>,     // Последнее подтверждённое число в папках «Входящие».
+    access_denied: bool,    // Последний известный отказ в доступе запрещает сохранять страницу.
     task: Option<Task<()>>, // Пауза перед запросом или сам запрос.
     operation: Uuid,        // Отличает ответ предыдущей работы в том же входе.
     running: bool,          // Запрос уже ушёл, следующее изменение требует новой сверки.
     again: bool,            // Пришли события после начала этой сверки.
     failures: usize,        // Число временных сбоев с последнего сигнала.
-    page: PageRefresh,      // Какие видимые данные требуется перечитать.
 }
 
 /// Объединяет изменения, влияющие на один открытый экран.
@@ -59,12 +59,14 @@ struct PageRefresh {
 
 impl PageRefresh {
     /// Запрашивает новый снимок всех видимых данных после потери части журнала.
-    fn reset(&mut self) {
-        self.directory = true;
-        self.list = true;
-        self.drafts = true;
-        self.recheck_open = true;
-        self.messages.clear();
+    fn reset() -> Self {
+        Self {
+            directory: true,
+            list: true,
+            drafts: true,
+            recheck_open: true,
+            messages: HashSet::new(),
+        }
     }
 }
 
@@ -80,14 +82,22 @@ impl MailBackground {
         let local_events = cx.spawn(async move |client, cx| {
             loop {
                 let change = match changes.recv().await {
-                    Ok(change) => Some(change.session),
+                    Ok(change) => Some(change),
                     Err(RecvError::Lagged(_)) => None,
                     Err(RecvError::Closed) => break,
                 };
                 if client
                     .update(cx, |client, cx| {
-                        if let Some(session) = change {
-                            client.invalidate_mail_summary(&session, false, cx);
+                        if let Some(change) = change {
+                            let session = &change.session;
+                            if !client.mail_background.accounts.contains_key(session) {
+                                return;
+                            }
+                            if let Some(page) = &client.mail {
+                                page.update(cx, |page, cx| page.apply_local_change(&change, cx));
+                            }
+                            client.mark_hidden_mail_dirty(session, change.mailboxes, true);
+                            client.invalidate_mail_summary(session, false, cx);
                         } else {
                             client.reset_mail_summaries(false, cx);
                         }
@@ -126,39 +136,82 @@ impl Client {
                     owner: update.context.clone(),
                     generation: update.generation,
                 };
-                let Some(account) = self.mail_background.accounts.get_mut(&session) else {
+                if !self.mail_background.accounts.contains_key(&session) {
                     return;
-                };
-                match &update.change {
-                    SyncChange::MailChanged(change) => {
-                        match change.resource {
-                            MailResource::Mailbox => account.page.reset(),
-                            MailResource::Folder => {
-                                account.page.list = true;
-                                account.page.drafts = true;
-                            }
-                            MailResource::Message => {
-                                account.page.list = true;
-                                account.page.messages.insert(change.id);
-                            }
-                            MailResource::Draft => account.page.drafts = true,
-                        }
-                        self.invalidate_mail_summary(&session, false, cx);
-                    }
-                    SyncChange::MessengerSourceReady => {
-                        account.page.reset();
-                        self.invalidate_mail_summary(&session, false, cx);
-                    }
-                    SyncChange::MessengerReset => {
-                        account.page.reset();
-                        self.invalidate_mail_summary(&session, true, cx);
-                    }
-                    _ => {}
                 }
+                let mut refresh = PageRefresh::default();
+                let mut reset_summary = false;
+                match &update.change {
+                    SyncChange::MailChanged(change) => match change.resource {
+                        MailResource::Mailbox => refresh = PageRefresh::reset(),
+                        MailResource::Folder => {
+                            refresh.list = true;
+                            refresh.drafts = true;
+                        }
+                        MailResource::Message => {
+                            refresh.list = true;
+                            refresh.messages.insert(change.id);
+                        }
+                        MailResource::Draft => refresh.drafts = true,
+                    },
+                    SyncChange::MessengerSourceReady => refresh = PageRefresh::reset(),
+                    SyncChange::MessengerReset => {
+                        refresh = PageRefresh::reset();
+                        reset_summary = true;
+                    }
+                    _ => return,
+                }
+                self.refresh_mail_page(&session, refresh, cx);
+                self.invalidate_mail_summary(&session, reset_summary, cx);
             }
             RuntimeEvent::SyncLagged => self.reset_mail_summaries(true, cx),
             _ => {}
         }
+    }
+
+    /// Передаёт изменение экрану или помечает данные для следующего открытия.
+    fn refresh_mail_page(
+        &mut self,
+        session: &AccountSession,
+        refresh: PageRefresh,
+        cx: &mut Context<Self>,
+    ) {
+        self.mark_hidden_mail_dirty(session, refresh.directory, refresh.list);
+        if let Some(page) = self
+            .mail
+            .as_ref()
+            .filter(|page| page.read(cx).session() == session)
+        {
+            page.update(cx, |page, cx| {
+                page.refresh_from_server(
+                    refresh.directory,
+                    refresh.list,
+                    refresh.drafts,
+                    refresh.recheck_open,
+                    &refresh.messages,
+                    cx,
+                );
+            });
+        }
+    }
+
+    /// Хранит только признаки сверки скрытой страницы, без очереди событий.
+    fn mark_hidden_mail_dirty(&mut self, session: &AccountSession, directory: bool, list: bool) {
+        if let Some(snapshot) = self
+            .mail_snapshot
+            .as_mut()
+            .filter(|snapshot| snapshot.session() == session)
+        {
+            snapshot.mark_dirty(directory, list);
+        }
+    }
+
+    /// Разрешает сохранить снимок, пока для входа нет подтверждённого отказа.
+    pub(super) fn mail_snapshot_allowed(&self, session: &AccountSession) -> bool {
+        self.mail_background
+            .accounts
+            .get(session)
+            .is_some_and(|account| !account.access_denied)
     }
 
     /// Передаёт в верхнюю панель счётчик выбранного, а не последнего ответившего входа.
@@ -196,7 +249,7 @@ impl Client {
     }
 
     /// Перечитывает данные всех входов после потери части событий.
-    fn reset_mail_summaries(&mut self, refresh_page: bool, cx: &mut Context<Self>) {
+    fn reset_mail_summaries(&mut self, reset_count: bool, cx: &mut Context<Self>) {
         let sessions = self
             .mail_background
             .accounts
@@ -204,15 +257,8 @@ impl Client {
             .cloned()
             .collect::<Vec<_>>();
         for session in sessions {
-            if refresh_page {
-                self.mail_background
-                    .accounts
-                    .get_mut(&session)
-                    .unwrap()
-                    .page
-                    .reset();
-            }
-            self.invalidate_mail_summary(&session, refresh_page, cx);
+            self.refresh_mail_page(&session, PageRefresh::reset(), cx);
+            self.invalidate_mail_summary(&session, reset_count, cx);
         }
     }
 
@@ -256,8 +302,8 @@ impl Client {
         account.task = Some(cx.spawn(async move |client, cx| {
             cx.background_executor().timer(delay).await;
             let current = client
-                .update(cx, |client, cx| {
-                    client.start_mail_summary(&session, operation, cx)
+                .update(cx, |client, _| {
+                    client.start_mail_summary(&session, operation)
                 })
                 .unwrap_or(false);
             if !current {
@@ -278,13 +324,8 @@ impl Client {
         }));
     }
 
-    /// Забирает накопленные изменения видимой страницы и отмечает начало сетевого чтения.
-    fn start_mail_summary(
-        &mut self,
-        session: &AccountSession,
-        operation: Uuid,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    /// Отмечает начало сетевого чтения сводки для действующего входа.
+    fn start_mail_summary(&mut self, session: &AccountSession, operation: Uuid) -> bool {
         let Some(account) = self
             .mail_background
             .accounts
@@ -294,23 +335,6 @@ impl Client {
             return false;
         };
         account.running = true;
-        let changes = std::mem::take(&mut account.page);
-        if let Some(page) = self
-            .mail
-            .as_ref()
-            .filter(|page| page.read(cx).session() == session)
-        {
-            page.update(cx, |page, cx| {
-                page.refresh_from_server(
-                    changes.directory,
-                    changes.list,
-                    changes.drafts,
-                    changes.recheck_open,
-                    &changes.messages,
-                    cx,
-                )
-            });
-        }
         true
     }
 
@@ -332,13 +356,48 @@ impl Client {
         };
         account.task = None;
         account.running = false;
+        // Даже при ожидающем повторе отказ уже запрещает показывать данные этого входа.
+        let denied = matches!(
+            &result,
+            Ok(Err(MailError::Unauthorized
+                | MailError::Forbidden
+                | MailError::Auth(
+                    AuthError::SessionUnavailable
+                        | AuthError::ReauthenticationRequired
+                        | AuthError::LogoutPending
+                        | AuthError::Iam(IamError::ReauthenticationRequired)
+                )))
+        );
+        if denied {
+            account.access_denied = true;
+            account.count = None;
+            if self
+                .mail_snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.session() == session)
+            {
+                self.mail_snapshot = None;
+            }
+            if let Some(page) = self
+                .mail
+                .as_ref()
+                .filter(|page| page.read(cx).session() == session)
+            {
+                page.update(cx, |page, cx| page.revoke_page_access(cx));
+            }
+        }
         if std::mem::take(&mut account.again) {
+            if denied {
+                self.render_mail_summary(cx);
+                self.sync_system_badge(cx);
+            }
             self.schedule_mail_summary(session, COALESCE, cx);
             return;
         }
         match result {
             Ok(Ok(summary)) => {
                 account.count = Some(summary.unread_count);
+                account.access_denied = false;
                 account.failures = 0;
                 self.render_mail_summary(cx);
                 self.sync_system_badge(cx);

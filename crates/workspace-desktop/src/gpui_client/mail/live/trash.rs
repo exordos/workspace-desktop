@@ -217,8 +217,7 @@ impl LiveMail {
                         }
                     }
                 }
-                page.refresh_folders(cx);
-                page.load_list(ListRequest::Refresh, cx);
+                page.refresh_after_write(false, cx);
                 cx.notify();
             });
         })
