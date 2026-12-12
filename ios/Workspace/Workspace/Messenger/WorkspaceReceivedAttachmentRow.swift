@@ -1,28 +1,96 @@
 import QuickLook
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Кнопка файла в пузыре сообщения.
 struct WorkspaceReceivedAttachmentRow: View {
     let attachment: WorkspaceReceivedAttachment
+    var target: WorkspaceReceivedAttachmentTarget? = nil
+    var source: WorkspaceReceivedAttachmentPreviewSource? = nil
     let enabled: Bool
+    let thumbnailEnabled: Bool
     let open: () -> Void
+    @State private var thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
+
+    init(attachment: WorkspaceReceivedAttachment, target: WorkspaceReceivedAttachmentTarget? = nil,
+         source: WorkspaceReceivedAttachmentPreviewSource? = nil, enabled: Bool, thumbnailEnabled: Bool = true, open: @escaping () -> Void) {
+        self.attachment = attachment
+        self.target = target
+        self.source = source
+        self.enabled = enabled
+        self.thumbnailEnabled = thumbnailEnabled
+        self.open = open
+    }
+
+    private struct LoadIdentity: Hashable {
+        let target: WorkspaceReceivedAttachmentTarget?
+        let enabled: Bool
+        let hasSource: Bool
+        let image: Bool
+    }
 
     var body: some View {
         Button(action: open) {
-            Label {
-                Text(attachment.displayName)
-                    .lineLimit(2)
-            } icon: {
-                Image(systemName: "doc")
-                    .accessibilityHidden(true)
+            HStack(spacing: 12) {
+                Group {
+                    if let image = thumbnail.image {
+                        Image(uiImage: image).resizable().scaledToFill()
+                    } else {
+                        Image(systemName: icon).foregroundStyle(WorkspaceColors.secondaryText)
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .background(Color(.tertiarySystemFill))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(attachment.displayName).lineLimit(2)
+                    Text(metadataLabel).foregroundStyle(WorkspaceColors.secondaryText)
+                }
+                .font(.subheadline)
             }
-            .font(.subheadline)
             .frame(minHeight: 44, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityHint(Text("Opens file preview"))
+        .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil, image: attachment.kind == .image && thumbnailEnabled)) {
+            thumbnail.stop()
+            if enabled, thumbnailEnabled, attachment.kind == .image, let target, let source {
+                thumbnail.start(target: target, source: source)
+            }
+        }
+        .onDisappear { thumbnail.stop() }
+    }
+
+    private var metadataLabel: String {
+        guard let size = attachment.declaredSizeBytes, size > 0 else { return typeLabel }
+        let formatted = ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file)
+        return "\(typeLabel) · \(formatted)"
+    }
+
+    private var typeLabel: String {
+        let ext = (attachment.displayName as NSString).pathExtension
+        if !ext.isEmpty { return ext.uppercased() }
+        if let mime = attachment.contentType, let ext = UTType(mimeType: mime)?.preferredFilenameExtension {
+            return ext.uppercased()
+        }
+        switch attachment.kind {
+        case .image: return "Image"
+        case .video: return "Video"
+        case .audio: return "Audio"
+        case .file: return "File"
+        }
+    }
+
+    private var icon: String {
+        switch attachment.kind {
+        case .image: return "photo"
+        case .video: return "film"
+        case .audio: return "waveform"
+        case .file: return "doc"
+        }
     }
 }
 

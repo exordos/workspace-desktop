@@ -39,7 +39,7 @@ struct WorkspaceMessageReactionChips: View {
         .padding(.vertical, 4)
         .foregroundStyle(WorkspaceColors.primaryText)
         .background(
-            reaction.isOwn ? WorkspaceColors.Chat.accent.opacity(0.35) : WorkspaceColors.Chat.rowFill,
+            reaction.isOwn ? WorkspaceColors.Chat.accent : WorkspaceColors.Chat.reactionFill,
             in: Capsule()
         )
         .frame(minWidth: 44, minHeight: 44)

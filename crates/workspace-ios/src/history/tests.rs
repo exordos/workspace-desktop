@@ -2048,3 +2048,64 @@ async fn deletion_checks_permissions_and_waits_for_history_event() {
         Err(MobileHistoryError::Closed),
     );
 }
+
+/// Несколько самостоятельных цитат сохраняют порядок и не разбирают чужие URN в тексте.
+#[test]
+fn multiple_quotes_preserve_visible_blocks_and_other_urns() {
+    let input = format!(
+        "[Анна](urn:quote:{FIRST}?text=Hello)\n\nТекст [файл](urn:file:{LAST})\n\n[Борис](urn:quote:{LAST}?text=World)"
+    );
+    let blocks = multiple_quote_blocks(&input, &[]).expect("две цитаты");
+    assert_eq!(blocks.len(), 3);
+    let first = blocks[0].quote.as_ref().expect("первая цитата");
+    assert_eq!(first.source_id, FIRST);
+    assert_eq!(first.author, "Анна");
+    assert_eq!(first.fragment.as_deref(), Some("Hello"));
+    assert_eq!(blocks[1].text.as_deref(), Some("Текст файл"));
+    let last = blocks[2].quote.as_ref().expect("вторая цитата");
+    assert_eq!(last.source_id, LAST);
+    assert_eq!(last.fragment.as_deref(), Some("World"));
+}
+
+/// Одиночная цитата остаётся на существующем пути заголовка.
+#[test]
+fn single_quote_keeps_existing_header() {
+    let input = format!("[Анна](urn:quote:{FIRST}?text=Hello)\n\nОтвет");
+    assert!(multiple_quote_blocks(&input, &[]).is_none());
+    let header = MobileQuoteHeader::from_markdown(&input).expect("обычный заголовок");
+    assert_eq!(header.source_id, FIRST);
+    assert_eq!(header.answer, "Ответ");
+    assert!(multiple_quote_blocks(&format!("[файл](urn:file:{FIRST})"), &[]).is_none());
+}
+
+/// Скрывает только ссылки с выданной карточкой и оставляет подпись остальных вложений.
+#[test]
+fn attachment_presentation_uses_only_issued_cards() {
+    let attachment = MobileReceivedAttachment {
+        id: FIRST.to_owned(),
+        display_name: "данные.txt".into(),
+        kind: MobileReceivedAttachmentKind::File,
+        content_type: None,
+        size_bytes: None,
+    };
+    let input = format!(
+        "До [один](urn:file:{FIRST}) между [два](urn:file:{LAST}) после [сайт](https://example.test) и [другое](urn:other:value)"
+    );
+    let actual = attachment_presentation(&input, &[attachment.clone()]);
+    assert_eq!(
+        actual,
+        "До  между два после [сайт](https://example.test) и [другое](urn:other:value)"
+    );
+    let message =
+        format!("[А](urn:quote:{FIRST}?text=One)\n\n{input}\n\n[Б](urn:quote:{LAST}?text=Two)");
+    let blocks = multiple_quote_blocks(&message, &[attachment]).unwrap();
+    assert_eq!(blocks[1].text.as_deref(), Some(actual.as_str()));
+    assert_eq!(
+        blocks[0].quote.as_ref().unwrap().fragment.as_deref(),
+        Some("One")
+    );
+    assert_eq!(
+        blocks[2].quote.as_ref().unwrap().fragment.as_deref(),
+        Some("Two")
+    );
+}

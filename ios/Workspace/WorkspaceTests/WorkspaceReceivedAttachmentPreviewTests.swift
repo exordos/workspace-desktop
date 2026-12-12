@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 import XCTest
 @testable import Workspace
 
@@ -151,6 +152,40 @@ final class WorkspaceReceivedAttachmentPreviewTests: XCTestCase {
         await attempt.gate.finish(.init(fileURL: url, release: { removed.fulfill() }))
         await fulfillment(of: [removed], timeout: 2)
         XCTAssertEqual(model.presentation?.phase, .failed)
+    }
+
+    func testThumbnailRejectsLateLeaseAfterRevocation() async throws {
+        let attempt = PreviewTestAttempt()
+        let thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
+        thumbnail.start(target: target(), source: attempt.source)
+        await fulfillment(of: [attempt.started, attempt.watching], timeout: 2)
+        attempt.revoke()
+        let file = try makeFile()
+        let removed = expectation(description: "Отозванная копия миниатюры удалена")
+        await attempt.gate.finish(lease(file: file, removed: removed))
+        await fulfillment(of: [removed], timeout: 2)
+        XCTAssertNil(thumbnail.image)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
+    func testThumbnailCanLoadAgainAfterDisappearing() async throws {
+        let thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8))
+        let data = try XCTUnwrap(renderer.image { _ in UIColor.red.setFill(); UIRectFill(CGRect(x: 0, y: 0, width: 8, height: 8)) }.pngData())
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = WorkspaceReceivedAttachmentPreviewSource(acquire: { _ in
+            .init(fileURL: file, release: {})
+        })
+        thumbnail.start(target: target(), source: source)
+        try await waitUntil { thumbnail.image != nil }
+        thumbnail.stop()
+        XCTAssertNil(thumbnail.image)
+        thumbnail.start(target: target(generation: 2), source: source)
+        try await waitUntil { thumbnail.image != nil }
+        thumbnail.stop()
+        XCTAssertNil(thumbnail.image)
     }
 
     private func target(

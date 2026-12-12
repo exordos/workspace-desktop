@@ -240,9 +240,17 @@ private extension WorkspaceHistoryRow {
             forwardCard: mobile.forwardCard,
             updatedAt: mobile.updatedAt,
             replyTopic: mobile.replyTopic,
+            renderBody: mobile.renderBody,
             quote: mobile.quote.map { .init(sourceID: $0.sourceId, author: $0.author, fragment: $0.fragment, answer: $0.answer) },
+            quoteBlocks: mobile.quoteBlocks?.compactMap { block in
+                if let text = block.text { return .text(text) }
+                if let quote = block.quote {
+                    return .quote(sourceID: quote.sourceId, author: quote.author, fragment: quote.fragment)
+                }
+                return nil
+            },
             receivedAttachments: mobile.receivedAttachments.map {
-                .init(id: $0.id, displayName: $0.displayName)
+                .init(id: $0.id, displayName: $0.displayName, kind: $0.kind, contentType: $0.contentType, declaredSizeBytes: $0.sizeBytes)
             }
         )
     }

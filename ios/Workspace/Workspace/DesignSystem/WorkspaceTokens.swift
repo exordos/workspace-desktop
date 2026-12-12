@@ -32,6 +32,10 @@ enum WorkspaceColors {
     /// Цвета списка чатов и поиска в нём.
     enum Chat {
         static let rowFill = themed(light: rgb(0xF2F4FA), dark: rgb(0x333333))
+        static let outgoingBubble = themed(light: rgb(0xE7EAFD), dark: rgb(0x47382B))
+        static let quoteIncoming = themed(light: rgb(0xE5E8F8), dark: rgb(0x47382B))
+        static let quoteOutgoing = themed(light: rgb(0xD8DFFC), dark: rgb(0x704825))
+        static let reactionFill = themed(light: rgb(0xE5E8F1), dark: rgb(0x4B4B4B))
         static let secondaryText = themed(light: rgb(0x6E6E6E), dark: rgb(0x999999))
         static let accent = themed(light: rgb(0x7786F6), dark: rgb(0xFF8438))
     }

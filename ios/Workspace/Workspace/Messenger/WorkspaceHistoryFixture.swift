@@ -23,7 +23,8 @@ struct WorkspaceHistoryFixture: View {
                     route: $0,
                     initialFailure: ProcessInfo.processInfo.arguments.contains("--history-fixture-retry"),
                     attachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-attachments"),
-                    receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment")
+                    receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment"),
+                    bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles")
                 )
             },
             sections: [.messenger, .project]
@@ -37,17 +38,24 @@ extension WorkspaceHistorySource {
         route: WorkspaceHistoryRoute,
         initialFailure: Bool = false,
         attachments: Bool = false,
-        receivedAttachments: Bool = false
+        receivedAttachments: Bool = false,
+        bubbles: Bool = false
     ) -> Self {
         let policy: WorkspaceAttachmentPolicy? = attachments ? .init(maxBytes: 25 * 1024 * 1024) : nil
         return Self(attachmentPolicy: policy) {
-            let fixture = HistoryFixtureFeed(route: route, receivedAttachments: receivedAttachments)
+            let fixture = HistoryFixtureFeed(route: route, receivedAttachments: receivedAttachments, bubbles: bubbles)
             await fixture.start(failed: initialFailure)
             let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
             if attachments {
                 startUpload = { staged in HistoryFixtureUpload.start(staged, destination: fixture) }
             } else {
                 startUpload = nil
+            }
+            let openQuote: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)?
+            if bubbles {
+                openQuote = { id, quotedID in try await fixture.openQuote(id, quotedID: quotedID) }
+            } else {
+                openQuote = nil
             }
             return WorkspaceHistorySubscription(
                 next: {
@@ -58,9 +66,10 @@ extension WorkspaceHistorySource {
                 loadOlder: { await fixture.loadOlder() },
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
+                openQuoteSource: openQuote,
                 toggleReaction: { try await fixture.toggleReaction(id: $0, emojiID: $1) },
                 startAttachmentUpload: startUpload,
-                receivedAttachmentPreview: receivedAttachments ? .init(acquire: { target in
+                receivedAttachmentPreview: (receivedAttachments || bubbles) ? .init(acquire: { target in
                     try await fixture.preview(target)
                 }) : nil,
                 editText: { try await fixture.editText(id: $0, expectedBody: $1, expectedUpdatedAt: $2, text: $3) },
@@ -107,6 +116,7 @@ private actor HistoryFixtureFeed {
     private static let attachment = WorkspaceReceivedAttachment(id: "fixture-received-file", displayName: "Project brief.txt")
     private let route: WorkspaceHistoryRoute
     private let receivedAttachments: Bool
+    private let bubbles: Bool
     private var hasOlderPage = true
     private var status: WorkspaceHistorySnapshot.Status = .loading
     private var outgoing: [WorkspaceHistoryRow] = []
@@ -114,9 +124,10 @@ private actor HistoryFixtureFeed {
     private var deletedIDs: Set<String> = []
     private var visibleRows: [WorkspaceHistoryRow] = []
 
-    init(route: WorkspaceHistoryRoute, receivedAttachments: Bool) {
+    init(route: WorkspaceHistoryRoute, receivedAttachments: Bool, bubbles: Bool) {
         self.route = route
         self.receivedAttachments = receivedAttachments
+        self.bubbles = bubbles
     }
 
     /// Отдаёт временную копию только для ссылки из текущего снимка фикстуры.
@@ -131,7 +142,19 @@ private actor HistoryFixtureFeed {
         let url = directory.appendingPathComponent(attachment.displayName)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         do {
-            let bytes = Data("Synthetic attachment preview.".utf8)
+            let bytes: Data
+            if attachment.kind == .image {
+                // Цветной кадр создаётся локально и живёт только до освобождения lease.
+                let renderer = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160))
+                bytes = renderer.image { context in
+                    UIColor.systemOrange.setFill()
+                    context.fill(CGRect(x: 0, y: 0, width: 240, height: 160))
+                    UIColor.systemBlue.setFill()
+                    context.fill(CGRect(x: 0, y: 100, width: 240, height: 60))
+                }.pngData() ?? Data()
+            } else {
+                bytes = Data("Synthetic attachment preview.".utf8)
+            }
             try bytes.write(to: url, options: .atomic)
             try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: url.path)
         } catch {
@@ -185,6 +208,16 @@ private actor HistoryFixtureFeed {
         publish(status: status)
     }
 
+    /// Открывает только известную ссылку внутри синтетической истории.
+    func openQuote(_ id: String, quotedID: String?) throws -> WorkspaceHistoryRow {
+        guard bubbles, status == .ready, id == "fixture-message-40", quotedID == "bubble-quote",
+              visibleRows.contains(where: { $0.id == "bubble-quote" }),
+              let row = visibleRows.first(where: { $0.id == id }) else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        return row
+    }
+
     /// Меняет реакцию в синтетическом снимке для проверки обоих направлений.
     func toggleReaction(id: String, emojiID: String) throws {
         guard status == .ready, var row = visibleRows.first(where: { $0.id == id }),
@@ -224,6 +257,30 @@ private actor HistoryFixtureFeed {
         publish(status: status)
     }
 
+    /// Отдельный набор для визуальной проверки не меняет прежний сценарий истории.
+    private static var bubbleSamples: [WorkspaceHistoryRow] {
+        let date = Date(timeIntervalSince1970: 1_767_267_000)
+        let quote = WorkspaceQuoteHeader(sourceID: "fixture-message-40", author: "Alex Morgan", fragment: "The build is ready for review.", answer: "Thanks, I will check it.")
+        let photo = WorkspaceReceivedAttachment(id: "fixture-photo", displayName: "Landscape.png", kind: .image, contentType: "image/png")
+        var result: [WorkspaceHistoryRow] = [
+            .init(id: "bubble-short", body: "Hello!", sentAt: date, direction: .incoming, delivery: .confirmed,
+                  reactions: [.init(emoji: .init(serverID: "heart"), count: 4, isOwn: true)]),
+            .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, delivery: .confirmed),
+            .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
+            .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, delivery: .confirmed,
+                  quoteBlocks: [.text("First:"), .quote(sourceID: "first", author: "Alex Morgan", fragment: "A saved fragment"), .text("And another:"), .quote(sourceID: "second", author: "Taylor Chen", fragment: "Another saved fragment"), .text("A document is attached.")],
+                  receivedAttachments: [attachment]),
+            .init(id: "bubble-forward", body: "Forwarded message", sentAt: date, direction: .incoming, delivery: .confirmed,
+                  forwardCard: .init(author: "Alex Morgan", text: "A forwarded message.")),
+            .init(id: "bubble-files", body: "Files", sentAt: date, direction: .incoming, delivery: .confirmed,
+                  receivedAttachments: [photo, attachment])
+        ]
+        for (index, delivery) in [WorkspaceHistoryRow.Delivery.waiting, .sending, .unknown, .blocked, .rejected].enumerated() {
+            result.append(.init(id: "bubble-delivery-\(index)", body: "Delivery status", sentAt: date, direction: .outgoing, delivery: delivery))
+        }
+        return result
+    }
+
     /// Идентификаторы строк второй страницы совпадают при повторной публикации.
     private func publish(status: WorkspaceHistorySnapshot.Status) {
         self.status = status
@@ -247,16 +304,19 @@ private actor HistoryFixtureFeed {
                 reactions: number == 40 ? [.init(emoji: .init(serverID: "thumbs_up"), count: 2, isOwn: false)] : [],
                 editable: !number.isMultiple(of: 2),
                 deletable: !number.isMultiple(of: 2),
+                replyTopic: bubbles ? "fixture-topic" : nil,
                 receivedAttachments: number == 40 && receivedAttachments ? [Self.attachment] : []
             )
         } : []
-        visibleRows = (rows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
+        let samples = hasMessages && bubbles ? Self.bubbleSamples : []
+        visibleRows = (rows + samples + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
         feed.continuation.yield(.init(
             route: route,
             status: status,
             older: hasMessages && hasOlderPage ? .available : .end,
             composer: status == .ready ? .ready : .checking,
-            rows: visibleRows
+            rows: visibleRows,
+            replyTopic: bubbles ? "fixture-topic" : nil
         ))
     }
 }

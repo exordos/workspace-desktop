@@ -1,4 +1,6 @@
 import Foundation
+import ImageIO
+import UIKit
 import Observation
 import os
 
@@ -6,6 +8,10 @@ import os
 struct WorkspaceReceivedAttachment: Identifiable, Equatable, Sendable {
     let id: String
     let displayName: String
+    var kind: MobileReceivedAttachmentKind = .file
+    var contentType: String? = nil
+    // Размер в ссылке заявлен отправителем и не подтверждён скачанным файлом.
+    var declaredSizeBytes: UInt64? = nil
 }
 
 /// Запрос относится к одной ссылке в видимом сообщении текущей сессии.
@@ -69,6 +75,7 @@ final class WorkspaceReceivedAttachmentPreviewModel {
 
     private let route: WorkspaceHistoryRoute
     private let source: WorkspaceReceivedAttachmentPreviewSource
+    var thumbnailSource: WorkspaceReceivedAttachmentPreviewSource { source }
     @ObservationIgnored private var load: Task<Void, Never>?
     @ObservationIgnored private var revocation: Task<Void, Never>?
     @ObservationIgnored private var lease: WorkspaceReceivedAttachmentLease?
@@ -159,6 +166,93 @@ final class WorkspaceReceivedAttachmentPreviewModel {
         presentation?.phase = .ready(url)
     }
 
+    deinit {
+        load?.cancel()
+        revocation?.cancel()
+        lease?.release()
+    }
+}
+
+/// Ограничивает число одновременных загрузок и декодирований миниатюр.
+private actor WorkspaceThumbnailLimit {
+    static let shared = WorkspaceThumbnailLimit()
+    private var active = 0
+    func acquire() async throws {
+        while active >= 2 { try await Task.sleep(nanoseconds: 50_000_000) }
+        try Task.checkCancellation()
+        active += 1
+    }
+    func release() { active -= 1 }
+}
+
+/// Миниатюра живёт только пока видима соответствующая ссылка в истории.
+@MainActor
+@Observable
+final class WorkspaceReceivedAttachmentThumbnailModel {
+    private(set) var image: UIImage?
+    @ObservationIgnored private var load: Task<Void, Never>?
+    @ObservationIgnored private var revocation: Task<Void, Never>?
+    @ObservationIgnored private var lease: WorkspaceReceivedAttachmentLease?
+    private var attempt: UUID?
+
+    func start(target: WorkspaceReceivedAttachmentTarget, source: WorkspaceReceivedAttachmentPreviewSource) {
+        stop()
+        let id = UUID()
+        attempt = id
+        if let wait = source.waitForRevocation { observe(id: id) { await wait(target) } }
+        load = Task { [weak self] in
+            do {
+                try await WorkspaceThumbnailLimit.shared.acquire()
+                defer { Task { await WorkspaceThumbnailLimit.shared.release() } }
+                let lease = try await source.acquire(target)
+                guard !Task.isCancelled, let self, self.attempt == id else {
+                    lease.release()
+                    return
+                }
+                guard lease.fileURL.isFileURL, (lease.fileURL.host ?? "").isEmpty else {
+                    lease.release()
+                    return
+                }
+                self.lease = lease
+                if let wait = lease.waitForRevocation { self.observe(id: id, wait: wait) }
+                let url = lease.fileURL
+                let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
+                    guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                          let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                            kCGImageSourceCreateThumbnailFromImageAlways: true,
+                            kCGImageSourceCreateThumbnailWithTransform: true,
+                            kCGImageSourceThumbnailMaxPixelSize: 160,
+                            kCGImageSourceShouldCacheImmediately: true
+                          ] as CFDictionary) else { return nil }
+                    return UIImage(cgImage: thumbnail)
+                }.value
+                guard !Task.isCancelled, self.attempt == id else { return }
+                self.image = decoded
+                if decoded == nil { self.stop() }
+            } catch {
+                guard let self, self.attempt == id else { return }
+                self.stop()
+            }
+        }
+    }
+    private func observe(id: UUID, wait: @escaping @Sendable () async -> Void) {
+        revocation?.cancel()
+        revocation = Task { [weak self] in
+            await wait()
+            guard !Task.isCancelled, self?.attempt == id else { return }
+            self?.stop()
+        }
+    }
+    func stop() {
+        attempt = nil
+        image = nil
+        load?.cancel()
+        load = nil
+        revocation?.cancel()
+        revocation = nil
+        lease?.release()
+        lease = nil
+    }
     deinit {
         load?.cancel()
         revocation?.cancel()

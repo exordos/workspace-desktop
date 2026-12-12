@@ -32,6 +32,8 @@ use workspace_core::{
         folders::Folders,
         history::{MediaAccess, OpenHistoryError},
         message_actions::{history_delete_target, is_plain_edit_candidate},
+        quote::{self, Block},
+        references::media_references,
         send::CurrentPlainSendTarget,
     },
     notification_target::NotificationTarget,
@@ -120,12 +122,86 @@ impl From<DeliveryStatus> for MobileHistoryDelivery {
     }
 }
 
+/// Один текстовый блок либо одна ссылка на цитату из видимого Markdown.
+#[derive(uniffi::Record, Clone, Eq, PartialEq)]
+pub struct MobileQuoteBlock {
+    pub text: Option<String>, // Текст между цитатами, если это текстовый блок.
+    pub quote: Option<MobileQuoteHeader>, // Подпись и фрагмент ссылки, если это цитата.
+}
+
+/// Убирает ссылку при наличии карточки, иначе показывает подпись без служебного URN.
+fn attachment_presentation(text: &str, attachments: &[MobileReceivedAttachment]) -> String {
+    let mut result = String::new();
+    let mut offset = 0;
+    for reference in media_references(text) {
+        result.push_str(&text[offset..reference.range.start]);
+        if !attachments
+            .iter()
+            .any(|attachment| attachment.id == reference.file_id.to_string())
+        {
+            let label = reference
+                .name
+                .as_deref()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or(&reference.label);
+            if label.trim().is_empty() {
+                result.push_str("File");
+            } else {
+                result.push_str(label);
+            }
+        }
+        offset = reference.range.end;
+    }
+    result.push_str(&text[offset..]);
+    result
+}
+
+/// Передаёт сложную последовательность только при нескольких самостоятельных цитатах.
+fn multiple_quote_blocks(
+    markdown: &str,
+    attachments: &[MobileReceivedAttachment],
+) -> Option<Vec<MobileQuoteBlock>> {
+    let blocks = quote::blocks(markdown);
+    if blocks
+        .iter()
+        .filter(|block| matches!(block, Block::Quote(_)))
+        .count()
+        < 2
+    {
+        return None;
+    }
+    Some(
+        blocks
+            .into_iter()
+            .filter_map(|block| match block {
+                Block::Text(text) => {
+                    let text = attachment_presentation(text, attachments);
+                    (!text.trim().is_empty()).then_some(MobileQuoteBlock {
+                        text: Some(text),
+                        quote: None,
+                    })
+                }
+                Block::Quote(reference) => Some(MobileQuoteBlock {
+                    text: None,
+                    quote: Some(MobileQuoteHeader {
+                        source_id: reference.message_id.to_string(),
+                        author: reference.author,
+                        fragment: reference.fragment,
+                        answer: String::new(),
+                    }),
+                }),
+            })
+            .collect(),
+    )
+}
+
 /// Обычное сообщение из истории или очереди отправки.
 #[derive(uniffi::Record, Clone, Eq, PartialEq)]
 pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
-    pub body: String, // Текст для показа обычной строкой без интерпретации Markdown.
-    pub sent_at: String, // Серверное время в UTC, пустая строка до подтверждения.
+    pub body: String,                    // Исходный текст для действий с сообщением.
+    pub render_body: Option<String>,     // Текст для показа без ссылок, заменённых карточками.
+    pub sent_at: String,                 // Серверное время в UTC, пустая строка до подтверждения.
     pub delivery: MobileHistoryDelivery, // Текущее состояние доставки.
     pub direction: MobileHistoryDirection, // Сторона сообщения.
     pub received_attachments: Vec<MobileReceivedAttachment>, // Прямые вложения подтверждённой строки.
@@ -139,6 +215,7 @@ pub struct MobileHistoryRow {
     pub forward_card: Option<MobileForwardCard>, // Читаемая карточка пересылки для истории.
     pub reply_topic: Option<String>, // Подтверждённая тема непустого обычного сообщения.
     pub quote: Option<MobileQuoteHeader>, // Ведущая ссылка и отделённый от неё текст ответа.
+    pub quote_blocks: Option<Vec<MobileQuoteBlock>>, // Несколько цитат и текст между ними в исходном порядке.
     pub updated_at: Option<String>, // Время последней правки. None, если сервер его не передал.
 }
 
@@ -147,9 +224,24 @@ impl MobileHistoryRow {
     fn confirmed(row: &HistoryMessage, address: &Address) -> Option<Self> {
         let own_user = address.owner.user_id.parse().ok();
         let body = row.body.markdown()?;
+        let attachments = received_attachments::references(row, address);
+        let native = row.metadata.native_source != Some(false);
+        let quote = native
+            .then(|| MobileQuoteHeader::from_markdown(body))
+            .flatten();
+        let render_body = native.then(|| {
+            attachment_presentation(
+                quote.as_ref().map_or(body, |quote| quote.answer.as_str()),
+                &attachments,
+            )
+        });
+        let quote_blocks = native
+            .then(|| multiple_quote_blocks(body, &attachments))
+            .flatten();
         Some(Self {
             id: row.id.to_string(),
             body: body.to_owned(),
+            render_body,
             sent_at: row.metadata.created_at.as_str().to_owned(),
             direction: if own_user.is_some() && row.metadata.author_id == own_user {
                 MobileHistoryDirection::Outgoing
@@ -162,7 +254,7 @@ impl MobileHistoryRow {
                 .iter()
                 .map(MobileMessageReaction::from)
                 .collect(),
-            received_attachments: received_attachments::references(row, address),
+            received_attachments: attachments,
             unread: row.read == Some(false) && row.read_eligible(),
             editable: is_plain_edit_candidate(&address.owner, row),
             deletable: history_delete_target(&address.owner, address.scope, row).is_some(),
@@ -178,9 +270,8 @@ impl MobileHistoryRow {
                 .flatten(),
             reply_topic: (row.metadata.native_source != Some(false) && !body.trim().is_empty())
                 .then(|| row.topic_id.to_string()),
-            quote: (row.metadata.native_source != Some(false))
-                .then(|| MobileQuoteHeader::from_markdown(body))
-                .flatten(),
+            quote,
+            quote_blocks,
             updated_at: row
                 .metadata
                 .updated_at
@@ -1533,6 +1624,7 @@ impl Worker {
             Some(MobileHistoryRow {
                 id,
                 body: body.to_owned(),
+                render_body: None,
                 sent_at: String::new(),
                 direction: MobileHistoryDirection::Outgoing,
                 delivery: entry.status.into(),
@@ -1549,6 +1641,7 @@ impl Worker {
                 quote: supports_quote
                     .then(|| MobileQuoteHeader::from_markdown(body))
                     .flatten(),
+                quote_blocks: None,
                 updated_at: None,
             })
         }));

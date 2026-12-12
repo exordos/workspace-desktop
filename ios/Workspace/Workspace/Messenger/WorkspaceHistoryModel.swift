@@ -39,6 +39,12 @@ struct WorkspaceQuoteHeader: Equatable, Sendable {
     let answer: String
 }
 
+/// Текст или самостоятельная цитата из подтверждённого сообщения.
+enum WorkspaceQuoteBlock: Equatable, Sendable {
+    case text(String)
+    case quote(sourceID: String, author: String, fragment: String?)
+}
+
 /// Строка истории в порядке, который определило ядро.
 struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     enum Direction: Equatable, Sendable {
@@ -69,7 +75,9 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     var forwardCard: MobileForwardCard? = nil
     var updatedAt: String? = nil
     var replyTopic: String? = nil
+    var renderBody: String? = nil
     var quote: WorkspaceQuoteHeader? = nil
+    var quoteBlocks: [WorkspaceQuoteBlock]? = nil
     var receivedAttachments: [WorkspaceReceivedAttachment] = []
 
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.

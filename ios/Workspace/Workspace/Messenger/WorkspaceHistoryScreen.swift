@@ -195,7 +195,11 @@ private struct WorkspaceHistoryContent: View {
                         guard appeared, activeTab, scenePhase == .active else { return }
                         forwardRequest = model.forwardRequest(for: row.id)
                     },
-                    canOpenAttachment: model.receivedAttachmentPreview?.hasAccess == true,
+                    attachmentRoute: model.routeForFiles,
+                    attachmentSource: model.receivedAttachmentPreview?.thumbnailSource,
+                    visibleIDs: visibleIDs,
+                    canOpenAttachment: appeared && activeTab && scenePhase == .active
+                        && model.receivedAttachmentPreview?.hasAccess == true,
                     openAttachment: model.openReceivedAttachment(_:in:),
                     reportVisibility: { visibleIDs = $0 }
                 )
@@ -326,6 +330,9 @@ private struct WorkspaceHistoryTimeline: View {
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
     let forward: (WorkspaceHistoryRow) -> Void
+    let attachmentRoute: WorkspaceHistoryRoute
+    let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
+    let visibleIDs: Set<String>
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
     let reportVisibility: (Set<String>) -> Void
@@ -355,12 +362,15 @@ private struct WorkspaceHistoryTimeline: View {
                                     original.replyTopic != nil && original.replyTopic == row.replyTopic ? original : nil
                                 }
                             },
+                            attachmentRoute: attachmentRoute,
+                            attachmentSource: attachmentSource,
                             canOpenAttachment: canOpenAttachment,
+                            thumbnailEnabled: visibleIDs.contains(row.id),
                             openAttachment: openAttachment
                         )
                             .scaleEffect(x: 1, y: -1)
                             .background {
-                                if row.unread || row.deletable {
+                                if row.unread || row.deletable || !row.receivedAttachments.isEmpty {
                                     GeometryReader { rowGeometry in
                                         Color.clear.preference(
                                             key: WorkspaceHistoryFrames.self,
@@ -460,17 +470,22 @@ private struct WorkspaceHistoryBubble: View {
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
     let quoteOriginal: WorkspaceHistoryRow?
+    let attachmentRoute: WorkspaceHistoryRoute
+    let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
     let canOpenAttachment: Bool
+    let thumbnailEnabled: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
 
     @State private var showingReactionPicker = false
+    @State private var bubbleWidth: CGFloat = 0
 
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil {
-                bubble.contextMenu {
+                bubble().onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bubbleWidth = $0 }
+                    .contextMenu {
                     if let reply {
                         Button(action: reply) {
                             Label("Reply with quote", systemImage: "arrowshape.turn.up.left")
@@ -486,9 +501,11 @@ private struct WorkspaceHistoryBubble: View {
                     WorkspaceMessageActionsMenu(actions: actions, pending: pendingActions, perform: perform) {
                         showingReactionPicker = true
                     }
+                } preview: {
+                    bubble(preview: true).frame(width: bubbleWidth > 0 ? bubbleWidth : maxWidth)
                 }
             } else {
-                bubble
+                bubble()
             }
             if let actions, !actions.reactions.isEmpty {
                 WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform)
@@ -504,65 +521,98 @@ private struct WorkspaceHistoryBubble: View {
     }
 
     /// Оставляет текст и время одним элементом, а чипы доступны отдельно.
-    private var bubble: some View {
+    private func bubble(preview: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let quote = row.quote {
+            if row.quoteBlocks == nil, let quote = row.quote {
                 Button {
                     openQuote(quote.sourceID, row.delivery == .confirmed ? row.id : nil)
                 } label: {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: quoteOriginal?.direction == .outgoing
-                             ? String(localized: "You") : quote.author)
-                            .font(WorkspaceType.label)
-                            .foregroundStyle(WorkspaceColors.accent)
-                        Text(verbatim: quote.fragment ?? quoteOriginal?.quote?.answer
-                             ?? quoteOriginal?.body ?? String(localized: "Original message"))
-                            .font(WorkspaceType.caption)
-                            .foregroundStyle(WorkspaceColors.secondaryText)
-                            .lineLimit(2)
-                    }
-                    .padding(.leading, 8)
-                    .overlay(alignment: .leading) {
-                        Capsule().fill(WorkspaceColors.accent).frame(width: 2)
-                    }
+                    quoteCard(
+                        author: quoteOriginal?.direction == .outgoing ? String(localized: "You") : quote.author,
+                        fragment: quote.fragment ?? quoteOriginal?.quote?.answer
+                            ?? quoteOriginal?.body ?? String(localized: "Original message")
+                    )
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("workspace.history.open-quote")
+                .padding(.bottom, 4)
             }
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: WorkspaceMetrics.Chat.rowSpacing) {
-                    message.fixedSize(horizontal: true, vertical: false)
-                    metadata
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    message.fixedSize(horizontal: false, vertical: true)
-                    metadata.frame(maxWidth: .infinity, alignment: .trailing)
+            Group {
+                if row.quoteBlocks != nil {
+                    VStack(alignment: .leading, spacing: 4) {
+                        message
+                        metadata.frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: WorkspaceMetrics.Chat.rowSpacing) {
+                            message.fixedSize(horizontal: true, vertical: false)
+                            metadata
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            message.fixedSize(horizontal: false, vertical: true)
+                            metadata.frame(maxWidth: .infinity, alignment: .trailing)
+                        }
+                    }
                 }
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(outgoing ? Text("Outgoing message") : Text("Incoming message"))
             ForEach(row.receivedAttachments) { attachment in
-                WorkspaceReceivedAttachmentRow(attachment: attachment, enabled: canOpenAttachment) {
+                WorkspaceReceivedAttachmentRow(
+                    attachment: attachment,
+                    target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
+                    source: preview ? nil : attachmentSource,
+                    enabled: canOpenAttachment,
+                    thumbnailEnabled: !preview && thumbnailEnabled
+                ) {
                     openAttachment(attachment, row)
                 }
             }
         }
-        .padding(WorkspaceMetrics.Chat.rowPadding)
+        .padding(12)
         .background(
-            outgoing ? WorkspaceColors.Chat.accent.opacity(0.18) : WorkspaceColors.Chat.rowFill,
+            outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill,
             in: RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
         )
     }
 
     /// Отображает переданный моделью текст напрямую.
     @ViewBuilder private var message: some View {
-        if let card = row.forwardCard {
+        if let blocks = row.quoteBlocks {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                    switch block {
+                    case let .text(text):
+                        Text(verbatim: text).font(WorkspaceType.body).foregroundStyle(WorkspaceColors.primaryText)
+                    case let .quote(_, author, fragment):
+                        quoteCard(author: author, fragment: fragment ?? String(localized: "Original message"))
+                    }
+                }
+            }
+        } else if let card = row.forwardCard {
             WorkspaceForwardMessage(card: card)
         } else {
-            Text(verbatim: row.quote?.answer ?? row.body)
-                .font(WorkspaceType.body)
-                .foregroundStyle(WorkspaceColors.primaryText)
+            let text = row.renderBody ?? row.quote?.answer ?? row.body
+            if !text.isEmpty || row.receivedAttachments.isEmpty {
+                Text(verbatim: text)
+                    .font(WorkspaceType.body)
+                    .foregroundStyle(WorkspaceColors.primaryText)
+            }
         }
+    }
+
+    /// Показывает сохранённый фрагмент цитаты без дополнительной загрузки.
+    private func quoteCard(author: String, fragment: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: author).font(WorkspaceType.label).foregroundStyle(WorkspaceColors.accent)
+            Text(verbatim: fragment).font(WorkspaceType.caption).foregroundStyle(WorkspaceColors.primaryText).lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(outgoing ? WorkspaceColors.Chat.quoteOutgoing : WorkspaceColors.Chat.quoteIncoming,
+                    in: RoundedRectangle(cornerRadius: 8))
+        .overlay(alignment: .leading) { Capsule().fill(WorkspaceColors.accent).frame(width: 2) }
     }
 
     /// Показывает состояние исходящего сообщения, пока сервер не подтвердил его.
