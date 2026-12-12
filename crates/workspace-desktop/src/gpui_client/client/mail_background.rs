@@ -69,6 +69,11 @@ impl PageRefresh {
 }
 
 impl MailBackground {
+    /// Возвращает подтверждённое число входящих для точного поколения входа.
+    pub(super) fn unread_count(&self, session: &AccountSession) -> Option<u64> {
+        self.accounts.get(session)?.count
+    }
+
     /// Подписывает окно на результаты почтовых команд независимо от текущего раздела.
     pub(super) fn new(runtime: &RuntimeClient, cx: &mut Context<Client>) -> Self {
         let mut changes = runtime.mail_changes();
@@ -161,8 +166,7 @@ impl Client {
         let count = self
             .shell
             .selected()
-            .and_then(|session| self.mail_background.accounts.get(session))
-            .and_then(|account| account.count);
+            .and_then(|session| self.mail_background.unread_count(session));
         self.top_bar
             .update(cx, |view, cx| view.set_mail_unread(count, cx));
     }
@@ -337,6 +341,7 @@ impl Client {
                 account.count = Some(summary.unread_count);
                 account.failures = 0;
                 self.render_mail_summary(cx);
+                self.sync_system_badge(cx);
             }
             Err(RequestError::Busy)
             | Ok(Err(
@@ -350,6 +355,7 @@ impl Client {
             _ => {
                 account.count = None;
                 self.render_mail_summary(cx);
+                self.sync_system_badge(cx);
             }
         }
     }

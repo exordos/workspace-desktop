@@ -135,6 +135,17 @@ fn background_mail_rechecks_other_accounts_and_recovers_after_lag(cx: &mut TestA
         },
     );
     assert!(ui.debug_bounds("workspace-mail-unread").is_some());
+    // Почта ещё закрыта, но её фоновая сводка уже определяет системный индикатор.
+    ui.read(|app| {
+        use crate::platform::dock_badge::BadgeState;
+
+        let view = client.read(app);
+        assert_eq!(view.section, TopBarSection::Chats);
+        assert_eq!(
+            view.dock_badge.as_ref().unwrap().state(),
+            BadgeState::Count(2)
+        );
+    });
     open_mail(ui);
     until(ui, "у A открыта папка", |ui| {
         ui.debug_bounds(FIRST_ROW).is_some()

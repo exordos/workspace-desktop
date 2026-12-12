@@ -12,6 +12,7 @@ mod message_navigation;
 mod new_chats;
 mod notifications;
 mod preference_runtime;
+mod system_badge;
 pub(super) mod updates;
 
 use std::borrow::BorrowMut;
@@ -167,6 +168,7 @@ pub(super) struct Client {
     calendar_attempts: HashMap<AccountSession, PendingCalDav>, // Только UUID попыток живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
+    dock_badge: Option<crate::platform::dock_badge::DockBadge>, // Индикатор окна до остановки клиента.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
     sidebar_visible: bool,               // Показывается ли каталог в рабочем разделе.
@@ -266,6 +268,7 @@ impl Client {
             let pending = updates.read(cx).startup_pending();
             let blocked = updates.read(cx).is_blocked();
             client.policy_current_blocked = blocked;
+            client.sync_system_badge(cx);
             if pending {
                 cx.notify();
                 return;
@@ -415,6 +418,15 @@ impl Client {
         });
 
         let mail_background = MailBackground::new(&runtime, cx);
+        cx.on_app_quit(|client, _| {
+            client.clear_system_badge();
+            std::future::ready(())
+        })
+        .detach();
+        cx.on_app_restart(|client, _| client.clear_system_badge())
+            .detach();
+        cx.on_release(|client, _| client.clear_system_badge())
+            .detach();
         Self {
             section: TopBarSection::default(),
             shell: Shell::new(options.active),
@@ -430,6 +442,7 @@ impl Client {
             calendar_attempts: HashMap::new(),
             mail_feedback: None,
             mail_background,
+            dock_badge: Some(Default::default()),
             sidebar_visible: true,
             search_return: None,
             idle: None,
@@ -685,7 +698,10 @@ impl Client {
                     self.reconcile_key_inbox(activation, cx);
                 }
             }
-            RuntimeEvent::Stopped(RuntimeExit::Failed) => self.stopped = true,
+            RuntimeEvent::Stopped(exit) => {
+                self.stopped |= *exit == RuntimeExit::Failed;
+                self.clear_system_badge();
+            }
             _ => {}
         }
         let effect = self.shell.handle_runtime(event);
@@ -809,6 +825,7 @@ impl Client {
             None => {}
         }
         self.refresh_top_bar_accounts(cx);
+        self.sync_system_badge(cx);
         let catalog = self.shell.selected_catalog();
         let conversation = self.shell.conversation();
         if let Some(view) = &self.conversation {
@@ -834,6 +851,32 @@ impl Client {
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
+    }
+
+    /// Применяет счётчики текущих входов независимо от открытого раздела окна.
+    fn sync_system_badge(&mut self, cx: &Context<Self>) {
+        use crate::platform::dock_badge::BadgeState;
+
+        let state = if !self.policy_shutdown_started && self.workspace_allowed(cx) {
+            system_badge::badge_state(
+                self.shell.selected(),
+                self.shell.accounts(),
+                |session| self.mail_background.unread_count(session),
+                |_| None,
+            )
+        } else {
+            BadgeState::Hidden
+        };
+        if let Some(badge) = &mut self.dock_badge {
+            badge.set(state);
+        }
+    }
+
+    /// Снимает индикатор при выходе и запрещает поздним ответам показать его снова.
+    fn clear_system_badge(&mut self) {
+        if let Some(mut badge) = self.dock_badge.take() {
+            badge.set(crate::platform::dock_badge::BadgeState::Hidden);
+        }
     }
 
     /// Открывает сведения после того, как оболочка создала разговор для выбранного канала.
@@ -1917,6 +1960,64 @@ mod tests {
             status: SessionStatus::Active,
             unread: None,
         }
+    }
+
+    /// Проверяет смену владельца Dock, старое поколение и очистку после завершения worker.
+    #[gpui::test]
+    fn dock_badge_follows_shell_selection_and_runtime_lifecycle(cx: &mut TestAppContext) {
+        use crate::platform::dock_badge::BadgeState::{Count, Dot, Hidden};
+        use workspace_core::sync::{SyncChange, SyncUpdate};
+
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|app| Preferences::install(directory.path(), app));
+        let (runtime, _events) = RuntimeClient::start_in(directory.path().into()).unwrap();
+        let mut a = account("a");
+        a.unread = Some(3);
+        let mut b = account("b");
+        b.session.owner.organization_id = "other-org".into();
+        b.unread = Some(0);
+        let (client, ui) = cx.add_window_view(|_, cx| {
+            Client::new(
+                Options {
+                    active: Some(a.session.owner.account_id.clone()),
+                    ..Options::default()
+                },
+                runtime.clone(),
+                cx,
+            )
+        });
+        ui.update(|_, app| {
+            client.update(app, |view, cx| {
+                let state = |view: &Client| view.dock_badge.as_ref().unwrap().state();
+                view.handle_runtime(RuntimeEvent::Accounts(vec![a.clone(), b.clone()]), cx);
+                assert_eq!(state(view), Count(3));
+                view.handle_action(ShellAction::SelectAccount(b.session.clone()), cx);
+                assert_eq!(state(view), Dot);
+
+                let mut new_a = a.clone();
+                new_a.session.generation = SessionGeneration(2);
+                new_a.unread = None;
+                view.handle_runtime(RuntimeEvent::Accounts(vec![new_a, b.clone()]), cx);
+                assert_eq!(state(view), Hidden);
+                for (generation, expected) in [
+                    (SessionGeneration(0), Hidden),
+                    (b.session.generation, Count(8)),
+                ] {
+                    view.handle_runtime(
+                        RuntimeEvent::Sync(SyncUpdate {
+                            context: b.session.owner.clone(),
+                            generation,
+                            change: SyncChange::Unread(8),
+                        }),
+                        cx,
+                    );
+                    assert_eq!(state(view), expected);
+                }
+                view.handle_runtime(RuntimeEvent::Stopped(RuntimeExit::Failed), cx);
+                assert!(view.dock_badge.is_none());
+            });
+        });
+        futures::executor::block_on(runtime.shutdown());
     }
 
     /// Подменяет ответы системы для проверки списка в рабочем окне.

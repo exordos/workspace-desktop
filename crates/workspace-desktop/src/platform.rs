@@ -138,6 +138,12 @@ pub(crate) mod protected;
 ))]
 pub(crate) mod clipboard;
 
+#[cfg(all(
+    feature = "gpui",
+    any(target_os = "macos", target_os = "windows", target_os = "linux")
+))]
+pub(crate) mod dock_badge;
+
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub(crate) mod message_time;
 
