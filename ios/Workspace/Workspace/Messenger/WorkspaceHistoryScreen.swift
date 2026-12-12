@@ -537,6 +537,9 @@ private struct WorkspaceHistoryBubble: View {
                 .accessibilityIdentifier("workspace.history.open-quote")
                 .padding(.bottom, 4)
             }
+            if row.quote == nil && row.quoteBlocks == nil && row.forwardCard == nil {
+                attachmentRows(preview: preview)
+            }
             Group {
                 if row.quoteBlocks != nil {
                     VStack(alignment: .leading, spacing: 4) {
@@ -558,16 +561,8 @@ private struct WorkspaceHistoryBubble: View {
             }
             .accessibilityElement(children: .combine)
             .accessibilityValue(outgoing ? Text("Outgoing message") : Text("Incoming message"))
-            ForEach(row.receivedAttachments) { attachment in
-                WorkspaceReceivedAttachmentRow(
-                    attachment: attachment,
-                    target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
-                    source: preview ? nil : attachmentSource,
-                    enabled: canOpenAttachment,
-                    thumbnailEnabled: !preview && thumbnailEnabled
-                ) {
-                    openAttachment(attachment, row)
-                }
+            if row.quote != nil || row.quoteBlocks != nil || row.forwardCard != nil {
+                attachmentRows(preview: preview)
             }
         }
         .padding(12)
@@ -577,6 +572,21 @@ private struct WorkspaceHistoryBubble: View {
         )
     }
 
+    /// Показывает вложения в порядке, заданном типом сообщения.
+    private func attachmentRows(preview: Bool) -> some View {
+        ForEach(row.receivedAttachments) { attachment in
+            WorkspaceReceivedAttachmentRow(
+                attachment: attachment,
+                target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
+                source: preview ? nil : attachmentSource,
+                enabled: canOpenAttachment,
+                thumbnailEnabled: !preview && thumbnailEnabled
+            ) {
+                openAttachment(attachment, row)
+            }
+        }
+    }
+
     /// Отображает переданный моделью текст напрямую.
     @ViewBuilder private var message: some View {
         if let blocks = row.quoteBlocks {
@@ -584,7 +594,7 @@ private struct WorkspaceHistoryBubble: View {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                     switch block {
                     case let .text(text):
-                        Text(verbatim: text).font(WorkspaceType.body).foregroundStyle(WorkspaceColors.primaryText)
+                        Text(verbatim: text).font(WorkspaceType.messageBody).foregroundStyle(WorkspaceColors.primaryText)
                     case let .quote(_, author, fragment):
                         quoteCard(author: author, fragment: fragment ?? String(localized: "Original message"))
                     }
@@ -596,7 +606,7 @@ private struct WorkspaceHistoryBubble: View {
             let text = row.renderBody ?? row.quote?.answer ?? row.body
             if !text.isEmpty || row.receivedAttachments.isEmpty {
                 Text(verbatim: text)
-                    .font(WorkspaceType.body)
+                    .font(WorkspaceType.messageBody)
                     .foregroundStyle(WorkspaceColors.primaryText)
             }
         }
@@ -606,7 +616,7 @@ private struct WorkspaceHistoryBubble: View {
     private func quoteCard(author: String, fragment: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: author).font(WorkspaceType.label).foregroundStyle(WorkspaceColors.accent)
-            Text(verbatim: fragment).font(WorkspaceType.caption).foregroundStyle(WorkspaceColors.primaryText).lineLimit(2)
+            Text(verbatim: fragment).font(WorkspaceType.messageBody).foregroundStyle(WorkspaceColors.primaryText).lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)

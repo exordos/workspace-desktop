@@ -83,6 +83,7 @@ enum WorkspaceMetrics {
 
 /// Шрифты интерфейса. iOS меняет их размеры через Dynamic Type.
 enum WorkspaceType {
+    static let messageBody = Font.custom("Inter-Regular", size: 14, relativeTo: .subheadline)
     static let messengerListTitle = Font.custom("Inter-Medium", size: 14, relativeTo: .subheadline)
     static let messengerListCaption = Font.custom("Inter-Regular", size: 12, relativeTo: .caption)
     static let label: Font = .subheadline.weight(.medium)
