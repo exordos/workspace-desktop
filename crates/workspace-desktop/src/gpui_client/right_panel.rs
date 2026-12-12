@@ -273,6 +273,18 @@ impl RightPanel {
         }
     }
 
+    /// Возвращает фокус к кнопке закрытия родительской панели, если её пункт исчез.
+    pub fn parent_opener_removed(&mut self, opener: &FocusHandle) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.parent_opener.as_ref() == Some(opener))
+            && index > 0
+        {
+            self.entries[index].parent_opener = Some(self.entries[index - 1].close.clone());
+        }
+    }
+
     /// Запоминает ключ заголовка для смены языка на уже открытом экране.
     pub fn set_translation_key(&mut self, title: &'static str) {
         if let Some(entry) = self.entries.last_mut() {
@@ -854,6 +866,12 @@ impl RightPanel {
     #[cfg(all(test, feature = "gpui-test"))]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Возвращает текущее содержимое стека, пока GPUI хранит координаты старых элементов.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_active_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.entries.last()?.body.clone().downcast().ok()
     }
 
     /// Возвращает живой фокус кнопки закрытия для проверок окна.

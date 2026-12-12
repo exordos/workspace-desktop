@@ -11,7 +11,7 @@ mod summary_settings;
 mod topic_actions;
 mod view;
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
     App, ClipboardItem, Context, Div, Entity, EntityId, FocusHandle, IntoElement, Render, Stateful,
@@ -109,6 +109,7 @@ pub(super) struct Panel {
     mutation_error: Option<MutationKind>, // Последняя ошибка рядом с действием.
     picker: Option<Picker>, // Выбор участников внутри панели владельца.
     add_members_focus: FocusHandle, // Кнопка открытия окна выбора участников.
+    member_focus: HashMap<Uuid, FocusHandle>, // Фокус строки сохраняется под карточкой профиля.
     gallery: Option<Gallery>, // Выбранный раздел вложений и его страницы.
     gallery_triggers: [FocusHandle; 4], // Кнопки категорий для возврата после галереи.
     gallery_counts: Option<GalleryCounts>, // Числа известной истории.
@@ -201,6 +202,7 @@ impl Panel {
             mutation_error: None,
             picker: None,
             add_members_focus: cx.focus_handle(),
+            member_focus: HashMap::new(),
             gallery: None,
             gallery_triggers: std::array::from_fn(|_| cx.focus_handle()),
             gallery_counts: None,
@@ -251,6 +253,7 @@ impl Panel {
         }
         self.state = None;
         self.snapshot = None;
+        self.member_focus.clear();
         self.keys = encryption::KeyManagement::default();
         self.encrypted_screens.clear();
         self.avatars.clear();
@@ -268,6 +271,23 @@ impl Panel {
         self.gallery_counts = None;
         self.gallery_counts_request = None;
         self.refocus_details = None;
+    }
+
+    /// Сохраняет фокус строк, которые остались в обновлённом составе.
+    fn sync_member_focus(&mut self, details: &SidebarDetails, cx: &mut Context<Conversation>) {
+        let mut previous = std::mem::take(&mut self.member_focus);
+        if let SidebarDetails::Channel(channel) = details {
+            self.member_focus = channel
+                .members
+                .iter()
+                .filter(|member| !member.is_self)
+                .map(|member| {
+                    let id = member.user_id;
+                    let focus = previous.remove(&id).unwrap_or_else(|| cx.focus_handle());
+                    (id, focus)
+                })
+                .collect();
+        }
     }
 
     /// Снимает вложенный экран и освобождает его миниатюры.
@@ -911,6 +931,7 @@ impl Conversation {
                             panel.clear_encrypted_screens();
                         }
                         panel.refresh_avatars(&details, &view.address, cx);
+                        panel.sync_member_focus(&details, cx);
                         panel.topic_menu.sync(&details, cx);
                         panel.sync_summary(&details, view.address.route.scope.topic_id);
                         view.heading_details = Some(details.clone());
@@ -924,6 +945,7 @@ impl Conversation {
                     Err(error) => {
                         view.heading_details = None;
                         panel.snapshot = None;
+                        panel.member_focus.clear();
                         panel.clear_encrypted_screens();
                         panel.summary_content = None;
                         panel.avatars.clear();
@@ -1066,6 +1088,14 @@ impl Conversation {
             {
                 self.open_member_picker(window, cx);
             }
+            (PanelAction::OpenMemberProfile(user_id), Some(SidebarDetails::Channel(channel)))
+                if channel
+                    .members
+                    .iter()
+                    .any(|member| member.user_id == user_id && !member.is_self) =>
+            {
+                self.open_member_profile(user_id, window, cx);
+            }
             (PanelAction::RemoveMember(binding_id), Some(SidebarDetails::Channel(channel)))
                 if channel
                     .members
@@ -1076,6 +1106,45 @@ impl Conversation {
             }
             _ => {}
         }
+    }
+
+    /// Открывает карточку поверх состава и сверяет доступ к теме при ответе.
+    fn open_member_profile(&self, user_id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.has_access() {
+            return;
+        }
+        let Some((panel, opener)) = self.details.as_ref().and_then(|panel| {
+            panel
+                .member_focus
+                .get(&user_id)
+                .map(|opener| (panel, opener))
+        }) else {
+            return;
+        };
+        let address = self.address.clone();
+        let request = ContactRequest {
+            session: self.avatar_session(),
+            target: ContactTarget::ChannelMember {
+                address: address.clone(),
+                user_id,
+            },
+            opener: opener.clone(),
+            message: None,
+            origin: Some(ContactOrigin {
+                view: cx.weak_entity(),
+                visible: Rc::new(move |view| {
+                    view.address == address
+                        && view.has_access()
+                        && matches!(
+                            view.details.as_ref().and_then(|panel| panel.snapshot.as_deref()),
+                            Some(SidebarDetails::Channel(channel)) if channel.members.iter().any(
+                                |member| member.user_id == user_id && !member.is_self
+                            )
+                        )
+                }),
+            }),
+        };
+        ContactPanel::open(&panel.host, panel.runtime.clone(), request, window, cx);
     }
 
     /// Запускает одно изменение и принимает результат только в текущем открытии панели.

@@ -88,6 +88,8 @@ const INVITEE_BINDING: &str = "10000000-0000-4000-8000-000000000013";
 const NEXT_DIRECT_TOPIC: &str = "10000000-0000-4000-8000-000000000014";
 const PICK_INVITEE: &str = "details-member-picker-user-10000000-0000-4000-8000-000000000011";
 const REMOVE_INVITEE: &str = "details-remove-member-10000000-0000-4000-8000-000000000013";
+const INVITEE_PROFILE_ROW: &str = "details-member-10000000-0000-4000-8000-000000000011";
+const INVITEE_EMAIL: &str = "invitee@fixture.test";
 const LEAVE_CHANNEL: &str = "details-remove-member-10000000-0000-4000-8000-000000000010";
 const CHANNEL_SECOND_TOPIC_ROW: &str = "details-topic-10000000-0000-4000-8000-000000000008";
 const BINDINGS: &str = "/api/workspace/v1/messenger/stream_bindings/";
@@ -289,6 +291,9 @@ const AVATAR_PNG: &[u8] = &[
 struct ChannelMembership {
     invited: AtomicBool, // Третий пользователь присутствует в составе канала.
     left: AtomicBool,    // B удалил собственную привязку.
+    invitee_unavailable: AtomicBool, // Адресный запрос профиля приглашённого возвращает 404.
+    invitee_gate: Mutex<Option<watch::Receiver<bool>>>, // Удерживает профиль до смены входа.
+    invitee_waiting: AtomicBool, // Запрос профиля дошёл до сервера и ждёт разрешения.
 }
 
 impl ChannelMembership {
@@ -318,7 +323,10 @@ impl ChannelMembership {
             INVITEE => "Новый коллега",
             _ => unreachable!(),
         };
-        json!({"uuid":id, "username":name, "first_name":name, "status":"active"})
+        json!({
+            "uuid": id, "username": name, "first_name": name, "status": "active",
+            "email": (id == INVITEE).then_some(INVITEE_EMAIL),
+        })
     }
 }
 
@@ -906,6 +914,16 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             if let Some(id) = path.strip_prefix("/api/workspace/v1/users/")
                 && [USER, PEER, INVITEE].contains(&id)
             {
+                if id == INVITEE {
+                    if membership.invitee_unavailable.load(Ordering::SeqCst) {
+                        return json_response(StatusCode::NOT_FOUND, Value::Null);
+                    }
+                    let gate = membership.invitee_gate.lock().unwrap().clone();
+                    if let Some(mut gate) = gate {
+                        membership.invitee_waiting.store(true, Ordering::SeqCst);
+                        let _ = gate.wait_for(|ready| *ready).await;
+                    }
+                }
                 return json_response(StatusCode::OK, ChannelMembership::profile(id));
             }
             if path == format!("{STREAMS}{CHANNEL}/actions/add_users/invoke") {
@@ -2634,9 +2652,10 @@ fn conversation_details_stay_with_the_verified_route(cx: &mut TestAppContext) {
     );
 }
 
-/// Проверяет кнопки владельца, приглашение, событие состава и выход без лишнего доступа.
+/// Проверяет профиль из состава, приглашение, удаление и права разных участников.
 #[gpui::test]
 fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut TestAppContext) {
+    use crate::gpui_client::conversation::ContactPanel;
     use gpui::{ScrollDelta, ScrollWheelEvent, point};
     use workspace_core::messenger::details::{ChannelSidebar, StreamRole};
 
@@ -2689,7 +2708,7 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
     click(ui, CHANNEL_CHEVRON);
     ui.run_until_parked();
     click(ui, CHANNEL_TOPIC_ROW);
-    let _ = topic_ready(&client, ui, "владелец читает тему");
+    let address = topic_ready(&client, ui, "владелец читает тему");
     click(ui, DETAILS_TRIGGER);
     let channel_matches = |ui: &mut VisualTestContext,
                            matches: &dyn Fn(&ChannelSidebar) -> bool| {
@@ -2775,6 +2794,83 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
         "подтверждённое приглашение закрывает диалог",
         |ui| ui.read(|app| !client.read(app).right_panel.read(app).has_modal()),
     );
+
+    let active_contact = |app: &gpui::App| {
+        client
+            .read(app)
+            .right_panel
+            .read(app)
+            .tested_active_view::<ContactPanel>()
+    };
+    let profile_closed = |ui: &mut VisualTestContext| ui.read(|app| active_contact(app).is_none());
+    let profile_open = |ui: &mut VisualTestContext| {
+        ui.read(|app| {
+            active_contact(app).is_some_and(|view| {
+                view.read(app).tested_profile(app).is_some_and(|profile| {
+                    profile.display_name == "Новый коллега"
+                        && profile.email.as_deref() == Some(INVITEE_EMAIL)
+                })
+            })
+        }) && ui.debug_bounds("catalog-contact-panel").is_some()
+            && ui.debug_bounds("conversation-details-peer").is_some()
+            && ui
+                .debug_bounds("conversation-details-peer-presence")
+                .is_some()
+    };
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(ui, "клик открывает карточку приглашённого", profile_open);
+    assert_eq!(
+        topic_ready(&client, ui, "история и редактор видны рядом с карточкой"),
+        address
+    );
+    click(ui, "details-profile-copy-1");
+    assert_eq!(
+        ui.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some(INVITEE_EMAIL)
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "Escape возвращает состав канала",
+        |ui| profile_closed(ui) && ui.debug_bounds(INVITEE_PROFILE_ROW).is_some(),
+    );
+    // Возврат в сведения восстанавливает фокус на строке, открывшей профиль.
+    press_enter(ui);
+    until(ui, "Enter открывает карточку из строки", profile_open);
+    assert_eq!(
+        topic_ready(&client, ui, "Enter сохраняет открытую тему"),
+        address
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "состав снова доступен для фокуса",
+        |ui| profile_closed(ui) && ui.debug_bounds(INVITEE_PROFILE_ROW).is_some(),
+    );
+    membership.invitee_unavailable.store(true, Ordering::SeqCst);
+    press_enter(ui);
+    until(
+        ui,
+        "404 показывает недоступность профиля",
+        |ui| {
+            ui.debug_bounds("catalog-contact-profile-unavailable")
+                .is_some()
+        },
+    );
+    assert!(ui.read(|app| {
+        active_contact(app).is_some_and(|view| view.read(app).tested_profile(app).is_none())
+    }));
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "после ошибки снова виден состав",
+        |ui| profile_closed(ui) && ui.debug_bounds(REMOVE_INVITEE).is_some(),
+    );
+    membership
+        .invitee_unavailable
+        .store(false, Ordering::SeqCst);
+
     click_member_action(ui, REMOVE_INVITEE);
     until(
         ui,
@@ -2784,6 +2880,7 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
                 && channel_matches(ui, &|channel| channel.members.len() == 2)
         },
     );
+    assert!(profile_closed(ui));
 
     membership.invited.store(true, Ordering::SeqCst);
     let member_joined = json!({
@@ -2800,7 +2897,24 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
         |ui| channel_matches(ui, &|channel| channel.members.len() == 3),
     );
 
+    let (release_invitee, gate) = watch::channel(false);
+    *membership.invitee_gate.lock().unwrap() = Some(gate);
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(
+        ui,
+        "сервер удерживает запрос открытой карточки A",
+        |ui| {
+            membership.invitee_waiting.load(Ordering::SeqCst)
+                && ui.read(|app| {
+                    active_contact(app)
+                        .is_some_and(|view| view.read(app).tested_profile(app).is_none())
+                })
+        },
+    );
     click_account(&client, ui, &b_id);
+    assert!(profile_closed(ui));
+    *membership.invitee_gate.lock().unwrap() = None;
+    release_invitee.send_replace(true);
     ui.run_until_parked();
     click(ui, CHANNEL_CHEVRON);
     ui.run_until_parked();
@@ -2820,6 +2934,19 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
                         .all(|member| member.can_remove == member.is_self)
             })
         },
+    );
+    assert!(profile_closed(ui));
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(
+        ui,
+        "участник без права удаления может открыть профиль",
+        profile_open,
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "участник вернулся из карточки к составу",
+        |ui| profile_closed(ui) && ui.debug_bounds(LEAVE_CHANNEL).is_some(),
     );
     click_member_action(ui, LEAVE_CHANNEL);
     until(

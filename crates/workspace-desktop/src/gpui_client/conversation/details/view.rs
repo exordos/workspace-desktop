@@ -133,14 +133,15 @@ pub(super) struct SelectedTopicView {
     pub summary_settings: Option<FocusHandle>,     // Право открыть настройки и вернуть фокус.
 }
 
-/// Строка участника с действием, разрешённым контроллером.
+/// Строка участника с доступными действиями.
 pub(super) struct MemberView {
-    pub id: Uuid,                        // Идентификатор привязки к каналу.
-    pub name: SharedString,              // Отображаемое имя.
-    pub avatar: AvatarView,              // Аватар и индикатор присутствия.
-    pub role: Option<SharedString>,      // Метка роли, если есть.
-    pub secondary: Option<SharedString>, // Статус или email под именем.
-    pub remove: Availability,            // Доступность удаления участника или выхода.
+    pub id: Uuid,                             // Идентификатор привязки к каналу.
+    pub profile: Option<(Uuid, FocusHandle)>, // UUID и фокус строки чужого профиля.
+    pub name: SharedString,                   // Отображаемое имя.
+    pub avatar: AvatarView,                   // Аватар и индикатор присутствия.
+    pub role: Option<SharedString>,           // Метка роли, если есть.
+    pub secondary: Option<SharedString>,      // Статус или email под именем.
+    pub remove: Availability,                 // Доступность удаления участника или выхода.
 }
 
 /// Снимок данных панели канала.
@@ -189,9 +190,10 @@ pub(super) enum PanelAction {
         topic: Uuid,           // UUID темы в переданном снимке канала.
         anchor: Point<Pixels>, // Точка показа меню рядом с указателем или строкой.
     },
-    AddMembers,             // Показать выбор новых участников.
-    RemoveMember(Uuid),     // Удалить привязку к каналу.
-    Gallery(GalleryAction), // Открыть раздел вложений или выполнить его действие.
+    AddMembers,              // Показать выбор новых участников.
+    OpenMemberProfile(Uuid), // Открыть карточку по UUID пользователя.
+    RemoveMember(Uuid),      // Удалить привязку к каналу.
+    Gallery(GalleryAction),  // Открыть раздел вложений или выполнить его действие.
 }
 
 type Dispatch = Rc<dyn Fn(PanelAction, &mut Window, &mut App)>;

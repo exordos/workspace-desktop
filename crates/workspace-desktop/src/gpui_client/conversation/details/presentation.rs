@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 
-use gpui::{App, ImageSource, SharedString, rgb};
+use gpui::{App, FocusHandle, ImageSource, SharedString, rgb};
 use uuid::Uuid;
 use workspace_core::{
     directory::{ProfilePresence, UserProfile},
@@ -292,6 +292,7 @@ pub(super) fn channel_content(
                     member,
                     can_change,
                     panel.avatars.image(member.user_id, app),
+                    panel.member_focus.get(&member.user_id),
                     language,
                 )
             })
@@ -320,6 +321,7 @@ fn member_view(
     member: &SidebarMember,
     can_change: bool,
     image: Option<ImageSource>,
+    focus: Option<&FocusHandle>,
     language: Language,
 ) -> MemberView {
     let profile = member.profile.as_ref();
@@ -341,6 +343,7 @@ fn member_view(
     };
     MemberView {
         id: member.binding_id,
+        profile: focus.map(|focus| (member.user_id, focus.clone())),
         avatar: avatar(&name, profile, image),
         name: name.into(),
         role: role.map(Into::into),

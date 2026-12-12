@@ -657,38 +657,75 @@ fn render_member(
     palette: Palette,
     dispatch: &Dispatch,
 ) -> Div {
-    PersonRow {
+    let person = PersonRow {
         avatar: member.avatar.avatar(),
         name: member.name.clone(),
         secondary: member.secondary.clone(),
         role: member.role.clone(),
         selected: false,
-    }
-    .render(palette)
-    .group("details-member")
-    .when(member.remove != Availability::Hidden, |row| {
-        row.child(
-            icon_button(
-                IconAction {
-                    id: format!("details-remove-member-{}", member.id).into(),
-                    icon: Icon::Close,
-                    description: language.tr("desktop.conversation.channel.removeMember"),
-                    edge: 24.,
-                    glyph: 14.,
-                    availability: member.remove,
-                    action: PanelAction::RemoveMember(member.id),
-                },
-                None,
-                palette,
-                dispatch,
+    };
+    // У строки и кнопки удаления отдельные области клика и фокуса.
+    let person_palette = Palette {
+        card: gpui::transparent_black(),
+        card_hover: gpui::transparent_black(),
+        ..palette
+    };
+    let person = match &member.profile {
+        Some((profile_id, focus)) => {
+            let profile_id = *profile_id;
+            let id: SharedString = format!("details-member-{profile_id}").into();
+            let dispatch = dispatch.clone();
+            person
+                .render_action(
+                    id.clone(),
+                    person_palette,
+                    Some(focus),
+                    move |window, app| {
+                        dispatch(PanelAction::OpenMemberProfile(profile_id), window, app);
+                    },
+                )
+                .debug_selector(move || id.to_string())
+                .min_w_0()
+                .flex_1()
+                .into_any_element()
+        }
+        None => person
+            .render(person_palette)
+            .min_w_0()
+            .flex_1()
+            .into_any_element(),
+    };
+    div()
+        .flex()
+        .items_center()
+        .rounded_md()
+        .bg(palette.card)
+        .hover(|style| style.bg(palette.card_hover))
+        .group("details-member")
+        .child(person)
+        .when(member.remove != Availability::Hidden, |row| {
+            row.pr(px(12.)).child(
+                icon_button(
+                    IconAction {
+                        id: format!("details-remove-member-{}", member.id).into(),
+                        icon: Icon::Close,
+                        description: language.tr("desktop.conversation.channel.removeMember"),
+                        edge: 24.,
+                        glyph: 14.,
+                        availability: member.remove,
+                        action: PanelAction::RemoveMember(member.id),
+                    },
+                    None,
+                    palette,
+                    dispatch,
+                )
+                .opacity(0.)
+                .group_hover("details-member", |style| style.opacity(1.))
+                .when(palette.keyboard_focus_visible(), |button| {
+                    button.focus(|style| style.border_color(palette.focus).opacity(1.))
+                }),
             )
-            .opacity(0.)
-            .group_hover("details-member", |style| style.opacity(1.))
-            .when(palette.keyboard_focus_visible(), |button| {
-                button.focus(|style| style.border_color(palette.focus).opacity(1.))
-            }),
-        )
-    })
+        })
 }
 
 /// Размер и действие компактной кнопки в строке правой панели.

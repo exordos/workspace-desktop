@@ -1,4 +1,4 @@
-//! Открывает карточку собеседника из каталога, сохраняя видимую переписку.
+//! Открывает карточку собеседника из каталога, истории или состава канала.
 
 use std::rc::Rc;
 
@@ -25,21 +25,21 @@ use crate::gpui_client::{
 
 /// Проверенный экраном источник открытия карточки.
 pub(in crate::gpui_client) struct ContactRequest {
-    pub session: AccountSession, // Вход каталога, закрывающий карточку при смене аккаунта.
-    pub target: ContactTarget,   // Личка каталога или UUID из ссылки в текущем разговоре.
-    pub opener: FocusHandle,     // Строка каталога для возврата фокуса.
+    pub session: AccountSession, // Вход, закрывающий карточку при смене аккаунта.
+    pub target: ContactTarget,   // Личка каталога, упоминание или участник канала.
+    pub opener: FocusHandle,     // Элемент для возврата фокуса.
     pub message: Option<Rc<dyn Fn(&mut App)>>, // Действие для существующей личной переписки.
-    pub origin: Option<ContactOrigin>, // Строка истории, которая должна оставаться доступной.
+    pub origin: Option<ContactOrigin>, // Исходный экран и проверка доступности строки.
 }
 
 /// Разрешение на показ карточки из конкретной строки разговора.
 pub(in crate::gpui_client) struct ContactOrigin {
     pub view: WeakEntity<Conversation>, // Разговор, из которого начался запрос.
-    pub visible: Rc<dyn Fn(&Conversation) -> bool>, // Проверяет версию сообщения и доступ к ней.
+    pub visible: Rc<dyn Fn(&Conversation) -> bool>, // Проверяет доступность строки на исходном экране.
 }
 
 impl ContactRequest {
-    /// Карточка каталога зависит от входа, а упоминание ещё и от исходной строки.
+    /// Проверяет доступность исходной строки у карточек, открытых из разговора.
     fn is_visible(&self, app: &App) -> bool {
         self.origin.as_ref().is_none_or(|origin| {
             origin
@@ -59,6 +59,10 @@ pub(in crate::gpui_client) enum ContactTarget {
         user_id: Uuid,                // UUID пользователя, указанный в Markdown.
         row: Uuid,                    // Источник открытия среди сообщений разговора.
     },
+    ChannelMember {
+        address: ConversationAddress, // Полный адрес темы, из которой открыли состав.
+        user_id: Uuid,                // UUID участника из снимка состава.
+    },
 }
 
 /// Публичные сведения о контакте, открытые независимо от текущей переписки.
@@ -75,6 +79,15 @@ pub(in crate::gpui_client) struct ContactPanel {
 }
 
 impl ContactPanel {
+    /// Возвращает профиль, из которого строится видимая карточка.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_profile(&self, app: &App) -> Option<&UserProfile> {
+        self.profile
+            .as_ref()
+            .filter(|_| self.request.is_visible(app))
+            .map(|(_, profile)| profile)
+    }
+
     /// Использует рамку общего правого стека и оставляет текущий маршрут.
     pub(in crate::gpui_client) fn open(
         host: &Entity<RightPanel>,
@@ -96,6 +109,10 @@ impl ContactPanel {
                 Scope::Conversation(address.clone()),
                 format!("message-contact-{row}-{user_id}"),
             ),
+            ContactTarget::ChannelMember { address, user_id } => (
+                Scope::Conversation(address.clone()),
+                format!("channel-member-contact-{user_id}"),
+            ),
         };
         let key = PanelKey {
             scope,
@@ -103,6 +120,8 @@ impl ContactPanel {
         };
         let title_key = "desktop.sidebar.actions.contactInfo";
         let language = Preferences::read_for(app, &request.session.owner).language;
+        let parent_opener = matches!(&request.target, ContactTarget::ChannelMember { .. })
+            .then(|| request.opener.clone());
         host.update(app, |panel, cx| {
             let host = cx.weak_entity();
             let opener = request.opener.clone();
@@ -116,6 +135,9 @@ impl ContactPanel {
             );
             if panel.is_active(&key) {
                 panel.set_translation_key(title_key);
+                if let Some(opener) = parent_opener {
+                    panel.set_parent_opener(opener);
+                }
             }
         });
     }
@@ -129,6 +151,8 @@ impl ContactPanel {
     ) -> Self {
         let session = request.session.clone();
         let target = request.target.clone();
+        let op_id = Uuid::new_v4();
+        log::debug!("gpui_contact op_id={op_id} event=request_started");
         let observe = request
             .origin
             .as_ref()
@@ -136,6 +160,11 @@ impl ContactPanel {
             .map(|origin| {
                 cx.observe(&origin, |view, _, cx| {
                     if !view.request.is_visible(cx) {
+                        if matches!(&view.request.target, ContactTarget::ChannelMember { .. }) {
+                            let _ = view.host.update(cx, |host, _| {
+                                host.parent_opener_removed(&view.request.opener);
+                            });
+                        }
                         view.profile = None;
                         view.avatars.clear();
                         view.finished = true;
@@ -158,7 +187,8 @@ impl ContactPanel {
                             .await
                             .ok()
                             .map(|peer| (peer.user_id, peer.profile)),
-                        ContactTarget::Mention { user_id, .. } => services
+                        ContactTarget::Mention { user_id, .. }
+                        | ContactTarget::ChannelMember { user_id, .. } => services
                             .messenger
                             .reference_user_profile(
                                 &services.sync,
@@ -183,6 +213,10 @@ impl ContactPanel {
                         .refresh([*user_id], &runtime, &view.request.session, cx);
                 }
                 view.finished = true;
+                log::debug!(
+                    "gpui_contact op_id={op_id} event=request_completed success={}",
+                    view.profile.is_some()
+                );
                 cx.notify();
             });
         });
@@ -266,13 +300,19 @@ impl Render for ContactPanel {
                     let _ = target.update(app, |view, cx| view.run(action, window, cx));
                 },
             )
+        } else if self.finished {
+            label(
+                palette,
+                TextRole::Body,
+                language.tr("desktop.conversation.details.profileUnavailable"),
+            )
+            .debug_selector(|| "catalog-contact-profile-unavailable".into())
         } else {
-            let key = if self.finished {
-                "desktop.conversation.details.profileUnavailable"
-            } else {
-                "desktop.conversation.details.loading"
-            };
-            label(palette, TextRole::Body, language.tr(key))
+            label(
+                palette,
+                TextRole::Body,
+                language.tr("desktop.conversation.details.loading"),
+            )
         };
         div()
             .id("catalog-contact-panel")
