@@ -2243,8 +2243,7 @@ mod tests {
             Uuid::from_u128(3),
             Uuid::from_u128(2),
             "Когда?",
-            "Утром",
-            "Вечером",
+            &["Утром", "Вечером"],
         )
         .unwrap();
         let good = json!({

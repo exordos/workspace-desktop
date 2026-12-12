@@ -1,5 +1,7 @@
 //! Отправляет подготовленный снимок сообщения одной попыткой и возвращает результат для сверки.
 
+use std::collections::HashSet;
+
 use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
@@ -45,42 +47,44 @@ pub struct PreparedPoll {
 }
 
 impl PreparedPoll {
-    /// Готовит простой анонимный опрос с одним вопросом и двумя устойчивыми ответами.
+    /// Максимальное число сохраняемых вариантов одного вопроса.
+    pub const MAX_OPTIONS: usize = 20;
+
+    /// Готовит анонимный опрос с одним вопросом и сохраняет порядок заполненных вариантов.
     pub fn simple(
         owner: OwnerContext,
         generation: SessionGeneration,
         stream_id: Uuid,
         topic_id: Uuid,
         question: &str,
-        first: &str,
-        second: &str,
+        options: &[&str],
     ) -> Option<Self> {
         let question = question.trim();
-        let first = first.trim();
-        let second = second.trim();
+        let options: Vec<_> = Self::filled_options(options)
+            .take(Self::MAX_OPTIONS + 1)
+            .collect();
+        let mut unique_options = HashSet::with_capacity(options.len());
         if stream_id.is_nil()
             || topic_id.is_nil()
             || question.is_empty()
             || question.chars().count() > 1000
-            || first.is_empty()
-            || second.is_empty()
-            || first.chars().count() > 200
-            || second.chars().count() > 200
-            || first.to_lowercase() == second.to_lowercase()
+            || !(2..=Self::MAX_OPTIONS).contains(&options.len())
+            || options.iter().any(|option| {
+                option.chars().count() > 200 || !unique_options.insert(option.to_lowercase())
+            })
         {
             return None;
         }
-        let first_id = Uuid::new_v4();
-        let second_id = Uuid::new_v4();
+        let options: Vec<_> = options
+            .into_iter()
+            .map(|option| json!({"uuid": Uuid::new_v4(), "text": option}))
+            .collect();
         let payload = json!({
             "kind": "poll",
             "questions": [{
                 "uuid": Uuid::new_v4(),
                 "text": question,
-                "options": [
-                    {"uuid": first_id, "text": first},
-                    {"uuid": second_id, "text": second}
-                ],
+                "options": options,
                 "correct_option_uuids": []
             }],
             "multiple_answers": false,
@@ -103,10 +107,25 @@ impl PreparedPoll {
     }
 
     /// Проверяет, совпадает ли текущий ввод с сохранённым снимком для повтора.
-    pub fn matches_form(&self, question: &str, first: &str, second: &str) -> bool {
-        self.payload["questions"][0]["text"].as_str() == Some(question.trim())
-            && self.payload["questions"][0]["options"][0]["text"].as_str() == Some(first.trim())
-            && self.payload["questions"][0]["options"][1]["text"].as_str() == Some(second.trim())
+    pub fn matches_form(&self, question: &str, options: &[&str]) -> bool {
+        let saved_question = &self.payload["questions"][0];
+        saved_question["text"].as_str() == Some(question.trim())
+            && saved_question["options"]
+                .as_array()
+                .is_some_and(|saved_options| {
+                    saved_options
+                        .iter()
+                        .map(|option| option["text"].as_str())
+                        .eq(Self::filled_options(options).map(Some))
+                })
+    }
+
+    /// Убирает пробелы по краям и пропускает пустые строки для отправки и повтора.
+    fn filled_options<'a>(options: &'a [&str]) -> impl Iterator<Item = &'a str> {
+        options
+            .iter()
+            .map(|option| option.trim())
+            .filter(|option| !option.is_empty())
     }
 
     /// Возвращает стрим снимка.
@@ -347,8 +366,9 @@ mod poll_tests {
         }
     }
 
+    /// Проверяет порядок и неизменность снимка для повтора при пустых строках.
     #[test]
-    fn simple_poll_keeps_the_canonical_payload_and_rejects_invalid_answers() {
+    fn simple_poll_keeps_order_and_matches_the_effective_form_for_retry() {
         let stream = Uuid::new_v4();
         let topic = Uuid::new_v4();
         let prepared = PreparedPoll::simple(
@@ -356,9 +376,8 @@ mod poll_tests {
             SessionGeneration(1),
             stream,
             topic,
-            "Время?",
-            "Утром",
-            "Вечером",
+            " Время? ",
+            &[" Утром", " \t", "Днём", "Вечером "],
         )
         .expect("заполненная форма должна подготовиться");
         let retry = prepared.clone();
@@ -368,29 +387,59 @@ mod poll_tests {
         assert_eq!(prepared.payload["kind"], "poll");
         assert_eq!(prepared.payload["multiple_answers"], false);
         assert_eq!(prepared.payload["is_anonymous"], true);
-        assert!(
+        let question = &prepared.payload["questions"][0];
+        assert_eq!(question["text"], "Время?");
+        let options = question["options"].as_array().expect("массив вариантов");
+        assert_eq!(
+            options
+                .iter()
+                .map(|option| option["text"].as_str().expect("текст варианта"))
+                .collect::<Vec<_>>(),
+            ["Утром", "Днём", "Вечером"]
+        );
+        assert!(prepared.matches_form("Время?", &["Утром", "Днём", " ", " Вечером"]));
+        assert!(!prepared.matches_form("Когда?", &["Утром", "Днём", "Вечером"]));
+        assert!(!prepared.matches_form("Время?", &["Утром", "Вечером"]));
+        assert!(!prepared.matches_form("Время?", &["Днём", "Утром", "Вечером"]));
+        assert!(!prepared.matches_form("Время?", &["Утром", "Днём", "Вечером", "Ночью"]));
+    }
+
+    /// Проверяет границы количества и длины после исключения пустых строк.
+    #[test]
+    fn simple_poll_validates_only_saved_options() {
+        let stream = Uuid::new_v4();
+        let topic = Uuid::new_v4();
+        let prepare = |question: &str, options: &[&str]| {
             PreparedPoll::simple(
                 owner(),
                 SessionGeneration(1),
                 stream,
                 topic,
-                "?",
-                "Да",
-                " да "
+                question,
+                options,
             )
-            .is_none()
+        };
+        let longest_question = "Я".repeat(1000);
+        let longest_option = "Я".repeat(200);
+        let option_labels: Vec<_> = (0..PreparedPoll::MAX_OPTIONS)
+            .map(|index| format!("Вариант {index}"))
+            .collect();
+        let mut options = vec![" ", longest_option.as_str()];
+        options.extend(option_labels.iter().map(String::as_str));
+        let prepared = prepare(&longest_question, &options[..=PreparedPoll::MAX_OPTIONS])
+            .expect("допустимы 20 заполненных вариантов и пустая строка");
+        assert_eq!(
+            prepared.payload["questions"][0]["options"]
+                .as_array()
+                .expect("массив вариантов")
+                .len(),
+            PreparedPoll::MAX_OPTIONS
         );
-        assert!(
-            PreparedPoll::simple(
-                owner(),
-                SessionGeneration(1),
-                stream,
-                topic,
-                "Вопрос",
-                "",
-                "Нет"
-            )
-            .is_none()
-        );
+        assert!(prepare("?", &options).is_none());
+        assert!(prepare("?", &[" ", "Да"]).is_none());
+        assert!(prepare("?", &["Да", "Нет", " да "]).is_none());
+        assert!(prepare(" ", &["Да", "Нет"]).is_none());
+        assert!(prepare(&"Я".repeat(1001), &["Да", "Нет"]).is_none());
+        assert!(prepare("?", &["Да", "Нет", &"Я".repeat(201)]).is_none());
     }
 }
