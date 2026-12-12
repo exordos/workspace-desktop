@@ -1,5 +1,6 @@
 //! Отправляет подготовленный снимок сообщения одной попыткой и возвращает результат для сверки.
 
+use serde_json::{Value, json};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -28,6 +29,95 @@ pub struct PlainSendTarget {
     generation: SessionGeneration, // Вход, который получил подтверждение.
     scope: DraftScope,             // Точная серверная тема записи.
     origin: MarkdownOrigin,        // Доступность защиты фрагментов или буквальных маркеров.
+    poll_allowed: bool, // Нативный незашифрованный канал; не личка и не внешний источник.
+}
+
+/// Неизменный poll payload и адрес, сохранённые для первой отправки и повтора.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PreparedPoll {
+    pub(super) canonical_id: Uuid, // UUID, который повторная попытка обязана использовать снова.
+    pub(super) public_id: Uuid,    // Ожидаемый UUID размещения в истории.
+    pub(super) stream_id: Uuid,    // Разговор, выбранный при подготовке.
+    pub(super) topic_id: Uuid,     // Тема, выбранная при подготовке.
+    pub(super) payload: Value,     // Полное тело опроса без изменяемого poll_state.
+    owner: OwnerContext,           // Владелец, которому принадлежит отправка.
+    generation: SessionGeneration, // Поколение входа, которому принадлежит отправка.
+}
+
+impl PreparedPoll {
+    /// Готовит простой анонимный опрос с одним вопросом и двумя устойчивыми ответами.
+    pub fn simple(
+        owner: OwnerContext,
+        generation: SessionGeneration,
+        stream_id: Uuid,
+        topic_id: Uuid,
+        question: &str,
+        first: &str,
+        second: &str,
+    ) -> Option<Self> {
+        let question = question.trim();
+        let first = first.trim();
+        let second = second.trim();
+        if stream_id.is_nil()
+            || topic_id.is_nil()
+            || question.is_empty()
+            || question.chars().count() > 1000
+            || first.is_empty()
+            || second.is_empty()
+            || first.chars().count() > 200
+            || second.chars().count() > 200
+            || first.to_lowercase() == second.to_lowercase()
+        {
+            return None;
+        }
+        let first_id = Uuid::new_v4();
+        let second_id = Uuid::new_v4();
+        let payload = json!({
+            "kind": "poll",
+            "questions": [{
+                "uuid": Uuid::new_v4(),
+                "text": question,
+                "options": [
+                    {"uuid": first_id, "text": first},
+                    {"uuid": second_id, "text": second}
+                ],
+                "correct_option_uuids": []
+            }],
+            "multiple_answers": false,
+            "is_anonymous": true,
+            "allow_revote": false,
+            "results_visibility": "always",
+            "allow_adding_options": false,
+            "closes_at": null
+        });
+        let canonical_id = Uuid::new_v4();
+        Some(Self {
+            canonical_id,
+            public_id: Uuid::new_v5(&topic_id, canonical_id.to_string().as_bytes()),
+            stream_id,
+            topic_id,
+            payload,
+            owner,
+            generation,
+        })
+    }
+
+    /// Проверяет, совпадает ли текущий ввод с сохранённым снимком для повтора.
+    pub fn matches_form(&self, question: &str, first: &str, second: &str) -> bool {
+        self.payload["questions"][0]["text"].as_str() == Some(question.trim())
+            && self.payload["questions"][0]["options"][0]["text"].as_str() == Some(first.trim())
+            && self.payload["questions"][0]["options"][1]["text"].as_str() == Some(second.trim())
+    }
+
+    /// Возвращает стрим снимка.
+    pub fn stream_id(&self) -> Uuid {
+        self.stream_id
+    }
+
+    /// Возвращает тему снимка.
+    pub fn topic_id(&self) -> Uuid {
+        self.topic_id
+    }
 }
 
 impl PlainSendTarget {
@@ -44,6 +134,11 @@ impl PlainSendTarget {
     /// Сохраняет значение маркера как обычного текста у подтверждённого внешнего провайдера.
     pub fn literal_markers_allowed(&self) -> bool {
         self.origin == MarkdownOrigin::External
+    }
+
+    /// Возвращает, можно ли создавать опрос в подтверждённом нативном канале.
+    pub fn poll_allowed(&self) -> bool {
+        self.poll_allowed
     }
 
     /// Проверяет, что разрешение относится к переданному владельцу, входу и теме.
@@ -95,6 +190,48 @@ pub enum SendError {
 }
 
 impl MessengerSource {
+    /// Повторно разрешает нативную открытую тему и отправляет неизменный снимок опроса.
+    pub async fn post_prepared_poll(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        snapshot: &PreparedPoll,
+    ) -> Result<HistoryMessage, SendError> {
+        if snapshot.owner != *owner || snapshot.generation != generation {
+            return Err(SendError::InvalidInput);
+        }
+        let target = self
+            .resolve_plain_send(
+                sync,
+                owner,
+                generation,
+                HistoryScope {
+                    stream_id: snapshot.stream_id,
+                    topic_id: Some(snapshot.topic_id),
+                },
+            )
+            .await
+            .map_err(|_| SendError::InvalidInput)?;
+        if target.topic_id() != snapshot.topic_id || !target.poll_allowed() {
+            return Err(SendError::InvalidInput);
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await
+            .map_err(|_| SendError::InvalidInput)?;
+        auth.with_active_generation(owner, generation, || ())
+            .map_err(|_| SendError::InvalidInput)?;
+        let result = self
+            .rest
+            .post_poll(&auth, owner, generation, &token, snapshot)
+            .await;
+        auth.with_active_generation(owner, generation, || ())
+            .map_err(|_| SendError::Unknown)?;
+        result
+    }
+
     /// Подтверждает обычную цель и происхождение Markdown одним запросом уже нужных данных.
     pub async fn resolve_plain_send(
         &self,
@@ -111,14 +248,15 @@ impl MessengerSource {
             self.rest
                 .check_markdown_topic(owner, &token, scope.stream_id, topic_id, false)
                 .await
-                .map(|origin| (topic_id, origin))
+                .map(|(origin, poll_allowed)| (topic_id, origin, poll_allowed))
         } else {
             self.rest
                 .direct_markdown_target(owner, &token, scope.stream_id)
                 .await
+                .map(|(topic_id, origin)| (topic_id, origin, false))
         };
+        let (topic_id, origin, poll_allowed) = resolved?;
         auth.with_active_generation(owner, generation, || ())?;
-        let (topic_id, origin) = resolved?;
         Ok(PlainSendTarget {
             owner: owner.clone(),
             generation,
@@ -127,6 +265,7 @@ impl MessengerSource {
                 topic_id,
             },
             origin,
+            poll_allowed,
         })
     }
 
@@ -188,5 +327,70 @@ impl MessengerSource {
         self.authorize_outbox_dispatch(owner, snapshot, || ())
             .map_err(|_| SendError::EncryptionUnavailable)?;
         self.rest.post_prepared(owner, token, snapshot).await
+    }
+}
+
+#[cfg(test)]
+mod poll_tests {
+    use super::PreparedPoll;
+    use crate::context::{AccountId, OwnerContext, SessionGeneration};
+    use uuid::Uuid;
+
+    /// Создаёт владельца для проверки снимка.
+    fn owner() -> OwnerContext {
+        OwnerContext {
+            account_id: AccountId("poll-test".into()),
+            server: "https://workspace.test".into(),
+            organization_id: "org".into(),
+            project_id: "project".into(),
+            user_id: Uuid::from_u128(1).to_string(),
+        }
+    }
+
+    #[test]
+    fn simple_poll_keeps_the_canonical_payload_and_rejects_invalid_answers() {
+        let stream = Uuid::new_v4();
+        let topic = Uuid::new_v4();
+        let prepared = PreparedPoll::simple(
+            owner(),
+            SessionGeneration(1),
+            stream,
+            topic,
+            "Время?",
+            "Утром",
+            "Вечером",
+        )
+        .expect("заполненная форма должна подготовиться");
+        let retry = prepared.clone();
+        assert_eq!(retry.canonical_id, prepared.canonical_id);
+        assert_eq!(retry.public_id, prepared.public_id);
+        assert_eq!(retry.payload, prepared.payload);
+        assert_eq!(prepared.payload["kind"], "poll");
+        assert_eq!(prepared.payload["multiple_answers"], false);
+        assert_eq!(prepared.payload["is_anonymous"], true);
+        assert!(
+            PreparedPoll::simple(
+                owner(),
+                SessionGeneration(1),
+                stream,
+                topic,
+                "?",
+                "Да",
+                " да "
+            )
+            .is_none()
+        );
+        assert!(
+            PreparedPoll::simple(
+                owner(),
+                SessionGeneration(1),
+                stream,
+                topic,
+                "Вопрос",
+                "",
+                "Нет"
+            )
+            .is_none()
+        );
     }
 }

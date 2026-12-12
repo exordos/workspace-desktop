@@ -27,6 +27,11 @@ use crate::{
 use super::*;
 
 impl Conversation {
+    /// Считает строки с этим UUID после квитанции и повторного события создания.
+    pub(in crate::gpui_client) fn tested_history_row_count(&self, id: Uuid) -> usize {
+        self.viewport.tested_count_rows(id)
+    }
+
     /// Даёт измерения рабочего списка для прогона перехода и ранней догрузки на HTTPS.
     pub(in crate::gpui_client) fn tested_older_distance(&self) -> (f32, f32) {
         (

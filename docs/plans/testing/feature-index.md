@@ -210,7 +210,7 @@
 
 | Функция | Связанные кейсы |
 | --- | --- |
-| [MSG-POLL-001](../features/messenger/polls.md#msg-poll-001) — Создать опрос | Кейсы не связаны |
+| [MSG-POLL-001](../features/messenger/polls.md#msg-poll-001) — Создать опрос | [Простой опрос](../features/messenger/polls.md#простой-опрос), частичный сценарий |
 | [MSG-POLL-002](../features/messenger/polls.md#msg-poll-002) — Выбрать правила опроса | Кейсы не связаны |
 | [MSG-POLL-003](../features/messenger/polls.md#msg-poll-003) — Создать викторину | Кейсы не связаны |
 | [MSG-POLL-004](../features/messenger/polls.md#msg-poll-004) — Проголосовать или изменить выбор | Кейсы не связаны |

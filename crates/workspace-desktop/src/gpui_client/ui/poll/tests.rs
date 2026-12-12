@@ -35,6 +35,7 @@ impl Render for Preview {
             id: "poll-preview".into(),
             closed: self.closed,
             read_only: self.read_only,
+            can_vote: true,
             anonymous: self.anonymous,
             multiple_answers: false,
             status_date: None,

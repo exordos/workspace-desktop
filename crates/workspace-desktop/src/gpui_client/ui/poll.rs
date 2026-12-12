@@ -26,6 +26,7 @@ pub struct PollBubble {
     pub multiple_answers: bool,    // Подпись о возможности выбрать несколько ответов.
     pub closed: bool,              // Опрос завершён, в том числе по истечении срока.
     pub read_only: bool,           // Снимок для чтения с отдельной подписью.
+    pub can_vote: bool,            // Разрешено ли запускать голосование для этого показа.
     pub participants: Option<u64>, // Видимое общее число участников, включая ноль.
     pub view_votes: bool,          // На сводке доступен переход к списку голосов.
     pub status_date: Option<SharedString>, // Готовая локальная дата срока или завершения.
@@ -145,7 +146,7 @@ impl PollBubble {
         let style = PollStyle {
             palette,
             language,
-            can_vote: !self.closed && !self.read_only,
+            can_vote: self.can_vote && !self.closed && !self.read_only,
             show_voters: !self.anonymous && !self.read_only,
             motion,
             on_action: Rc::new(on_action),

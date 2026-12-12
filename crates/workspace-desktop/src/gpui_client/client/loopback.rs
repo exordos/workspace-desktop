@@ -13,6 +13,7 @@ mod mail;
 mod media;
 mod message_navigation;
 mod new_chats;
+mod polls;
 mod position;
 mod reactions;
 mod read_boundary;
@@ -366,6 +367,7 @@ struct Received {
     media: Option<media::Fixture>,       // Карточка фото из обычного сообщения и наблюдения HTTPS.
     composer_attachments: Option<composer_attachments::Fixture>, // Multipart, удаление и отправка вложений.
     stickers: Option<stickers::Fixture>, // Каталог, медиа и сообщения со стикерами.
+    polls: Option<polls::Fixture>,       // Отказ, подтверждение и событие создания опроса.
     drafting: Option<drafts::Fixture>,   // Сообщения и задержка проверки цитаты для черновиков.
     server_drafts: Option<activity_drafts::Fixture>, // Страницы, чтение и удаление серверных черновиков.
     encrypted_history: bool,                         // Штатный каталог и история защищённой лички.
@@ -601,6 +603,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         {
             live = Some((fixture.live.subscribe(), false));
         }
+        if user == USER
+            && let Some(fixture) = &state.polls
+        {
+            live = Some((fixture.live.subscribe(), false));
+        }
         if user == PEER
             && let Some(fixture) = &state.shared
         {
@@ -697,6 +704,12 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && fixture.handles(&request)
     {
         return fixture.response(request, user).await;
+    }
+    if let Some(fixture) = &state.polls
+        && path == MESSAGES
+        && request.method() == Method::POST
+    {
+        return fixture.accept(request, user).await;
     }
     if let Some(media) = &state.media
         && let Some(response) = media.response(&request, user, peer)
@@ -997,7 +1010,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         .as_ref()
         .map_or(("local", 1, 0), |r| r.baseline(user));
     let result = match path {
-        STREAMS if state.fragment_forward.is_some() => {
+        STREAMS if state.fragment_forward.is_some() || state.polls.is_some() => {
             let mut channel = topic_channel(user, false);
             channel["source_name"] = json!("native");
             json!([stream, channel])
@@ -1043,6 +1056,9 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                     .filter(|post| post.author == user)
                     .map(|post| topic_message(user, user, post.id, "2026-11-17T10:01:00Z", MARKER)),
             );
+            if let Some(poll) = state.polls.as_ref().and_then(polls::Fixture::confirmed) {
+                rows.insert(0, poll);
+            }
             json!(rows)
         }
         MESSAGES if state.history_position.is_some() => {
@@ -1117,7 +1133,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             state.targets.fetch_add(1, Ordering::SeqCst);
             let gate = *state.topic.as_ref().unwrap().gate.lock().unwrap();
             let mut channel = topic_channel(user, gate == TopicGate::Encrypted);
-            if state.fragment_forward.is_some() {
+            if state.fragment_forward.is_some() || state.polls.is_some() {
                 channel["source_name"] = json!("native");
             }
             if let Some(details) = &state.details {

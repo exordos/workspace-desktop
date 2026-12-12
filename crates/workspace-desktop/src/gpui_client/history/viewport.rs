@@ -109,6 +109,7 @@ struct Row {
     body: Rc<Body>,       // Данные обычного тела из снимка; не зависят от координаты строки.
     encrypted: Option<EncryptedPresentation>, // Состояние E2EE; None для обычной строки.
     service: Option<KeyServiceRow>, // Видимая часть служебного сообщения без криптографического тела.
+    poll: Option<serde_json::Value>, // Подтверждённое тело опроса для отдельного бабла.
     retry_send: Option<Uuid>, // Канонический UUID защищённой попытки, которую можно повторить.
     plain_text: bool,         // Обычное текстовое содержимое без зависимости от других строк.
     media: Vec<MediaReference>, // Прямые вложения подтверждённой строки или очереди.
@@ -1892,6 +1893,138 @@ fn message_row(
                     row, service, palette, peer, history, controls,
                 ))
                 .debug_selector(move || format!("history-message-{id}")),
+            None,
+        );
+    }
+    if let Some(poll) = &row.poll {
+        use super::super::ui::poll::{PollBubble, PollOption, PollQuestion, PollResult};
+        let state = poll.get("_poll_state");
+        let show_results = poll
+            .get("results_visibility")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("always")
+            == "always";
+        let questions = poll
+            .get("questions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .filter_map(|(question_index, question)| {
+                let id = question.get("uuid")?.as_str()?;
+                let text = question.get("text")?.as_str()?;
+                let question_state = state
+                    .and_then(|state| state.get("questions"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|states| {
+                        states.iter().find(|candidate| {
+                            candidate
+                                .get("question_uuid")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(id)
+                        })
+                    })
+                    .or_else(|| {
+                        state
+                            .and_then(|state| state.get("questions"))
+                            .and_then(serde_json::Value::as_array)
+                            .and_then(|states| states.get(question_index))
+                    });
+                let participants = show_results
+                    .then(|| {
+                        question_state
+                            .and_then(|state| state.get("voter_count"))
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .flatten();
+                let options = question
+                    .get("options")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|option| {
+                        Some(PollOption {
+                            id: option.get("uuid")?.as_str()?.to_owned().into(),
+                            text: option.get("text")?.as_str()?.to_owned().into(),
+                            selected: false,
+                            correctness: None,
+                            enabled: false,
+                            result: show_results
+                                .then(|| {
+                                    question_state
+                                        .and_then(|state| state.get("option_counts"))
+                                        .and_then(|counts| {
+                                            counts.get(option.get("uuid")?.as_str()?)
+                                        })
+                                        .and_then(serde_json::Value::as_u64)
+                                        .map(|votes| PollResult {
+                                            votes,
+                                            percent: participants
+                                                .filter(|count| *count > 0)
+                                                .map_or(0, |count| {
+                                                    ((votes * 100 / count).min(100)) as u8
+                                                }),
+                                        })
+                                })
+                                .flatten(),
+                            voters: Vec::new(),
+                        })
+                    })
+                    .collect();
+                Some(PollQuestion {
+                    id: id.to_owned().into(),
+                    text: text.to_owned().into(),
+                    participants,
+                    pending: false,
+                    error: None,
+                    correct_answer: None,
+                    reserve_correct_answer: false,
+                    add_option: None,
+                    options,
+                })
+            })
+            .collect();
+        let author = row.author_profile(peer, controls).map_or_else(
+            || controls.locale.tr("desktop.messenger.participant").into(),
+            |peer| peer.name.clone(),
+        );
+        let message = MessageBubble {
+            author: (!row.own && row.starts_group).then_some(author),
+            body: SharedString::default(),
+            time: row.time.caption(controls.locale),
+            own: row.own,
+            delivery: row.delivery,
+        };
+        let bubble = PollBubble {
+            id: row.id.to_string().into(),
+            anonymous: poll
+                .get("is_anonymous")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            multiple_answers: poll
+                .get("multiple_answers")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            closed: state
+                .and_then(|state| state.get("is_closed"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            read_only: false,
+            can_vote: false,
+            participants: show_results
+                .then(|| {
+                    state
+                        .and_then(|state| state.get("voter_count"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .flatten(),
+            view_votes: false,
+            status_date: None,
+            error: None,
+            questions,
+        }
+        .render(message, palette, controls.locale, false, |_, _, _| {});
+        return (
+            bubble.debug_selector(move || format!("history-message-{id}")),
             None,
         );
     }
@@ -4288,6 +4421,7 @@ fn build_rows(
             let own = user.is_some() && message.metadata.author_id == user;
             let (encrypted, text) = match &message.body {
                 MessageBody::Markdown(text) => (None, text.as_str()),
+                MessageBody::Poll(_) => (None, ""),
                 MessageBody::Encrypted { .. } => {
                     let state = encryption
                         .and_then(|encryption| encryption.presentation(message.id))
@@ -4314,6 +4448,7 @@ fn build_rows(
                     KeyServicePayload::Reject(target) => KeyServiceRow::Reject(target.clone()),
                     KeyServicePayload::Announced { .. } => KeyServiceRow::Announced,
                 }),
+                MessageBody::Poll(_) => None,
                 _ => None,
             };
             let stamp = local.history_stamp(&message.metadata.created_at);
@@ -4325,6 +4460,7 @@ fn build_rows(
                 && service.is_none()
                 && media.is_empty()
                 && body.plain()
+                && !matches!(&message.body, MessageBody::Poll(_))
                 && standalone_sticker_id(text).is_none();
             let time = stamp.as_ref().map(|local| local.short_time());
             Row {
@@ -4336,6 +4472,10 @@ fn build_rows(
                 body,
                 encrypted,
                 service,
+                poll: match &message.body {
+                    MessageBody::Poll(payload) => Some(payload.clone()),
+                    _ => None,
+                },
                 retry_send: None,
                 plain_text,
                 media,
@@ -4391,6 +4531,7 @@ fn build_rows(
                         body,
                         encrypted: state,
                         service: None,
+                        poll: None,
                         retry_send,
                         plain_text: false,
                         media,

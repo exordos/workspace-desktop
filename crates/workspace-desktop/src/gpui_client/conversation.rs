@@ -870,6 +870,9 @@ impl Conversation {
                     ComposerEvent::Send(submission) => {
                         conversation.save_submission(sender, submission, cx)
                     }
+                    ComposerEvent::CreatePoll { attempt, snapshot } => {
+                        conversation.send_poll(sender, *attempt, snapshot.clone(), cx)
+                    }
                     ComposerEvent::StickerDeleted(id) => {
                         conversation.attachments.invalidate_sticker(*id, cx);
                     }
@@ -928,6 +931,99 @@ impl Conversation {
                 editor.retry_destination(&sending.source, cx)
             });
         }
+    }
+
+    /// Отправляет закреплённый poll payload и принимает ответ только исходной сессией.
+    fn send_poll(
+        &mut self,
+        sender: Entity<Composer>,
+        attempt: Uuid,
+        snapshot: workspace_core::messenger::send::PreparedPoll,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sending) = self
+            .sending
+            .as_ref()
+            .filter(|sending| sending.view == sender)
+        else {
+            return;
+        };
+        if !self.has_access()
+            || snapshot.stream_id() != self.address.route.scope.stream_id
+            || self.address.route.scope.topic_id != Some(snapshot.topic_id())
+        {
+            sender.update(cx, |composer, cx| {
+                composer.finish_poll(
+                    attempt,
+                    Err(workspace_core::messenger::send::SendError::InvalidInput),
+                    cx,
+                )
+            });
+            return;
+        }
+        let send = sending.source.poll.clone();
+        let address = self.address.clone();
+        let send_epoch = self.send_epoch;
+        log::debug!("gpui_send op_id={attempt} event=poll_post_started");
+        cx.spawn(async move |conversation, cx| {
+            let Some(result) = send(address.clone(), snapshot)
+                .await
+                .for_current(Some(&address))
+            else {
+                return;
+            };
+            let _ = conversation.update(cx, |view, cx| {
+                if view.address == address && view.send_epoch == send_epoch {
+                    match result {
+                        Ok(message) => {
+                            log::debug!(
+                                "gpui_send op_id={attempt} event=poll_post_confirmed message_id={}",
+                                message.id
+                            );
+                            // Событие может записать опрос за краем текущего окна. Тогда
+                            // чтение истории запросит его вместе с другими исходящими UUID.
+                            view.pending_confirmations.insert(message.id);
+                            if let State::Ready(window) = &mut view.state
+                                && window.scope.stream_id == message.stream_id
+                                && window.scope.topic_id == Some(message.topic_id)
+                                && !window.messages.iter().any(|row| row.id == message.id)
+                            {
+                                let at_tail = view.viewport.at_tail();
+                                window.messages.push(message);
+                                window.messages.sort_by(|left, right| {
+                                    left.metadata.created_at.cmp(&right.metadata.created_at)
+                                });
+                                view.viewport.replace(
+                                    window,
+                                    &view.outbox,
+                                    address.route.owner.user_id.parse().ok(),
+                                    if at_tail {
+                                        Position::Tail
+                                    } else {
+                                        Position::Reading
+                                    },
+                                    attempt,
+                                    view.encryption.as_ref(),
+                                );
+                            }
+                            let _ = sender.update(cx, |composer, cx| {
+                                composer.finish_poll(attempt, Ok(()), cx)
+                            });
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "gpui_send op_id={attempt} event=poll_post_failed error={error:?}"
+                            );
+                            let _ = sender.update(cx, |composer, cx| {
+                                composer.finish_poll(attempt, Err(error), cx)
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Перепроверяет адрес экрана и запускает одну запись очереди для принятого намерения.

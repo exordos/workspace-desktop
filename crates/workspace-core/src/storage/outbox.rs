@@ -201,6 +201,7 @@ pub(super) fn confirm(
     };
     let (key_id, ciphertext) = match body {
         MessageBody::Markdown(_) => (None, None),
+        MessageBody::Poll(_) => return Ok(false),
         MessageBody::KeyService { .. } => return Ok(false),
         MessageBody::Encrypted { key_id, ciphertext } => {
             (Some(key_id.as_bytes()), Some(ciphertext))

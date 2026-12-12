@@ -6,6 +6,7 @@ mod dictation;
 mod draft;
 mod editor;
 mod fragments;
+mod poll_dialog;
 mod reference_source;
 mod replies;
 mod source;
@@ -18,7 +19,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Pixels,
-    Render, SharedString, Subscription, Window, div, prelude::*, px, rgb,
+    Render, SharedString, Subscription, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -26,7 +27,7 @@ use workspace_core::{
         encryption::{ProtectedMessage, fragments::FragmentEdit},
         history::MediaAccess,
         quote::{Source as QuoteSource, SourceCheckError},
-        send::PlainSendTarget,
+        send::{PlainSendTarget, PreparedPoll, SendError},
         sticker_reference::contains_sticker_image,
     },
     storage::HistoryMessage,
@@ -43,6 +44,7 @@ use self::{
     attachment_upload::{AttachmentDrag, AttachmentState},
     draft::{DraftSend, DraftSession},
     editor::{EditPreviousRequested, PasteFilesRequested, PasteImageRequested, SubmitRequested},
+    poll_dialog::{PollDialog, PollDialogEvent},
     reference_source::ReferenceDirectory,
     replies::Replies,
     sticker_picker::MediaPopup,
@@ -60,7 +62,7 @@ use super::{
 
 use self::editor::DictationEdited;
 use super::right_panel::RightPanel;
-use toolbar::{ICON_BUTTON_SIZE, Toolbar, ToolbarExtras};
+use toolbar::{ICON_BUTTON_SIZE, Toolbar, ToolbarExtras, icon_button};
 use toolbar_preferences::ToolbarPreferences;
 
 /// Загружает выбор панели для штатного приложения до построения редактора.
@@ -150,6 +152,10 @@ pub(super) enum ComposerEvent {
     DestinationChanged,    // Экрану нужно обновить нижнюю область и действия ответа.
     DraftRestored,         // Истории нужно заполнить доступные предпросмотры восстановленных цитат.
     EditPrevious,          // Пустой защищённый редактор просит точную версию последнего сообщения.
+    CreatePoll {
+        attempt: Uuid,
+        snapshot: PreparedPoll,
+    }, // Просьба отправить закреплённый poll payload.
 }
 
 /// Пояснение к той попытке, которая не попала в очередь.
@@ -218,11 +224,18 @@ impl EditAccess {
 type ReplyThumbnail =
     Box<dyn Fn(Uuid, Option<&Arc<ProtectedMessage>>, Palette, &mut App) -> Option<AnyElement>>;
 
+/// Связывает форму с композером на время работы общего модального слоя.
+struct OpenPoll {
+    dialog: WeakEntity<PollDialog>, // Модальный слой владеет формой до закрытия.
+    address: ConversationAddress,   // Открытие разговора, которому принадлежит форма.
+    _events: Subscription,          // Действия формы передаются исходному редактору.
+}
+
 /// Редактор одного открытого разговора. Текст живёт в дочернем поле.
 pub(super) struct Composer {
     address: ConversationAddress, // Снимок адреса разговора на момент открытия.
     editor: Entity<Editor>,       // Многострочный ввод, выделение и версия текста.
-    right_panel: Option<Entity<RightPanel>>, // Общий хост диалога подтверждения загрузки модели.
+    right_panel: Option<Entity<RightPanel>>, // Общий хост модальных окон редактора.
     dictation: dictation::DictationState, // Модель, запись и волновая дорожка композера.
     dictation_cancel_focus: FocusHandle, // Клавиатурный доступ к отмене активной диктовки.
     dictation_disclosure_focus: FocusHandle, // Клавиатурный доступ к раскрытию и сворачиванию записи.
@@ -253,6 +266,7 @@ pub(super) struct Composer {
     media_focus: FocusHandle, // Постоянный фокус общей кнопки панели.
     attachment_upload: AttachmentState, // Карточки, передачи и права на очистку вложений.
     writing: Option<Writing>, // Текущая запись; None позволяет начать следующую.
+    poll_dialog: Option<OpenPoll>, // Открытая форма и подписка на её действия.
     write_failure: Option<(u64, u64, WriteFailure)>, // Версии ввода и вкладок при отказе записи.
     _editor_observer: Subscription, // Обновляет доступность кнопки после редактирования.
     #[cfg(all(test, feature = "gpui-test"))]
@@ -277,6 +291,146 @@ impl Composer {
     /// Использует язык владельца этого разговора для подписей редактора.
     fn language(&self, app: &App) -> Language {
         Preferences::read_for(app, &self.address.route.owner).language
+    }
+
+    /// Возвращает явную тему, если сервер подтвердил открытую нативную отправку.
+    fn poll_topic(&self) -> Option<Uuid> {
+        let topic = self.address.route.scope.topic_id?;
+        let Destination::Ready {
+            topic: checked,
+            encrypted: false,
+            ..
+        } = self.destination
+        else {
+            return None;
+        };
+        let target = self.plain_target.as_ref()?;
+        (checked == topic && target.topic_id() == topic && target.poll_allowed()).then_some(topic)
+    }
+
+    /// Показывает форму над исходным разговором и связывает её действия с композером.
+    fn open_poll(&mut self, opener: FocusHandle, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(topic), Some(host)) = (self.poll_topic(), self.right_panel.clone()) else {
+            return;
+        };
+        let address = self.address.clone();
+        let mut dialog = None;
+        host.update(cx, |panel, cx| {
+            let opened = panel.open_conversation_modal(&address, opener, window, cx, |_, cx| {
+                let view = cx.new(|cx| {
+                    PollDialog::new(
+                        address.route.scope.stream_id,
+                        topic,
+                        address.route.owner.clone(),
+                        address.generation,
+                        cx,
+                    )
+                });
+                dialog = Some(view.clone());
+                view
+            });
+            if opened && let Some(view) = &dialog {
+                let dialog = view.downgrade();
+                panel.set_modal_dismiss(move |app| {
+                    dialog
+                        .upgrade()
+                        .is_none_or(|view| !view.read(app).is_pending())
+                });
+            }
+        });
+        let Some(dialog) = dialog else {
+            return;
+        };
+        let weak_host = host.downgrade();
+        let expected = address.clone();
+        let events = cx.subscribe_in(
+            &dialog,
+            window,
+            move |composer, view, event: &PollDialogEvent, window, cx| {
+                let Some(host) = weak_host.upgrade() else {
+                    return;
+                };
+                if composer.address != expected || !host.read(cx).modal_has_entity(view.entity_id())
+                {
+                    return;
+                }
+                match event {
+                    PollDialogEvent::Submit { attempt, snapshot } => {
+                        if composer.poll_topic() == Some(snapshot.topic_id())
+                            && composer.address.route.scope.stream_id == snapshot.stream_id()
+                        {
+                            cx.emit(ComposerEvent::CreatePoll {
+                                attempt: *attempt,
+                                snapshot: snapshot.clone(),
+                            });
+                        } else {
+                            view.update(cx, |view, cx| {
+                                view.finish(*attempt, Err(SendError::InvalidInput), cx)
+                            });
+                        }
+                    }
+                    PollDialogEvent::Close => {
+                        host.update(cx, |panel, cx| panel.close_modal(window, cx));
+                        composer.poll_dialog = None;
+                    }
+                }
+            },
+        );
+        self.poll_dialog = Some(OpenPoll {
+            dialog: dialog.downgrade(),
+            address,
+            _events: events,
+        });
+    }
+
+    /// Доставляет подтверждение только форме, которая всё ещё показана над разговором.
+    pub(super) fn finish_poll(
+        &mut self,
+        attempt: Uuid,
+        result: Result<(), SendError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(dialog) = self
+            .poll_dialog
+            .as_ref()
+            .filter(|open| open.address == self.address)
+            .and_then(|open| open.dialog.upgrade())
+        else {
+            return;
+        };
+        let Some(host) = &self.right_panel else {
+            return;
+        };
+        if host.read(cx).modal_has_entity(dialog.entity_id()) {
+            dialog.update(cx, |dialog, cx| dialog.finish(attempt, result, cx));
+        }
+    }
+
+    /// Создаёт кнопку опроса только для проверенной темы с доступным модальным слоем.
+    fn poll_button(
+        &self,
+        palette: Palette,
+        language: Language,
+        focus: &FocusHandle,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        self.poll_topic()?;
+        self.right_panel.as_ref()?;
+        let target = cx.entity().downgrade();
+        let opener = focus.clone();
+        Some(icon_button(
+            "composer-create-poll",
+            language.tr("desktop.messenger.poll.create"),
+            (Icon::MailComposePoll, [24., 24.]),
+            palette,
+            focus,
+            false,
+            move |window, app| {
+                let _ = target.update(app, |composer, cx| {
+                    composer.open_poll(opener.clone(), window, cx)
+                });
+            },
+        ))
     }
 
     /// Возвращает число сборок настоящего GPUI-представления для проверки изоляции.
@@ -404,6 +558,7 @@ impl Composer {
             media_focus: cx.focus_handle(),
             attachment_upload: AttachmentState::default(),
             writing: None,
+            poll_dialog: None,
             write_failure: None,
             _editor_observer: observer,
             _editor_submit: submit,
@@ -1097,7 +1252,7 @@ impl Render for Composer {
         };
         let target = cx.entity().downgrade();
         let edit_target = target.clone();
-        let [file, time, fragment, dictation_focus] = self.toolbar.extra_focus();
+        let [file, time, fragment, poll_focus, dictation_focus] = self.toolbar.extra_focus();
         let dictation_button = dictation_enabled.then(|| {
             self.dictation.button(
                 self.right_panel.clone(),
@@ -1111,6 +1266,9 @@ impl Render for Composer {
             .then(|| self.dictation_cancel_button(palette, locale, cx));
         let media_button = (!compact_recording && self.draft_runtime.is_some())
             .then(|| self.media_button(palette, locale, cx));
+        let poll_button = (!compact_recording)
+            .then(|| self.poll_button(palette, locale, &poll_focus, cx))
+            .flatten();
         // Панель форматирования заканчивается у поля, поэтому учитываем только видимые кнопки.
         let actions_width = SEND_SIZE
             + dictation_button
@@ -1120,6 +1278,9 @@ impl Render for Composer {
                 .as_ref()
                 .map_or(px(0.), |_| SEND_SIZE + ACTION_GAP)
             + media_button
+                .as_ref()
+                .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP)
+            + poll_button
                 .as_ref()
                 .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP);
         let toolbar = expanded.then(|| {
@@ -1275,6 +1436,7 @@ impl Render for Composer {
                             .gap(ACTION_GAP)
                             .flex_none()
                             .children(media_button)
+                            .children(poll_button)
                             .children(dictation_cancel)
                             .children(dictation_button)
                             .child(

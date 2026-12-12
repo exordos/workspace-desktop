@@ -60,7 +60,8 @@ pub struct Cursor {
 /// Содержимое одного сообщения в журнале и локальной истории.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MessageBody {
-    Markdown(String), // Открытый текст обычного сообщения.
+    Markdown(String),        // Открытый текст обычного сообщения.
+    Poll(serde_json::Value), // Исходный payload опроса, включая устойчивые UUID вопросов и ответов.
     Encrypted {
         key_id: Uuid,       // Поколение ключа, которым зашифровали сообщение.
         ciphertext: String, // Непрозрачный зашифрованный конверт из API.
@@ -76,7 +77,7 @@ impl MessageBody {
     pub fn markdown(&self) -> Option<&str> {
         match self {
             Self::Markdown(text) => Some(text),
-            Self::Encrypted { .. } | Self::KeyService { .. } => None,
+            Self::Encrypted { .. } | Self::KeyService { .. } | Self::Poll(_) => None,
         }
     }
 
@@ -86,20 +87,28 @@ impl MessageBody {
             Self::Markdown(text) => (text, None),
             Self::Encrypted { key_id, ciphertext } => (ciphertext, Some(key_id.to_string())),
             Self::KeyService { .. } => ("", None),
+            Self::Poll(_) => ("", None),
         }
     }
 
     /// Хранит служебное тело и канонический UUID отдельно от Markdown и шифротекста.
     fn key_service_parts(&self) -> Result<(Option<String>, Option<String>), StorageError> {
-        let Self::KeyService {
-            payload,
-            canonical_id,
-        } = self
-        else {
-            return Ok((None, None));
-        };
-        let data = serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
-        Ok((Some(data), canonical_id.map(|uuid| uuid.to_string())))
+        match self {
+            Self::KeyService {
+                payload,
+                canonical_id,
+            } => {
+                let data =
+                    serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
+                Ok((Some(data), canonical_id.map(|uuid| uuid.to_string())))
+            }
+            Self::Poll(payload) => {
+                let data =
+                    serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
+                Ok((Some(data), None))
+            }
+            _ => Ok((None, None)),
+        }
     }
 
     /// Восстанавливает тело из соседних колонок, включая текст из старого кэша.
@@ -111,7 +120,7 @@ impl MessageBody {
         canonical: usize,
     ) -> rusqlite::Result<Self> {
         if let Some(data) = row.get::<_, Option<String>>(service)? {
-            let payload = serde_json::from_str(&data).map_err(|error| {
+            let value: serde_json::Value = serde_json::from_str(&data).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
                     service,
                     rusqlite::types::Type::Text,
@@ -129,6 +138,16 @@ impl MessageBody {
                         Box::new(error),
                     )
                 })?;
+            if value.get("kind").and_then(serde_json::Value::as_str) == Some("poll") {
+                return Ok(Self::Poll(value));
+            }
+            let payload = serde_json::from_value(value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    service,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
             return Ok(Self::KeyService {
                 payload,
                 canonical_id,
