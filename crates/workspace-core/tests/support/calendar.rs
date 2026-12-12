@@ -108,8 +108,10 @@ impl Server {
                             line.clear();
                             assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
                             if line == "\r\n" { break; }
-                            if let Some((name, value)) = line.trim().split_once(':') {
-                                if name.eq_ignore_ascii_case("authorization") { auth = Some(value.trim().to_owned()); }
+                            if let Some((name, value)) = line.trim().split_once(':')
+                                && name.eq_ignore_ascii_case("authorization")
+                            {
+                                auth = Some(value.trim().to_owned());
                             }
                         }
                         assert_eq!(auth.as_deref(), Some(format!("Bearer {TOKEN}").as_str()));

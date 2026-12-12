@@ -193,7 +193,7 @@ impl LiveCalendar {
                                 let visible = previous
                                     .iter()
                                     .find(|old| old.id == item.id)
-                                    .map_or(true, |old| old.visible);
+                                    .is_none_or(|old| old.visible);
                                 CalendarSource {
                                     id: item.id,
                                     name: item.name,

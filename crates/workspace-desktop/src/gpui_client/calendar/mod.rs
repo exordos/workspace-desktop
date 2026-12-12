@@ -397,7 +397,7 @@ impl CalendarView {
             .render(palette, None, move |_, app| {
                 entity.update(app, |view, cx| view.emit(intent.clone(), cx));
             })
-            .debug_selector(move || selector.clone().into())
+            .debug_selector(move || selector.clone())
     }
 
     /// Рисует квадратную стрелку навигации и передаёт выбор периода экрану.
@@ -589,7 +589,7 @@ impl CalendarView {
                         let next_visible = !calendar.visible;
                         div()
                             .id(gpui::ElementId::Uuid(id))
-                            .debug_selector(move || format!("calendar-row-{id}").into())
+                            .debug_selector(move || format!("calendar-row-{id}"))
                             .flex()
                             .items_center()
                             .gap(px(8.))
@@ -880,9 +880,7 @@ impl CalendarView {
                         "calendar-day",
                         day.num_days_from_ce() as usize,
                     ))
-                    .debug_selector(move || {
-                        format!("calendar-day-{}", day.num_days_from_ce()).into()
-                    })
+                    .debug_selector(move || format!("calendar-day-{}", day.num_days_from_ce()))
                     .min_w_0()
                     .flex_1()
                     .min_h_0()
@@ -925,7 +923,7 @@ impl CalendarView {
                         event_tile_interaction(
                             div()
                                 .id(gpui::ElementId::Uuid(id))
-                                .debug_selector(move || format!("calendar-month-event-{id}").into())
+                                .debug_selector(move || format!("calendar-month-event-{id}"))
                                 .h(px(27.))
                                 .min_w_0()
                                 .flex()
@@ -943,9 +941,7 @@ impl CalendarView {
                                 TextRole::Caption,
                                 format!("{}  {}", event.starts_at.format("%-H:%M"), event.title),
                             )
-                            .debug_selector(move || {
-                                format!("calendar-month-event-label-{id}").into()
-                            })
+                            .debug_selector(move || format!("calendar-month-event-label-{id}"))
                             .w_full()
                             .min_w_0()
                             .truncate()
@@ -986,7 +982,7 @@ impl CalendarView {
             rows.push(
                 div()
                     .id(gpui::ElementId::named_usize("calendar-month-week", week))
-                    .debug_selector(move || format!("calendar-month-week-{week}").into())
+                    .debug_selector(move || format!("calendar-month-week-{week}"))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -1095,7 +1091,7 @@ impl CalendarView {
                 let left = relative(placement.lane as f32 * lane_width);
                 let right = relative(1. - (placement.lane + 1) as f32 * lane_width);
                 div()
-                    .debug_selector(move || format!("calendar-week-event-{event_id}").into())
+                    .debug_selector(move || format!("calendar-week-event-{event_id}"))
                     .absolute()
                     .top(top)
                     .left(left)
@@ -1109,7 +1105,7 @@ impl CalendarView {
                     "calendar-week-day",
                     day.num_days_from_ce() as usize,
                 ))
-                .debug_selector(move || format!("calendar-week-day-{column_index}").into())
+                .debug_selector(move || format!("calendar-week-day-{column_index}"))
                 .w(px(day_width))
                 .flex_shrink_0()
                 .flex()
@@ -1152,7 +1148,7 @@ impl CalendarView {
                     .pt(px(12.))
                     .child(
                         label(palette, TextRole::Caption, format!("{hour}:00"))
-                            .debug_selector(move || format!("calendar-week-hour-{hour}").into())
+                            .debug_selector(move || format!("calendar-week-hour-{hour}"))
                             .text_color(palette.text_muted),
                     )
             }));
@@ -1304,7 +1300,7 @@ impl CalendarView {
         event_tile_interaction(
             div()
                 .id(gpui::ElementId::Uuid(id))
-                .debug_selector(move || format!("calendar-event-{id}").into())
+                .debug_selector(move || format!("calendar-event-{id}"))
                 .w_full()
                 .min_w_0()
                 .flex()
@@ -1320,7 +1316,7 @@ impl CalendarView {
         )
         .child(
             label(palette, TextRole::Body, event.title)
-                .debug_selector(move || format!("calendar-event-title-{id}").into())
+                .debug_selector(move || format!("calendar-event-title-{id}"))
                 .w_full()
                 .min_w_0()
                 .truncate()
@@ -1336,7 +1332,7 @@ impl CalendarView {
                     event.ends_at.format("%H:%M")
                 ),
             )
-            .debug_selector(move || format!("calendar-event-time-{id}").into())
+            .debug_selector(move || format!("calendar-event-time-{id}"))
             .w_full()
             .min_w_0()
             .truncate()
