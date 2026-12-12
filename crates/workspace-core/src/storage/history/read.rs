@@ -1,7 +1,7 @@
 //! Хранит серверные признаки чтения отдельно от тел и краёв истории.
 //! Сначала описана запись событий, затем сверка окна и подтверждённой границы.
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{
@@ -289,22 +289,60 @@ impl Storage {
         }
         let revision = advance(&transaction, owner, false)?;
         let mut changed = false;
-        for row in messages {
-            if let Some(read) = row.read
-                && let Some(current) = history_message(&transaction, owner, row.id)?
-                && current.metadata.created_at == row.created_at
-                && message_scope(&current) == row.scope
-                && contains(scope, &current)
-            {
-                let accepted = write_read(
-                    &transaction,
-                    owner,
-                    row.id,
-                    read,
-                    revision,
-                    Some(before.revision),
-                )?;
-                changed |= accepted && current.read != row.read;
+        {
+            // Для старого события достаточно точного размещения и сохранённой цели уведомления.
+            // Когда время известно, сверяем и его, чтобы не принять ответ для другой записи.
+            let mut matching = transaction.prepare_cached(
+                "SELECT flags.is_read
+                 FROM messenger_notification_targets AS target
+                 JOIN sync_messages AS message USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 LEFT JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
+                   AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND message.stream_id = ?9 AND message.topic_id = ?10
+                   AND (message.created_at IS NULL OR message.created_at = ?11)",
+            )?;
+            let stream = scope.stream_id.to_string();
+            let topic = scope.topic_id.map(|id| id.to_string());
+            for row in messages {
+                let (Some(read), Some(row_topic)) = (row.read, row.scope.topic_id) else {
+                    continue;
+                };
+                if row.scope.stream_id != scope.stream_id
+                    || scope.topic_id.is_some_and(|topic| topic != row_topic)
+                {
+                    continue;
+                }
+                let current = matching
+                    .query_row(
+                        params![
+                            owner.account_id.0,
+                            owner.server,
+                            owner.organization_id,
+                            owner.project_id,
+                            owner.user_id,
+                            row.id.to_string(),
+                            stream,
+                            topic,
+                            row.scope.stream_id.to_string(),
+                            row_topic.to_string(),
+                            row.created_at.as_str(),
+                        ],
+                        |row| row.get::<_, Option<bool>>(0),
+                    )
+                    .optional()?;
+                if let Some(current) = current {
+                    let accepted = write_read(
+                        &transaction,
+                        owner,
+                        row.id,
+                        read,
+                        revision,
+                        Some(before.revision),
+                    )?;
+                    changed |= accepted && current != row.read;
+                }
             }
         }
         transaction.commit()?;

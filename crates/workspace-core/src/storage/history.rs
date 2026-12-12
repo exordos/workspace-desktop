@@ -2208,6 +2208,67 @@ mod tests {
         );
     }
 
+    /// Ответ можно применить к событию без времени только в его сохранённом размещении.
+    #[test]
+    fn notification_read_snapshot_accepts_exact_placement_without_timestamp() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("account");
+        let (direct, topic) = scopes();
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let message = Message {
+            id: row.id.to_string(),
+            body: row.body,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&message),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                notification_scope: Some(direct),
+                created_read: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut server = HistoryReadRow {
+            id: row.id,
+            scope: HistoryScope {
+                topic_id: Some(Uuid::from_u128(3)),
+                ..topic
+            },
+            created_at: row.metadata.created_at,
+            read: Some(true),
+        };
+        let before = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            !storage
+                .save_notification_read(&owner, direct, before, std::slice::from_ref(&server))
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .notification_messages_read(&owner, direct, &[row.id])
+                .unwrap()
+        );
+
+        server.scope = topic;
+        let before = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            storage
+                .save_notification_read(&owner, direct, before, &[server])
+                .unwrap()
+        );
+        assert!(
+            storage
+                .notification_messages_read(&owner, direct, &[row.id])
+                .unwrap()
+        );
+    }
+
     /// Возвращает тестовый стрим и его отдельную тему.
     fn scopes() -> (HistoryScope, HistoryScope) {
         let stream = HistoryScope {

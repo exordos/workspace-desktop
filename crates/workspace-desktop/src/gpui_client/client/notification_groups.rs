@@ -1,6 +1,9 @@
 //! Хранит группы баннеров, связывает их с подтверждённым чтением и вызывает адаптер ОС.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    time::{Duration, Instant},
+};
 
 use gpui::{AnyWindowHandle, Context};
 use uuid::Uuid;
@@ -11,6 +14,14 @@ use workspace_core::{
 
 use super::{AccountSession, Client, RuntimeEvent, WindowPlatform, keeps_session};
 use crate::platform::notifications::NotificationClick;
+
+const READ_ATTEMPTS: [Duration; 4] = [
+    Duration::ZERO,
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_secs(2),
+];
+const READ_HINT_LIFETIME: Duration = Duration::from_secs(4);
 
 /// Адресует группу в рамках одного входа и одной лички или темы.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -41,6 +52,8 @@ pub(super) struct NotificationGroups {
     pub(super) window: Option<AnyWindowHandle>, // Окно для проверки фокуса при событии из Core.
     groups: HashMap<GroupKey, Group>,           // Баннеры, которые ещё могут присутствовать в ОС.
     seen: HashMap<AccountSession, HashSet<Uuid>>, // Уже обработанные UUID, в том числе после снятия.
+    read_hints: HashMap<(AccountSession, Option<HistoryScope>), Instant>, // Недавний сигнал без UUID.
+    read_checks: HashMap<String, bool>, // Сверка по ID баннера и признак нового сигнала во время неё.
     #[cfg(test)]
     pub(super) commands: Vec<NotificationCommand>, // Вызовы системного адаптера в тесте окна.
 }
@@ -74,11 +87,7 @@ impl NotificationGroups {
             messages: Vec::new(),
         });
         // Порядок доставки событий может отличаться от времени отправки сообщения.
-        if created_at
-            .as_ref()
-            .zip(group.latest.1.as_ref())
-            .is_none_or(|(incoming, current)| (incoming, message) > (current, group.latest.0))
-        {
+        if (created_at.as_ref(), message) > (group.latest.1.as_ref(), group.latest.0) {
             group.latest = (message, created_at);
         }
         group.messages.push(message);
@@ -93,9 +102,31 @@ impl NotificationGroups {
             .map(|group| group.id)
     }
 
+    /// Запоминает область чтения даже до появления группы.
+    fn remember_read_hint(&mut self, session: AccountSession, scope: Option<HistoryScope>) {
+        self.prune_read_hints();
+        self.read_hints.insert((session, scope), Instant::now());
+    }
+
+    /// Проверяет, нужен ли REST для только что зарегистрированной группы.
+    fn has_read_hint(&mut self, key: &GroupKey) -> bool {
+        self.prune_read_hints();
+        self.read_hints.keys().any(|(session, scope)| {
+            *session == key.session
+                && scope.is_none_or(|scope| read_affects_group(scope, key.scope))
+        })
+    }
+
+    /// Убирает устаревшие подсказки, чтобы обычный показ снова опирался только на локальные флаги.
+    fn prune_read_hints(&mut self) {
+        self.read_hints
+            .retain(|_, received| received.elapsed() < READ_HINT_LIFETIME);
+    }
+
     /// Убирает группы и историю повторов завершившихся входов.
     fn retain_sessions(&mut self, keep: impl Fn(&AccountSession) -> bool) -> Vec<String> {
         self.seen.retain(|session, _| keep(session));
+        self.read_hints.retain(|(session, _), _| keep(session));
         let mut removed = Vec::new();
         self.groups.retain(|key, group| {
             let keep = keep(&key.session);
@@ -143,7 +174,16 @@ impl Client {
             }) => {
                 let (scope, verify_on_server) = match change {
                     SyncChange::HistoryReadChanged { scope } => (Some(*scope), false),
-                    SyncChange::HistoryReadRevalidate { scope } => (*scope, true),
+                    SyncChange::HistoryReadRevalidate { scope } => {
+                        self.notification_groups.remember_read_hint(
+                            AccountSession {
+                                owner: context.clone(),
+                                generation: *generation,
+                            },
+                            *scope,
+                        );
+                        (*scope, true)
+                    }
                     SyncChange::MessengerSourceReady => (None, true),
                     _ => return,
                 };
@@ -187,7 +227,11 @@ impl Client {
             .push(NotificationCommand::Show(group.id.clone(), click.clone()));
         let label = self.labels.get(&click.target.context.account_id);
         WindowPlatform::show_notification(cx, &group.id, click, label.map(String::as_str));
-        self.check_notification_read(key, group, false, cx);
+        if self.notification_groups.has_read_hint(&key) {
+            self.revalidate_notification(key, group.id, cx);
+        } else {
+            self.check_notification_read(key, group, cx);
+        }
     }
 
     /// Проверяет, виден ли тот же разговор в активном рабочем окне.
@@ -215,52 +259,125 @@ impl Client {
 
     /// Запускает сверку каждого подходящего баннера.
     fn reconcile_notification_groups(
-        &self,
+        &mut self,
         matches: impl Fn(&GroupKey) -> bool,
         verify_on_server: bool,
         cx: &mut Context<Self>,
     ) {
-        for (key, group) in &self.notification_groups.groups {
-            if matches(key) {
-                self.check_notification_read(key.clone(), group.clone(), verify_on_server, cx);
+        let groups: Vec<_> = self
+            .notification_groups
+            .groups
+            .iter()
+            .filter(|(key, _)| matches(key))
+            .map(|(key, group)| (key.clone(), group.clone()))
+            .collect();
+        for (key, group) in groups {
+            if verify_on_server {
+                self.revalidate_notification(key, group.id, cx);
+            } else {
+                self.check_notification_read(key, group, cx);
             }
         }
     }
 
-    /// Просит Core подтвердить чтение всех точных UUID из этого снимка.
-    fn check_notification_read(
-        &self,
-        key: GroupKey,
-        group: Group,
-        verify_on_server: bool,
-        cx: &mut Context<Self>,
-    ) {
+    /// Проверяет локальные флаги без запроса к серверу.
+    fn check_notification_read(&self, key: GroupKey, group: Group, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         cx.spawn(async move |client, cx| {
-            let read = runtime
+            if runtime
                 .notification_messages_read(
                     key.session.clone(),
                     key.scope,
                     group.messages.clone(),
-                    verify_on_server,
+                    false,
                 )
-                .await;
-            let _ = client.update(cx, |client, cx| {
-                if read && let Some(id) = client.notification_groups.confirm_read(&key, &group) {
-                    client.remove_message_notification(id, cx);
-                    return;
+                .await
+            {
+                let _ = client.update(cx, |client, cx| {
+                    client.apply_notification_read(&key, &group, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Сверяет серверные флаги последовательно для одного баннера и ограничивает повторы.
+    fn revalidate_notification(&mut self, key: GroupKey, id: String, cx: &mut Context<Self>) {
+        if let Some(pending) = self.notification_groups.read_checks.get_mut(&id) {
+            *pending = true;
+            return;
+        }
+        self.notification_groups
+            .read_checks
+            .insert(id.clone(), false);
+        let runtime = self.runtime.clone();
+        cx.spawn(async move |client, cx| {
+            'check: loop {
+                for delay in READ_ATTEMPTS {
+                    if !delay.is_zero() {
+                        cx.background_executor().timer(delay).await;
+                    }
+                    let Ok(Some(group)) = client.update(cx, |client, _| {
+                        client
+                            .notification_groups
+                            .groups
+                            .get(&key)
+                            .filter(|group| group.id == id)
+                            .cloned()
+                    }) else {
+                        break 'check;
+                    };
+                    let read = runtime
+                        .notification_messages_read(
+                            key.session.clone(),
+                            key.scope,
+                            group.messages.clone(),
+                            true,
+                        )
+                        .await;
+                    if read
+                        && client
+                            .update(cx, |client, cx| {
+                                client.apply_notification_read(&key, &group, cx)
+                            })
+                            .unwrap_or(true)
+                    {
+                        break 'check;
+                    }
                 }
-                // Пока шёл запрос, новое сообщение могло расширить область проверки.
-                if verify_on_server
-                    && let Some(current) = client.notification_groups.groups.get(&key)
-                    && current.id == group.id
-                    && current != &group
+                // Новый сигнал во время последней попытки получает свою серию без параллельного REST.
+                if !client
+                    .update(cx, |client, _| {
+                        client
+                            .notification_groups
+                            .read_checks
+                            .get_mut(&id)
+                            .is_some_and(std::mem::take)
+                    })
+                    .unwrap_or(false)
                 {
-                    client.check_notification_read(key, current.clone(), true, cx);
+                    break;
                 }
+            }
+            let _ = client.update(cx, |client, _| {
+                client.notification_groups.read_checks.remove(&id)
             });
         })
         .detach();
+    }
+
+    /// Снимает только ту версию группы, которую полностью подтвердил Core.
+    fn apply_notification_read(
+        &mut self,
+        key: &GroupKey,
+        group: &Group,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(id) = self.notification_groups.confirm_read(key, group) else {
+            return false;
+        };
+        self.remove_message_notification(id, cx);
+        true
     }
 
     /// Снимает одно уведомление мессенджера, которое могло ещё ожидать показа.
@@ -379,6 +496,11 @@ mod tests {
             .register(&click("a", 1, Some(2), 11), later)
             .unwrap();
         assert_eq!(tie.latest.0, Uuid::from_u128(11));
+        let (_, without_time) = registry
+            .register(&click("a", 1, Some(2), 13), None)
+            .unwrap();
+        assert_eq!(without_time.latest.0, Uuid::from_u128(11));
+        assert!(without_time.messages.contains(&Uuid::from_u128(13)));
     }
 
     #[test]

@@ -183,10 +183,10 @@ fn run_worker(
                 }
             }
             Command::Dismissed(group, id) => {
-                pending.take_click(&group, id);
+                pending.finish(&group, id);
             }
             Command::Failed(group, id, error) => {
-                pending.take_click(&group, id);
+                pending.finish(&group, id);
                 log::warn!("Windows отклонила отправленное уведомление: {error}");
             }
         }
@@ -217,8 +217,12 @@ fn remove_group(
     let Some(entry) = pending.revoke(group) else {
         return Ok(());
     };
-    let hide =
-        notifier().and_then(|notifier| notifier.Hide(&entry.resource.toast).map_err(system_error));
+    let hide = match &entry.resource {
+        Some(resource) => {
+            notifier().and_then(|notifier| notifier.Hide(&resource.toast).map_err(system_error))
+        }
+        None => Ok(()),
+    };
     let clear = ToastNotificationManager::History()
         .and_then(|history| {
             history.RemoveGroupedTagWithId(
@@ -228,7 +232,7 @@ fn remove_group(
             )
         })
         .map_err(system_error);
-    if clear.is_ok() {
+    if clear.is_ok() && hide.is_ok() {
         pending.remove(group);
     }
     clear.and(hide)
@@ -242,9 +246,12 @@ fn deliver(
     pending: &mut PendingToasts<ToastSubscriptions>,
 ) {
     // Отзываем старую цель даже при отказе Windows показать её замену.
-    let previous = pending
-        .revoke(&command.group)
-        .map(|entry| entry.resource.toast.clone());
+    let previous = pending.revoke(&command.group).and_then(|entry| {
+        entry
+            .resource
+            .as_ref()
+            .map(|resource| resource.toast.clone())
+    });
     let result = (|| {
         let notifier = enabled_notifier()?;
         let xml = XmlDocument::new().map_err(system_error)?;

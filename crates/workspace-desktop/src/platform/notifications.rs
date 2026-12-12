@@ -229,7 +229,7 @@ impl Notifications {
     pub fn remove(
         &self,
         id: &str,
-    ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static {
+    ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static + use<> {
         #[cfg(target_os = "macos")]
         let removal = self.macos.as_ref().map(|center| center.remove(id));
         #[cfg(target_os = "linux")]

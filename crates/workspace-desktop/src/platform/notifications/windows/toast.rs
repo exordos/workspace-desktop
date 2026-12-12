@@ -35,7 +35,7 @@ fn append_xml_text(xml: &mut String, text: &str) {
 /// Держит последнюю версию баннера и её системный тег до закрытия группы.
 pub(super) struct PendingToast<T> {
     pub(super) tag: String,           // Один тег Windows на все версии группы.
-    pub(super) resource: T,           // Живой баннер и подписки, нужные для клика и Hide.
+    pub(super) resource: Option<T>,   // Живой баннер и подписки, нужные для клика и Hide.
     revision: u64,                    // Номер версии, которую породило событие из Windows.
     click: Option<NotificationClick>, // Цель до клика или отзыва.
 }
@@ -74,7 +74,7 @@ impl<T> PendingToasts<T> {
             group,
             PendingToast {
                 tag,
-                resource,
+                resource: Some(resource),
                 revision,
                 click: Some(click),
             },
@@ -87,6 +87,16 @@ impl<T> PendingToasts<T> {
         (entry.revision == revision)
             .then(|| entry.click.take())
             .flatten()
+    }
+
+    /// Освобождает объект и обработчики завершённого баннера, оставляя его тег.
+    pub(super) fn finish(&mut self, group: &str, revision: u64) {
+        if let Some(entry) = self.entries.get_mut(group)
+            && entry.revision == revision
+        {
+            entry.click = None;
+            entry.resource = None;
+        }
     }
 
     /// Отзывает цель, сохраняя системный объект для Hide и тег для очистки.
@@ -179,6 +189,27 @@ mod tests {
         assert_eq!(dropped.get(), 2);
     }
 
+    /// Завершение старой версии не освобождает новый баннер, а актуальный оставляет тег.
+    #[test]
+    fn notification_finish_releases_native_resource_but_keeps_tag() {
+        let dropped = Rc::new(Cell::new(0));
+        let mut pending = PendingToasts::new();
+        let tag = pending.tag("group");
+        pending.replace(
+            "group".into(),
+            tag.clone(),
+            2,
+            sample_click("message", 6),
+            Subscription(dropped.clone()),
+        );
+        pending.finish("group", 1);
+        assert_eq!(dropped.get(), 0);
+        pending.finish("group", 2);
+        assert_eq!(dropped.get(), 1);
+        assert_eq!(pending.tag("group"), tag);
+        assert!(pending.take_click("group", 2).is_none());
+    }
+
     /// Отзыв убирает цель, оставляя объект и тег для удаления из Windows.
     #[test]
     fn revoke_keeps_resource_until_native_removal() {
@@ -194,7 +225,7 @@ mod tests {
         );
         let entry = pending.revoke("group").unwrap();
         assert_eq!(entry.tag, tag);
-        assert!(Rc::ptr_eq(&entry.resource.0, &dropped));
+        assert!(Rc::ptr_eq(&entry.resource.as_ref().unwrap().0, &dropped));
         assert!(pending.take_click("group", 1).is_none());
         assert_eq!(dropped.get(), 0);
         pending.remove("group");

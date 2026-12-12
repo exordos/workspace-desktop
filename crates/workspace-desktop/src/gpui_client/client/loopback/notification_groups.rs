@@ -7,11 +7,13 @@ const FIRST: Uuid = Uuid::from_u128(901);
 const SECOND: Uuid = Uuid::from_u128(902);
 const ANOTHER_TOPIC: Uuid = Uuid::from_u128(903);
 const ANOTHER_OWNER: Uuid = Uuid::from_u128(904);
+const AFTER_READ_HINT: Uuid = Uuid::from_u128(905);
 
 /// Держит отдельный поток событий и отдельные флаги чтения каждого входа.
 pub(super) struct Fixture {
     a: broadcast::Sender<RecoverySignal>, // События A в том же канале.
     b: broadcast::Sender<RecoverySignal>, // События B в двух темах.
+    fail_next_exact: AtomicBool,          // Первый ответ сверки временно недоступен.
     exact_queries: AtomicUsize,           // Сверки точных UUID через REST после события темы.
     rows: Mutex<Vec<Value>>,              // Последние подтверждённые сервером строки для REST.
 }
@@ -22,6 +24,7 @@ impl Fixture {
         Self {
             a: broadcast::channel(16).0,
             b: broadcast::channel(16).0,
+            fail_next_exact: AtomicBool::new(false),
             exact_queries: AtomicUsize::new(0),
             rows: Mutex::default(),
         }
@@ -56,39 +59,39 @@ impl Fixture {
         self.event(user, "message", "created", version, row);
     }
 
-    /// Подтверждает точное чтение или публикует только изменение темы.
-    fn mark_read(&self, id: Uuid, version: u64, exact: bool) {
-        {
-            let mut rows = self.rows.lock().unwrap();
-            let stored = rows
-                .iter_mut()
-                .find(|row| row["uuid"] == json!(id))
-                .unwrap();
-            stored["read"] = json!(true);
-        }
-        if exact {
-            self.event(
-                PEER,
-                "message",
-                "read",
-                version,
-                json!({
-                    "kind": "messages.read", "message_uuids": [id],
-                    "project_id": PROJECT, "user_uuid": PEER,
-                    "stream_uuid": CHANNEL, "topic_uuid": CHANNEL_TOPIC,
-                }),
-            );
-        } else {
-            self.publish_topic_read(version);
-        }
+    /// Обновляет точный флаг REST без нового события журнала.
+    fn project_read(&self, id: Uuid) {
+        let mut rows = self.rows.lock().unwrap();
+        let stored = rows
+            .iter_mut()
+            .find(|row| row["uuid"] == json!(id))
+            .unwrap();
+        stored["read"] = json!(true);
+    }
+
+    /// Отмечает UUID и публикует точный флаг.
+    fn mark_read(&self, id: Uuid, version: u64) {
+        self.project_read(id);
+        self.event(
+            PEER,
+            "message",
+            "read",
+            version,
+            json!({
+                "kind": "messages.read", "message_uuids": [id],
+                "project_id": PROJECT, "user_uuid": PEER,
+                "stream_uuid": CHANNEL, "topic_uuid": CHANNEL_TOPIC,
+            }),
+        );
     }
 
     /// Публикует нулевой счётчик темы отдельно от точных флагов REST.
-    fn publish_topic_read(&self, version: u64) {
-        let mut topic = channel_topic(PEER, TopicGate::Open);
+    fn publish_topic_read(&self, user: &str, id: &str, version: u64) {
+        let mut topic = channel_topic(user, TopicGate::Open);
+        topic["uuid"] = json!(id);
         topic["kind"] = json!("topic.read");
         topic["unread_count"] = json!(0);
-        self.event(PEER, "topic", "read", version, topic);
+        self.event(user, "topic", "read", version, topic);
     }
 
     /// Отправляет тот же формат журнала, который клиент получает от серверного сокета.
@@ -155,7 +158,11 @@ impl Fixture {
                 .filter_map(|pair| pair.strip_prefix("uuid="))
                 .collect::<Vec<_>>();
             if !ids.is_empty() {
+                let fail = self.fail_next_exact.swap(false, Ordering::SeqCst);
                 self.exact_queries.fetch_add(1, Ordering::SeqCst);
+                if fail {
+                    return Some(json_response(StatusCode::SERVICE_UNAVAILABLE, Value::Null));
+                }
             }
             let scope = query_value(request, "topic_uuid");
             let marker = query_value(request, "page_marker");
@@ -188,6 +195,7 @@ impl Fixture {
 #[gpui::test]
 fn notification_groups_follow_confirmed_reads_and_logout(cx: &mut TestAppContext) {
     cx.update(bind_keys);
+    let executor = cx.executor();
     let server = Server::serve(Received {
         notification_groups: Some(Fixture::new()),
         ..Received::default()
@@ -244,6 +252,7 @@ fn notification_groups_follow_confirmed_reads_and_logout(cx: &mut TestAppContext
         "группы обеих тем дошли до системного адаптера",
         |ui| commands(ui).len() >= 3,
     );
+    assert_eq!(wire.exact_queries.load(Ordering::SeqCst), 0);
     let shown = commands(ui);
     let [
         NotificationCommand::Show(first_group, first_click),
@@ -293,7 +302,7 @@ fn notification_groups_follow_confirmed_reads_and_logout(cx: &mut TestAppContext
     };
     assert_ne!(first_group, other_owner);
 
-    wire.mark_read(FIRST, 6, true);
+    wire.mark_read(FIRST, 6);
     let address = ui.read(|app| client.read(app).shell.conversation().unwrap().clone());
     until(
         ui,
@@ -311,18 +320,32 @@ fn notification_groups_follow_confirmed_reads_and_logout(cx: &mut TestAppContext
                 && shell.conversation().is_none()
         })
     });
-    wire.publish_topic_read(7);
+    wire.fail_next_exact.store(true, Ordering::SeqCst);
+    wire.publish_topic_read(PEER, CHANNEL_TOPIC, 7);
     until(
         ui,
-        "счётчик запускает сверку без снятия баннера",
-        |_| wire.exact_queries.load(Ordering::SeqCst) >= 1,
+        "счётчик запускает временно недоступную сверку",
+        |_| wire.exact_queries.load(Ordering::SeqCst) == 1,
     );
     assert_eq!(commands(ui).len(), 4);
-    wire.mark_read(SECOND, 8, false);
     until(
         ui,
-        "чтение обоих сообщений снимает только их группу",
-        |ui| wire.exact_queries.load(Ordering::SeqCst) >= 2 && commands(ui).len() >= 5,
+        "после отказа сверка всё ещё видит непрочитанный UUID",
+        |_| {
+            executor.advance_clock(Duration::from_millis(50));
+            wire.exact_queries.load(Ordering::SeqCst) >= 2
+        },
+    );
+    assert_eq!(commands(ui).len(), 4);
+    // Серверная проекция догоняет журнал без дополнительного события.
+    wire.project_read(SECOND);
+    until(
+        ui,
+        "очередная сверка снимает только прочитанную группу",
+        |ui| {
+            executor.advance_clock(Duration::from_millis(50));
+            wire.exact_queries.load(Ordering::SeqCst) >= 3 && commands(ui).len() >= 5
+        },
     );
     assert!(matches!(&commands(ui)[4], NotificationCommand::Remove(group) if group == first_group));
 
@@ -335,6 +358,28 @@ fn notification_groups_follow_confirmed_reads_and_logout(cx: &mut TestAppContext
     let finished = commands(ui);
     assert_eq!(finished.len(), 6);
     assert!(matches!(&finished[5], NotificationCommand::Remove(group) if group == other_group));
+    // Событие темы может опередить показ первого баннера этой темы.
+    let before = wire.exact_queries.load(Ordering::SeqCst);
+    wire.publish_topic_read(USER, CHANNEL_DEFAULT, 3);
+    wire.publish(USER, CHANNEL_DEFAULT, AFTER_READ_HINT, 4);
+    until(
+        ui,
+        "сигнал до показа запускает сверку нового баннера",
+        |ui| wire.exact_queries.load(Ordering::SeqCst) > before && commands(ui).len() >= 7,
+    );
+    let NotificationCommand::Show(hinted, _) = &commands(ui)[6] else {
+        panic!("Ожидается новый баннер темы A");
+    };
+    wire.project_read(AFTER_READ_HINT);
+    until(
+        ui,
+        "снятие после сигнала до показа",
+        |ui| {
+            executor.advance_clock(Duration::from_millis(50));
+            commands(ui).len() >= 8
+        },
+    );
+    assert!(matches!(&commands(ui)[7], NotificationCommand::Remove(group) if group == hinted));
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean
