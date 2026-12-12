@@ -197,8 +197,8 @@ impl CalendarView {
         } else {
             let draft = validate(
                 fields.title.read(cx).text(),
-                fields.start.read(cx).value(),
-                fields.end.read(cx).value(),
+                fields.start.read(cx).value_for_confirmation(cx),
+                fields.end.read(cx).value_for_confirmation(cx),
             );
             let draft = match draft {
                 Ok(draft) => draft,

@@ -3,6 +3,8 @@
 use chrono::FixedOffset;
 use http_body_util::BodyExt;
 
+use crate::platform::message_time::local_datetime_to_utc;
+
 use super::{
     warm_restore::{
         calendar_state, invalidate_calendar, leave_calendar, open_calendar, open_window,
@@ -118,15 +120,14 @@ impl Fixture {
     }
 }
 
-/// Открывает форму штатной кнопкой и подтверждает событие с датой по умолчанию.
-fn submit_event(ui: &mut VisualTestContext) {
+/// Открывает форму штатной кнопкой и вводит заголовок события.
+fn fill_event_title(ui: &mut VisualTestContext) {
     click(ui, "calendar-create-event");
     until(ui, "появился заголовок формы", |ui| {
         ui.debug_bounds("calendar-create-title").is_some()
     });
     click(ui, "calendar-create-title");
     ui.simulate_input(TITLE);
-    click(ui, "calendar-create-submit");
 }
 
 /// Создаёт событие одним POST, сохраняет его после старого GET и тёплого возврата.
@@ -161,21 +162,28 @@ fn calendar_create_remains_visible_after_old_read_and_hot_reentry(cx: &mut TestA
         |_| fixture.create.old_read.is_waiting(),
     );
 
+    let date = calendar_state(ui, &client).current_date;
     let post = fixture.create.post_response.hold();
-    submit_event(ui);
+    fill_event_title(ui);
+    // В карте GPUI одинаковый селектор принадлежит последним отрисованным часам — полю конца.
+    click(ui, "time-picker-minute");
+    ui.simulate_keystrokes("7");
+    // Нажимаем Save прямо во время однозначного ввода, без Enter и Tab.
+    click(ui, "calendar-create-submit");
     until(
         ui,
         "сервер сохранил событие и удерживает ответ",
         |_| fixture.create.post_response.is_waiting(),
     );
+    let row = fixture.create.record.lock().unwrap().clone().unwrap();
+    let expected_start = local_datetime_to_utc(date.and_hms_opt(9, 0, 0).unwrap()).unwrap();
+    let expected_end = local_datetime_to_utc(date.and_hms_opt(10, 7, 0).unwrap()).unwrap();
+    assert_eq!(row["payload"]["starts_at"], expected_start.as_str());
+    assert_eq!(row["payload"]["ends_at"], expected_end.as_str());
+
     click(ui, "calendar-create-submit");
     let _ = post.send(());
-    let id = Uuid::parse_str(
-        fixture.create.record.lock().unwrap().as_ref().unwrap()["uuid"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let id = Uuid::parse_str(row["uuid"].as_str().unwrap()).unwrap();
     let count = |ui: &VisualTestContext| {
         calendar_state(ui, &client)
             .events
@@ -237,7 +245,8 @@ fn calendar_create_drops_late_confirmation_after_account_switch(cx: &mut TestApp
     });
 
     let post = fixture.create.post_response.hold();
-    submit_event(ui);
+    fill_event_title(ui);
+    click(ui, "calendar-create-submit");
     until(
         ui,
         "сервер удерживает подтверждение события A",
