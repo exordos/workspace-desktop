@@ -128,6 +128,7 @@ fn bubble(id: &'static str, questions: Vec<PollQuestion>) -> PollBubble {
         multiple_answers: false,
         closed: false,
         read_only: false,
+        can_vote: true,
         participants: None,
         view_votes: false,
         status_date: None,
