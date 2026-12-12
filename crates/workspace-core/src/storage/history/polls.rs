@@ -5,7 +5,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    messenger::message_actions::{MessageTarget, PollVote},
+    messenger::message_actions::{MessageTarget, PollOption, PollVote, poll_option_voters},
     storage::MessagePlacement,
 };
 
@@ -15,8 +15,9 @@ use super::{
     project_media_message, read_state, record_creation, write_read,
 };
 
-/// Признаки размещения и доступа в момент, когда голос отправили на сервер.
-pub(crate) struct PollVoteFence {
+/// Признаки размещения и доступа на момент запроса к опросу.
+#[derive(Eq, PartialEq)]
+pub(crate) struct PollPlacementFence {
     generation: i64, // Поколение локального журнала после последнего сброса доступа.
     created_at: HistoryTime, // Время создания исходного размещения.
     author_id: Option<Uuid>, // Автор исходного размещения.
@@ -34,23 +35,65 @@ fn revision(payload: &Value) -> Option<u64> {
     payload.get("_poll_state")?.get("revision")?.as_u64()
 }
 
-/// Выбирает согласованную пару из тела и состояния. Для прежней версии учитывает только закрытие.
+/// Выбирает согласованный снимок и дополняет прежнюю версию подтверждёнными сервером данными.
 fn merged_poll(current: &Value, incoming: &Value) -> Value {
     match (revision(current), revision(incoming)) {
         (None, _) => incoming.clone(),
         (Some(old), Some(new)) if new > old => incoming.clone(),
-        (Some(old), Some(new))
-            if old == new
-                && current["_poll_state"]["is_closed"].as_bool() != Some(true)
-                && incoming["_poll_state"]["is_closed"].as_bool() == Some(true) =>
-        {
-            // Дедлайн может закрыть опрос без изменения серверной версии.
-            let mut closed = current.clone();
-            closed["_poll_state"]["is_closed"] = Value::Bool(true);
-            closed
-        }
+        (Some(old), Some(new)) if old == new => merge_same_revision(current, incoming),
         _ => current.clone(),
     }
+}
+
+/// Сохраняет личные данные версии, добавляя закрытие по таймеру и доступные превью.
+fn merge_same_revision(current: &Value, incoming: &Value) -> Value {
+    let mut merged = current.clone();
+    if incoming["_poll_state"]["is_closed"].as_bool() == Some(true) {
+        merged["_poll_state"]["is_closed"] = Value::Bool(true);
+    }
+
+    let Some(questions) = current
+        .pointer("/_poll_state/questions")
+        .and_then(Value::as_array)
+    else {
+        return merged;
+    };
+    for (index, summary) in questions.iter().enumerate() {
+        let Some(question_id) = summary
+            .get("question_uuid")
+            .and_then(Value::as_str)
+            .and_then(|id| id.parse().ok())
+        else {
+            continue;
+        };
+        let Some(counts) = summary.get("option_counts").and_then(Value::as_object) else {
+            continue;
+        };
+        for option_key in counts.keys() {
+            let Ok(option_id) = option_key.parse() else {
+                continue;
+            };
+            let option = PollOption {
+                question_id,
+                option_id,
+            };
+            let Some(new) = poll_option_voters(incoming, option) else {
+                continue;
+            };
+            let Some(old) = poll_option_voters(&merged, option) else {
+                continue;
+            };
+            if old.count == new.count && old.preview.len() < new.preview.len() {
+                let previews =
+                    &mut merged["_poll_state"]["questions"][index]["option_voter_previews"];
+                if !previews.is_object() {
+                    *previews = Value::Object(serde_json::Map::new());
+                }
+                previews[option_key] = serde_json::json!(new.preview);
+            }
+        }
+    }
+    merged
 }
 
 /// Удерживает более новый опрос при загрузке даже тогда, когда остальная страница пригодна.
@@ -184,13 +227,43 @@ fn update_poll(
 }
 
 impl Storage {
+    /// Подтверждает точную строку и доступность имён перед запросом и перед показом ответа.
+    pub(crate) fn prepare_poll_voters(
+        &self,
+        owner: &OwnerContext,
+        target: MessageTarget,
+        option: PollOption,
+    ) -> Result<Option<PollPlacementFence>, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        if !current_address(&connection, owner, &target.message_id.to_string())? {
+            return Ok(None);
+        }
+        let Some(message) = history_message(&connection, owner, target.message_id)? else {
+            return Ok(None);
+        };
+        if !matches_target(&message, target) {
+            return Ok(None);
+        }
+        let MessageBody::Poll(payload) = &message.body else {
+            return Ok(None);
+        };
+        if poll_option_voters(payload, option).is_none() {
+            return Ok(None);
+        }
+        Ok(Some(PollPlacementFence {
+            generation: read_state(&connection, owner)?.generation,
+            created_at: message.metadata.created_at,
+            author_id: message.metadata.author_id,
+        }))
+    }
+
     /// Закрепляет существующий опрос и поколение доступа перед запросом выбора.
     pub(crate) fn prepare_poll_vote(
         &self,
         owner: &OwnerContext,
         target: MessageTarget,
         vote: PollVote,
-    ) -> Result<Option<PollVoteFence>, StorageError> {
+    ) -> Result<Option<PollPlacementFence>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         if !current_address(&connection, owner, &target.message_id.to_string())? {
             return Ok(None);
@@ -198,7 +271,7 @@ impl Storage {
         let generation = read_state(&connection, owner)?.generation;
         Ok(history_message(&connection, owner, target.message_id)?
             .filter(|message| matches_target(message, target) && supports_vote(&message.body, vote))
-            .map(|message| PollVoteFence {
+            .map(|message| PollPlacementFence {
                 generation,
                 created_at: message.metadata.created_at,
                 author_id: message.metadata.author_id,
@@ -210,7 +283,7 @@ impl Storage {
         &self,
         owner: &OwnerContext,
         target: MessageTarget,
-        fence: &PollVoteFence,
+        fence: &PollPlacementFence,
         receipt: &HistoryMessage,
     ) -> Result<Option<bool>, StorageError> {
         if !matches_target(receipt, target)
@@ -357,5 +430,42 @@ mod tests {
         let closed = json!({"_poll_state": {"revision": 8, "is_closed": true, "my_votes": []}});
         assert_eq!(merged_poll(&open, &closed), closed);
         assert_eq!(merged_poll(&closed, &open), closed);
+    }
+
+    /// Проверяет, что снимок той же версии добавляет только превью, открывшееся после срока.
+    #[test]
+    fn equal_poll_revision_adds_authorized_voter_preview_after_close() {
+        let question_id = Uuid::from_u128(1);
+        let option_id = Uuid::from_u128(2);
+        let voter = Uuid::from_u128(3);
+        let current = json!({
+            "results_visibility": "after_vote",
+            "is_anonymous": false,
+            "questions": [{"uuid": question_id, "options": [{"uuid": option_id}]}],
+            "_poll_state": {
+                "revision": 8,
+                "is_closed": false,
+                "my_votes": [],
+                "questions": [{
+                    "question_uuid": question_id,
+                    "option_counts": {(option_id.to_string()): 1},
+                }],
+            },
+        });
+        let mut incoming = current.clone();
+        let previews = json!({(option_id.to_string()): [voter]});
+        incoming["_poll_state"]["questions"][0]["option_voter_previews"] = previews.clone();
+        assert_eq!(merged_poll(&current, &incoming), current);
+
+        incoming["_poll_state"]["is_closed"] = json!(true);
+        let merged = merged_poll(&current, &incoming);
+        assert_eq!(merged, incoming);
+        assert_eq!(merged_poll(&merged, &current), merged);
+
+        let mut publicly_visible = current.clone();
+        publicly_visible["results_visibility"] = json!("always");
+        let mut hydrated = publicly_visible.clone();
+        hydrated["_poll_state"]["questions"][0]["option_voter_previews"] = previews;
+        assert_eq!(merged_poll(&publicly_visible, &hydrated), hydrated);
     }
 }
