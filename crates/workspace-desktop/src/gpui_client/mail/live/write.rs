@@ -140,20 +140,20 @@ impl LiveMail {
                 };
                 if view
                     .update(cx, |page, cx| {
-                        let message = if let Some(change) = change {
+                        let (message, mailboxes) = if let Some(change) = change {
                             if change.session != page.session
                                 || change.page == page.changes.instance
                             {
                                 return;
                             }
-                            change.message
+                            (change.message, change.mailboxes)
                         } else {
-                            page.reading.as_ref().map(|reading| reading.id)
+                            (page.reading.as_ref().map(|reading| reading.id), true)
                         };
                         if let Some(id) = message {
                             page.refresh_open_message(id, true, cx);
                         }
-                        page.refresh_folders(cx);
+                        page.refresh_folder_snapshot(mailboxes, cx);
                         page.load_list(ListRequest::Refresh, cx);
                         page.refresh_drafts(cx);
                     })
@@ -636,6 +636,7 @@ impl LiveMail {
         MailChange {
             session: self.session.clone(),
             page: self.changes.instance,
+            mailboxes: false,
             message,
         }
     }

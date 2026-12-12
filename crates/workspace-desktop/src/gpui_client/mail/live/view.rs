@@ -3,10 +3,7 @@
 
 use chrono::NaiveDate;
 use gpui::{App, Context, Div, IntoElement, Render, Window, div, prelude::*, px};
-use workspace_core::{
-    mail::{MailboxStatus, MessageDetails},
-    storage::HistoryTime,
-};
+use workspace_core::{mail::MessageDetails, storage::HistoryTime};
 
 use crate::{
     gpui_client::ui::{Button, ButtonAppearance, Icon, Palette, TextRole, label},
@@ -48,6 +45,7 @@ impl Render for LiveMail {
                 .unwrap_or(&self.filter_focus[usize::from(self.unread_only)]);
             window.focus(focus);
         }
+        self.sync_connection_focus(window, cx);
         self.sync_editor_focus(window, cx);
         self.sync_delete_focus(window, cx);
         let sidebar = self.directory_panel(palette, cx);
@@ -71,6 +69,7 @@ impl Render for LiveMail {
             .child(mail_layout(sidebar, mail_main(main)))
             .children(self.editor_overlay(palette, cx))
             .children(self.delete_confirmation(palette, cx))
+            .children(self.mailbox_form_overlay())
     }
 }
 
@@ -141,22 +140,7 @@ impl LiveMail {
             );
             let mut block = div().w_full().flex().flex_col().gap(px(8.)).child(header);
             if let GroupSource::External(mailbox) = &group.source {
-                let status = if mailbox.disabled {
-                    "mail.page.mailboxDisabled"
-                } else {
-                    match mailbox.status {
-                        MailboxStatus::New => "mail.page.mailboxNew",
-                        MailboxStatus::Syncing => "mail.page.mailboxSyncing",
-                        MailboxStatus::Active => "mail.page.mailboxActive",
-                        MailboxStatus::Error => "mail.page.mailboxError",
-                        MailboxStatus::Unknown => "mail.page.mailboxUnknown",
-                    }
-                };
-                block = block.child(
-                    label(palette, TextRole::Caption, self.language.tr(status))
-                        .px(px(12.))
-                        .text_color(palette.text_secondary),
-                );
+                block = block.child(self.mailbox_controls(mailbox, group, palette, cx));
             }
             if group.expanded {
                 let mut folders = div().flex().flex_col().w_full();
@@ -175,7 +159,9 @@ impl LiveMail {
                             focus: &folder.focus,
                         },
                         move |_, app| {
-                            let _ = view.update(app, |page, cx| page.select_folder(id, cx));
+                            let _ = view.update(app, |page, cx| {
+                                page.select_folder(id, cx);
+                            });
                         },
                     ));
                 }
@@ -241,6 +227,11 @@ impl LiveMail {
             }
             groups = groups.child(block);
         }
+        let another = self
+            .groups
+            .iter()
+            .any(|group| matches!(group.source, GroupSource::External(_)));
+        groups = groups.child(self.connect_mailbox_button(false, another, palette, cx));
         let panel = panel
             .child(self.draft_commands(palette, cx))
             .child(groups)
@@ -346,20 +337,27 @@ impl LiveMail {
         } else if let Some(folder) = selected {
             &folder.data.name
         } else {
-            let key = if self
+            let has_mailbox = self
                 .groups
                 .iter()
-                .any(|group| matches!(group.source, GroupSource::External(_)))
-            {
+                .any(|group| matches!(group.source, GroupSource::External(_)));
+            let key = if has_mailbox {
                 "mail.page.noFolders"
             } else {
                 "mail.page.noMailboxes"
             };
-            return div().size_full().child(root.child(self.notice(
-                "mail-directory-empty",
-                key,
-                palette,
-            )));
+            let mut empty = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(self.notice("mail-directory-empty", key, palette));
+            if !has_mailbox {
+                empty = empty.child(self.connect_mailbox_button(true, false, palette, cx));
+            }
+            return div().size_full().child(root.child(empty));
         };
         let view = cx.weak_entity();
         let filters = render_filters(

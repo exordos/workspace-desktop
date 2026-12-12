@@ -7,6 +7,8 @@ mod attachments;
 mod drafts;
 #[path = "mail/events.rs"]
 mod events;
+#[path = "mail/mailboxes.rs"]
+mod mailboxes;
 #[path = "mail/write.rs"]
 mod write;
 

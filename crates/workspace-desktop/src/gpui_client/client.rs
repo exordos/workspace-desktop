@@ -1031,7 +1031,9 @@ impl Client {
             && self.selected_session_status() == Some(SessionStatus::Active);
         let Some(session) = self.shell.selected().filter(|_| visible) else {
             self.mail_feedback = None;
-            self.mail = None;
+            if let Some(mail) = self.mail.take() {
+                mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+            }
             return;
         };
         let language = super::preferences::Preferences::read(cx).language;
@@ -1042,6 +1044,9 @@ impl Client {
         {
             mail.update(cx, |page, cx| page.set_language(language, cx));
             return;
+        }
+        if let Some(mail) = self.mail.take() {
+            mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
         }
         let session = session.clone();
         let runtime = self.runtime.clone();

@@ -4,7 +4,9 @@
 mod attachments;
 mod background;
 mod bulk;
+mod connections;
 mod drafts;
+mod mailbox_form;
 mod trash;
 mod view;
 mod write;
@@ -203,6 +205,7 @@ pub(in crate::gpui_client) struct LiveMail {
     bulk: bulk::Bulk,                    // Выделение строк и результат массовой команды.
     trash: trash::Trash,                 // Подтверждение и результат окончательного удаления.
     drafts: drafts::Drafts,              // Редактор, список и очередь серверных черновиков.
+    connections: connections::Connections, // Подключение и состояние внешних ящиков.
     attachments: attachments::PageAttachments, // Загрузка файлов страницы и проверенные карточки.
 }
 
@@ -261,6 +264,7 @@ impl LiveMail {
             bulk: bulk::Bulk::new(cx),
             trash: trash::Trash::new(cx),
             drafts: drafts::Drafts::new(language, cx),
+            connections: connections::Connections::new(cx),
             attachments: Default::default(),
         };
         page.watch_changes(cx);
@@ -334,6 +338,7 @@ impl LiveMail {
         if self.language != language {
             self.language = language;
             self.localize_drafts(cx);
+            self.localize_mailbox_form(cx);
             let stamp = self
                 .reading
                 .as_ref()

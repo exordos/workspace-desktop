@@ -14,7 +14,7 @@ mod self_chat;
 
 pub(super) use local_drafts::LocalDraftError;
 pub use login::{LoginAttempt, LoginError};
-pub(super) use mail::MailChange;
+pub(super) use mail::{MailChange, MailboxAttempt};
 pub(super) use self_chat::SelfChatRequestError;
 
 use std::{
@@ -152,6 +152,7 @@ pub struct RuntimeClient {
     pub(super) drafts: Arc<super::composer::DraftBuffer>, // Последний ввод тем, ожидающих диска.
     avatar_runtime_id: u64, // Отделяет изображения разных запусков рабочего профиля в одном App.
     commands: mpsc::Sender<Job>, // Ограниченная очередь запросов экрана.
+    mailbox_attempts: mail::MailboxAttempts, // Сверка подключений переживает закрытие страницы.
     mail_changes: broadcast::Sender<MailChange>, // Итог уже начатых команд, в том числе после закрытия страницы.
     wake: mpsc::Sender<()>,                      // Несколько сигналов пробуждения можно объединить.
     stop: watch::Sender<bool>, // Истина запрещает новые запросы и будит цикл остановки.
@@ -376,6 +377,7 @@ impl RuntimeClient {
                 drafts,
                 avatar_runtime_id: NEXT_RUNTIME_ID.fetch_add(1, Ordering::Relaxed),
                 commands,
+                mailbox_attempts: Default::default(),
                 mail_changes,
                 wake,
                 stop,
