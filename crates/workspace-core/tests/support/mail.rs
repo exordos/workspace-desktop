@@ -109,9 +109,26 @@ impl Step {
     }
 
     /// Добавляет UUID, который сервер печатает в заголовке продолжения.
-    fn marker(mut self, id: Uuid) -> Self {
+    pub(super) fn marker(mut self, id: Uuid) -> Self {
         self.headers = format!("X-Pagination-Marker: {id}\r\n");
         self
+    }
+
+    /// Добавляет фактический размер страницы в заголовок Workspace.
+    pub(super) fn page_limit(mut self, limit: u16) -> Self {
+        self.headers
+            .push_str(&format!("X-Pagination-Limit: {limit}\r\n"));
+        self
+    }
+
+    /// Сверяет точный путь DELETE без тела и возвращает заданный статус.
+    pub(super) fn delete(user: &'static str, path: impl Into<String>, status: u16) -> Self {
+        Self {
+            method: "DELETE",
+            status,
+            body: String::new(),
+            ..Self::get(user, path, Value::Null)
+        }
     }
 
     /// Сверяет один PUT с полным JSON команды и возвращает заданный ответ.
@@ -177,6 +194,7 @@ impl Server {
                         let mut header = None;
                         let mut length = 0;
                         let mut media_type = None;
+                        let mut transfer_encoding = false;
                         loop {
                             line.clear();
                             assert_ne!(tls.read_line(&mut line).await.unwrap(), 0);
@@ -188,6 +206,7 @@ impl Server {
                                     "authorization" => header = Some(value.trim().to_owned()),
                                     "content-length" => length = value.trim().parse().unwrap(),
                                     "content-type" => media_type = Some(value.trim().to_owned()),
+                                    "transfer-encoding" => transfer_encoding = true,
                                     _ => {}
                                 }
                             }
@@ -209,6 +228,7 @@ impl Server {
                             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
                         } else {
                             assert_eq!(length, 0);
+                            assert!(!transfer_encoding);
                         }
                         if let Some((ready, pause)) = step.pause {
                             ready.send(()).unwrap();
