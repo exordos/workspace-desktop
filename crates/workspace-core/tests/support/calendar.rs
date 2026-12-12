@@ -1,4 +1,4 @@
-//! Проверяет Calendar по локальному HTTPS: чтение, UTC окна и подключения CalDAV.
+//! Проверяет Calendar по локальному HTTPS: чтение, создание событий и подключения CalDAV.
 //! Использует общую тестовую авторизацию, чтобы проверить токен и поколение.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -583,3 +583,6 @@ async fn caldav_create_discards_a_response_from_the_previous_session_generation(
     );
     server.verify().await;
 }
+
+#[path = "calendar_create.rs"]
+mod create;
