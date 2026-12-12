@@ -1,5 +1,7 @@
 //! Проверяет создание опроса и голосование в теме через HTTPS и WSS.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 const ACTION: &str = "composer-create-poll";
@@ -25,6 +27,7 @@ pub(super) struct Fixture {
     respond_after: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает первую попытку до проверки формы.
     confirmed: Mutex<Option<PublishedPoll>>, // Единственная строка опроса и выбор второго участника.
     vote_attempts: Mutex<Vec<(&'static str, Value)>>, // Тела POST голосования в порядке приёма.
+    lost_revote_receipts: Mutex<VecDeque<Option<oneshot::Receiver<()>>>>, // По одному сбою на запрос. Some удерживает квитанцию.
     respond_to_author_after: Mutex<Option<oneshot::Receiver<()>>>, // Даёт доставить WSS раньше HTTP-квитанции автора.
     live: broadcast::Sender<RecoverySignal>,                       // События для автора опроса.
     peer_live: broadcast::Sender<RecoverySignal>,                  // События для второго участника.
@@ -127,6 +130,7 @@ impl Fixture {
             respond_after: Mutex::new(respond_after),
             confirmed: Mutex::default(),
             vote_attempts: Mutex::default(),
+            lost_revote_receipts: Mutex::default(),
             respond_to_author_after: Mutex::new(respond_to_author_after),
             live: broadcast::channel(16).0,
             peer_live: broadcast::channel(16).0,
@@ -198,13 +202,14 @@ impl Fixture {
                 .filter(|(reader, _)| *reader == user)
                 .count()
         };
-        let row = {
+        let (row, revotable) = {
             let mut confirmed = self.confirmed.lock().unwrap();
             let poll = confirmed.as_mut().unwrap();
             let message = poll.author_row["uuid"].as_str().unwrap();
             let question = poll.author_row["payload"]["questions"][0]["uuid"].clone();
             assert_eq!(path, format!("{MESSAGES}{message}/actions/vote/invoke"));
-            if poll.author_row["payload"]["allow_revote"] == true {
+            let revotable = poll.author_row["payload"]["allow_revote"] == true;
+            if revotable {
                 assert_eq!(user, PEER);
                 assert_eq!(body["question_uuid"], question);
                 assert!(
@@ -220,33 +225,46 @@ impl Fixture {
                     &body["option_uuid"],
                     body["selected"].as_bool().unwrap(),
                 );
-                return json_response(StatusCode::OK, poll.for_reader(user));
-            }
-            let option_index = usize::from(user == PEER);
-            let option =
-                poll.author_row["payload"]["questions"][0]["options"][option_index]["uuid"].clone();
-            assert_eq!(
-                body,
-                json!({"question_uuid": question, "option_uuid": option, "selected": true})
-            );
-            match (user, attempt) {
-                (PEER, 1) => {
-                    return json_response(StatusCode::CONFLICT, json!({"error": "vote_conflict"}));
+            } else {
+                let option_index = usize::from(user == PEER);
+                let option =
+                    poll.author_row["payload"]["questions"][0]["options"][option_index]["uuid"]
+                        .clone();
+                assert_eq!(
+                    body,
+                    json!({"question_uuid": question, "option_uuid": option, "selected": true})
+                );
+                match (user, attempt) {
+                    (PEER, 1) => {
+                        return json_response(
+                            StatusCode::CONFLICT,
+                            json!({"error": "vote_conflict"}),
+                        );
+                    }
+                    (PEER, 2) => {
+                        // Голос дошёл до сервера, но ответ потерялся.
+                        poll.set_vote(user, &question, &option, true);
+                        return json_response(
+                            StatusCode::BAD_GATEWAY,
+                            json!({"error": "upstream_error"}),
+                        );
+                    }
+                    (PEER, 3) => {}
+                    (USER, 1) => poll.set_vote(user, &question, &option, true),
+                    _ => panic!("Лишняя попытка голосования {user}: {attempt}"),
                 }
-                (PEER, 2) => {
-                    // Голос дошёл до сервера, но ответ потерялся.
-                    poll.set_vote(user, &question, &option, true);
-                    return json_response(
-                        StatusCode::BAD_GATEWAY,
-                        json!({"error": "upstream_error"}),
-                    );
-                }
-                (PEER, 3) => {}
-                (USER, 1) => poll.set_vote(user, &question, &option, true),
-                _ => panic!("Лишняя попытка голосования {user}: {attempt}"),
             }
-            poll.for_reader(user)
+            (poll.for_reader(user), revotable)
         };
+        if revotable {
+            let receipt = self.lost_revote_receipts.lock().unwrap().pop_front();
+            if let Some(delay) = receipt {
+                if let Some(delay) = delay {
+                    delay.await.expect("тест разрешает потерю квитанции");
+                }
+                return json_response(StatusCode::BAD_GATEWAY, json!({"error": "upstream_error"}));
+            }
+        }
         if user == USER {
             let delay = self.respond_to_author_after.lock().unwrap().take();
             if let Some(delay) = delay {
@@ -626,6 +644,19 @@ fn vote_pending(client: &Entity<Client>, ui: &mut VisualTestContext, id: Uuid) -
     })
 }
 
+/// Читает текущую ошибку голосования, поскольку GPUI хранит границы уже скрытых элементов.
+fn vote_failed(client: &Entity<Client>, ui: &mut VisualTestContext, id: Uuid) -> bool {
+    ui.read(|app| {
+        client
+            .read(app)
+            .conversation
+            .as_ref()
+            .unwrap()
+            .read(app)
+            .tested_poll_vote_failed(id)
+    })
+}
+
 /// Обновляет координаты варианта после перестройки карточки и нажимает его.
 fn click_choice(ui: &mut VisualTestContext, choice: &'static str) {
     ui.update(|window, app| window.draw(app).clear());
@@ -857,7 +888,7 @@ fn native_topic_poll_vote_keeps_reader_state_across_retry_and_late_updates(
     }
 }
 
-/// В завершённой теме можно заменить и отозвать голос у открытого опроса.
+/// В завершённой теме WSS подтверждает выбор и замену при обоих порядках доставки сбоя HTTP.
 #[gpui::test]
 fn native_topic_poll_revote_keeps_after_vote_results_private(cx: &mut TestAppContext) {
     cx.update(bind_keys);
@@ -874,8 +905,10 @@ fn native_topic_poll_revote_keeps_after_vote_results_private(cx: &mut TestAppCon
         }),
     );
     poll.set_vote(USER, &json!(question), &json!(first), true);
+    let (release_receipt, receive_release) = oneshot::channel();
     let fixture = Fixture {
         confirmed: Mutex::new(Some(poll)),
+        lost_revote_receipts: Mutex::new(VecDeque::from([Some(receive_release), None])),
         ..Fixture::new(None, None)
     };
     let server = Server::serve(Received {
@@ -886,6 +919,7 @@ fn native_topic_poll_revote_keeps_after_vote_results_private(cx: &mut TestAppCon
         polls: Some(fixture),
         ..Default::default()
     });
+    let fixture = server.state.polls.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let account = saved_account(&server, PEER, PEER.parse().unwrap());
     let (runtime, events) = start_runtime(profile.path(), account);
@@ -899,34 +933,69 @@ fn native_topic_poll_revote_keeps_after_vote_results_private(cx: &mut TestAppCon
     let hidden_result = selector("poll-answer-result-hidden", &first.to_string());
     let result = selector("poll-answer-result", &format!("{first}-1"));
     let replaced_result = selector("poll-answer-result", &format!("{first}-2"));
+    let error = selector("poll-vote-error", &id.to_string());
     until(
         &mut ui,
-        "в завершённой теме видны ответы опроса",
-        |ui| ui.debug_bounds(second_choice).is_some() && ui.debug_bounds(hidden_result).is_some(),
+        "в завершённой теме видны ответы опроса и B подключён к WSS",
+        |ui| {
+            ui.debug_bounds(second_choice).is_some()
+                && ui.debug_bounds(hidden_result).is_some()
+                && server.state.ready.load(Ordering::SeqCst) != 0
+        },
     );
     assert!(ui.debug_bounds(result).is_none());
 
     click_choice(&mut ui, second_choice);
     until(
         &mut ui,
-        "после голоса B видит свой выбор и счётчик A",
-        |ui| {
-            !vote_pending(&client, ui, id)
-                && ui.debug_bounds(second_selected).is_some()
-                && ui.debug_bounds(result).is_some()
-        },
+        "первый выбор записан, ответ HTTP ещё удержан",
+        |_| fixture.for_reader(PEER).unwrap()["poll_state"]["revision"] == 3,
+    );
+    fixture.publish(PEER, 2, "updated", fixture.for_reader(PEER).unwrap());
+    until(
+        &mut ui,
+        "B видит свой выбор из WSS до ответа HTTP",
+        |ui| ui.debug_bounds(second_selected).is_some() && ui.debug_bounds(result).is_some(),
+    );
+    assert!(vote_pending(&client, &mut ui, id));
+    click_choice(&mut ui, second_choice);
+    ui.run_until_parked();
+    assert_eq!(fixture.vote_attempts.lock().unwrap().len(), 1);
+    release_receipt.send(()).unwrap();
+    until(
+        &mut ui,
+        "удержанный POST завершился без ошибки B",
+        |ui| !vote_pending(&client, ui, id),
+    );
+    assert!(!vote_failed(&client, &mut ui, id));
+    assert!(ui.debug_bounds(error).is_none());
+    assert_eq!(
+        cached_poll(&runtime, &address, id).unwrap()["_poll_state"]["my_votes"],
+        json!([{"question_uuid": question, "option_uuids": [second]}])
     );
 
     click_choice(&mut ui, first_choice);
     until(
         &mut ui,
-        "замена оставляет выбранным первый вариант",
+        "сбой POST замены показан до события WSS",
+        |ui| vote_failed(&client, ui, id) && ui.debug_bounds(error).is_some(),
+    );
+    assert_eq!(fixture.vote_attempts.lock().unwrap().len(), 2);
+    assert_eq!(
+        cached_poll(&runtime, &address, id).unwrap()["_poll_state"]["my_votes"],
+        json!([{"question_uuid": question, "option_uuids": [second]}])
+    );
+    fixture.publish(PEER, 3, "updated", fixture.for_reader(PEER).unwrap());
+    until(
+        &mut ui,
+        "WSS подтверждает замену и убирает показанную ошибку",
         |ui| {
-            !vote_pending(&client, ui, id)
+            !vote_failed(&client, ui, id)
                 && ui.debug_bounds(first_selected).is_some()
                 && ui.debug_bounds(replaced_result).is_some()
         },
     );
+    assert_eq!(fixture.vote_attempts.lock().unwrap().len(), 2);
     let replaced = cached_poll(&runtime, &address, id).unwrap();
     assert_eq!(
         replaced["_poll_state"]["my_votes"],

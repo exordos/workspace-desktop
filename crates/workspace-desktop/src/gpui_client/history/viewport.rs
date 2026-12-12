@@ -2010,7 +2010,7 @@ fn message_row(
                     participants,
                     pending: matches!(
                         feedback,
-                        Some(VoteFeedback::Sending(_) | VoteFeedback::Reading(_))
+                        Some(VoteFeedback::Sending { .. } | VoteFeedback::Reading { .. })
                     ),
                     error: None,
                     correct_answer: None,
@@ -2037,14 +2037,17 @@ fn message_row(
                     .iter()
                     .all(|question| question.options.iter().any(|option| option.selected)));
         let vote_error = questions.iter().any(|question| {
-            question
-                .id
-                .parse()
-                .ok()
-                .and_then(|question| voting?.feedback(id, question))
-                == Some(VoteFeedback::Failed)
+            matches!(
+                question
+                    .id
+                    .parse()
+                    .ok()
+                    .and_then(|question| voting?.feedback(id, question)),
+                Some(VoteFeedback::Failed(_))
+            )
         });
         let voting = voting.cloned();
+        let revision = message_poll::revision(poll);
         let bubble = PollBubble {
             id: row.id.to_string().into(),
             anonymous: poll
@@ -2091,6 +2094,7 @@ fn message_row(
                             option_id: option,
                             selected,
                         },
+                        revision,
                         app,
                     );
                 }

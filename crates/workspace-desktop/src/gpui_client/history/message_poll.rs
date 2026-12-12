@@ -17,9 +17,18 @@ use crate::gpui_client::contracts::ConversationAddress;
 /// Временная обратная связь по одному вопросу.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum VoteFeedback {
-    Sending(Uuid),         // UUID текущего запроса.
-    Reading(Option<Uuid>), // Ждём снимок, начатый после указанного запроса истории.
-    Failed,                // Последнее действие не удалось и доступно для повтора.
+    /// Запрос отправлен, личный выбор может обновиться раньше ответа.
+    Sending {
+        operation: Uuid, // UUID текущего запроса.
+        vote: PollVote,  // Исходный выбор или отзыв.
+        confirmed: bool, // Хотя бы один снимок уже показал нужный выбор.
+    },
+    /// Сервер подтвердил запись, ждём её в истории.
+    Reading {
+        vote: PollVote,         // Действие, подтверждённое сервером.
+        previous: Option<Uuid>, // Чтение, уже выполнявшееся при подтверждении.
+    },
+    Failed(PollVote), // Сохраняет точный выбор или отзыв для повтора.
 }
 
 /// Адрес вопроса внутри истории текущего входа.
@@ -42,10 +51,17 @@ pub(super) struct PollControls {
 
 impl PollControls {
     /// Передаёт действие экрану только пока открыт исходный разговор.
-    pub(super) fn vote(&self, message: Uuid, vote: PollVote, app: &mut gpui::App) {
+    pub(super) fn vote(
+        &self,
+        message: Uuid,
+        vote: PollVote,
+        revision: Option<u64>,
+        app: &mut gpui::App,
+    ) {
+        let displayed = self.feedback(message, vote.question_id);
         let _ = self.conversation.update(app, |view, cx| {
             if view.address == self.address {
-                view.vote_in_poll(message, vote, cx);
+                view.vote_in_poll(message, vote, revision, displayed, cx);
             }
         });
     }
@@ -89,6 +105,36 @@ pub(super) fn my_options<'a>(payload: &'a Value, question: &str) -> &'a [Value] 
         })
         .and_then(|vote| vote.get("option_uuids")?.as_array())
         .map_or(&[], Vec::as_slice)
+}
+
+/// Возвращает ревизию, на которой отрисована команда выбора.
+pub(super) fn revision(payload: &Value) -> Option<u64> {
+    payload.pointer("/_poll_state/revision")?.as_u64()
+}
+
+/// Проверяет, что снимок относится к тому же вопросу.
+fn poll_payload(row: &HistoryMessage, question: Uuid) -> Option<&Value> {
+    let MessageBody::Poll(payload) = &row.body else {
+        return None;
+    };
+    (payload.pointer("/questions/0/uuid").and_then(Value::as_str)
+        == Some(question.to_string().as_str()))
+    .then_some(payload)
+}
+
+/// Проверяет личный выбор из подтверждённого снимка.
+fn confirms(payload: &Value, vote: PollVote) -> bool {
+    if !payload
+        .pointer("/_poll_state/my_votes")
+        .is_some_and(Value::is_array)
+    {
+        return false;
+    }
+    let option = vote.option_id.to_string();
+    my_options(payload, &vote.question_id.to_string())
+        .iter()
+        .any(|value| value.as_str() == Some(option.as_str()))
+        == vote.selected
 }
 
 /// Проверяет, поддерживается ли действие для этого формата и состояния.
@@ -150,15 +196,21 @@ impl Conversation {
     }
 
     /// Повторно проверяет данные строки и отправляет одно действие для вопроса.
-    fn vote_in_poll(&mut self, id: Uuid, vote: PollVote, cx: &mut Context<Self>) {
-        let question = vote.question_id;
-        let option = vote.option_id;
-        let selected = vote.selected;
-        let key = (id, question);
+    fn vote_in_poll(
+        &mut self,
+        id: Uuid,
+        clicked: PollVote,
+        displayed_revision: Option<u64>,
+        displayed: Option<VoteFeedback>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (id, clicked.question_id);
+        let current = self.message_polls.feedback.get(&key).copied();
         if !self.poll_voting_available()
+            || current != displayed
             || matches!(
-                self.message_polls.feedback.get(&key),
-                Some(VoteFeedback::Sending(_) | VoteFeedback::Reading(_))
+                current,
+                Some(VoteFeedback::Sending { .. } | VoteFeedback::Reading { .. })
             )
         {
             return;
@@ -169,16 +221,24 @@ impl Conversation {
         let Some(row) = self.poll_message(id) else {
             return;
         };
-        let MessageBody::Poll(payload) = &row.body else {
+        let Some(payload) = poll_payload(row, clicked.question_id) else {
             return;
         };
-        let question_id = question.to_string();
-        let option_id = option.to_string();
+        if revision(payload) != displayed_revision {
+            return;
+        }
+        // Повтор на том же варианте передаёт исходное намерение даже после обновления снимка.
+        let vote = match current {
+            Some(VoteFeedback::Failed(previous)) if previous.option_id == clicked.option_id => {
+                previous
+            }
+            _ => clicked,
+        };
+        let question_id = vote.question_id.to_string();
+        let option_id = vote.option_id.to_string();
         let own = my_options(payload, &question_id);
         if !supports_vote(payload)
             || !can_change_vote(payload, own)
-            || payload.pointer("/questions/0/uuid").and_then(Value::as_str)
-                != Some(question_id.as_str())
             || !payload
                 .pointer("/questions/0/options")
                 .and_then(Value::as_array)
@@ -187,10 +247,7 @@ impl Conversation {
                         option.get("uuid").and_then(Value::as_str) == Some(option_id.as_str())
                     })
                 })
-            || selected
-                == own
-                    .iter()
-                    .any(|vote| vote.as_str() == Some(option_id.as_str()))
+            || confirms(payload, vote)
         {
             return;
         }
@@ -201,8 +258,14 @@ impl Conversation {
             message_id: id,
         };
         let operation = Uuid::new_v4();
-        Rc::make_mut(&mut self.message_polls.feedback)
-            .insert(key, VoteFeedback::Sending(operation));
+        Rc::make_mut(&mut self.message_polls.feedback).insert(
+            key,
+            VoteFeedback::Sending {
+                operation,
+                vote,
+                confirmed: false,
+            },
+        );
         self.viewport.invalidate_row_height(id);
         cx.notify();
         log::debug!("gpui_history op_id={operation} event=poll_vote_started message_id={id}");
@@ -234,28 +297,38 @@ impl Conversation {
         success: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.address != *address
-            || self.message_polls.feedback.get(&key) != Some(&VoteFeedback::Sending(operation))
-        {
+        let Some(VoteFeedback::Sending {
+            operation: active,
+            vote,
+            confirmed,
+        }) = self.message_polls.feedback.get(&key).copied()
+        else {
+            return;
+        };
+        if self.address != *address || active != operation {
             return;
         }
         let (id, question) = key;
-        let question_id = question.to_string();
-        let current_question = self.poll_message(id).is_some_and(|row| {
-            matches!(&row.body, MessageBody::Poll(payload)
-                if payload.pointer("/questions/0/uuid").and_then(Value::as_str) == Some(question_id.as_str()))
+        let payload = self
+            .poll_message(id)
+            .and_then(|row| poll_payload(row, question));
+        let outcome = payload.map(|payload| {
+            if success || confirmed || confirms(payload, vote) {
+                VoteFeedback::Reading {
+                    vote,
+                    previous: self.active.map(|flight| flight.id),
+                }
+            } else {
+                VoteFeedback::Failed(vote)
+            }
         });
         let feedback = Rc::make_mut(&mut self.message_polls.feedback);
-        if !current_question {
+        if let Some(outcome) = outcome {
+            feedback.insert(key, outcome);
+        } else {
             feedback.remove(&key);
             return;
         }
-        let outcome = if success {
-            VoteFeedback::Reading(self.active.map(|flight| flight.id))
-        } else {
-            VoteFeedback::Failed
-        };
-        feedback.insert(key, outcome);
         // Перечитываем локальное окно, куда Core записал подтверждение и события Sync.
         self.queue_read(cx);
         self.viewport.invalidate_row_height(id);
@@ -265,7 +338,7 @@ impl Conversation {
     /// Снимает ожидание после завершения чтения, начатого после подтверждения Core.
     pub(super) fn finish_poll_read(&mut self, completed: Uuid) {
         Rc::make_mut(&mut self.message_polls.feedback).retain(|&(id, _), feedback| {
-            if matches!(feedback, VoteFeedback::Reading(previous) if *previous != Some(completed)) {
+            if matches!(feedback, VoteFeedback::Reading { previous, .. } if *previous != Some(completed)) {
                 self.viewport.invalidate_row_height(id);
                 false
             } else {
@@ -274,19 +347,54 @@ impl Conversation {
         });
     }
 
-    /// Убирает ошибки строк, которые покинули наблюдаемое окно.
-    pub(super) fn prune_poll_failures(&mut self) {
+    /// Сверяет запросы с подтверждёнными личными ответами и убирает ошибки ушедших строк.
+    pub(super) fn reconcile_poll_votes(&mut self) {
         let State::Ready(history) = &self.state else {
             return;
         };
-        Rc::make_mut(&mut self.message_polls.feedback).retain(|&(id, _), feedback| {
-            *feedback != VoteFeedback::Failed
-                || history
-                    .messages
-                    .iter()
-                    .chain(&self.viewport.sent)
-                    .any(|row| row.id == id)
+        let scope = self.address.route.scope;
+        Rc::make_mut(&mut self.message_polls.feedback).retain(|&(id, question), feedback| {
+            let payload = history
+                .messages
+                .iter()
+                .chain(&self.viewport.sent)
+                .find(|row| {
+                    row.id == id
+                        && row.stream_id == scope.stream_id
+                        && Some(row.topic_id) == scope.topic_id
+                })
+                .and_then(|row| poll_payload(row, question));
+            match feedback {
+                VoteFeedback::Sending {
+                    vote, confirmed, ..
+                } => {
+                    // Более поздний выбор с другого устройства не отменяет факт подтверждения.
+                    *confirmed |= payload.is_some_and(|payload| confirms(payload, *vote));
+                    true
+                }
+                VoteFeedback::Reading { vote, .. } | VoteFeedback::Failed(vote) => {
+                    let keep = match payload {
+                        Some(payload) => !confirms(payload, *vote),
+                        None => matches!(feedback, VoteFeedback::Reading { .. }),
+                    };
+                    if !keep {
+                        self.viewport.invalidate_row_height(id);
+                    }
+                    keep
+                }
+            }
         });
+    }
+
+    /// Проверяет актуальную ошибку в тесте окна.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_poll_vote_failed(&self, id: Uuid) -> bool {
+        self.message_polls
+            .feedback
+            .iter()
+            .any(|(&(message, _), feedback)| {
+                id == message && matches!(feedback, VoteFeedback::Failed(_))
+            })
     }
 
     /// Сообщает тесту окна, ждёт ли опрос завершения записи или чтения.
@@ -299,7 +407,7 @@ impl Conversation {
                 id == message
                     && matches!(
                         feedback,
-                        VoteFeedback::Sending(_) | VoteFeedback::Reading(_)
+                        VoteFeedback::Sending { .. } | VoteFeedback::Reading { .. }
                     )
             })
     }

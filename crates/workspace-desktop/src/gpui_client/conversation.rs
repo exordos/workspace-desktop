@@ -2050,7 +2050,7 @@ impl Conversation {
         self.message_selection
             .retain(|id| self.viewport.can_select_message(id));
         self.state = State::Ready(window);
-        self.prune_poll_failures();
+        self.reconcile_poll_votes();
         self.arm_poll_deadline(cx);
         self.refresh_gallery_counts(cx);
         if first_view {
