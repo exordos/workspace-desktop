@@ -15,7 +15,7 @@ mod preference_runtime;
 pub(super) mod updates;
 
 use std::borrow::BorrowMut;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use gpui::{
     AnyView, Context, Div, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
@@ -42,7 +42,7 @@ use super::{
     },
     avatars::AvatarImages,
     contracts::{
-        AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress,
+        AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress, DeepLinkTarget,
         NotificationRouteError, RuntimeEvent, RuntimeExit, ShellAction, SidebarAction,
     },
     conversation::{
@@ -203,6 +203,8 @@ pub(super) struct Client {
     restore_focus: Option<ReturnFocus>, // После закрытия формы вернуть фокус в рабочую область.
     ready: bool,             // Рабочий поток открыл профиль и подготовил подписки.
     received_accounts: bool, // Пришёл первый снимок аккаунтов, может быть пустым.
+    received_catalogs: bool, // Пришёл первый снимок доступности разговоров.
+    pending_deep_links: VecDeque<DeepLinkTarget>, // Ссылки ждут готовности аккаунтов и каталогов.
     startup_error: Option<StartupError>, // Безопасная причина сбоя открытия профиля.
     stopped: bool,           // Фоновая работа завершилась с ошибкой.
     _sidebar_subscription: Subscription, // Направляет команды каталога в оболочку.
@@ -458,6 +460,8 @@ impl Client {
             restore_focus: None,
             ready: false,
             received_accounts: false,
+            received_catalogs: false,
+            pending_deep_links: VecDeque::new(),
             startup_error: None,
             stopped: false,
             _sidebar_subscription: subscription,
@@ -491,6 +495,8 @@ impl Client {
             }
         }
         self.apply(None, cx);
+        #[cfg(target_os = "macos")]
+        self.open_ready_deep_links(cx);
     }
 
     /// Передаёт тег из системного баннера той же модели, что обслуживает кнопку скачивания.
@@ -515,6 +521,32 @@ impl Client {
         }
         let effect = self.shell.handle_action(action);
         self.apply(effect, cx);
+    }
+
+    /// Принимает URL от GPUI и ждёт снимки, если окно ещё не загрузило доступные разговоры.
+    #[cfg(target_os = "macos")]
+    pub(super) fn receive_system_url(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(target) = super::deeplink::parse(&value) else {
+            log::debug!("event=deeplink_rejected reason=invalid_url");
+            return;
+        };
+        self.pending_deep_links.push_back(target);
+        self.open_ready_deep_links(cx);
+    }
+
+    /// Открывает ожидающие цели только после первых снимков авторизации и каталогов.
+    #[cfg(target_os = "macos")]
+    fn open_ready_deep_links(&mut self, cx: &mut Context<Self>) {
+        if !self.ready
+            || !self.workspace_allowed(cx)
+            || !self.received_accounts
+            || !self.received_catalogs
+        {
+            return;
+        }
+        while let Some(target) = self.pending_deep_links.pop_front() {
+            self.handle_action(ShellAction::OpenDeepLink(target), cx);
+        }
     }
 
     /// Доставляет обновления аккаунтов и истории из подписки рабочего потока.
@@ -557,6 +589,7 @@ impl Client {
                 );
             }
             RuntimeEvent::Catalog(catalogs) => {
+                self.received_catalogs = true;
                 let ready = catalogs
                     .values()
                     .filter(|catalog| {
@@ -637,6 +670,8 @@ impl Client {
         }
         let effect = self.shell.handle_runtime(event);
         self.apply(effect, cx);
+        #[cfg(target_os = "macos")]
+        self.open_ready_deep_links(cx);
     }
 
     /// Передаёт запрос папок рабочему потоку и возвращает результат исходному показу.

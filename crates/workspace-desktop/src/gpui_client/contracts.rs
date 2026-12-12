@@ -90,6 +90,15 @@ pub struct ChatRoute {
     pub entry: ChatEntry,    // Начальная позиция в истории.
 }
 
+/// Указывает доступный канал или тему из системной ссылки.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeepLinkTarget {
+    pub organization_id: String, // Организация из адреса, без неявного выбора.
+    pub project_id: String,      // Проект из адреса, без поиска по другим проектам.
+    pub stream_id: Uuid,         // UUID канала или личной переписки.
+    pub topic_id: Option<Uuid>,  // UUID темы либо None для последних сообщений канала.
+}
+
 /// Цель перехода к последним сообщениям без указания конкретного сообщения.
 #[derive(Clone, Copy)]
 pub(super) enum ConversationReference {
@@ -179,6 +188,7 @@ pub enum ShellAction {
     SelectAccount(AccountSession), // Сделать вход активным в этом окне.
     Sidebar(SidebarAction),        // Открыть строку каталога или повторить запрос.
     NotificationClicked(NotificationClick), // Проверить цель полученного баннера.
+    OpenDeepLink(DeepLinkTarget),  // Открыть проверенную ссылку в единственном доступном контексте.
 }
 
 /// Запрос проверки цели до того, как оболочка откроет маршрут.

@@ -8,6 +8,8 @@ mod client;
 pub mod composer;
 pub mod contracts;
 pub mod conversation;
+#[cfg(target_os = "macos")]
+mod deeplink;
 mod dictation;
 mod emoji_data;
 mod i18n;
@@ -98,6 +100,13 @@ fn run_in(
     let startup_failure = Rc::clone(&failed);
     let application = Application::new().with_assets(WorkspaceAssets);
     application.on_reopen(WindowPlatform::show_window);
+    #[cfg(target_os = "macos")]
+    let pending_urls = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    #[cfg(target_os = "macos")]
+    {
+        let pending = Rc::clone(&pending_urls);
+        application.on_open_urls(move |urls| pending.borrow_mut().extend(urls));
+    }
     application.run(move |app| {
         bind_keys(app);
         mail::register_fonts(app);
@@ -132,6 +141,23 @@ fn run_in(
         let target = client.downgrade();
         #[cfg(target_os = "macos")]
         let tray_target = target.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let pending = Rc::clone(&pending_urls);
+            let target = target.clone();
+            app.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                    let urls = pending.borrow_mut().drain(..).collect::<Vec<_>>();
+                    for url in urls {
+                        let _ = target.update(cx, |client, cx| client.receive_system_url(url, cx));
+                    }
+                }
+            })
+            .detach();
+        }
         #[cfg(target_os = "macos")]
         let update_target = target.clone();
         let _ = window.update(app, |_, window, cx| {

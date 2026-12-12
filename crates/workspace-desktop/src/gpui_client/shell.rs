@@ -15,9 +15,9 @@ use workspace_core::{
 
 use super::contracts::{
     AccountSession, AccountSnapshot, ActivityAddress, ActivityPage, ChatEntry, ChatRoute,
-    ConversationAddress, ConversationReference, NavigationRevision, NotificationReply,
-    NotificationRequest, NotificationRouteError, RuntimeEvent, ShellAction, SidebarAction,
-    default_topic,
+    ConversationAddress, ConversationReference, DeepLinkTarget, NavigationRevision,
+    NotificationReply, NotificationRequest, NotificationRouteError, RuntimeEvent, ShellAction,
+    SidebarAction, default_topic,
 };
 use crate::platform::notifications::NotificationClick;
 
@@ -131,7 +131,57 @@ impl Shell {
                     .then_some(ShellEffect::RetryCatalog(session))
             }
             ShellAction::NotificationClicked(click) => self.request_notification(click),
+            ShellAction::OpenDeepLink(target) => self.open_deep_link(target),
         }
+    }
+
+    /// Открывает только существующую цель в одном активном входе с точными организацией и проектом.
+    fn open_deep_link(&mut self, target: DeepLinkTarget) -> Option<ShellEffect> {
+        let matches = self
+            .accounts
+            .iter()
+            .filter(|account| {
+                let owner = &account.session.owner;
+                account.status == SessionStatus::Active
+                    && owner.organization_id == target.organization_id
+                    && owner.project_id == target.project_id
+            })
+            .collect::<Vec<_>>();
+        let [account] = matches.as_slice() else {
+            log::debug!("event=deeplink_rejected reason=missing_or_ambiguous_target");
+            return None;
+        };
+        let session = account.session.clone();
+        let chats = session.catalog_chats(
+            self.catalogs
+                .get(&session.owner)
+                .filter(|catalog| catalog.generation == session.generation),
+            self.folders.get(&session.owner).map(Arc::as_ref),
+        );
+        if !chats.is_some_and(|chats| {
+            chats.iter().any(|chat| {
+                chat.id == target.stream_id
+                    && target
+                        .topic_id
+                        .is_none_or(|topic_id| chat.topics.iter().any(|topic| topic.id == topic_id))
+            })
+        }) {
+            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
+            return None;
+        }
+        let route = ChatRoute {
+            owner: session.owner.clone(),
+            scope: HistoryScope {
+                stream_id: target.stream_id,
+                topic_id: target.topic_id,
+            },
+            entry: ChatEntry::Latest,
+        };
+        self.begin_navigation();
+        self.preferred = None;
+        self.selected = Some(session.clone());
+        log::debug!("gpui_shell op_id={} event=deeplink_opened", self.revision.0);
+        Some(self.open_conversation(route, session.generation))
     }
 
     /// Применяет снимки и обновления после их доставки на поток окна.

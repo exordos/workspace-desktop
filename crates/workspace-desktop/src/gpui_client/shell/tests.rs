@@ -20,6 +20,99 @@ const STREAM: Uuid = Uuid::from_u128(1);
 const MESSAGE: Uuid = Uuid::from_u128(2);
 const DIRECT_TOPIC: Uuid = Uuid::from_u128(9);
 
+/// Открывает только существующую тему в единственном точном контексте.
+#[test]
+fn deep_link_opens_latest_in_unique_matching_context() {
+    let b = account("b", 2);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![b.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        b.session.owner.clone(),
+        direct_catalog(&b.session, None),
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: Some(DIRECT_TOPIC),
+    };
+    let Some(ShellEffect::OpenConversation(address)) =
+        shell.handle_action(ShellAction::OpenDeepLink(target))
+    else {
+        panic!("доступная ссылка должна открыть разговор")
+    };
+    assert_eq!(address.route.owner, b.session.owner);
+    assert_eq!(address.route.scope.topic_id, Some(DIRECT_TOPIC));
+    assert_eq!(address.route.entry, ChatEntry::Latest);
+}
+
+/// Открывает прямую ссылку на существующий канал без темы.
+#[test]
+fn deep_link_opens_an_existing_stream_without_a_topic() {
+    let session = account("channel", 1).session;
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![account("channel", 1)]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        session.owner.clone(),
+        ChatList {
+            generation: session.generation,
+            status: ChatListStatus::Ready,
+            chats: Some(Arc::new([Chat {
+                id: STREAM,
+                name: "Канал".into(),
+                direct: false,
+                topics: Vec::new(),
+                metadata: Default::default(),
+            }])),
+        },
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: session.owner.organization_id.clone(),
+        project_id: session.owner.project_id.clone(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    assert!(matches!(
+        shell.handle_action(ShellAction::OpenDeepLink(target)),
+        Some(ShellEffect::OpenConversation(address))
+            if address.route.scope.stream_id == STREAM
+                && address.route.scope.topic_id.is_none()
+                && address.route.entry == ChatEntry::Latest
+    ));
+}
+
+/// Оставляет экран без изменений при неоднозначном аккаунте или недоступном разговоре.
+#[test]
+fn deep_link_rejects_ambiguous_or_missing_context_without_changing_route() {
+    let (mut shell, a, _) = setup();
+    let before = shell.selected().cloned();
+    let duplicate = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    assert!(
+        shell
+            .handle_action(ShellAction::OpenDeepLink(duplicate))
+            .is_none()
+    );
+    assert_eq!(shell.selected().cloned(), before);
+
+    let unavailable = DeepLinkTarget {
+        organization_id: a.session.owner.organization_id.clone(),
+        project_id: a.session.owner.project_id.clone(),
+        stream_id: Uuid::from_u128(123),
+        topic_id: None,
+    };
+    assert!(
+        shell
+            .handle_action(ShellAction::OpenDeepLink(unavailable))
+            .is_none()
+    );
+    assert_eq!(shell.selected().cloned(), before);
+}
+
 /// Открывает только доступную точную тему и игнорирует ссылку со старого экрана.
 #[test]
 fn reference_topic_checks_parent_and_conversation_revision() {
