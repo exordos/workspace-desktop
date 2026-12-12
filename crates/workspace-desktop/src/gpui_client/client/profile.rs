@@ -19,6 +19,7 @@ use crate::gpui_client::{
 use super::Client;
 mod about;
 mod appearance;
+mod external_accounts;
 mod general;
 mod personal;
 mod status;
@@ -26,6 +27,7 @@ mod status;
 use about::About;
 pub(super) use about::Licenses;
 use appearance::Appearance;
+use external_accounts::ExternalAccounts;
 pub(super) use general::Hotkeys;
 use general::{General, SettingsPage};
 use personal::Personal;
@@ -69,6 +71,7 @@ enum Action {
     About,                  // Версия, проверка обновлений и лицензии.
     ClearCache,             // Подтверждение сброса кэша и настроек.
     Logout,                 // Подтверждение выхода из текущей организации.
+    ExternalAccounts,       // Страница чтения подключённых аккаунтов Zulip.
 }
 
 const ROOT_ID: &str = "profile-root";
@@ -79,6 +82,13 @@ const PERSONAL: Row = Row {
     subtitle: None,
     icon: Icon::Account,
     action: Action::Personal,
+};
+const EXTERNAL_ACCOUNTS: Row = Row {
+    id: "profile-external-accounts",
+    title: "desktop.profile.externalAccounts",
+    subtitle: Some("desktop.profile.externalAccountsSubtitle"),
+    icon: Icon::Account,
+    action: Action::ExternalAccounts,
 };
 const STATUS: Row = Row {
     id: "profile-status",
@@ -137,7 +147,7 @@ pub(super) struct Profile {
     sidebar: WeakEntity<Sidebar>, // Каталог для настроек панели папок и открытия избранного.
     runtime: RuntimeClient,       // Операции над выбранным входом.
     opener: FocusHandle,          // Кнопка аккаунта вне сайдбара.
-    row_focus: [FocusHandle; 8],  // Фокусы строк, к которым можно вернуться.
+    row_focus: [FocusHandle; 9],  // Фокусы строк, к которым можно вернуться.
     account_label: String,        // Подпись текущего входа.
     client: WeakEntity<Client>,   // Рабочее окно для перехода к лицензиям.
     public_profile: Option<UserProfile>, // Статус и имя из подтверждённого ответа.
@@ -331,6 +341,14 @@ impl Profile {
                     title,
                     opener,
                     |cx| cx.new(|cx| Appearance::new(weak, session, sidebar, cx)),
+                    window,
+                    cx,
+                ),
+                Action::ExternalAccounts => host.open(
+                    key,
+                    title,
+                    opener,
+                    |cx| cx.new(|cx| ExternalAccounts::new(runtime, session, cx)),
                     window,
                     cx,
                 ),
@@ -634,7 +652,8 @@ impl Render for Profile {
                             .flex_col()
                             .child(self.server(palette, language))
                             .child(self.row(PERSONAL, 0, true, palette, cx))
-                            .child(self.row(STATUS, 1, true, palette, cx)),
+                            .child(self.row(STATUS, 1, true, palette, cx))
+                            .child(self.row(EXTERNAL_ACCOUNTS, 8, false, palette, cx)),
                     ))
                     .child(group(
                         language.tr("settings.settings"),
