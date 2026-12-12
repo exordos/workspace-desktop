@@ -1,5 +1,5 @@
-//! Показывает подключённые аккаунты Zulip и открывает форму обновления их данных.
-//! Страница читает публичное состояние через Core и показывает результат сохранения.
+//! Показывает подключения Zulip, открывает редактор и подтверждение отвязки.
+//! Страница читает публичное состояние через Core и показывает результат записи.
 
 use gpui::{Context, Div, FocusHandle, SharedString, WeakEntity, Window, div, prelude::*};
 use uuid::Uuid;
@@ -16,8 +16,20 @@ use crate::gpui_client::{
 };
 
 mod edit;
+mod unlink;
 
 use edit::Edit;
+use unlink::Unlink;
+
+/// Проверяет состояние живого подтверждения, даже когда GPUI хранит старые селекторы.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_unlink_dialog(
+    host: &RightPanel,
+    app: &gpui::App,
+) -> Option<(bool, Option<&'static str>)> {
+    let dialog = host.tested_modal_view::<Unlink>()?;
+    Some(dialog.read(app).tested_state())
+}
 
 /// Состояние чтения внешних подключений для открытого профиля.
 pub(super) struct ExternalAccounts {
@@ -26,6 +38,7 @@ pub(super) struct ExternalAccounts {
     session: AccountSession,      // Вход, которому принадлежат запросы этой страницы.
     focus: FocusHandle,           // Фокус кнопки повтора чтения.
     state: LoadState,             // Результат последнего чтения.
+    load_revision: u64,           // Номер последнего запроса списка.
     saving: bool,                 // Команда уже отправлена, даже если оверлей закрыли.
     notice: Option<(&'static str, &'static str)>, // Подпись результата записи и её метка в тестах.
 }
@@ -39,8 +52,9 @@ enum LoadState {
 
 /// Публичное состояние подключения и фокус его действия.
 struct AccountRow {
-    account: ExternalAccount, // Снимок, из которого берётся фактический UUID.
-    focus: FocusHandle,       // Возвращает фокус к действию после закрытия формы.
+    account: ExternalAccount,  // Снимок, из которого берётся фактический UUID.
+    focus: FocusHandle,        // Возвращает фокус к кнопке редактирования.
+    unlink_focus: FocusHandle, // Возвращает фокус к кнопке отвязки.
 }
 
 impl ExternalAccounts {
@@ -60,12 +74,13 @@ impl ExternalAccounts {
         session: AccountSession,
         cx: &mut Context<Self>,
     ) -> Self {
-        let page = Self {
+        let mut page = Self {
             host,
             runtime,
             session,
             focus: cx.focus_handle().tab_stop(true),
             state: LoadState::Loading,
+            load_revision: 0,
             saving: false,
             notice: None,
         };
@@ -74,7 +89,9 @@ impl ExternalAccounts {
     }
 
     /// Читает страницы по серверному маркеру, не показывая пользователю счётчик страниц.
-    fn load(&self, cx: &Context<Self>) {
+    fn load(&mut self, cx: &Context<Self>) {
+        self.load_revision = self.load_revision.wrapping_add(1);
+        let revision = self.load_revision;
         let runtime = self.runtime.clone();
         let session = self.session.clone();
         cx.spawn(async move |view, cx| {
@@ -101,6 +118,10 @@ impl ExternalAccounts {
                 })
                 .await;
             let _ = view.update(cx, |view, cx| {
+                // Ответ старого чтения может ещё содержать уже отвязанную запись.
+                if view.load_revision != revision {
+                    return;
+                }
                 view.state = match result {
                     Ok(Ok(accounts)) => LoadState::Ready(
                         accounts
@@ -108,6 +129,7 @@ impl ExternalAccounts {
                             .map(|account| AccountRow {
                                 account,
                                 focus: cx.focus_handle().tab_stop(true),
+                                unlink_focus: cx.focus_handle().tab_stop(true),
                             })
                             .collect(),
                     ),
@@ -159,7 +181,64 @@ impl ExternalAccounts {
         cx.notify();
     }
 
-    /// Показывает состояние и действие обновления для фактической строки подключения.
+    /// Открывает подтверждение для существующей строки Zulip текущего профиля.
+    fn open_unlink(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            return;
+        }
+        let LoadState::Ready(rows) = &self.state else {
+            return;
+        };
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.account.id == id && row.account.provider == "zulip")
+        else {
+            return;
+        };
+        let account = row.account.clone();
+        let opener = row.unlink_focus.clone();
+        let page = cx.weak_entity();
+        let host_handle = self.host.clone();
+        let runtime = self.runtime.clone();
+        let session = self.session.clone();
+        let _ = self.host.update(cx, |host, cx| {
+            let mut dialog = None;
+            host.open_modal(&self.session, opener, window, cx, |_, cx| {
+                let entity =
+                    cx.new(|cx| Unlink::new(page, host_handle, runtime, session, account, cx));
+                dialog = Some(entity.downgrade());
+                entity
+            });
+            if let Some(dialog) = dialog {
+                host.set_modal_dismiss(move |app| {
+                    dialog
+                        .upgrade()
+                        .is_none_or(|entity| !entity.read(app).working())
+                });
+            }
+        });
+        self.notice = None;
+        cx.notify();
+    }
+
+    /// Проверяет, принадлежит ли кнопка открытия диалога строке обновляемого списка.
+    fn owns_row_focus(&self, opener: &FocusHandle) -> bool {
+        let LoadState::Ready(rows) = &self.state else {
+            return false;
+        };
+        rows.iter()
+            .any(|row| row.focus == *opener || row.unlink_focus == *opener)
+    }
+
+    /// Обновляет список после отвязки и убирает кнопки старого снимка на время чтения.
+    fn reload_after_unlink(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(("desktop.profile.zulipUnlinked", "profile-zulip-unlinked"));
+        self.state = LoadState::Loading;
+        self.load(cx);
+        cx.notify();
+    }
+
+    /// Показывает состояние и действия для фактической строки подключения.
     fn account_row(
         &self,
         row: &AccountRow,
@@ -180,6 +259,18 @@ impl ExternalAccounts {
                 });
             })
             .debug_selector(move || selector.to_string());
+        let page = cx.weak_entity();
+        let unlink_selector: SharedString = format!("profile-zulip-unlink-{id}").into();
+        let mut unlink = Button::new(
+            unlink_selector.clone(),
+            language.tr("desktop.profile.zulipUnlink"),
+        );
+        unlink.disabled = self.saving;
+        let unlink = unlink
+            .render(palette, Some(&row.unlink_focus), move |window, app| {
+                let _ = page.update(app, |view, cx| view.open_unlink(id, window, cx));
+            })
+            .debug_selector(move || unlink_selector.to_string());
         let (status, status_selector) = match account.status {
             ExternalAccountStatus::New => {
                 ("desktop.profile.zulipStatusNew", "profile-zulip-status-new")
@@ -226,7 +317,14 @@ impl ExternalAccounts {
                 label(palette, TextRole::Caption, account.id.to_string())
                     .text_color(palette.text_muted),
             )
-            .child(div().child(edit))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(edit)
+                    .when(account.provider == "zulip", |actions| actions.child(unlink)),
+            )
     }
 }
 

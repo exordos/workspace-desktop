@@ -1,6 +1,8 @@
-//! Проверяет обновление существующего подключения Zulip из профиля через локальный HTTPS.
+//! Проверяет обновление и отвязку подключения Zulip из профиля через локальный HTTPS.
 
 use super::*;
+
+mod unlink;
 
 const COLLECTION: &str = "/api/workspace/v1/messenger/external_accounts/";
 const ZULIP_A: &str = "10000000-0000-4000-8000-000000000101";
@@ -21,6 +23,7 @@ pub(super) struct Fixture {
     updates: AtomicUsize,   // Число запросов PUT по исходному UUID владельца.
     updated: AtomicBool,    // Первый PUT обновил публичные сведения.
     refreshed: AtomicUsize, // Чтения публичного статуса после изменения.
+    unlink: Option<unlink::Fixture>, // Ответы сервера в сценарии отвязки.
 }
 
 /// Выбирает коллекцию и адресные операции с подключением Zulip.
@@ -40,6 +43,9 @@ impl Fixture {
         if path == COLLECTION {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(query_value(&request, "provider"), Some("zulip"));
+            if let Some(unlink) = &self.unlink {
+                return unlink.read(owner, self.row(id, owner));
+            }
             self.observe_read(owner);
             if owner == USER && self.updates.load(Ordering::SeqCst) >= 4 {
                 return json_response(StatusCode::OK, json!([]));
@@ -51,6 +57,9 @@ impl Fixture {
             Some(id),
             "адресный запрос должен использовать UUID существующей связи владельца",
         );
+        if request.method() == Method::DELETE {
+            return self.unlink.as_ref().unwrap().delete(request, owner).await;
+        }
         if request.method() == Method::GET {
             self.observe_read(owner);
             return json_response(StatusCode::OK, self.row(id, owner));
@@ -187,6 +196,7 @@ fn held_update_server() -> (Server, oneshot::Sender<()>) {
             updates: AtomicUsize::new(0),
             updated: AtomicBool::new(false),
             refreshed: AtomicUsize::new(0),
+            unlink: None,
         }),
         ..Received::default()
     });

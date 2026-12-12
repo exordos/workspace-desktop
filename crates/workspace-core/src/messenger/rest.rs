@@ -83,6 +83,7 @@ pub(super) struct RestClient {
 pub(super) struct BoundedPageResponse {
     pub(super) status: StatusCode,                // HTTP-статус ответа.
     pub(super) pagination_marker: Option<String>, // Маркер следующей страницы, если сервер его прислал.
+    pub(super) pagination_limit: Option<String>,  // Фактический лимит страницы из заголовка.
     pub(super) body: Option<Vec<u8>>, // None означает не-200 ответ или превышение лимита.
 }
 
@@ -99,6 +100,10 @@ async fn read_bounded_response(
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| SourceError::InvalidResponse)?;
+    let pagination_limit = response
+        .headers()
+        .get("X-Pagination-Limit")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let body = if status == StatusCode::OK {
         read_bounded_body(response, max_bytes).await?
     } else {
@@ -107,6 +112,7 @@ async fn read_bounded_response(
     Ok(BoundedPageResponse {
         status,
         pagination_marker,
+        pagination_limit,
         body,
     })
 }
@@ -1082,14 +1088,36 @@ impl RestClient {
         path: &str,
         payload: impl Serialize,
     ) -> Result<RequestBuilder, SourceError> {
+        Ok(self
+            .single_mutation_request(reqwest::Method::PUT, owner, token, path)?
+            .json(&payload))
+    }
+
+    /// Готовит DELETE без тела, повторов и перенаправлений.
+    pub(super) fn single_delete_request(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+    ) -> Result<RequestBuilder, SourceError> {
+        self.single_mutation_request(reqwest::Method::DELETE, owner, token, path)
+    }
+
+    /// Настраивает общий клиент для разовой записи по адресу Workspace.
+    fn single_mutation_request(
+        &self,
+        method: reqwest::Method,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+    ) -> Result<RequestBuilder, SourceError> {
         let mut url = workspace_origin(owner)?;
         url.set_path(path);
         Ok(self
             .send
-            .put(url)
+            .request(method, url)
             .header(ACCEPT, "application/json")
-            .bearer_auth(token)
-            .json(&payload))
+            .bearer_auth(token))
     }
 
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.
