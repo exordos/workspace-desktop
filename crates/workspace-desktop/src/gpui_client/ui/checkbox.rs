@@ -97,6 +97,29 @@ impl Checkbox {
         }
     }
 
+    /// Создаёт цветной квадратный индикатор календаря с контрастной галочкой.
+    pub fn square_colored(
+        id: impl Into<ElementId>,
+        checked: bool,
+        color: Hsla,
+        motion: Motion,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            checked,
+            appearance: Appearance {
+                size: px(16.),
+                radius: px(3.),
+                check_size: px(12.),
+                border: color,
+                checked_border: color,
+                fill: color,
+                check: rgb(0xffffff).into(),
+            },
+            motion,
+        }
+    }
+
     /// Строит кадр с нужной прозрачностью заливки и галочки внутри прежних границ.
     fn indicator(&self, progress: f32) -> Div {
         let appearance = &self.appearance;

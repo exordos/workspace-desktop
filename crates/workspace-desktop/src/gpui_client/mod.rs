@@ -3,6 +3,7 @@
 
 mod activity;
 mod avatars;
+pub mod calendar;
 mod client;
 pub mod composer;
 pub mod contracts;

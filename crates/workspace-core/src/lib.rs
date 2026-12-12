@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod bootstrap;
+pub mod calendar;
 pub mod context;
 pub mod directory;
 pub mod iam_http;

@@ -53,6 +53,8 @@ pub struct DatePicker {
     previous: FocusHandle,    // Фокус стрелки предыдущего месяца.
     next: FocusHandle,        // Фокус стрелки следующего месяца.
     embedded: bool,           // Фон и отступы уже заданы общей карточкой.
+    calendar_sidebar: bool,   // Компактная карточка календаря в левой панели.
+    highlight_week: bool,     // Нужно ли подсвечивать семь дней выбранной недели.
     month_offset: Option<Rc<Cell<i32>>>, // Смещение месяца при пересоздании панели просмотра.
 }
 
@@ -76,6 +78,8 @@ impl DatePicker {
             previous: cx.focus_handle(),
             next: cx.focus_handle(),
             embedded: false,
+            calendar_sidebar: false,
+            highlight_week: false,
             month_offset: None,
         }
     }
@@ -84,6 +88,30 @@ impl DatePicker {
     pub(super) fn embedded(mut self) -> Self {
         self.embedded = true;
         self
+    }
+
+    /// Уменьшает отступы и выделяет всю неделю для панели календаря.
+    pub(in crate::gpui_client) fn calendar_sidebar(mut self) -> Self {
+        self.calendar_sidebar = true;
+        self
+    }
+
+    /// Подсвечивает всю неделю, в которой находится выбранная дата.
+    pub(in crate::gpui_client) fn highlight_week(mut self, enabled: bool) -> Self {
+        self.highlight_week = enabled;
+        self
+    }
+
+    /// Переключает сплошную полосу выбранной недели для режима просмотра.
+    pub(in crate::gpui_client) fn set_highlight_week(
+        &mut self,
+        enabled: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.highlight_week != enabled {
+            self.highlight_week = enabled;
+            cx.notify();
+        }
     }
 
     /// Восстанавливает месяц просмотра и сохраняет его при переключении.
@@ -311,6 +339,12 @@ impl DatePicker {
         };
 
         let selected = Some(day) == self.value;
+        let selected_week = self.highlight_week
+            && self.value.is_some_and(|value| {
+                value - chrono::TimeDelta::days(i64::from(value.weekday().num_days_from_monday()))
+                    == day
+                        - chrono::TimeDelta::days(i64::from(day.weekday().num_days_from_monday()))
+            });
         let enabled = self.selectable(day);
         let muted = day.month() != self.cursor.month() || day.weekday().num_days_from_monday() >= 5;
         let visible = enabled || self.options.mode == PickerMode::ReadOnly;
@@ -349,6 +383,15 @@ impl DatePicker {
         let element = cell
             .id(("day", day.num_days_from_ce() as u64))
             .debug_selector(move || format!("date-picker-day-{day}"))
+            .when(selected_week, |cell| {
+                cell.bg(palette.accent)
+                    .when(day.weekday().num_days_from_monday() == 0, |cell| {
+                        cell.rounded_l_lg()
+                    })
+                    .when(day.weekday().num_days_from_monday() == 6, |cell| {
+                        cell.rounded_r_lg()
+                    })
+            })
             .child(marker);
         div()
             .flex_1()
@@ -399,17 +442,20 @@ impl DatePicker {
             })
             .child(weekday_row)
             .children((0..rows).map(|row| {
-                div().flex().gap(px(8.)).children((0..7).map(|column| {
-                    self.day(
-                        shift_days(
-                            self.cursor.with_day(1).expect("первое число"),
-                            row * 7 + column - first,
-                        ),
-                        palette,
-                        window,
-                        cx,
-                    )
-                }))
+                div()
+                    .flex()
+                    .gap(px(if self.calendar_sidebar { 0. } else { 8. }))
+                    .children((0..7).map(|column| {
+                        self.day(
+                            shift_days(
+                                self.cursor.with_day(1).expect("первое число"),
+                                row * 7 + column - first,
+                            ),
+                            palette,
+                            window,
+                            cx,
+                        )
+                    }))
             }))
     }
 }
@@ -419,18 +465,31 @@ impl Render for DatePicker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = self.options.palette(window, cx);
         let language = self.options.language;
-        let surface = if self.embedded { div() } else { card(palette) };
+        let surface = if self.calendar_sidebar {
+            div()
+                .w_full()
+                .px(px(8.))
+                .py(px(11.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.border)
+                .bg(palette.surface)
+        } else if self.embedded {
+            div()
+        } else {
+            card(palette)
+        };
         surface.child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(12.))
+                .gap(px(if self.calendar_sidebar { 8. } else { 12. }))
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .h(px(36.))
+                        .h(px(if self.calendar_sidebar { 28. } else { 36. }))
                         .child(self.month_arrow(-1, palette, cx))
                         .child(label(
                             palette,
