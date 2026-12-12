@@ -1,4 +1,4 @@
-//! Читает календари и события и управляет подключениями CalDAV одного владельца.
+//! Читает календари и события, создаёт личные события и управляет подключениями CalDAV.
 //! Здесь описаны модели чтения, UTC окна и проверки поколения сессии.
 
 use std::collections::HashSet;
@@ -16,8 +16,10 @@ use crate::{
 };
 
 mod caldav;
+mod create;
 
 pub use caldav::{CalDavConnection, CalDavError, CalDavStatus};
+pub use create::{CalendarCreateError, CalendarEventDraft};
 
 const CALENDARS_PATH: &str = "/api/workspace/v1/calendar/calendars/";
 const EVENTS_PATH: &str = "/api/workspace/v1/calendar/events/";
@@ -32,6 +34,13 @@ pub struct CalendarSummary {
     pub primary: bool,                     // Основной календарь аккаунта.
     pub read_only: bool,                   // Сервер запрещает менять события календаря.
     pub external_account_id: Option<Uuid>, // Подключение CalDAV, если календарь импортирован.
+}
+
+impl CalendarSummary {
+    /// Проверяет, что личный календарь доступен для записи.
+    pub fn is_personal_writable(&self) -> bool {
+        !self.read_only && self.external_account_id.is_none()
+    }
 }
 
 /// Описывает событие календаря с UTC временами из Workspace API.
@@ -173,6 +182,20 @@ impl CalendarClient {
         generation: SessionGeneration,
         id: Uuid,
     ) -> Result<Option<CalendarEvent>, CalendarError> {
+        let event = self.read_event_at(owner, generation, id).await?;
+        if event.as_ref().is_some_and(|event| event.id != id) {
+            return Err(CalendarError::InvalidResponse);
+        }
+        Ok(event)
+    }
+
+    /// Читает запись по адресу UUID. Сверку её полей выполняет вызывающая операция.
+    async fn read_event_at(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+    ) -> Result<Option<CalendarEvent>, CalendarError> {
         if id.is_nil() {
             return Err(CalendarError::Validation);
         }
@@ -182,6 +205,7 @@ impl CalendarClient {
             .await?;
         let mut url = https_origin(&owner.server).ok_or(CalendarError::InvalidResponse)?;
         url.set_path(&format!("{EVENTS_PATH}{id}"));
+        self.check_active(owner, generation)?;
         let response = self
             .client
             .get(url)
@@ -208,9 +232,6 @@ impl CalendarClient {
         let row: EventRow = serde_json::from_slice(&body.map_err(map_transport)?)
             .map_err(|_| CalendarError::InvalidResponse)?;
         let event = row.into_event(owner)?;
-        if event.id != id {
-            return Err(CalendarError::InvalidResponse);
-        }
         self.check_active(owner, generation)?;
         Ok(Some(event))
     }

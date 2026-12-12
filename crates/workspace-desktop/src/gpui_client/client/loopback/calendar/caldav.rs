@@ -349,7 +349,7 @@ fn caldav_denial_does_not_break_schedule(cx: &mut TestAppContext) {
             .read(app)
             .calendar_attempts
             .values()
-            .all(|attempt| attempt.get().is_none())
+            .all(|attempt| !attempt.needs_reconcile())
     }));
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
@@ -455,7 +455,7 @@ fn caldav_keeps_unknown_uuid_across_form_and_account_switch(cx: &mut TestAppCont
                     && client
                         .calendar_attempts
                         .values()
-                        .all(|attempt| attempt.get().is_none())
+                        .all(|attempt| !attempt.needs_reconcile())
             })
         },
     );

@@ -11,7 +11,8 @@ use gpui::Context;
 use uuid::Uuid;
 
 use super::{
-    AccountSession, CalendarMode, CalendarSource, ConfirmedRange, LiveCalendar, RangeKey, RangeSlot,
+    AccountSession, CalendarEvent, CalendarMode, CalendarSource, ConfirmedRange, LiveCalendar,
+    RangeKey, RangeSlot,
 };
 
 /// Данные расписания одного активного входа для возврата после смены раздела.
@@ -24,6 +25,8 @@ pub(in crate::gpui_client::client) struct CalendarPageSnapshot {
     catalog_unlisted: HashSet<Uuid>, // Проверенные UUID календарей, которых не было в каталоге.
     revoked_calendars: HashSet<Uuid>, // Ранее подтверждённые календари без текущего доступа.
     ranges: HashMap<RangeKey, ConfirmedRange>, // До двенадцати подтверждённых периодов.
+    create_target: Option<Uuid>, // Календарь для новой записи из подтверждённого каталога.
+    created_events: HashMap<Uuid, CalendarEvent>, // Записи до полной сверки расписания.
     range_clock: u64,        // Последнее значение счётчика использования периодов.
 }
 
@@ -54,6 +57,8 @@ impl LiveCalendar {
         self.catalog_fresh_until = Some(snapshot.catalog_fresh_until);
         self.catalog_unlisted = snapshot.catalog_unlisted;
         self.revoked_calendars = snapshot.revoked_calendars;
+        self.create.target = snapshot.create_target;
+        self.created_events = snapshot.created_events;
         self.range_clock = snapshot.range_clock;
         self.ranges = snapshot
             .ranges
@@ -70,9 +75,11 @@ impl LiveCalendar {
         let key = self.visible_key();
         let should_reconcile = self
             .ranges
-            .get(&key)
-            .and_then(|slot| slot.confirmed.as_ref())
-            .is_some_and(ConfirmedRange::needs_reconcile);
+            .entry(key)
+            .or_default()
+            .confirmed
+            .as_ref()
+            .is_none_or(ConfirmedRange::needs_reconcile);
         log::debug!("event=calendar_page_restored should_reconcile={should_reconcile}");
         self.publish_schedule(cx);
         if should_reconcile {
@@ -84,7 +91,9 @@ impl LiveCalendar {
     /// Снимает готовый каталог и диапазоны перед отменой работы скрываемой страницы.
     pub(in crate::gpui_client::client) fn snapshot(&self) -> Option<CalendarPageSnapshot> {
         let catalog_fresh_until = self.catalog_fresh_until?;
-        if self.ranges.get(&self.visible_key())?.confirmed.is_none() {
+        if self.created_events.is_empty()
+            && self.ranges.get(&self.visible_key())?.confirmed.is_none()
+        {
             return None;
         }
         let ranges = self
@@ -105,6 +114,8 @@ impl LiveCalendar {
             catalog_unlisted: self.catalog_unlisted.clone(),
             revoked_calendars: self.revoked_calendars.clone(),
             ranges,
+            create_target: self.create.target,
+            created_events: self.created_events.clone(),
             range_clock: self.range_clock,
         })
     }

@@ -22,7 +22,7 @@ pub(super) struct RangeResponse {
 }
 
 /// Открывает окно, подключает события Core и дожидается начального каталога.
-fn open_window<'a>(
+pub(super) fn open_window<'a>(
     cx: &'a mut TestAppContext,
     runtime: &RuntimeClient,
     events: RuntimeEvents,
@@ -51,7 +51,7 @@ fn open_window<'a>(
 }
 
 /// Клонирует состояние открытой страницы для сравнения до и после перехода.
-fn calendar_state(ui: &VisualTestContext, client: &Entity<Client>) -> CalendarState {
+pub(super) fn calendar_state(ui: &VisualTestContext, client: &Entity<Client>) -> CalendarState {
     ui.read(|app| {
         client
             .read(app)
@@ -73,19 +73,19 @@ fn reads(fixture: &Fixture) -> (usize, usize) {
 }
 
 /// Нажимает кнопку Calendar и отрисовывает ближайший кадр.
-fn open_calendar(ui: &mut VisualTestContext) {
+pub(super) fn open_calendar(ui: &mut VisualTestContext) {
     click(ui, "workspace-top-bar-calendar");
     ui.update(|window, app| window.draw(app).clear());
 }
 
 /// Закрывает Calendar штатным переходом в Mail.
-fn leave_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
+pub(super) fn leave_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
     click(ui, "workspace-top-bar-mail");
     assert!(ui.read(|app| client.read(app).calendar.is_none()));
 }
 
 /// Помечает календарь устаревшим через обработчик потери событий.
-fn invalidate_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
+pub(super) fn invalidate_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
     ui.update(|_, app| {
         client.update(app, |client, cx| {
             client.handle_runtime(RuntimeEvent::SyncLagged, cx)

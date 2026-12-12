@@ -10,6 +10,11 @@ use gpui::{
 };
 use uuid::Uuid;
 
+mod create;
+pub(super) use create::CalendarCreateError;
+pub use create::CalendarCreateIntent;
+use create::CreateEventForm;
+
 mod caldav;
 use caldav::CaldavPanel;
 pub(super) use caldav::{
@@ -97,6 +102,7 @@ pub enum CalendarIntent {
         start: NaiveDate,
         end_exclusive: NaiveDate,
     }, // Повторить загрузку периода.
+    Create(CalendarCreateIntent), // Создать событие или проверить отправленный запрос.
     RetryDetails(Uuid),    // Повторить загрузку карточки.
 }
 
@@ -229,6 +235,12 @@ pub struct CalendarView {
     state: CalendarState, // Последний снимок, переданный владельцем данных.
     schedule_refresh_error: Option<String>, // Ошибка сверки при доступном расписании.
     date_picker: Entity<DatePicker>, // Общий UI-кит выбора дня.
+    create: CreateEventForm, // Состояние диалога разового события.
+    create_focus: gpui::FocusHandle, // Кнопка открытия и возврат фокуса.
+    create_region_end: gpui::FocusHandle, // Конец диалога для обратного обхода по Tab.
+    create_region: gpui::FocusHandle, // Область клавиатурных действий диалога.
+    create_cancel_focus: gpui::FocusHandle, // Кнопка закрытия формы.
+    create_submit_focus: gpui::FocusHandle, // Кнопка сохранения формы.
     caldav: CaldavPanel,  // Форма подключения и безопасный снимок статусов.
     mode_filters: FilterGroup, // Общий ряд кнопок вида с клавиатурным фокусом.
     week_scroll: ScrollHandle, // Единая вертикальная прокрутка всех часовых шкал.
@@ -276,6 +288,12 @@ impl CalendarView {
         week_horizontal_scroll.set_offset(point(px(-840. * WEEK_BUFFER_WEEKS as f32), px(0.)));
         Self {
             caldav: CaldavPanel::new(state.language, cx),
+            create: CreateEventForm::default(),
+            create_focus: cx.focus_handle().tab_stop(true),
+            create_region: cx.focus_handle(),
+            create_region_end: cx.focus_handle(),
+            create_cancel_focus: cx.focus_handle().tab_stop(true),
+            create_submit_focus: cx.focus_handle().tab_stop(true),
             state,
             schedule_refresh_error: None,
             date_picker,
@@ -382,6 +400,7 @@ impl CalendarView {
                 }
                 self.schedule_refresh_error = None;
             }
+            CalendarIntent::Create(_) => {}
             CalendarIntent::RetryDetails(_) => self.state.details_load = LoadState::Loading,
         }
         cx.emit(intent);
@@ -594,18 +613,7 @@ impl CalendarView {
             .mt(px(4.))
             .rounded(px(8.))
             .bg(palette.surface)
-            .child({
-                let mut button = Button::new(
-                    "calendar-create-event",
-                    self.state.language.tr("calendar.create_event"),
-                );
-                button.disabled = true;
-                button
-                    .render(palette, None, |_, _| {})
-                    .w_full()
-                    .h(px(40.))
-                    .rounded(px(8.))
-            })
+            .child(self.create_entry(palette, cx))
             .child(self.caldav.entry(self.state.language, palette, cx))
             .when(self.caldav.is_open(), |sidebar| {
                 sidebar.child(self.caldav.render(self.state.language, palette, cx))
@@ -1521,6 +1529,7 @@ impl CalendarView {
 impl gpui::Render for CalendarView {
     /// Собирает панель календарей, верхнюю навигацию и повестку либо сетку периода.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.update_create_focus(window);
         let palette = Palette::for_window(window, cx);
         let narrow = window.bounds().size.width < px(1000.);
         let panel_width =
@@ -1609,10 +1618,12 @@ impl gpui::Render for CalendarView {
             }
         }
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(palette.background)
             .child(panels)
+            .children(self.render_create(palette, window, cx))
     }
 }
 

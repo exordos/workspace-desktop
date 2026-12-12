@@ -30,7 +30,7 @@ use workspace_core::{
 };
 
 use activity::FavoritesLoad;
-use calendar::{CalendarPageSnapshot, LiveCalendar, PendingCalDav};
+use calendar::{CalendarAttempts, CalendarPageSnapshot, LiveCalendar};
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
@@ -169,9 +169,9 @@ pub(super) struct Client {
     mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
     calendar_snapshot: Option<CalendarPageSnapshot>, // Подтверждённое расписание скрытого раздела.
-    calendar_attempts: HashMap<AccountSession, PendingCalDav>, // Только UUID попыток живых входов.
+    calendar_attempts: HashMap<AccountSession, CalendarAttempts>, // Незавершённые записи живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
-    mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
+    mail_background: MailBackground,     // Почтовые сводки всех действующих входов окна.
     dock_badge: Option<crate::platform::dock_badge::DockBadge>, // Индикатор окна до остановки клиента.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
@@ -1235,10 +1235,10 @@ impl Client {
                 let pending_write = self
                     .calendar_attempts
                     .get(owner)
-                    .is_some_and(|pending| pending.get().is_some());
+                    .is_some_and(CalendarAttempts::needs_reconcile);
                 self.calendar_snapshot = calendar.update(cx, |page, cx| {
                     let mut snapshot = can_save.then(|| page.snapshot()).flatten();
-                    // Сервер мог принять запись CalDAV до закрытия страницы.
+                    // Сервер мог принять запись до закрытия страницы.
                     if pending_write && let Some(snapshot) = &mut snapshot {
                         snapshot.mark_dirty();
                     }

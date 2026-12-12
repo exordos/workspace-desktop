@@ -664,7 +664,7 @@ impl RuntimeEvents {
 pub struct WorkerServices {
     pub(super) drafts: Arc<super::composer::DraftBuffer>, // Локальный ввод, не привязанный к Entity окна.
     pub auth: Arc<Auth>, // Сессии и проверка поколения; окно держит только слабую ссылку для отмены входа.
-    pub(super) calendar: CalendarClient, // Чтение данных календаря в выбранном поколении.
+    pub(super) calendar: CalendarClient, // Чтение и запись календаря выбранного поколения.
     pub sync: Arc<Sync>, // История, счётчики, проверка целей и запись отправок.
     pub messenger: Arc<MessengerSource>, // Сетевые запросы к истории и разрешение адреса отправки.
     pub(super) mail: MailClient, // Чтение почтовых ящиков, папок и писем под тем же Auth.
