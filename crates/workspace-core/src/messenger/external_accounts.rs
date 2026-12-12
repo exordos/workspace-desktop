@@ -58,6 +58,7 @@ pub struct ExternalAccount {
     server_url: Option<String>,        // Публичный HTTPS-адрес с путём для заполнения формы.
     email: Option<String>,             // Публичный email Zulip для заполнения формы.
     source: ZulipConnection,           // Исходный вход и UUID записи.
+    read_revision: u64,                // Локальная ревизия на момент отправки GET.
 }
 
 impl ExternalAccount {
@@ -195,7 +196,26 @@ pub(super) struct ZulipUpdateRequests(Mutex<ZulipMutations>); // Состоян�
 #[derive(Default)]
 struct ZulipMutations {
     active: HashSet<ZulipMutationKey>, // Записи с активной командой изменения или сверки.
-    unlink: HashMap<ZulipMutationKey, UnlinkState>, // Спорные или подтверждённые отвязки.
+    pending_unlinks: HashSet<ZulipMutationKey>, // Отвязки, исход которых ещё надо сверить.
+    last_unlink: HashMap<ZulipMutationKey, u64>, // Ревизия, с которой новые снимки снова допустимы.
+    revision: u64,                     // Увеличивается после каждой подтверждённой отвязки.
+}
+
+impl ZulipMutations {
+    /// Сравнивает снимок с последней подтверждённой отвязкой и проверяет спорные операции.
+    fn unlink_state(&self, key: &ZulipMutationKey, read_revision: u64) -> Option<UnlinkState> {
+        if self
+            .last_unlink
+            .get(key)
+            .is_some_and(|revision| read_revision < *revision)
+        {
+            Some(UnlinkState::Unlinked)
+        } else if self.pending_unlinks.contains(key) {
+            Some(UnlinkState::Pending)
+        } else {
+            None
+        }
+    }
 }
 
 impl ZulipUpdateRequests {
@@ -204,6 +224,7 @@ impl ZulipUpdateRequests {
         &self,
         owner: &OwnerContext,
         id: Uuid,
+        read_revision: u64,
     ) -> Result<PendingZulipUpdate<'_>, ZulipUpdateError> {
         let key = (owner.clone(), id);
         let mut state = self.0.lock().map_err(|_| ZulipUpdateError::Rejected)?;
@@ -212,19 +233,24 @@ impl ZulipUpdateRequests {
         }
         Ok(PendingZulipUpdate {
             requests: self,
-            unlink: state.unlink.get(&key).copied(),
+            unlink: state.unlink_state(&key, read_revision),
             key,
         })
     }
 
+    /// Возвращает ревизию, которую получат строки нового запроса чтения.
+    fn read_revision(&self) -> Result<u64, SourceError> {
+        let state = self.0.lock().map_err(|_| SourceError::InvalidResponse)?;
+        Ok(state.revision)
+    }
+
     /// Проверяет состояние отвязки для снимка без запуска команды.
-    fn unlink_state(&self, owner: &OwnerContext, id: Uuid) -> Option<UnlinkState> {
+    fn unlink_state(&self, account: &ExternalAccount) -> Option<UnlinkState> {
+        let (owner, _, id) = &account.source;
         self.0
             .lock()
             .ok()?
-            .unlink
-            .get(&(owner.clone(), id))
-            .copied()
+            .unlink_state(&(owner.clone(), *id), account.read_revision)
     }
 }
 
@@ -243,10 +269,19 @@ impl PendingZulipUpdate<'_> {
             .0
             .lock()
             .map_err(|_| ZulipUnlinkError::OutcomeUnknown)?;
-        if let Some(unlink) = unlink {
-            state.unlink.insert(self.key.clone(), unlink);
-        } else {
-            state.unlink.remove(&self.key);
+        match unlink {
+            Some(UnlinkState::Pending) => {
+                state.pending_unlinks.insert(self.key.clone());
+            }
+            Some(UnlinkState::Unlinked) => {
+                state.revision += 1;
+                let revision = state.revision;
+                state.last_unlink.insert(self.key.clone(), revision);
+                state.pending_unlinks.remove(&self.key);
+            }
+            None => {
+                state.pending_unlinks.remove(&self.key);
+            }
         }
         Ok(())
     }
@@ -350,6 +385,7 @@ impl MessengerSource {
         if let Some(marker) = page_marker {
             query.push(("page_marker", marker.to_string()));
         }
+        let read_revision = self.zulip_updates.read_revision()?;
         let response = self
             .rest
             .bounded_page_response(owner, &token, PATH, &query, MAX_BYTES)
@@ -396,8 +432,10 @@ impl MessengerSource {
             }
         }
         // Маркер относится к исходной странице сервера и не зависит от локальной фильтрации.
-        accounts.retain(|account| {
-            self.zulip_updates.unlink_state(owner, account.id) != Some(UnlinkState::Unlinked)
+        // Снимок, запрошенный до отвязки, не может заново показать исчезнувшую запись.
+        accounts.retain_mut(|account| {
+            account.read_revision = read_revision;
+            self.zulip_updates.unlink_state(account) != Some(UnlinkState::Unlinked)
         });
         Ok(
             auth.with_active_generation(owner, generation, || ExternalAccountsPage {
@@ -420,7 +458,9 @@ impl MessengerSource {
     ) -> Result<ExternalAccount, ZulipUpdateError> {
         let original_id = account.validate_zulip(owner, generation)?;
         auth.with_active_generation(owner, generation, || ())?;
-        let pending = self.zulip_updates.begin(owner, original_id)?;
+        let pending = self
+            .zulip_updates
+            .begin(owner, original_id, account.read_revision)?;
         match pending.unlink {
             Some(UnlinkState::Pending) => return Err(ZulipUpdateError::AlreadyUpdating),
             Some(UnlinkState::Unlinked) => return Err(ZulipUpdateError::NotFound),
@@ -488,15 +528,16 @@ impl MessengerSource {
         auth.with_active_generation(owner, generation, || ())?;
         let response = response.map_err(|_| ZulipUpdateError::StatusUnavailable)?;
         let status = response.body.ok_or(ZulipUpdateError::StatusUnavailable)?;
-        let updated = decode_account(&status, owner, generation, original_id)
+        let mut updated = decode_account(&status, owner, generation, original_id)
             .map_err(|_| ZulipUpdateError::StatusUnavailable)?;
+        // Общий резерв удерживается до ответа PUT, поэтому исходный снимок ещё действителен.
+        updated.read_revision = account.read_revision;
         Ok(auth.with_active_generation(owner, generation, || updated)?)
     }
 
     /// Проверяет, нужен ли новый запрос чтения для ответа о предыдущей отвязке.
     pub fn zulip_unlink_needs_reconciliation(&self, account: &ExternalAccount) -> bool {
-        let (owner, _, id) = &account.source;
-        self.zulip_updates.unlink_state(owner, *id) == Some(UnlinkState::Pending)
+        self.zulip_updates.unlink_state(account) == Some(UnlinkState::Pending)
     }
 
     /// Отвязывает выбранный Zulip или сначала сверяет результат предыдущей попытки.
@@ -541,7 +582,7 @@ impl MessengerSource {
         auth.with_active_generation(owner, generation, || ())?;
         let pending = self
             .zulip_updates
-            .begin(owner, id)
+            .begin(owner, id, account.read_revision)
             .map_err(|error| match error {
                 ZulipUpdateError::AlreadyUpdating => ZulipUnlinkError::AlreadyUpdating,
                 _ => ZulipUnlinkError::Rejected,
@@ -727,6 +768,7 @@ impl WireAccount {
                 .and_then(valid_email)
                 .map(str::to_owned),
             source: (owner.clone(), generation, self.uuid),
+            read_revision: 0,
         })
     }
 }

@@ -195,8 +195,7 @@ async fn external_accounts_unlink_sends_one_bodyless_delete_and_can_refresh() {
     let server = Server::start(vec![
         Step::get(USER, LIST, json!([row("active")])),
         Step::delete(USER, &path, 204).pause(arrived, wait_before_reply),
-        // Устаревший ответ GET не должен снова показать отвязанную запись.
-        Step::get(USER, LIST, json!([row("active")])).page_limit(50),
+        Step::get(USER, LIST, json!([])).page_limit(50),
     ])
     .await;
     let fixture = Fixture::new(|_, _| unreachable!());
@@ -432,6 +431,70 @@ async fn external_accounts_unlink_reconciles_after_switching_from_a_to_b_and_bac
     assert!(matches!(
         source
             .unlink_zulip_account(&fixture.auth, &fresh, fresh_generation, &fresh_accounts[0])
+            .await,
+        Ok(ZulipUnlinkOutcome::Unlinked)
+    ));
+    server.verify().await;
+}
+
+/// Проверяет, что поздний GET скрывает удалённую запись, а новый GET принимает повторную привязку.
+#[tokio::test]
+async fn external_accounts_unlink_distinguishes_delayed_list_from_relinked_uuid() {
+    let path = format!("messenger/external_accounts/{ID}");
+    let (arrived, wait_for_list) = oneshot::channel();
+    let (resume, wait_before_reply) = oneshot::channel();
+    let server = Server::start(vec![
+        Step::get(USER, LIST, json!([row("active")])),
+        Step::get(USER, LIST, json!([row("active")]))
+            .page_limit(50)
+            .pause(arrived, wait_before_reply),
+        Step::delete(USER, &path, 204),
+        Step::get(USER, LIST, json!([row("syncing")])).page_limit(50),
+        Step::delete(USER, &path, 204),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, USER);
+    let source = source();
+    let read = || source.external_accounts_page(&fixture.auth, &owner, generation, None);
+    let accounts = read().await.unwrap().accounts;
+    let old_account = &accounts[0];
+    let unlink_old = || source.unlink_zulip_account(&fixture.auth, &owner, generation, old_account);
+
+    let unlink_after_read_starts = async {
+        timeout(std::time::Duration::from_secs(5), wait_for_list)
+            .await
+            .expect("сервер не получил GET до отвязки")
+            .unwrap();
+        let result = timeout(std::time::Duration::from_secs(5), unlink_old()).await;
+        resume.send(()).unwrap();
+        assert!(matches!(result, Ok(Ok(ZulipUnlinkOutcome::Unlinked))));
+    };
+    let (delayed, ()) = tokio::join!(read(), unlink_after_read_starts);
+    assert!(delayed.unwrap().accounts.is_empty());
+
+    let restored = read().await.unwrap().accounts;
+    assert_eq!(restored[0].id, ID);
+    assert_eq!(restored[0].status, ExternalAccountStatus::Syncing);
+    assert!(matches!(
+        unlink_old().await,
+        Ok(ZulipUnlinkOutcome::Unlinked)
+    ));
+    assert!(matches!(
+        source
+            .update_zulip_credentials(
+                &fixture.auth,
+                &owner,
+                generation,
+                old_account,
+                credentials(),
+            )
+            .await,
+        Err(ZulipUpdateError::NotFound)
+    ));
+    assert!(matches!(
+        source
+            .unlink_zulip_account(&fixture.auth, &owner, generation, &restored[0])
             .await,
         Ok(ZulipUnlinkOutcome::Unlinked)
     ));

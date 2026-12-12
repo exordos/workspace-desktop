@@ -24,7 +24,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::oneshot,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -181,6 +181,7 @@ impl Server {
         let (stop, mut stopping) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let mut steps = VecDeque::from(steps);
+            let mut paused_responses = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
@@ -230,22 +231,32 @@ impl Server {
                             assert_eq!(length, 0);
                             assert!(!transfer_encoding);
                         }
+                        let response = async move {
+                            if !step.disconnect {
+                                let response = format!(
+                                    "HTTP/1.1 {} response\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
+                                    step.status, step.body.len(), step.headers, step.body,
+                                );
+                                tls.get_mut().write_all(response.as_bytes()).await.unwrap();
+                                tls.get_mut().shutdown().await.unwrap();
+                            }
+                        };
                         if let Some((ready, pause)) = step.pause {
+                            // Пока этот ответ ждёт сигнала, сервер может принять следующий запрос.
                             ready.send(()).unwrap();
-                            pause.await.unwrap();
+                            paused_responses.spawn(async move {
+                                pause.await.unwrap();
+                                response.await;
+                            });
+                        } else {
+                            response.await;
                         }
-                        if step.disconnect {
-                            continue;
-                        }
-                        let response = format!(
-                            "HTTP/1.1 {} response\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
-                            step.status, step.body.len(), step.headers, step.body,
-                        );
-                        tls.get_mut().write_all(response.as_bytes()).await.unwrap();
-                        tls.get_mut().shutdown().await.unwrap();
                     }
                     _ = &mut stopping => break,
                 }
+            }
+            while let Some(response) = paused_responses.join_next().await {
+                response.unwrap();
             }
             assert!(
                 steps.is_empty(),
