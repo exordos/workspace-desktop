@@ -1,5 +1,7 @@
 //! Разбирает параметры сцены, открывает выбранный компонент и запускает захват.
 
+#[path = "../calendar_gallery/fixture.rs"]
+mod calendar_fixture;
 mod capture;
 mod chat_row;
 mod new_chat_components;
@@ -15,7 +17,12 @@ use gpui::{
     AnyElement, Application, Bounds, Context, Pixels, Size, Window, WindowBounds, WindowOptions,
     canvas, div, prelude::*, px, size,
 };
-use workspace_desktop::gpui_client::ui::{FilterGroup, Palette, ThemeMode, WorkspaceAssets};
+use workspace_desktop::gpui_client::{
+    Language,
+    calendar::{CalendarMode, CalendarView},
+    mail::MailPreview,
+    ui::{FilterGroup, Palette, ThemeMode, WorkspaceAssets},
+};
 
 use self::chat_row::Sample;
 
@@ -33,11 +40,12 @@ const CHECK_SHIFT: f32 = 12.;
 /// Сцена одного рабочего компонента на фиксированных данных.
 #[derive(Clone, Copy)]
 enum Scene {
-    ChatRow,           // Строка каталога из набора UI-02.
-    PersonRow,         // Состояния карточки человека.
-    ChannelFilter,     // Четыре фильтра с выбранной средней вкладкой.
-    ChannelFilterEdge, // Выбранный сегмент примыкает к внешнему углу.
-    ChannelDialog,     // Общая карточка модалки с полями и кнопками.
+    ChatRow,                // Строка каталога из набора UI-02.
+    PersonRow,              // Состояния карточки человека.
+    ChannelFilter,          // Четыре фильтра с выбранной средней вкладкой.
+    ChannelFilterEdge,      // Выбранный сегмент примыкает к внешнему углу.
+    ChannelDialog,          // Общая карточка модалки с полями и кнопками.
+    Calendar(CalendarMode), // Календарь на фиксированных данных в размерах окна.
     #[cfg(debug_assertions)]
     NewChat(NewChatPreview), // Рабочий экран UI-19 на фиксированных данных.
 }
@@ -51,6 +59,9 @@ impl Scene {
             Self::ChannelFilter => "channel-filters",
             Self::ChannelFilterEdge => "channel-filters-edge",
             Self::ChannelDialog => "channel-dialog",
+            Self::Calendar(CalendarMode::Day) => "calendar-day",
+            Self::Calendar(CalendarMode::Week) => "calendar-week",
+            Self::Calendar(CalendarMode::Month) => "calendar-month",
             #[cfg(debug_assertions)]
             Self::NewChat(screen) => screen.id(),
         }
@@ -64,25 +75,30 @@ impl Scene {
             Self::ChannelFilter => "Фильтры каналов и архива с выделением «Без подписки».",
             Self::ChannelFilterEdge => "Скруглённая внешняя граница у выбранного крайнего фильтра.",
             Self::ChannelDialog => "Карточка диалога с заголовком, полями и рядом действий.",
+            Self::Calendar(CalendarMode::Day) => "Повестка дня и открытая карточка события.",
+            Self::Calendar(CalendarMode::Week) => "Недельная сетка с пересекающимися событиями.",
+            Self::Calendar(CalendarMode::Month) => "Месячная сетка и список событий.",
             #[cfg(debug_assertions)]
             Self::NewChat(screen) => screen.description(),
         }
     }
 
     /// Берёт исходную ширину компонента в логических пикселях.
-    fn width(self) -> f32 {
+    fn width(self, viewport_width: Pixels) -> Pixels {
         match self {
-            Self::ChatRow => chat_row::ROW_WIDTH,
-            Self::PersonRow | Self::ChannelFilter | Self::ChannelFilterEdge => 299.,
-            Self::ChannelDialog => 351.,
+            Self::ChatRow => px(chat_row::ROW_WIDTH),
+            Self::PersonRow | Self::ChannelFilter | Self::ChannelFilterEdge => px(299.),
+            Self::ChannelDialog => px(351.),
+            Self::Calendar(_) => viewport_width,
             #[cfg(debug_assertions)]
-            Self::NewChat(screen) => screen.width(),
+            Self::NewChat(screen) => px(screen.width()),
         }
     }
 
     /// Указывает фактическую рабочую палитру синтетического состояния.
     fn palette(self) -> &'static str {
         match self {
+            Self::Calendar(_) => "orange-warm",
             #[cfg(debug_assertions)]
             Self::NewChat(_) => "blue-cold",
             _ => "blue-mist",
@@ -93,6 +109,7 @@ impl Scene {
     fn fixture(self) -> &'static str {
         match self {
             Self::ChatRow => "UI-02",
+            Self::Calendar(_) => "CAL-005",
             Self::PersonRow
             | Self::ChannelFilter
             | Self::ChannelFilterEdge
@@ -110,6 +127,9 @@ const SCENES: &[Scene] = &[
     Scene::ChannelFilter,
     Scene::ChannelFilterEdge,
     Scene::ChannelDialog,
+    Scene::Calendar(CalendarMode::Day),
+    Scene::Calendar(CalendarMode::Week),
+    Scene::Calendar(CalendarMode::Month),
     #[cfg(debug_assertions)]
     Scene::NewChat(NewChatPreview::Catalog),
     #[cfg(debug_assertions)]
@@ -219,14 +239,15 @@ fn revision() -> Result<(String, bool)> {
 
 /// Вид сцены с датчиком фактических границ строки.
 struct View {
-    scene: Scene,                 // Компонент, который виден в окне.
-    theme: ThemeMode,             // Светлая или тёмная палитра.
-    filters: Option<FilterGroup>, // Состояние полосы в сценах фильтров.
-    chat_row: Option<Sample>,     // Исходный снимок для сцены каталога.
+    scene: Scene,                                 // Компонент, который виден в окне.
+    theme: ThemeMode,                             // Светлая или тёмная палитра.
+    filters: Option<FilterGroup>,                 // Состояние полосы в сценах фильтров.
+    chat_row: Option<Sample>,                     // Исходный снимок для сцены каталога.
+    calendar: Option<gpui::Entity<CalendarView>>, // Календарь со снимком из галереи.
     #[cfg(debug_assertions)]
     new_chat: Option<gpui::AnyView>, // Настоящий экран, собранный до первого кадра.
-    inset: f32,                   // Левый отступ контейнера строки.
-    painted: Rc<Cell<Option<Bounds<Pixels>>>>, // Границы, полученные на этапе рисования.
+    inset: f32,                                   // Левый отступ контейнера строки.
+    painted: Rc<Cell<Option<Bounds<Pixels>>>>,    // Границы, полученные на этапе рисования.
 }
 
 impl Render for View {
@@ -255,6 +276,11 @@ impl Render for View {
                 .into_any_element()
             }
             Scene::ChannelDialog => new_chat_components::modal(palette, window).into_any_element(),
+            Scene::Calendar(_) => self
+                .calendar
+                .clone()
+                .expect("данные календаря")
+                .into_any_element(),
             #[cfg(debug_assertions)]
             Scene::NewChat(_) => self
                 .new_chat
@@ -271,19 +297,23 @@ impl Render for View {
         .top_0()
         .left_0()
         .size_full();
+        let full_window = matches!(self.scene, Scene::Calendar(_));
+        let edge = if full_window { 0. } else { INSET };
+        let left = self.inset - INSET + edge;
         div()
             .size_full()
             .bg(palette.surface)
-            .pt(px(INSET))
-            .pl(px(self.inset))
-            .pr(px(INSET))
+            .when(full_window, |div| div.font_family("Inter"))
+            .pt(px(edge))
+            .pl(px(left))
+            .pr(px(edge))
             .child(
                 div()
                     .relative()
-                    .w(px(self.scene.width()))
+                    .w(self.scene.width(window.viewport_size().width))
                     .max_w_full()
-                    .when(is_sidebar(self.scene), |div| {
-                        div.h(window.viewport_size().height - px(2. * INSET))
+                    .when(full_window || is_sidebar(self.scene), |div| {
+                        div.h(window.viewport_size().height - px(2. * edge))
                     })
                     .child(component)
                     .child(ruler),
@@ -315,6 +345,9 @@ pub fn run() -> Result<()> {
     Application::new()
         .with_assets(WorkspaceAssets)
         .run(move |cx| {
+            if matches!(config.scene, Scene::Calendar(_)) {
+                MailPreview::configure(cx, Language::Ru, Some(config.theme == ThemeMode::Dark));
+            }
             let painted = Rc::new(Cell::new(None));
             let id = config.scene.id();
             let bounds = Bounds::centered(None, config.viewport, cx);
@@ -344,6 +377,12 @@ pub fn run() -> Result<()> {
                         theme: config.theme,
                         chat_row: matches!(config.scene, Scene::ChatRow)
                             .then(|| chat_row::fixture(config.theme)),
+                        calendar: match config.scene {
+                            Scene::Calendar(mode) => Some(cx.new(|cx| {
+                                CalendarView::new(calendar_fixture::fixture(mode, Language::Ru), cx)
+                            })),
+                            _ => None,
+                        },
                         inset: INSET,
                         painted: painted.clone(),
                     })

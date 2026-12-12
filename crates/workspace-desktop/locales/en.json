@@ -4,5 +4,33 @@
   },
   "settings": {
     "language": "Language"
+  },
+  "calendar": {
+    "day": "Day",
+    "week": "Week",
+    "month": "Month",
+    "today": "Today",
+    "tomorrow": "Tomorrow",
+    "upcoming": "Upcoming",
+    "past": "Past",
+    "meeting": "Meeting",
+    "more": "More",
+    "create_event": "＋  Create event",
+    "previous": "Previous",
+    "next": "Next",
+    "calendars": "Calendars",
+    "loading": "Loading schedule…",
+    "empty": "No events for this day",
+    "events": "Events",
+    "now": "Now",
+    "retry": "Retry",
+    "close": "Close",
+    "event_missing": "Event details are unavailable",
+    "error": {
+      "sessionUnavailable": "The calendar session is unavailable",
+      "forbidden": "You do not have access to this calendar",
+      "temporary": "Temporary calendar error. Please try again",
+      "unavailable": "The record is unavailable or the server returned an unknown response"
+    }
   }
 }

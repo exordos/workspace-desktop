@@ -2,6 +2,7 @@
 //! Здесь также собирается основная разметка окна из готовых компонентов.
 
 mod activity;
+mod calendar;
 mod dictation;
 mod encrypted_channel;
 mod history_positions;
@@ -27,6 +28,7 @@ use workspace_core::{
 };
 
 use activity::FavoritesLoad;
+use calendar::LiveCalendar;
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
@@ -161,6 +163,7 @@ pub(super) struct Client {
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
+    calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
     mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
@@ -298,6 +301,7 @@ impl Client {
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
             client.sync_mail(cx);
+            client.sync_calendar(cx);
             client.sidebar.update(cx, |_, cx| cx.notify());
             cx.notify();
         })
@@ -414,6 +418,7 @@ impl Client {
             policy_runtime_stopped: false,
             sidebar,
             mail: None,
+            calendar: None,
             mail_feedback: None,
             mail_background,
             sidebar_visible: true,
@@ -770,6 +775,7 @@ impl Client {
         });
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
@@ -936,6 +942,7 @@ impl Client {
         });
         self.sign_in = Some(form);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         self.sync_conversation_avatar_visibility(cx);
         log::debug!("event=workspace_add_account_opened");
         cx.notify();
@@ -953,6 +960,7 @@ impl Client {
             self.sync_right_panel_context(cx);
             self.sync_activity(cx);
             self.sync_mail(cx);
+            self.sync_calendar(cx);
             self.top_bar
                 .update(cx, |bar, cx| bar.set_section(section, cx));
             log::debug!("event=workspace_section_opened section={}", section.id());
@@ -967,7 +975,7 @@ impl Client {
             && self.sign_in.is_none()
             && self.licenses.is_none()
             && self.status().is_none()
-            && self.mail_session_status() == Some(SessionStatus::Active);
+            && self.selected_session_status() == Some(SessionStatus::Active);
         let Some(session) = self.shell.selected().filter(|_| visible) else {
             self.mail_feedback = None;
             self.mail = None;
@@ -1003,8 +1011,33 @@ impl Client {
         self.mail = Some(mail);
     }
 
-    /// Проверяет состояние выбранного входа по текущему, полному снимку оболочки.
-    fn mail_session_status(&self) -> Option<SessionStatus> {
+    /// Создаёт Calendar экран только для активного входа и видимого календарного раздела.
+    fn sync_calendar(&mut self, cx: &mut Context<Self>) {
+        let visible = self.section == TopBarSection::Calendar
+            && self.sign_in.is_none()
+            && self.licenses.is_none()
+            && self.status().is_none()
+            && self.selected_session_status() == Some(SessionStatus::Active);
+        let Some(session) = self.shell.selected().filter(|_| visible) else {
+            self.calendar = None;
+            return;
+        };
+        let language = super::preferences::Preferences::read(cx).language;
+        if let Some(calendar) = self
+            .calendar
+            .as_ref()
+            .filter(|calendar| calendar.read(cx).session() == session)
+        {
+            calendar.update(cx, |page, cx| page.set_language(language, cx));
+            return;
+        }
+        let runtime = self.runtime.clone();
+        let page = cx.new(|cx| LiveCalendar::new(runtime, session.clone(), language, cx));
+        self.calendar = Some(page);
+    }
+
+    /// Читает состояние выбранной сессии из полного снимка авторизации.
+    fn selected_session_status(&self) -> Option<SessionStatus> {
         let session = self.shell.selected()?;
         self.shell
             .accounts()
@@ -1026,6 +1059,7 @@ impl Client {
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         cx.notify();
     }
 
@@ -1037,6 +1071,7 @@ impl Client {
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         cx.notify();
         window.refresh();
     }
@@ -1536,6 +1571,20 @@ impl Client {
                 .p_4()
                 .child(label(palette, TextRole::Label, locale.tr(status)))
                 .into_any_element()
+        } else if let Some(calendar) = &self.calendar {
+            div()
+                .id("workspace-section-calendar")
+                .debug_selector(|| "workspace-section-calendar".to_owned())
+                .relative()
+                .track_focus(&self.main_zone)
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(calendar.clone())
+                .children(RightPanel::frame(&self.right_panel, palette, window, cx))
+                .into_any_element()
         } else if let Some(mail) = &self.mail {
             div()
                 .relative()
@@ -1551,7 +1600,7 @@ impl Client {
         } else if self.section != TopBarSection::Chats {
             let section = self.section;
             let title = if section == TopBarSection::Mail {
-                locale.tr(match self.mail_session_status() {
+                locale.tr(match self.selected_session_status() {
                     Some(SessionStatus::Restoring) => "mail.page.restoringSession",
                     Some(SessionStatus::TemporarilyUnavailable) => "mail.page.temporarySession",
                     Some(SessionStatus::SigningOut) => "mail.page.signingOut",

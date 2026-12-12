@@ -39,6 +39,7 @@ use workspace_core::{
         AccountRecord, AccountStore, Auth, SecretStore, SessionSnapshot, SessionStatus, StoreError,
     },
     bootstrap::{self, CatalogStartup, ChatCatalog, ChatLists},
+    calendar::CalendarClient,
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::{AvatarState, AvatarStore},
     iam_http::WorkspaceIamHttp,
@@ -249,6 +250,8 @@ impl RuntimeClient {
             let auth = Auth::new(iam, Arc::new(accounts), secrets);
             let mail =
                 MailClient::with_private_ca(auth.clone(), &ca).map_err(|_| StartupError::Worker)?;
+            let calendar = CalendarClient::with_private_ca(auth.clone(), &ca)
+                .map_err(|_| StartupError::Worker)?;
             let storage = Storage::open(directory.join("messenger.sqlite3"))
                 .map_err(|_| StartupError::Database)?;
             let encryption = ProfileEncryption::in_memory();
@@ -268,6 +271,7 @@ impl RuntimeClient {
                 storage,
                 Arc::new(messenger),
                 mail,
+                calendar,
                 sync,
                 |services| Runtime::new(services.sync.clone(), vec![services.messenger.clone()]),
             )?;
@@ -658,6 +662,7 @@ impl RuntimeEvents {
 pub struct WorkerServices {
     pub(super) drafts: Arc<super::composer::DraftBuffer>, // Локальный ввод, не привязанный к Entity окна.
     pub auth: Arc<Auth>, // Сессии и проверка поколения; окно держит только слабую ссылку для отмены входа.
+    pub(super) calendar: CalendarClient, // Чтение данных календаря в выбранном поколении.
     pub sync: Arc<Sync>, // История, счётчики, проверка целей и запись отправок.
     pub messenger: Arc<MessengerSource>, // Сетевые запросы к истории и разрешение адреса отправки.
     pub(super) mail: MailClient, // Чтение почтовых ящиков, папок и писем под тем же Auth.
@@ -763,6 +768,8 @@ impl WorkerParts {
         );
         let mail =
             MailClient::with_route(auth.clone(), &route).map_err(|_| StartupError::Worker)?;
+        let calendar =
+            CalendarClient::with_route(auth.clone(), &route).map_err(|_| StartupError::Worker)?;
         let storage = Storage::open(directory.join("messenger.sqlite3"))
             .map_err(|_| StartupError::Database)?;
         let encryption = if isolated {
@@ -808,10 +815,15 @@ impl WorkerParts {
             log::warn!("Не удалось открыть кэш вложений: {error}");
             Sync::new(auth.clone(), storage.clone())
         });
-        let mut parts =
-            Self::with_sync(auth, storage, Arc::new(messenger), mail, sync, |services| {
-                Runtime::new(services.sync.clone(), vec![services.messenger.clone()])
-            })?;
+        let mut parts = Self::with_sync(
+            auth,
+            storage,
+            Arc::new(messenger),
+            mail,
+            calendar,
+            sync,
+            |services| Runtime::new(services.sync.clone(), vec![services.messenger.clone()]),
+        )?;
         parts.services.folder_preferences = Arc::new(FolderPreferenceStore::open(&directory));
         parts.encryption = encryption;
         parts.cache_directory = Some(directory);
@@ -828,7 +840,8 @@ impl WorkerParts {
     ) -> Result<Self, StartupError> {
         let sync = Sync::new(auth.clone(), storage.clone());
         let mail = MailClient::new(auth.clone()).map_err(|_| StartupError::Worker)?;
-        Self::with_sync(auth, storage, messenger, mail, sync, runtime)
+        let calendar = CalendarClient::new(auth.clone()).map_err(|_| StartupError::Worker)?;
+        Self::with_sync(auth, storage, messenger, mail, calendar, sync, runtime)
     }
 
     /// Собирает сервисы вокруг того же профиля и выбранного источника событий.
@@ -837,6 +850,7 @@ impl WorkerParts {
         storage: Arc<Storage>,
         messenger: Arc<MessengerSource>,
         mail: MailClient,
+        calendar: CalendarClient,
         sync: Sync,
         runtime: impl FnOnce(&WorkerServices) -> Result<Runtime, RuntimeError>,
     ) -> Result<Self, StartupError> {
@@ -846,6 +860,7 @@ impl WorkerParts {
             drafts: Arc::default(),
             sync: Arc::new(sync),
             auth: Arc::new(auth),
+            calendar,
             messenger,
             mail,
             catalog: Arc::new(catalog),

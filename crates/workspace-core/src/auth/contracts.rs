@@ -143,6 +143,7 @@ pub struct LoginAttempt {
 pub enum Service {
     Messenger, // Мессенджер Workspace.
     Mail,      // Почта Workspace.
+    Calendar,  // Календарь Workspace.
 }
 
 /// Состояния, через которые проходит сессия аккаунта.

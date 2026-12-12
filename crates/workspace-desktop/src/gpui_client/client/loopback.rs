@@ -1,6 +1,7 @@
 //! Проверяет путь от окна через каталог и очередь до локального HTTPS/WSS-сервера.
 
 mod activity_drafts;
+mod calendar;
 mod calls;
 mod composer_attachments;
 mod drafts;
@@ -359,9 +360,10 @@ impl DetailsFixture {
 /// Записывает наблюдения сервера о готовности подключений и принятой отправке.
 #[derive(Default)]
 struct Received {
-    mail: Option<mail::Fixture>, // Почтовые ящики и управляемые ответы страниц.
+    calendar: Option<calendar::Fixture>, // Каталоги и управляемые ответы периода Calendar.
+    mail: Option<mail::Fixture>,         // Почтовые ящики и управляемые ответы страниц.
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
-    media: Option<media::Fixture>, // Карточка фото из обычного сообщения и наблюдения HTTPS.
+    media: Option<media::Fixture>,       // Карточка фото из обычного сообщения и наблюдения HTTPS.
     composer_attachments: Option<composer_attachments::Fixture>, // Multipart, удаление и отправка вложений.
     stickers: Option<stickers::Fixture>, // Каталог, медиа и сообщения со стикерами.
     drafting: Option<drafts::Fixture>,   // Сообщения и задержка проверки цитаты для черновиков.
@@ -550,7 +552,8 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.topic.is_some()
             || state.protected_wire.is_some()
             || state.new_chats.is_some()
-            || state.mail.is_some();
+            || state.mail.is_some()
+            || state.calendar.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
@@ -658,12 +661,18 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.topic.is_some()
                 || state.protected_wire.is_some()
                 || state.new_chats.is_some()
+                || state.calendar.is_some()
                 || state.mail.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
+    if let Some(calendar) = &state.calendar
+        && calendar::handles(path)
+    {
+        return calendar.respond(request, user).await;
+    }
     if let Some(mail) = &state.mail
         && mail::handles(path)
     {

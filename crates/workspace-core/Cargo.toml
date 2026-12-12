@@ -6,6 +6,7 @@ publish = false
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 futures = "0.3"
 hpke = { version = "=0.14.1", default-features = false, features = ["chacha", "x25519"] }
 # Tungstenite logs raw handshake headers and frame data at TRACE.

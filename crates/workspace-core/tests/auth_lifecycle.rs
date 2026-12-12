@@ -27,6 +27,8 @@ use workspace_core::sync::{
 
 #[path = "support/background_baseline.rs"]
 mod background_baseline;
+#[path = "support/calendar.rs"]
+mod calendar;
 #[path = "support/catalog_revocation.rs"]
 mod catalog_revocation;
 #[path = "support/direct_history.rs"]
