@@ -1,6 +1,11 @@
 //! Выполняет действия над подтверждённой строкой истории.
 //! Проверяет сессию перед запросом и связывает серверную квитанцию с этим входом.
 
+mod stars;
+
+pub use stars::StarError;
+pub(in crate::messenger) use stars::StarRequests;
+
 use thiserror::Error;
 use uuid::Uuid;
 

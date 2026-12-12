@@ -459,6 +459,7 @@ mod tests {
     fn deletion_target_belongs_to_the_owner_and_open_scope() {
         let author = Uuid::from_u128(1);
         let mut row = HistoryMessage {
+            starred: None,
             read: None,
             id: Uuid::from_u128(2),
             stream_id: Uuid::from_u128(3),

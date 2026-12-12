@@ -15,6 +15,7 @@ const STREAM: Uuid = Uuid::from_u128(1000);
 /// Создаёт читаемую серверную строку того же разговора.
 fn server_message(id: Uuid, body: &str, own: bool, seconds: &str) -> HistoryMessage {
     HistoryMessage {
+        starred: None,
         read: None,
         id,
         stream_id: STREAM,

@@ -1,6 +1,7 @@
 //! Проверяет путь от окна через каталог и очередь до локального HTTPS/WSS-сервера.
 
 mod activity_drafts;
+mod activity_stars;
 mod calendar;
 mod calls;
 mod composer_attachments;
@@ -380,6 +381,7 @@ struct Received {
     stickers: Option<stickers::Fixture>, // Каталог, медиа и сообщения со стикерами.
     polls: Option<polls::Fixture>,       // Отказ, подтверждение и событие создания опроса.
     drafting: Option<drafts::Fixture>,   // Сообщения и задержка проверки цитаты для черновиков.
+    stars: Option<activity_stars::Fixture>, // Личная отметка сообщения и её события.
     server_drafts: Option<activity_drafts::Fixture>, // Страницы, чтение и удаление серверных черновиков.
     encrypted_history: bool,                         // Штатный каталог и история защищённой лички.
     fragment_forward: Option<fragment_forward::Fixture>, // Снимок и отправка защищённого фрагмента.
@@ -621,6 +623,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         {
             live = Some((fixture.live.subscribe(), false));
         }
+        if user == USER
+            && let Some(fixture) = &state.stars
+        {
+            live = Some((fixture.live.subscribe(), false));
+        }
         if user == PEER
             && let Some(fixture) = &state.shared
         {
@@ -762,6 +769,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && let Some(response) = drafts.response(&request, user)
     {
         return response;
+    }
+    if let Some(stars) = &state.stars
+        && stars.handles(&request)
+    {
+        return stars.response(request, user, peer).await;
     }
     // У активности тот же URL, что у истории, но отдельные фильтры и ответы фикстуры.
     if path == MESSAGES

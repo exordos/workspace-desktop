@@ -255,6 +255,7 @@ mod tests {
         let [stream, topic, key, author] = [(); 4].map(|()| Uuid::new_v4());
         let rows =
             ["1970-01-01T00:00:02.321Z", "1970-01-01T00:00:04Z"].map(|time| HistoryMessage {
+                starred: None,
                 read: None,
                 reactions: Vec::new(),
                 id: Uuid::new_v4(),
@@ -331,6 +332,7 @@ mod tests {
         };
         let rows = (1..=68)
             .map(|id| HistoryMessage {
+                starred: None,
                 read: None,
                 reactions: Vec::new(),
                 id: Uuid::from_u128(id),

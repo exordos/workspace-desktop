@@ -18,8 +18,11 @@ use crate::{
 };
 
 mod read;
+mod stars;
 pub(crate) use read::{HistoryReadFence, HistoryReadGuard, HistoryReadRow};
 pub(super) use read::{apply_read_event, forget_read, reset_read, write_read};
+pub(crate) use stars::{HistoryStarFence, StarConfirmation};
+pub(super) use stars::{apply_star_event, forget_star};
 
 const MEDIA_PROJECTION_CONFLICT: i64 = 1;
 const MEDIA_PROJECTION_CURRENT: i64 = 4;
@@ -114,6 +117,7 @@ pub struct HistoryMessage {
     pub metadata: HistoryMetadata,       // Автор и серверное время.
     pub reactions: Vec<MessageReaction>, // Счётчики и выбранные реакции владельца.
     pub read: Option<bool>, // Флаг текущего пользователя. None, если сервер его ещё не передал.
+    pub starred: Option<bool>, // Личная отметка владельца. None в старом или неполном снимке.
 }
 
 impl HistoryMessage {
@@ -325,6 +329,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), StorageError> {
         )?;
     }
     read::init(connection)?;
+    stars::init(connection)?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS history_messages_stream_order
             ON sync_messages(account_id, server, organization_id, project_id, user_id, stream_id, created_at, message_id);
@@ -1312,6 +1317,23 @@ fn save_snapshot(
         if let Some(read) = message.read {
             write_read(connection, owner, message.id, read, revision, Some(guard))?;
         }
+        if let Some(starred) = message.starred {
+            stars::write_star(
+                connection,
+                owner,
+                crate::messenger::message_actions::MessageTarget {
+                    scope: HistoryScope {
+                        stream_id: message.stream_id,
+                        topic_id: Some(message.topic_id),
+                    },
+                    topic_id: message.topic_id,
+                    message_id: message.id,
+                },
+                starred,
+                revision,
+                Some(guard),
+            )?;
+        }
     }
     record_revision(connection, owner, &id, revision, false, Some(cursor))?;
     mark_media_indexed(connection, owner, &id)
@@ -1325,9 +1347,11 @@ fn read_members(
 ) -> Result<Vec<HistoryMessage>, StorageError> {
     let mut query = connection.prepare(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM history_members JOIN sync_messages USING (account_id, server, organization_id, project_id, user_id, message_id)
          LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5
            AND window_id = ?6 ORDER BY created_at, message_id",
     )?;
@@ -1357,6 +1381,7 @@ struct HistoryRecord {
     reactions: Vec<MessageReaction>, // Сохранённые группы реакций.
     native_source: Option<bool>,     // Подтверждённый тип источника.
     read: Option<bool>,              // Последний известный флаг чтения.
+    starred: Option<bool>,           // Последняя известная личная отметка.
 }
 
 impl TryFrom<HistoryRecord> for HistoryMessage {
@@ -1379,6 +1404,7 @@ impl TryFrom<HistoryRecord> for HistoryMessage {
             },
             reactions: record.reactions,
             read: record.read,
+            starred: record.starred,
         })
     }
 }
@@ -1396,6 +1422,7 @@ fn history_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
         reactions: read_reactions_column(row, 10)?,
         native_source: row.get(11)?,
         read: row.get(12)?,
+        starred: row.get(13)?,
     })
 }
 
@@ -1599,8 +1626,10 @@ fn history_message(
 ) -> Result<Option<HistoryMessage>, StorageError> {
     let current = connection.query_row(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM sync_messages LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
            AND project_id = ?4 AND user_id = ?5 AND message_id = ?6
            AND stream_id IS NOT NULL AND topic_id IS NOT NULL AND created_at IS NOT NULL",
@@ -1623,8 +1652,10 @@ pub(super) fn latest_catalog_message(
     };
     let mut query = connection.prepare_cached(&format!(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM sync_messages LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3 AND project_id = ?4
            AND user_id = ?5 AND stream_id = ?6 AND created_at IS NOT NULL AND {topic_filter}
          ORDER BY created_at DESC, message_id DESC"
@@ -1710,6 +1741,7 @@ fn encrypted_edit_version(
 pub(super) fn reset(connection: &Connection, owner: &OwnerContext) -> Result<(), StorageError> {
     advance(connection, owner, true)?;
     reset_read(connection, owner)?;
+    stars::reset_star(connection, owner)?;
     for table in ["history_windows", "history_changes"] {
         connection.execute(
             &format!(
@@ -1791,6 +1823,7 @@ pub(super) fn before_change(
             message,
             placement,
             reactions,
+            starred,
         } => {
             let stored = message_revision(connection, owner, &message.id)?;
             if stored.deleted {
@@ -1800,7 +1833,7 @@ pub(super) fn before_change(
                 }
                 return Ok(HistoryEventEffect::Reconcile);
             }
-            let same_body = if stored.snapshot || reactions.is_some() {
+            let same_body = if stored.snapshot || reactions.is_some() || starred.is_some() {
                 let (body, key_id) = message.body.storage_parts();
                 let (service, canonical) = message.body.key_service_parts()?;
                 let same_body: bool = connection.query_row(
@@ -1819,7 +1852,9 @@ pub(super) fn before_change(
                 false
             };
             if same_body
-                && (reactions.is_some() || matches!(message.body, MessageBody::Encrypted { .. }))
+                && (reactions.is_some()
+                    || starred.is_some()
+                    || matches!(message.body, MessageBody::Encrypted { .. }))
             {
                 // Событие со счётчиками может повторить прежнее тело. Цитаты и вложения остаются доступны.
                 return Ok(HistoryEventEffect::Known);
@@ -2047,6 +2082,7 @@ mod tests {
     /// Создаёт сообщение с заданным серверным временем.
     fn message(scope: HistoryScope, id: u128, timestamp: &str) -> HistoryMessage {
         HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: Uuid::from_u128(id),
@@ -2088,6 +2124,118 @@ mod tests {
             panic!("новое окно должно сохраниться")
         };
         id
+    }
+
+    /// Флаг защищён от поздней страницы, а конфликтующая квитанция требует сверки.
+    #[test]
+    fn history_stars_preserve_later_confirmations_and_isolate_owners() {
+        use crate::messenger::message_actions::MessageTarget;
+
+        let storage = Storage::in_memory().unwrap();
+        let first = owner("a");
+        let second = owner("b");
+        let (_, topic) = scopes();
+        let mut row = message(topic, 10, "2026-01-01T10:00:00Z");
+        row.starred = Some(false);
+        let target = MessageTarget {
+            scope: topic,
+            topic_id: row.topic_id,
+            message_id: row.id,
+        };
+        let window = new_window(&storage, &first, topic, std::slice::from_ref(&row));
+        let other_window = new_window(&storage, &second, topic, std::slice::from_ref(&row));
+        let page_before_action = storage
+            .prepare_history_page(&first, topic, HistoryPageTarget::New)
+            .unwrap()
+            .unwrap();
+        let before = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, before)
+                .unwrap(),
+            StarConfirmation::Applied
+        ));
+        assert!(matches!(
+            storage
+                .save_history_page(
+                    &first,
+                    page_before_action,
+                    std::slice::from_ref(&row),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End
+                    },
+                )
+                .unwrap(),
+            HistoryPageOutcome::Saved(_)
+        ));
+
+        let read = |owner: &OwnerContext, id| {
+            storage
+                .history_window(owner, topic, id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .remove(0)
+        };
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert_eq!(read(&first, window).body, row.body);
+        assert_eq!(read(&second, other_window).starred, Some(false));
+
+        let before = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        let edit = HistoryChange::Edit {
+            message: Message {
+                id: row.id.to_string(),
+                body: row.body.clone(),
+            },
+            placement: Some(MessagePlacement {
+                stream_id: row.stream_id.to_string(),
+                topic_id: row.topic_id.to_string(),
+            }),
+            reactions: None,
+            starred: Some(false),
+        };
+        let saved = storage
+            .apply(
+                &first,
+                SOURCE_ID,
+                &Cursor {
+                    epoch_generation: "epoch".into(),
+                    epoch_version: 1,
+                },
+                EventWrite {
+                    history: Some(&edit),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(saved.star_message, Some((row.id, false)));
+        assert!(!saved.history_changed);
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, before)
+                .unwrap(),
+            StarConfirmation::Reconcile
+        ));
+        assert_eq!(read(&first, window).starred, Some(false));
+        let after = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, after)
+                .unwrap(),
+            StarConfirmation::Applied
+        ));
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert_eq!(read(&second, other_window).starred, Some(false));
     }
 
     /// Запоздалая страница и сверка не отменяют точный флаг из более свежего события.
@@ -2371,6 +2519,7 @@ mod tests {
                 stream_id: original.stream_id.to_string(),
                 topic_id: topic.to_string(),
             }),
+            starred: None,
             reactions: Some(vec![MessageReaction {
                 emoji: "heart".into(),
                 count: 10,
@@ -2463,6 +2612,7 @@ mod tests {
         assert!(storage.matches_markdown_edit(&a, &original).unwrap());
         assert!(!storage.matches_markdown_edit(&b, &original).unwrap());
         let change = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: original.id.to_string(),
@@ -2571,6 +2721,7 @@ mod tests {
         };
         newer.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:07Z");
         let change = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: original.id.to_string(),
@@ -2673,6 +2824,7 @@ mod tests {
             2,
             EventWrite {
                 history: Some(&HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: created.clone(),
                     placement: Some(address),
@@ -3025,6 +3177,7 @@ mod tests {
             4,
             EventWrite {
                 history: Some(&HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: creation.clone(),
                     placement: None,
@@ -3200,6 +3353,7 @@ mod tests {
         };
 
         let stale_edit = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: base.id.to_string(),

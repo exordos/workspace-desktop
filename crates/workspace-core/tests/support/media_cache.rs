@@ -527,6 +527,7 @@ async fn protected_original_and_attachment_use_exact_key_and_cancel_without_inde
                     epoch_version: 1,
                 },
                 change: HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: Message {
                         id: ANCHOR.to_string(),
@@ -700,6 +701,7 @@ async fn protected_preview_tracks_committed_file_and_message_after_reader_is_dro
                     epoch_version: 3,
                 },
                 change: HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: Message {
                         id: NEWER.to_string(),
@@ -756,6 +758,7 @@ async fn protected_quote_rejects_realtime_edit_before_and_during_old_rest_respon
                         epoch_version: 1,
                     },
                     change: HistoryChange::Edit {
+                        starred: None,
                         reactions: None,
                         message: Message {
                             id: NEWER.to_string(),
@@ -1181,6 +1184,7 @@ async fn media_cache_rejects_stale_snapshot_link_after_message_edit() {
                     epoch_version: 1,
                 },
                 change: HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: Message {
                         id: NEWER.to_string(),

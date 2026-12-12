@@ -109,6 +109,7 @@ struct Row {
     body: Rc<Body>,       // Данные обычного тела из снимка; не зависят от координаты строки.
     encrypted: Option<EncryptedPresentation>, // Состояние E2EE; None для обычной строки.
     service: Option<KeyServiceRow>, // Видимая часть служебного сообщения без криптографического тела.
+    starred: bool,                  // Личная отметка владельца на подтверждённой строке.
     poll: Option<serde_json::Value>, // Подтверждённое тело опроса для отдельного бабла.
     retry_send: Option<Uuid>, // Канонический UUID защищённой попытки, которую можно повторить.
     plain_text: bool,         // Обычное текстовое содержимое без зависимости от других строк.
@@ -1015,6 +1016,28 @@ impl Viewport {
             .borrow()
             .get(&id)
             .is_some_and(|bounds| bounds.intersects(&self.list.viewport_bounds()))
+    }
+
+    /// Обновляет отметку без пересоздания тела строки и её загрузчиков.
+    pub(super) fn set_message_star(&mut self, id: Uuid, starred: bool) {
+        if let Some(message) = self.sent.iter_mut().find(|message| message.id == id) {
+            message.starred = Some(starred);
+        }
+        let Some(&index) = self.index.get(&id) else {
+            return;
+        };
+        let row = &self.rows[index];
+        if row.confirmed() && row.starred != starred {
+            Rc::make_mut(&mut self.rows)[index].starred = starred;
+            self.invalidate_row_height(id);
+        }
+    }
+
+    /// Считывает состояние значка из текущей строки viewport, которую использует отрисовка.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_message_starred(&self, id: Uuid) -> Option<bool> {
+        let row = &self.rows[*self.index.get(&id)?];
+        row.confirmed().then_some(row.starred)
     }
 
     /// Просит GPUI заново измерить строку, сохраняя текущий индекс и смещение внутри него.
@@ -2023,10 +2046,19 @@ fn message_row(
             questions,
         }
         .render(message, palette, controls.locale, false, |_, _, _| {});
-        return (
-            bubble.debug_selector(move || format!("history-message-{id}")),
-            None,
-        );
+        let bubble = if row.starred {
+            div()
+                .child(bubble)
+                .child(message_star_badge(palette, controls.locale))
+        } else {
+            bubble
+        }
+        .debug_selector(move || format!("history-message-{id}"));
+        let bubble = match controls.reply.as_ref().filter(|_| row.confirmed()) {
+            Some(reply) => div().child(reply.row(id, bubble)),
+            None => bubble,
+        };
+        return (bubble, None);
     }
     let author = row.author_profile(peer, controls).map_or_else(
         || controls.locale.tr("desktop.messenger.participant").into(),
@@ -2435,6 +2467,18 @@ fn message_row(
             .into_any_element(),
         )
     });
+    let accessory = if row.starred {
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .children(accessory)
+                .child(message_star_badge(bubble_palette, controls.locale))
+                .into_any_element(),
+        )
+    } else {
+        accessory
+    };
     let parts = row
         .body
         .caption
@@ -2710,6 +2754,20 @@ fn message_row(
         );
     let text_layout = text_layout.map(|layout| BubbleTextLayout { layout });
     (message, text_layout)
+}
+
+/// Показывает подтверждённую личную отметку у нижнего края пузыря.
+fn message_star_badge(palette: Palette, language: Language) -> Stateful<Div> {
+    let caption = SharedString::from(language.tr("message.starred"));
+    div()
+        .id("history-message-star")
+        .debug_selector(|| "history-message-star".into())
+        .ml_auto()
+        .w(px(16.))
+        .flex()
+        .justify_end()
+        .child(Icon::Star.element(px(14.), palette.message_time))
+        .tooltip(move |_, cx| tooltip(palette, caption.clone(), cx))
 }
 
 /// Рисует карточку звонка в сообщении и оставляет метаданные справа в нижней строке.
@@ -4472,6 +4530,7 @@ fn build_rows(
                 body,
                 encrypted,
                 service,
+                starred: in_history && message.starred == Some(true),
                 poll: match &message.body {
                     MessageBody::Poll(payload) => Some(payload.clone()),
                     _ => None,
@@ -4531,6 +4590,7 @@ fn build_rows(
                         body,
                         encrypted: state,
                         service: None,
+                        starred: false,
                         poll: None,
                         retry_send,
                         plain_text: false,

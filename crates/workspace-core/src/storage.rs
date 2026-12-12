@@ -22,7 +22,7 @@ pub use drafts::{
 pub use folders::FolderChange;
 pub(crate) use history::{
     ConfirmedEdit, EncryptedEditVersion, HistoryPageGuard, HistoryReadFence, HistoryReadGuard,
-    HistoryReadRow,
+    HistoryReadRow, HistoryStarFence, StarConfirmation,
 };
 pub use history::{
     HistoryDirection, HistoryEdge, HistoryMessage, HistoryMetadata, HistoryPageEdges,
@@ -192,6 +192,7 @@ pub enum HistoryChange {
         message: Message,                        // Новое содержимое существующего сообщения.
         placement: Option<MessagePlacement>,     // Адрес из снимка, если сервер его передал.
         reactions: Option<Vec<MessageReaction>>, // Полный снимок реакций, если присутствует.
+        starred: Option<bool>,                   // Личная отметка владельца события.
     },
     RemoveMessage(String), // UUID удалённого или больше не поддерживаемого сообщения.
     RemoveStream(String),  // UUID стрима, доступ к которому потерян.
@@ -239,12 +240,13 @@ pub enum ApplyOutcome {
 
 /// Результаты одной транзакции. Помогают опубликовать только записанные изменения.
 pub(crate) struct AppliedEvent {
-    pub outcome: ApplyOutcome,          // Была ли сохранена позиция источника.
-    pub message_inserted: bool,         // Появилась ли новая строка с сообщением.
-    pub unread_changed: bool,           // Изменилось ли число непрочитанных.
-    pub send_confirmed: bool,           // Закрыта ли строка очереди отправки.
-    pub avatar_changed: Vec<Uuid>,      // Пользователи, чьи фото или состояния сверки изменились.
-    pub history_changed: bool,          // Лента должна применить событие или сверить спорное тело.
+    pub outcome: ApplyOutcome,     // Была ли сохранена позиция источника.
+    pub message_inserted: bool,    // Появилась ли новая строка с сообщением.
+    pub unread_changed: bool,      // Изменилось ли число непрочитанных.
+    pub send_confirmed: bool,      // Закрыта ли строка очереди отправки.
+    pub avatar_changed: Vec<Uuid>, // Пользователи, чьи фото или состояния сверки изменились.
+    pub history_changed: bool,     // Лента должна применить событие или сверить спорное тело.
+    pub star_message: Option<(Uuid, bool)>, // Новая отметка владельца и её публичный UUID.
     pub reaction_message: Option<Uuid>, // Строка с обновлёнными группами реакций.
     pub read_scopes: Vec<HistoryScope>, // Темы, в которых обновились флаги известных строк.
     pub count_read_scope: Option<HistoryScope>, // Снижение счётчика требует сверить флаги области.
@@ -585,6 +587,7 @@ impl Storage {
             "DELETE FROM history_windows;
              DELETE FROM history_changes;
              DELETE FROM history_read_flags;
+             DELETE FROM history_star_flags;
              DELETE FROM sync_messages;
              DELETE FROM messenger_notification_targets;
              DELETE FROM messenger_unread;
@@ -720,6 +723,7 @@ impl Storage {
                     avatar_changed: Vec::new(),
                     history_changed: false,
                     reaction_message: None,
+                    star_message: None,
                     read_scopes: Vec::new(),
                     count_read_scope: None,
                 });
@@ -736,6 +740,7 @@ impl Storage {
             match history::before_change(&transaction, owner, history)? {
                 history::HistoryEventEffect::Write => {
                     history::forget_read(&transaction, owner, history)?;
+                    history::forget_star(&transaction, owner, history)?;
                     apply_history(&transaction, owner, history)?;
                     if source == crate::messenger::SOURCE_ID {
                         apply_media_history(&transaction, owner, history)?;
@@ -747,6 +752,36 @@ impl Storage {
             }
         } else {
             false
+        };
+        let star_message = if source == crate::messenger::SOURCE_ID
+            && let Some(HistoryChange::Edit {
+                message,
+                placement: Some(placement),
+                starred: Some(starred),
+                ..
+            }) = change.history
+            && let (Ok(message_id), Ok(stream_id), Ok(topic_id)) = (
+                message.id.parse::<Uuid>(),
+                placement.stream_id.parse::<Uuid>(),
+                placement.topic_id.parse::<Uuid>(),
+            )
+            && ![message_id, stream_id, topic_id].iter().any(Uuid::is_nil)
+            && history::apply_star_event(
+                &transaction,
+                owner,
+                crate::messenger::message_actions::MessageTarget {
+                    scope: HistoryScope {
+                        stream_id,
+                        topic_id: Some(topic_id),
+                    },
+                    topic_id,
+                    message_id,
+                },
+                *starred,
+            )? {
+            Some((message_id, *starred))
+        } else {
+            None
         };
         let mut reaction_message = None;
         if source == crate::messenger::SOURCE_ID {
@@ -995,6 +1030,7 @@ impl Storage {
             send_confirmed,
             avatar_changed,
             history_changed,
+            star_message,
             reaction_message,
             read_scopes,
             count_read_scope,
@@ -1699,6 +1735,7 @@ mod tests {
             body: PreparedSendBody::Markdown("sent".into()),
         };
         let response = HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: entry.public_id,
@@ -1808,6 +1845,7 @@ mod tests {
         create(2).unwrap();
         assert!(storage.claimed_sends(&owner).unwrap().is_empty());
         let edited = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: message(&sent.id, "edited"),
             placement: Some(address.clone()),
@@ -1865,6 +1903,7 @@ mod tests {
             body: PreparedSendBody::Markdown("sent".into()),
         };
         let response = HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: entry.public_id,
@@ -1942,6 +1981,7 @@ mod tests {
         );
 
         let edit = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: message(&sent.id, "edited"),
             placement: Some(address),

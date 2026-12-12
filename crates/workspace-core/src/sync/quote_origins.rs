@@ -296,6 +296,7 @@ mod tests {
     /// Создаёт обычный снимок с известным либо отсутствующим временем правки.
     fn snapshot(id: Uuid, body: &str, updated: Option<&str>) -> QuoteOrigin {
         QuoteOrigin::from_message(&HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id,

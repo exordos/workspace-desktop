@@ -720,6 +720,9 @@ impl MessengerSource {
                             && message.stream_id == anchor.stream_id
                             && message.topic_id == anchor.topic_id
                             && message.body == anchor.body
+                            && anchor
+                                .starred
+                                .is_none_or(|starred| message.starred == Some(starred))
                     })
             })
         {

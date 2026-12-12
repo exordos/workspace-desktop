@@ -150,6 +150,7 @@ fn key_service_sync_emits_scoped_durable_placement_without_notification() {
         updated_at: None,
     };
     let row = HistoryMessage {
+        starred: None,
         read: None,
         reactions: Vec::new(),
         id: next_public,

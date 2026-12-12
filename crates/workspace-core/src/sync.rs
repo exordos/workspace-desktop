@@ -34,10 +34,10 @@ use crate::{
         DraftVersion, DraftWriteOutcome, EncryptedEditVersion, EventReadMarks, EventWrite,
         FolderChange, HistoryChange, HistoryMessage, HistoryMetadata, HistoryPageEdges,
         HistoryPageGuard, HistoryPageOutcome, HistoryPageTarget, HistoryReadFence,
-        HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryTime, HistoryWindow,
-        KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage, KeyServicePayload,
-        Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft, PreparedSend,
-        PreparedSendBody, Storage, StorageError,
+        HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryStarFence, HistoryTime,
+        HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage,
+        KeyServicePayload, Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft,
+        PreparedSend, PreparedSendBody, StarConfirmation, Storage, StorageError,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -97,6 +97,10 @@ pub enum SyncChange {
     },
     HistoryMessageReactionsChanged {
         message_id: Uuid, // UUID строки с изменившимися реакциями.
+    },
+    HistoryMessageStarChanged {
+        message_id: Uuid, // Публичный UUID размещения для обновления ленты и списка.
+        starred: bool,    // Подтверждённая личная отметка этого владельца.
     },
     HistoryReadChanged {
         scope: HistoryScope, // Тема или окно, где изменились сохранённые флаги чтения.
@@ -815,6 +819,45 @@ impl Sync {
                 );
             }
             Ok(())
+        })?
+    }
+
+    /// Снимает версию размещения перед запросом от того же владельца и входа.
+    pub(crate) fn prepare_message_star(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: crate::messenger::message_actions::MessageTarget,
+    ) -> Result<Option<HistoryStarFence>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.prepare_message_star(owner, target)?)
+        })?
+    }
+
+    /// Применяет подтверждение флага и сообщает ленте и коллекции отмеченных сообщений.
+    pub(crate) fn confirm_message_star(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: crate::messenger::message_actions::MessageTarget,
+        starred: bool,
+        before: HistoryStarFence,
+    ) -> Result<StarConfirmation, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let outcome = self
+                .storage
+                .confirm_message_star(owner, target, starred, before)?;
+            if matches!(outcome, StarConfirmation::Applied) {
+                self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageStarChanged {
+                        message_id: target.message_id,
+                        starred,
+                    },
+                );
+            }
+            Ok(outcome)
         })?
     }
 
@@ -1553,6 +1596,16 @@ impl Sync {
             if saved.outcome == ApplyOutcome::Applied && source == crate::messenger::SOURCE_ID {
                 if let Event::MailChanged { change, .. } = &event {
                     self.publish(owner, generation, SyncChange::MailChanged(*change));
+                }
+                if let Some((message_id, starred)) = saved.star_message {
+                    self.publish(
+                        owner,
+                        generation,
+                        SyncChange::HistoryMessageStarChanged {
+                            message_id,
+                            starred,
+                        },
+                    );
                 }
                 if let Some(message_id) = saved.reaction_message {
                     self.publish(

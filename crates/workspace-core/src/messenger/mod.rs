@@ -64,6 +64,7 @@ pub struct MessengerSource {
     chat_encryption: Option<encrypted_send::ChatEncryption>, // Локальные ключи этого профиля.
     self_chat_requests: activity::SelfChatRequests, // Общий запрос «Избранного» одного входа.
     reaction_requests: reactions::ReactionRequests, // Активные команды переключения реакций.
+    star_requests: message_actions::StarRequests, // Активные команды личных отметок.
     read_requests: read::ReadRequests, // Заявки на чтение в исходных сессиях и темах.
     zulip_updates: external_accounts::ZulipUpdateRequests, // Текущие обновления данных Zulip по входам.
 }
@@ -104,6 +105,7 @@ impl MessengerSource {
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
+            star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
         })
@@ -128,6 +130,7 @@ impl MessengerSource {
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
+            star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
         })

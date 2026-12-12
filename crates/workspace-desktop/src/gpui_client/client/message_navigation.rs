@@ -220,7 +220,8 @@ impl Client {
             None | Some(SyncChange::MessengerReset) => true,
             Some(
                 SyncChange::HistoryMessageChanged { .. }
-                | SyncChange::HistoryMessageReactionsChanged { .. },
+                | SyncChange::HistoryMessageReactionsChanged { .. }
+                | SyncChange::HistoryMessageStarChanged { .. },
             ) => true,
             Some(SyncChange::QuoteOriginChanged { message_id }) => *message_id == request.id,
             Some(

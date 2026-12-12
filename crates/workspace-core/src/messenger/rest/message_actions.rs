@@ -8,7 +8,7 @@ use crate::{
     context::OwnerContext,
     messenger::{
         history::OpenHistoryError,
-        message_actions::{DeleteError, MessageTarget},
+        message_actions::{DeleteError, MessageTarget, StarError},
         send::SendError,
     },
     runtime::SourceError,
@@ -21,6 +21,62 @@ use super::{
 };
 
 impl RestClient {
+    /// Отправляет ровно один POST без тела и проверяет только целевой личный флаг.
+    pub(in crate::messenger) async fn set_message_star(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+        starred: bool,
+    ) -> Result<(), StarError> {
+        let action = if starred { "star" } else { "unstar" };
+        let mut url = workspace_origin(owner)?;
+        url.set_path(&format!(
+            "{MESSAGES_PATH}{}/actions/{action}/invoke",
+            target.message_id
+        ));
+        let response = self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(request_error)?;
+        match response.status() {
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => {
+                return Err(StarError::Rejected(response.status().as_u16()));
+            }
+            status => check_status(status)?,
+        }
+        let row: WireStarMessage = response.json().await.map_err(request_error)?;
+        if row.checked_star(owner, target)? != starred {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        Ok(())
+    }
+
+    /// Читает точный флаг после конфликтующей квитанции или события.
+    pub(in crate::messenger) async fn message_star(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+    ) -> Result<bool, SourceError> {
+        let response = self
+            .request(
+                owner,
+                token,
+                &format!("{MESSAGES_PATH}{}", target.message_id),
+            )?
+            .send()
+            .await
+            .map_err(request_error)?;
+        check_status(response.status())?;
+        let row: WireStarMessage = response.json().await.map_err(request_error)?;
+        row.checked_star(owner, target)
+    }
+
     /// Читает исходное нативное сообщение по подтверждённому размещению и проверяет автора.
     pub(in crate::messenger) async fn encrypted_edit_source(
         &self,
@@ -276,4 +332,33 @@ fn matches_native_edit_target(
         && row.source_name.as_deref() == Some("native")
         && row.payload.kind == kind
         && parse_uuid(&owner.user_id) == Some(row.author_uuid)
+}
+
+/// Поля квитанции, необходимые для подтверждения личного флага.
+#[derive(serde::Deserialize)]
+struct WireStarMessage {
+    uuid: Uuid,         // Публичный UUID размещения.
+    stream_uuid: Uuid,  // Стрим размещения.
+    topic_uuid: Uuid,   // Тема размещения.
+    project_id: String, // Проект проекции.
+    user_uuid: String,  // Владелец проекции.
+    starred: bool,      // Подтверждённое сервером состояние отметки.
+}
+
+impl WireStarMessage {
+    /// Сверяет владельца и размещение, не читая тело и другие поля из квитанции.
+    fn checked_star(
+        self,
+        owner: &OwnerContext,
+        target: MessageTarget,
+    ) -> Result<bool, SourceError> {
+        check_explicit_owner(owner, Some(&self.project_id), Some(&self.user_uuid))?;
+        if self.uuid != target.message_id
+            || self.stream_uuid != target.scope.stream_id
+            || self.topic_uuid != target.topic_id
+        {
+            return Err(SourceError::InvalidResponse);
+        }
+        Ok(self.starred)
+    }
 }

@@ -76,6 +76,7 @@ fn native_poll_message_uses_poll_bubble_in_history(cx: &mut TestAppContext) {
             updated_at: None,
             native_source: Some(true),
         },
+        starred: None,
         reactions: vec![],
         read: Some(true),
     };
@@ -1164,6 +1165,7 @@ fn editor_growth_preserves_reading_anchor_and_tail(cx: &mut TestAppContext) {
     let stream_id = ui.read(|app| view.read(app).address().route.scope.stream_id);
     let messages = (1..=60)
         .map(|index| HistoryMessage {
+            starred: None,
             read: None,
             id: Uuid::from_u128(index),
             stream_id,
@@ -1423,6 +1425,7 @@ fn keeps_unknown_delivery_and_deduplicates_after_confirmation(cx: &mut TestAppCo
     assert!(ui.debug_bounds("history-delivery-unknown").is_some());
 
     let confirmed = HistoryMessage {
+        starred: None,
         read: None,
         id: MESSAGE,
         stream_id: scope.stream_id,

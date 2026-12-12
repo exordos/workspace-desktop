@@ -1653,6 +1653,7 @@ fn protected_preview_after_commit(cx: &mut TestAppContext, change: PreviewInvali
                         topic_id: TOPIC.into(),
                     }),
                     reactions: None,
+                    starred: None,
                 },
             },
             if saving {

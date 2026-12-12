@@ -188,6 +188,7 @@ pub(super) fn messages() -> Vec<HistoryMessage> {
                     native_source: Some(true),
                 },
                 reactions,
+                starred: None,
                 read: Some(true),
             }
         })

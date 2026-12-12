@@ -1316,6 +1316,7 @@ struct WirePayload {
     source_name: Option<String>, // Источник сообщения. Первый срез показывает баннеры Workspace.
     is_own: Option<bool>,   // Признак, что владелец сам отправил сообщение.
     read: Option<bool>,     // Признак, что владелец уже прочитал сообщение.
+    starred: Option<bool>,  // Личная отметка владельца, если журнал передал её.
     author_uuid: Option<String>, // Идентификатор автора сообщения.
     stream_uuid: Option<String>, // Идентификатор разговора.
     topic_uuid: Option<String>, // Идентификатор темы внутри разговора.
@@ -1344,6 +1345,7 @@ pub(super) struct WireHistoryMessage {
     updated_at: Option<String>,             // Серверное время последней правки.
     source_name: Option<String>,            // Серверный носитель сообщения, если он известен.
     pub(super) read: Option<bool>, // Флаг чтения владельца. Старый снимок может его опускать.
+    starred: Option<bool>,         // Личная отметка владельца, если сервер передал её.
     payload: WireMessageBody,      // Формат и содержимое сообщения.
     reactions: Option<Value>,      // Число участников по ключу эмодзи.
     reaction_users: Option<Value>, // Полные списки участников небольших групп.
@@ -1460,6 +1462,7 @@ impl WireHistoryMessage {
                 })
                 .unwrap_or_default(),
             read: self.read,
+            starred: self.starred,
         }))
     }
 }
@@ -2206,6 +2209,7 @@ pub(super) fn wire_event(
                 change: HistoryChange::Edit {
                     message,
                     placement,
+                    starred: payload.starred,
                     reactions: value["payload"].get("reactions").and_then(|counts| {
                         reactions::aggregate(counts, value["payload"].get("reaction_users"), owner)
                     }),
@@ -2578,6 +2582,7 @@ mod tests {
         let mut update = message(100);
         update["action"] = json!("updated");
         update["payload"]["kind"] = json!("message.updated");
+        update["payload"]["starred"] = json!(true);
 
         assert_eq!(
             decode_page(vec![message(20), update], &owner, &cursor(3)).unwrap(),
@@ -2595,6 +2600,7 @@ mod tests {
                 Event::HistoryChanged {
                     cursor: cursor(100),
                     change: HistoryChange::Edit {
+                        starred: Some(true),
                         reactions: None,
                         message: Message {
                             id: "message-uuid".to_owned(),
@@ -2657,6 +2663,7 @@ mod tests {
                 Event::HistoryChanged {
                     cursor: cursor(2),
                     change: HistoryChange::Edit {
+                        starred: None,
                         reactions: None,
                         message,
                         placement: None

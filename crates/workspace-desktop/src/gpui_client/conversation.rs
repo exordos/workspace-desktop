@@ -35,6 +35,8 @@ mod message_menu;
 mod message_navigation;
 #[path = "history/message_selection.rs"]
 mod message_selection;
+#[path = "history/message_star.rs"]
+mod message_star;
 pub(super) use message_navigation::{
     MessageNavigationSource, OpenMessageTarget, resolve_message_target,
 };
@@ -89,6 +91,7 @@ use self::{
     encryption::{HistoryEncryption, PrepareEncrypted, PreparedBody, ciphertexts},
     gallery_source::GalleryExport,
     message_menu::MessageMenu,
+    message_star::MessageStars,
     people::HistoryPeople,
     reactions::Reactions,
     reply::ReplyControls,
@@ -441,6 +444,7 @@ pub struct Conversation {
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
     message_selection: message_selection::MessageSelection, // UUID, отмеченные в текущей истории.
+    message_stars: MessageStars, // Операции личной отметки и события во время чтения.
     reactions: Reactions,     // Популярность и ожидающие реакции открытого разговора.
     message_delete: message_delete::MessageDelete, // Подтверждение и ход удаления одного сообщения.
     time_reference: Option<references::TimeReference>, // Панель момента из активной строки истории.
@@ -651,6 +655,7 @@ impl Conversation {
             history_focus: cx.focus_handle().tab_stop(true),
             message_menu: MessageMenu::new(cx.focus_handle()),
             message_selection: message_selection::MessageSelection::new(cx.focus_handle()),
+            message_stars: MessageStars::default(),
             reactions: Reactions::default(),
             message_delete: message_delete::MessageDelete::default(),
             time_reference: None,
@@ -1456,6 +1461,13 @@ impl Conversation {
                     .invalidate(|key| key.message == *message_id, cx);
                 self.invalidate_gallery_export(|message, _| message == *message_id);
             }
+            SyncChange::HistoryMessageStarChanged {
+                message_id,
+                starred,
+            } => {
+                self.message_menu.invalidate(Some(*message_id));
+                self.apply_message_star(*message_id, *starred, cx);
+            }
             SyncChange::QuoteOriginChanged { message_id } => {
                 self.quoted_origin_changed(*message_id, cx);
             }
@@ -1594,6 +1606,7 @@ impl Conversation {
         self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
+        self.message_stars.clear_visible();
         // Повтор текущего маршрута, в том числе явный переход в конец, сохраняет его цель.
         self.start(Load::Open(self.opening_entry()), cx);
         if let Some(sending) = &self.sending {
@@ -1652,6 +1665,7 @@ impl Conversation {
         self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
+        self.message_stars.clear_visible();
         cx.notify();
     }
 
@@ -1707,6 +1721,7 @@ impl Conversation {
             load,
         };
         self.active = Some(flight);
+        self.message_stars.begin_read();
         if self.action_error.is_some_and(|failed| failed.load == load) {
             self.action_error = None;
         }
@@ -1905,8 +1920,8 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         let Snapshot {
-            window,
-            sent,
+            mut window,
+            mut sent,
             outbox,
             media_access,
             first_unread,
@@ -1924,6 +1939,8 @@ impl Conversation {
             }
             return;
         }
+        self.message_stars.reconcile(&mut window.messages);
+        self.message_stars.reconcile(&mut sent);
         for message in &window.messages {
             self.pending_confirmations.remove(&message.id);
         }
@@ -2593,7 +2610,8 @@ impl Conversation {
             .bg(palette.background)
             .child(self.render_heading(palette, window, cx))
             .children(self.call_error(palette, cx))
-            .children(self.reaction_error(palette, locale));
+            .children(self.reaction_error(palette, locale))
+            .children(self.message_star_error(palette, locale));
         let centered = div()
             .flex()
             .flex_1()

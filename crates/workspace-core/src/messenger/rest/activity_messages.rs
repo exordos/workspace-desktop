@@ -32,7 +32,6 @@ struct WireActivityMessage {
     message: WireHistoryMessage, // Общий ответ ресурса сообщений.
     read: bool,      // Признак прочтения текущим пользователем.
     mentioned: bool, // Признак упоминания текущего пользователя.
-    starred: bool,   // Признак личной отметки.
 }
 
 impl RestClient {
@@ -156,7 +155,7 @@ impl WireActivityMessage {
         let row = self.message;
         check_explicit_owner(owner, row.project_id.as_deref(), row.user_uuid.as_deref())?;
         let matches = match filter {
-            ActivityMessageFilter::Marked => self.starred,
+            ActivityMessageFilter::Marked => row.starred == Some(true),
             ActivityMessageFilter::Mentions => self.mentioned,
             ActivityMessageFilter::UnreadMentions => self.mentioned && !self.read,
         };

@@ -257,6 +257,25 @@ impl Api {
                 }
                 _ => panic!("неожиданный метод реакции {method}"),
             }
+        } else if let Some((_, suffix)) = path.split_once("/messages/")
+            && let Some((id, action)) = suffix.split_once("/actions/")
+            && action == "star/invoke"
+        {
+            assert_eq!(method, "POST");
+            assert!(header("content-length").is_none_or(|length| length == "0"));
+            let (reply, response) = oneshot::channel();
+            self.posts
+                .send(Post {
+                    bearer: token.into(),
+                    body: json!(id),
+                    reply,
+                })
+                .ok()
+                .unwrap();
+            let Ok(Some(result)) = response.await else {
+                return;
+            };
+            result
         } else if (path.ends_with("/messages/") && method == "POST")
             || (method == "PUT"
                 && path
@@ -489,6 +508,7 @@ async fn own_plain_markdown_edit_can_add_first_fragment_and_observes_origin_revo
     let session = test.session();
     let id = Uuid::new_v4();
     let expected = HistoryMessage {
+        starred: None,
         read: None,
         reactions: Vec::new(),
         id,
@@ -1037,6 +1057,71 @@ async fn message_reaction_uses_owner_resource_and_updates_history() {
     );
 }
 
+/// Поздняя квитанция после выхода не меняет отметку и не публикует событие для нового входа.
+#[tokio::test]
+async fn message_star_drops_receipt_after_session_generation_changes() {
+    use workspace_core::messenger::message_actions::StarError;
+
+    let mut test = Test::new().await;
+    let (_, sync) = test.open();
+    let session = test.session();
+    let owner = session.context;
+    let generation = session.generation;
+    let id = Uuid::from_u128(903);
+    let target = MessageTarget {
+        scope: SCOPE,
+        topic_id: TOPIC,
+        message_id: id,
+    };
+    let mut row = json!({
+        "uuid": id, "stream_uuid": CHAT, "topic_uuid": TOPIC,
+        "project_id": "project", "user_uuid": B, "author_uuid": A,
+        "created_at": "2026-01-01T10:00:00Z", "payload": {"kind": "markdown", "content": "текст"},
+        "starred": false
+    });
+    test.api.history.lock().unwrap().push(row.clone());
+    let window = test
+        .source
+        .load_latest_history(&sync, &owner, generation, SCOPE)
+        .await
+        .unwrap();
+    let mut updates = sync.subscribe();
+    let task = {
+        let auth = test.fixture.auth.clone();
+        let source = test.source.clone();
+        let sync = sync.clone();
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            source
+                .set_message_star(&auth, &sync, &owner, generation, target, true)
+                .await
+        })
+    };
+    let request = timeout(Duration::from_secs(5), test.requests.recv())
+        .await
+        .expect("POST отметки должен дойти до сервера")
+        .unwrap();
+    assert_eq!(request.bearer, B.to_string());
+    assert_eq!(request.body, json!(id));
+
+    test.fixture.auth.logout(&owner.account_id).unwrap();
+    assert_eq!(test.fixture.login_at(&owner.server, &B.to_string()), owner);
+    let next_generation = test.session().generation;
+    assert_ne!(next_generation, generation);
+    row["starred"] = json!(true);
+    request.reply.send(Some(("200 OK", row))).unwrap();
+    assert!(matches!(task.await.unwrap(), Err(StarError::Auth(_))));
+    assert!(matches!(
+        updates.try_recv(),
+        Err(broadcast::error::TryRecvError::Empty)
+    ));
+    let current = sync
+        .refresh_history_window(&owner, next_generation, SCOPE, window.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(current.messages[0].starred, Some(false));
+}
+
 /// Тестовый стенд с двумя входами и SQLite на диске для перезапуска.
 struct Test {
     api: Arc<Api>,                           // Управление ответами локального Workspace.
@@ -1504,6 +1589,7 @@ async fn encrypted_send_preserves_envelope_and_fails_closed_when_key_changes() {
     };
     let original = delivered(&snapshot);
     let expected = HistoryMessage {
+        starred: None,
         read: None,
         reactions: Vec::new(),
         id: snapshot.public_id,
@@ -1626,6 +1712,7 @@ async fn encrypted_send_preserves_envelope_and_fails_closed_when_key_changes() {
                 epoch_version: 2,
             },
             change: HistoryChange::Edit {
+                starred: None,
                 reactions: None,
                 message: Message {
                     id: snapshot.public_id.to_string(),
@@ -1683,6 +1770,7 @@ async fn encrypted_send_preserves_envelope_and_fails_closed_when_key_changes() {
                     epoch_version: 3,
                 },
                 change: HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: Message {
                         id: snapshot.public_id.to_string(),
@@ -2488,6 +2576,7 @@ async fn protected_quote_permit_tracks_committed_original_without_ui_refresh() {
         unreachable!();
     };
     let citing = HistoryMessage {
+        starred: None,
         read: None,
         reactions: Vec::new(),
         id: parent.public_id,

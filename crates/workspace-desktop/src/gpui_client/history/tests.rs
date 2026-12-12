@@ -218,6 +218,7 @@ fn window(
                 id: Uuid::from_u128(id),
                 stream_id: scope.stream_id,
                 topic_id: Uuid::from_u128(1001),
+                starred: None,
                 reactions: Vec::new(),
                 read: None,
                 body: MessageBody::Markdown(format!(
@@ -837,6 +838,81 @@ fn sync(
     };
     ui.update(|_, cx| view.update(cx, |view, cx| view.apply_sync(address, update, cx)));
     ui.run_until_parked();
+}
+
+/// Оставляет звезду при запоздалом чтении и скрывает ошибку команды из предыдущего входа.
+#[gpui::test]
+fn message_star_ignores_stale_snapshot_and_previous_session_reply(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let id = Uuid::from_u128(52);
+    let (view, ui, requests) = scenario(cx, &address);
+    let mut snapshot = window(
+        address.route.scope,
+        52..53,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    snapshot.messages[0].starred = Some(false);
+    answer(
+        request(&requests, Load::Open(ChatEntry::Latest)),
+        snapshot.clone(),
+        ui,
+    );
+    sync(
+        &view,
+        ui,
+        &address,
+        SyncChange::HistoryMessageReactionsChanged { message_id: id },
+    );
+    let late = request(&requests, Load::Read(snapshot.id));
+    sync(
+        &view,
+        ui,
+        &address,
+        SyncChange::HistoryMessageStarChanged {
+            message_id: id,
+            starred: true,
+        },
+    );
+    assert!(ui.debug_bounds("history-message-star").is_some());
+    answer(late, snapshot, ui);
+    assert!(ui.debug_bounds("history-message-star").is_some());
+
+    let mut previous_account = address.clone();
+    previous_account.route.owner.account_id = AccountId("test-b".into());
+    let mut previous_generation = address.clone();
+    previous_generation.generation = SessionGeneration(0);
+    ui.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.message_stars.begin(id);
+            for stale in [previous_account, previous_generation] {
+                view.finish_message_star(
+                    id,
+                    ConversationReply {
+                        address: stale,
+                        value: false,
+                    },
+                    cx,
+                );
+            }
+        });
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("history-star-error").is_none());
+    ui.update(|_, cx| {
+        view.update(cx, |view, cx| {
+            view.finish_message_star(
+                id,
+                ConversationReply {
+                    address,
+                    value: false,
+                },
+                cx,
+            );
+        });
+    });
+    ui.run_until_parked();
+    assert!(ui.debug_bounds("history-star-error").is_some());
 }
 
 /// Проверяет, что UUID собеседника берётся из каталога правильного входа и маршрута.
