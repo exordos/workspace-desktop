@@ -67,6 +67,7 @@ struct RangeSlot {
 
 const MAX_CACHED_RANGES: usize = 12;
 const RANGE_TTL: StdDuration = StdDuration::from_secs(30);
+const CATALOG_TTL: StdDuration = StdDuration::from_secs(5 * 60);
 
 /// Видимый календарь, чьи запросы принадлежат одному подтверждённому входу.
 pub(in crate::gpui_client) struct LiveCalendar {
@@ -78,13 +79,15 @@ pub(in crate::gpui_client) struct LiveCalendar {
     catalog_task: Option<Task<()>>, // Отменяемая загрузка списка календарей.
     range_tasks: HashMap<RangeKey, Task<()>>, // Общие запросы, переживающие смену видимого окна.
     details_task: Option<Task<()>>, // Отменяемая загрузка выбранного события.
+    details_calendar_id: Option<Uuid>, // Источник открытой карточки, включая ожидание ответа.
     range_revision: u64,            // Счётчик уникальности запросов диапазонов.
     details_revision: u64,          // Отличает UUID и повторы карточки.
     ranges: HashMap<RangeKey, RangeSlot>, // Результаты и ошибки диапазонов этой сессии.
     range_clock: u64,               // Возраст записей кэша.
-    catalog_loaded: bool,           // Получен ли каталог для фильтрации событий.
+    catalog_fresh_until: Option<Instant>, // Срок свежести каталога, None до первой загрузки.
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
-    caldav: CaldavPage,             // Состояние подключений и задачи видимой страницы.
+    catalog_unlisted: HashSet<Uuid>, // Календари событий, отсутствующие в последнем ответе каталога.
+    caldav: CaldavPage,              // Состояние подключений и задачи видимой страницы.
     _view_subscription: Subscription, // Доставляет намерения экрана этому владельцу.
     _caldav_subscription: Subscription, // Принимает действия формы с отдельным временем жизни секрета.
 }
@@ -131,12 +134,14 @@ impl LiveCalendar {
             catalog_task: None,
             range_tasks: HashMap::new(),
             details_task: None,
+            details_calendar_id: None,
             range_revision: 0,
             details_revision: 0,
             ranges: HashMap::new(),
             range_clock: 0,
-            catalog_loaded: false,
+            catalog_fresh_until: None,
             catalog_error: None,
+            catalog_unlisted: HashSet::new(),
             caldav: CaldavPage::new(pending),
             _view_subscription: subscription,
             _caldav_subscription: caldav_subscription,
@@ -165,10 +170,11 @@ impl LiveCalendar {
             }
         }
         let key = self.visible_key();
-        if self.catalog_loaded && self.ranges.contains_key(&key) {
+        if self.catalog_fresh_until.is_some() && self.ranges.contains_key(&key) {
             self.start_range_request(key, true, cx);
-            self.publish_schedule(cx);
         }
+        self.reconcile_catalog(cx);
+        self.publish_schedule(cx);
     }
 
     /// Отменяет работу страницы, если раздел скрыли или сменили аккаунт.
@@ -204,23 +210,23 @@ impl LiveCalendar {
             }
             CalendarIntent::OpenEvent(id) => self.load_details(id, cx),
             CalendarIntent::CloseDetails => {
-                self.details_revision = self.details_revision.wrapping_add(1);
-                self.details_task.take();
-                self.state.selected_event = None;
-                self.state.details = None;
-                self.state.details_load = LoadState::Ready;
+                self.close_event_details();
                 self.publish(cx);
             }
             CalendarIntent::RetrySchedule {
                 start,
                 end_exclusive,
             } if (start, end_exclusive) == self.visible_key() => {
-                if !self.catalog_loaded {
-                    self.catalog_error = None;
+                let retry_catalog =
+                    self.catalog_fresh_until.is_none() || self.catalog_error.is_some();
+                if retry_catalog {
                     self.load_calendar_directory(cx);
                 }
-                self.ranges.entry((start, end_exclusive)).or_default();
-                self.start_range_request((start, end_exclusive), true, cx);
+                let key = (start, end_exclusive);
+                let slot = self.ranges.entry(key).or_default();
+                if !retry_catalog || slot.confirmed.is_none() || slot.error.is_some() {
+                    self.start_range_request(key, true, cx);
+                }
                 self.publish_schedule(cx);
             }
             CalendarIntent::RetrySchedule { .. } => {}
@@ -248,6 +254,8 @@ impl LiveCalendar {
             return;
         }
         self.catalog_error = None;
+        // Ответ может подтвердить отсутствие только тех UUID, которые уже были у экрана.
+        let observed_ids: HashSet<_> = self.event_calendar_ids().collect();
         let runtime = self.runtime.clone();
         let AccountSession { owner, generation } = self.session.clone();
         self.catalog_task = Some(cx.spawn(async move |page, cx| {
@@ -277,7 +285,19 @@ impl LiveCalendar {
                                 }
                             })
                             .collect();
-                        page.catalog_loaded = true;
+                        page.catalog_fresh_until = Some(Instant::now() + CATALOG_TTL);
+                        if page
+                            .details_calendar_id
+                            .is_some_and(|id| !page.catalog_contains(id))
+                        {
+                            page.close_event_details();
+                        }
+                        let confirmed_unlisted = page
+                            .unlisted_calendar_ids()
+                            .filter(|id| observed_ids.contains(id))
+                            .collect();
+                        page.catalog_unlisted = confirmed_unlisted;
+                        page.reconcile_catalog(cx);
                     }
                     Err(message) => {
                         if denied {
@@ -292,12 +312,52 @@ impl LiveCalendar {
         }));
     }
 
+    /// Перечитывает старый каталог или проверяет неизвестный календарь из расписания.
+    fn reconcile_catalog(&mut self, cx: &mut Context<Self>) {
+        let Some(fresh_until) = self.catalog_fresh_until else {
+            return;
+        };
+        if self.catalog_task.is_some() {
+            return;
+        }
+        let unlisted: HashSet<_> = self.unlisted_calendar_ids().collect();
+        self.catalog_unlisted.retain(|id| unlisted.contains(id));
+        if fresh_until <= Instant::now() || !unlisted.is_subset(&self.catalog_unlisted) {
+            log::debug!("event=calendar_catalog_reconcile_started");
+            self.load_calendar_directory(cx);
+        }
+    }
+
+    /// Находит календари событий, которых нет в последнем подтверждённом каталоге.
+    fn unlisted_calendar_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.event_calendar_ids()
+            .filter(|id| !self.catalog_contains(*id))
+    }
+
+    /// Проверяет, подтверждён ли календарь независимо от его видимости в расписании.
+    fn catalog_contains(&self, id: Uuid) -> bool {
+        self.state
+            .calendars
+            .iter()
+            .any(|calendar| calendar.id == id)
+    }
+
+    /// Перечисляет UUID календарей во всех подтверждённых диапазонах.
+    fn event_calendar_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.ranges
+            .values()
+            .filter_map(|slot| slot.confirmed.as_ref())
+            .flat_map(|range| &range.events)
+            .map(|event| event.calendar_id)
+    }
+
     /// Начинает свежую загрузку каталога и текущего окна после ручного обновления.
     fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
         self.catalog_task.take();
         self.range_tasks.clear();
         self.ranges.clear();
-        self.catalog_loaded = false;
+        self.catalog_fresh_until = None;
+        self.catalog_unlisted.clear();
         self.load_calendar_directory(cx);
         self.load_schedule(cx);
     }
@@ -332,6 +392,7 @@ impl LiveCalendar {
         }
         self.cancel_ranges_outside(&targets);
         self.evict_ranges(&targets);
+        self.reconcile_catalog(cx);
         self.publish_schedule(cx);
     }
 
@@ -397,6 +458,9 @@ impl LiveCalendar {
                     Ok(items) => {
                         let event_count = items.len();
                         page.confirm_range(key, revision, items);
+                        if page.catalog_error.is_none() {
+                            page.reconcile_catalog(cx);
+                        }
                         ("ready", event_count)
                     }
                     Err(message) if denied => {
@@ -491,15 +555,13 @@ impl LiveCalendar {
     /// Убирает расписание и карточку, если сервер отклонил допуск к календарю.
     fn clear_access(&mut self, message: String) {
         self.catalog_task.take();
-        self.catalog_loaded = false;
+        self.catalog_fresh_until = None;
         self.catalog_error = Some(message);
+        self.catalog_unlisted.clear();
         self.state.calendars.clear();
         self.range_tasks.clear();
         self.ranges.clear();
-        self.details_task.take();
-        self.state.selected_event = None;
-        self.state.details = None;
-        self.state.details_load = LoadState::Ready;
+        self.close_event_details();
     }
 
     /// Возвращает границы диапазона, на который смотрит пользователь.
@@ -538,6 +600,12 @@ impl LiveCalendar {
     /// Объединяет события выбранного окна по UUID и выдаёт их в стабильном порядке.
     fn refresh_visible_events(&mut self, targets: &[crate::gpui_client::calendar::VisibleRange]) {
         let visible_key = self.visible_key();
+        let confirmed_calendars: HashSet<_> = self
+            .state
+            .calendars
+            .iter()
+            .map(|calendar| calendar.id)
+            .collect();
         let visible_confirmed = self
             .ranges
             .get(&visible_key)
@@ -551,6 +619,9 @@ impl LiveCalendar {
                 .and_then(|slot| slot.confirmed.as_ref())
             {
                 for event in &confirmed.events {
+                    if !confirmed_calendars.contains(&event.calendar_id) {
+                        continue;
+                    }
                     if key != visible_key
                         && visible_confirmed
                         && event_intersects_range(event, visible_key)
@@ -570,10 +641,12 @@ impl LiveCalendar {
     /// Ставит состояние только по каталогу и диапазону, который сейчас видит пользователь.
     fn update_schedule_state(&mut self) {
         let current = self.ranges.get(&self.visible_key());
-        self.state.load = if let Some(message) = self.catalog_error.clone() {
-            LoadState::Error(message)
-        } else if self.catalog_loaded && current.is_some_and(|slot| slot.confirmed.is_some()) {
+        self.state.load = if self.catalog_fresh_until.is_some()
+            && current.is_some_and(|slot| slot.confirmed.is_some())
+        {
             LoadState::Ready
+        } else if let Some(message) = self.catalog_error.clone() {
+            LoadState::Error(message)
         } else if let Some(message) = current.and_then(|slot| slot.error.clone()) {
             LoadState::Error(message)
         } else {
@@ -635,11 +708,35 @@ impl LiveCalendar {
         }
     }
 
-    /// Загружает карточку только для UUID, который сейчас выбран в UI.
+    /// Снимает карточку и инвалидирует её незавершённый запрос.
+    fn close_event_details(&mut self) {
+        self.details_revision = self.details_revision.wrapping_add(1);
+        self.details_task.take();
+        self.details_calendar_id = None;
+        self.state.selected_event = None;
+        self.state.details = None;
+        self.state.details_load = LoadState::Ready;
+    }
+
+    /// Загружает карточку только для UUID с известным источником в каталоге.
     fn load_details(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let calendar_id = if self.state.selected_event == Some(id) {
+            self.details_calendar_id
+        } else {
+            self.state
+                .events
+                .iter()
+                .find(|event| event.id == id)
+                .map(|event| event.calendar_id)
+        };
+        let Some(calendar_id) = calendar_id.filter(|id| self.catalog_contains(*id)) else {
+            self.publish(cx);
+            return;
+        };
         self.details_revision = self.details_revision.wrapping_add(1);
         let revision = self.details_revision;
         self.details_task.take();
+        self.details_calendar_id = Some(calendar_id);
         self.state.selected_event = Some(id);
         self.state.details = None;
         self.state.details_load = LoadState::Loading;
@@ -659,7 +756,13 @@ impl LiveCalendar {
                 page.details_task = None;
                 let session_rejected = matches!(&reply, Ok(Err(error)) if inactive_session(error));
                 match calendar_result(reply, page.language) {
+                    Ok(Some(event)) if !page.catalog_contains(event.calendar_id) => {
+                        page.close_event_details();
+                    }
                     Ok(event) => {
+                        if let Some(event) = &event {
+                            page.details_calendar_id = Some(event.calendar_id);
+                        }
                         page.state.details = event.and_then(to_local_event);
                         page.state.details_load = LoadState::Ready;
                     }
@@ -686,6 +789,7 @@ impl LiveCalendar {
             self.ranges
                 .get(&self.visible_key())
                 .and_then(|slot| slot.error.clone())
+                .or_else(|| self.catalog_error.clone())
         } else {
             None
         };
@@ -700,6 +804,15 @@ impl LiveCalendar {
     #[cfg(all(test, feature = "gpui-test"))]
     pub(super) fn tested_state(&self) -> &CalendarState {
         &self.state
+    }
+
+    /// Сдвигает только метку каталога за границу свежести для loopback.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn age_catalog_for_test(&mut self) {
+        *self
+            .catalog_fresh_until
+            .as_mut()
+            .expect("перед старением каталог должен быть загружен") = Instant::now();
     }
 }
 

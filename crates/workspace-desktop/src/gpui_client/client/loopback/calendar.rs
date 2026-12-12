@@ -28,6 +28,9 @@ const B_CALENDAR: u128 = 4_200;
 const A_EVENT: u128 = 5_100;
 const B_EVENT: u128 = 5_200;
 
+const ADDED_CALENDAR: u128 = 4_400;
+const ADDED_EVENT: u128 = 5_180;
+
 /// Удерживает один ответ A, пока тест не сменит аккаунт или не отзовёт вход.
 struct Delayed {
     wait: Mutex<Option<oneshot::Receiver<()>>>, // Разрешение вернуть ответ старого календаря.
@@ -155,10 +158,27 @@ impl Fixture {
                 (B_CALENDAR, &self.catalog_b)
             };
             count.fetch_add(1, Ordering::SeqCst);
+            if owner == USER {
+                let wait = self.warm.catalog_wait.lock().unwrap().take();
+                if let Some(wait) = wait {
+                    let _ = wait.await;
+                }
+            }
+            let name = if owner == USER && self.warm.renamed_calendar.load(Ordering::SeqCst) {
+                "Renamed Calendar"
+            } else {
+                "Workspace"
+            };
             let mut rows = vec![json!({
-                "uuid": Uuid::from_u128(id), "name": "Workspace", "primary": true,
+                "uuid": Uuid::from_u128(id), "name": name, "primary": true,
                 "read_only": false, "project_id": PROJECT,
             })];
+            if owner == USER && self.warm.added_calendar.load(Ordering::SeqCst) {
+                rows.push(json!({
+                    "uuid": Uuid::from_u128(ADDED_CALENDAR), "name": "Shared Calendar",
+                    "primary": false, "read_only": true, "project_id": PROJECT,
+                }));
+            }
             if let Some(connection) = self.imported_connection(owner) {
                 rows.push(json!({
                     "uuid": Uuid::from_u128(caldav::CALENDAR), "name": "Imported Calendar",
@@ -283,6 +303,17 @@ impl Fixture {
             && let Some(crossing) = warm_restore::crossing_event(boundary, from_time, to_time)
         {
             rows.push(crossing);
+        }
+        if owner == USER
+            && self.warm.added_calendar.load(Ordering::SeqCst)
+            && !self.warm.added_calendar_empty
+        {
+            let added = event_row(ADDED_CALENDAR, ADDED_EVENT, &start, &end, owner);
+            self.last_event.lock().unwrap().insert(
+                (owner.to_owned(), Uuid::from_u128(ADDED_EVENT)),
+                added.clone(),
+            );
+            rows.push(added);
         }
         if self.imported_connection(owner).is_some() {
             rows.push(event_row(

@@ -1,10 +1,14 @@
 //! Переносит подтверждённое расписание между экранами одного входа.
 //! Снимок хранит каталог, выбор пользователя и ограниченный кэш периодов.
 
-use std::collections::HashMap;
+use std::{
+    collections::{HashMap, HashSet},
+    time::Instant,
+};
 
 use chrono::NaiveDate;
 use gpui::Context;
+use uuid::Uuid;
 
 use super::{
     AccountSession, CalendarMode, CalendarSource, ConfirmedRange, LiveCalendar, RangeKey, RangeSlot,
@@ -16,6 +20,8 @@ pub(in crate::gpui_client::client) struct CalendarPageSnapshot {
     date: NaiveDate,         // Последняя дата с подтверждённым видимым диапазоном.
     mode: CalendarMode,      // Режим, в котором открыт подтверждённый диапазон.
     calendars: Vec<CalendarSource>, // Подтверждённый каталог с пользовательской видимостью.
+    catalog_fresh_until: Instant, // До какого момента каталог можно открыть без сверки.
+    catalog_unlisted: HashSet<Uuid>, // Проверенные UUID календарей, которых не было в каталоге.
     ranges: HashMap<RangeKey, ConfirmedRange>, // До двенадцати подтверждённых периодов.
     range_clock: u64,        // Последнее значение счётчика использования периодов.
 }
@@ -35,7 +41,7 @@ impl CalendarPageSnapshot {
 }
 
 impl LiveCalendar {
-    /// Восстанавливает первый кадр и читает только видимый период, если он устарел.
+    /// Восстанавливает первый кадр, затем сверяет устаревший период и неизвестные календари.
     pub(super) fn restore_snapshot(
         &mut self,
         snapshot: CalendarPageSnapshot,
@@ -44,7 +50,8 @@ impl LiveCalendar {
         self.state.current_date = snapshot.date;
         self.state.mode = snapshot.mode;
         self.state.calendars = snapshot.calendars;
-        self.catalog_loaded = true;
+        self.catalog_fresh_until = Some(snapshot.catalog_fresh_until);
+        self.catalog_unlisted = snapshot.catalog_unlisted;
         self.range_clock = snapshot.range_clock;
         self.ranges = snapshot
             .ranges
@@ -69,11 +76,13 @@ impl LiveCalendar {
         if should_reconcile {
             self.start_range_request(key, true, cx);
         }
+        self.reconcile_catalog(cx);
     }
 
     /// Снимает готовый каталог и диапазоны перед отменой работы скрываемой страницы.
     pub(in crate::gpui_client::client) fn snapshot(&self) -> Option<CalendarPageSnapshot> {
-        if !self.catalog_loaded || self.ranges.get(&self.visible_key())?.confirmed.is_none() {
+        let catalog_fresh_until = self.catalog_fresh_until?;
+        if self.ranges.get(&self.visible_key())?.confirmed.is_none() {
             return None;
         }
         let ranges = self
@@ -90,6 +99,8 @@ impl LiveCalendar {
             date: self.state.current_date,
             mode: self.state.mode,
             calendars: self.state.calendars.clone(),
+            catalog_fresh_until,
+            catalog_unlisted: self.catalog_unlisted.clone(),
             ranges,
             range_clock: self.range_clock,
         })

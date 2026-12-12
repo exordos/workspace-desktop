@@ -11,9 +11,13 @@ use super::*;
 #[derive(Default)]
 pub(super) struct RangeResponse {
     pub(super) wait: Mutex<Option<oneshot::Receiver<()>>>, // Барьер для единственного запроса A.
+    pub(super) catalog_wait: Mutex<Option<oneshot::Receiver<()>>>, // Барьер для каталога A.
     pub(super) failure: Mutex<Option<StatusCode>>,         // Статус одноразовой ошибки A.
     pub(super) crossing: Option<DateTime<chrono::FixedOffset>>, // Граница двух недель для общего события.
     pub(super) event_removed: AtomicBool, // Следующие ответы A больше не содержат событий.
+    pub(super) added_calendar: AtomicBool, // В каталоге A появился общий календарь.
+    pub(super) added_calendar_empty: bool, // Общий календарь отсутствует в расписании.
+    pub(super) renamed_calendar: AtomicBool, // Сервер переименовал основной календарь A.
 }
 
 /// Открывает окно, подключает события Core и дожидается начального каталога.
@@ -79,12 +83,20 @@ fn leave_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
     assert!(ui.read(|app| client.read(app).calendar.is_none()));
 }
 
-/// Помечает скрытый календарь устаревшим через обработчик потери событий.
-fn invalidate_hidden_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
+/// Помечает календарь устаревшим через обработчик потери событий.
+fn invalidate_calendar(ui: &mut VisualTestContext, client: &Entity<Client>) {
     ui.update(|_, app| {
         client.update(app, |client, cx| {
             client.handle_runtime(RuntimeEvent::SyncLagged, cx)
         });
+    });
+}
+
+/// Помечает только каталог просроченным, сохраняя свежесть расписания.
+fn age_catalog(ui: &mut VisualTestContext, client: &Entity<Client>) {
+    ui.update(|_, app| {
+        let calendar = client.read(app).calendar.clone().unwrap();
+        calendar.update(app, |page, _| page.age_catalog_for_test());
     });
 }
 
@@ -205,6 +217,201 @@ fn restores_ready_and_empty_calendar_without_reads(cx: &mut TestAppContext) {
     }
 }
 
+/// Возвращает селектор календаря в боковой панели.
+fn calendar_selector(id: u128) -> &'static str {
+    Box::leak(format!("calendar-row-{}", Uuid::from_u128(id)).into_boxed_str())
+}
+
+/// Показывает новый календарь со встречей после одной фоновой сверки каталога и периода.
+#[gpui::test]
+fn restores_calendar_then_reconciles_changed_catalog(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        calendar: Some(Fixture::default()),
+        mail: Some(mail::Fixture::default()),
+        ..Received::default()
+    });
+    let fixture = server.state.calendar.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let account = saved_account(&server, USER, Uuid::nil());
+    let account_id = account.context.account_id.clone();
+    let (runtime, events) = start_runtime(profile.path(), account);
+    let (client, ui) = open_window(cx, &runtime, events, account_id);
+    let first = calendar_selector(A_CALENDAR);
+    let added = calendar_selector(ADDED_CALENDAR);
+    let added_event = event_selector(Uuid::from_u128(ADDED_EVENT));
+    open_calendar(ui);
+    until(
+        ui,
+        "исходный каталог и недели готовы",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.load == LoadState::Ready
+                && state.events.len() == 5
+                && ui.debug_bounds(first).is_some()
+        },
+    );
+    click(ui, first);
+    let original = calendar_state(ui, &client);
+    assert_eq!(original.calendars.len(), 1);
+    assert!(!original.calendars[0].visible);
+    assert_eq!(reads(fixture), (1, 5));
+
+    leave_calendar(ui, &client);
+    fixture.warm.added_calendar.store(true, Ordering::SeqCst);
+    let (release, wait) = oneshot::channel();
+    *fixture.warm.catalog_wait.lock().unwrap() = Some(wait);
+    for _ in 0..3 {
+        invalidate_calendar(ui, &client);
+    }
+    assert_eq!(reads(fixture), (1, 5));
+
+    open_calendar(ui);
+    assert_eq!(calendar_state(ui, &client).load, LoadState::Ready);
+    assert!(!calendar_state(ui, &client).calendars[0].visible);
+    until(
+        ui,
+        "ответ периода с новым календарём запустил сверку каталога",
+        |_| fixture.warm.catalog_wait.lock().unwrap().is_none(),
+    );
+    assert_eq!(reads(fixture), (2, 6));
+    assert_eq!(calendar_state(ui, &client).load, LoadState::Ready);
+    assert!(event_is_absent(ui, &client, Uuid::from_u128(ADDED_EVENT)));
+    release.send(()).unwrap();
+    until(
+        ui,
+        "новый календарь и его встреча видны",
+        |ui| ui.debug_bounds(added).is_some() && ui.debug_bounds(added_event).is_some(),
+    );
+    let confirmed = calendar_state(ui, &client);
+    assert_eq!(confirmed.load, LoadState::Ready);
+    assert_eq!(confirmed.current_date, original.current_date);
+    assert_eq!(confirmed.calendars[0], original.calendars[0]);
+    assert_eq!(confirmed.calendars[1].id, Uuid::from_u128(ADDED_CALENDAR));
+    assert!(confirmed.calendars[1].visible);
+
+    leave_calendar(ui, &client);
+    open_calendar(ui);
+    let restored = calendar_state(ui, &client);
+    assert_eq!(restored.load, LoadState::Ready);
+    assert_eq!(restored.calendars, confirmed.calendars);
+    assert_eq!(restored.events, confirmed.events);
+    assert!(ui.debug_bounds(added_event).is_some());
+    ui.run_until_parked();
+    assert_eq!(reads(fixture), (2, 6));
+
+    let event_id = Uuid::from_u128(ADDED_EVENT);
+    click(ui, added_event);
+    until(
+        ui,
+        "карточка встречи из общего календаря загружена",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.selected_event == Some(event_id)
+                && state
+                    .details
+                    .as_ref()
+                    .is_some_and(|event| event.id == event_id)
+        },
+    );
+    fixture.warm.added_calendar.store(false, Ordering::SeqCst);
+    age_catalog(ui, &client);
+    invalidate_calendar(ui, &client);
+    until(
+        ui,
+        "после удаления календаря окно закрыло его карточку",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.calendars.len() == 1
+                && state.calendars[0] == original.calendars[0]
+                && state.selected_event.is_none()
+                && state.details.is_none()
+                && state.events.iter().all(|event| event.id != event_id)
+        },
+    );
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Сверяет просроченный каталог при возврате к свежему расписанию.
+#[gpui::test]
+fn restores_calendar_then_refreshes_only_expired_catalog(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        calendar: Some(Fixture {
+            warm: RangeResponse {
+                added_calendar: AtomicBool::new(true),
+                added_calendar_empty: true,
+                ..RangeResponse::default()
+            },
+            ..Fixture::default()
+        }),
+        mail: Some(mail::Fixture::default()),
+        ..Received::default()
+    });
+    let fixture = server.state.calendar.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let account = saved_account(&server, USER, Uuid::nil());
+    let account_id = account.context.account_id.clone();
+    let (runtime, events) = start_runtime(profile.path(), account);
+    let (client, ui) = open_window(cx, &runtime, events, account_id);
+    let first = calendar_selector(A_CALENDAR);
+    let extra = calendar_selector(ADDED_CALENDAR);
+    open_calendar(ui);
+    until(
+        ui,
+        "исходный каталог с пустым календарём и пять недель готовы",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.load == LoadState::Ready
+                && state.events.len() == 5
+                && ui.debug_bounds(extra).is_some()
+        },
+    );
+    click(ui, first);
+    let original = calendar_state(ui, &client);
+    assert_eq!(original.calendars.len(), 2);
+    assert!(!original.calendars[0].visible);
+    assert_eq!(reads(fixture), (1, 5));
+    age_catalog(ui, &client);
+
+    leave_calendar(ui, &client);
+    fixture.warm.added_calendar.store(false, Ordering::SeqCst);
+    fixture.warm.renamed_calendar.store(true, Ordering::SeqCst);
+    let (release, wait) = oneshot::channel();
+    *fixture.warm.catalog_wait.lock().unwrap() = Some(wait);
+    open_calendar(ui);
+    let restored = calendar_state(ui, &client);
+    assert_eq!(restored.load, LoadState::Ready);
+    assert_eq!(restored.calendars, original.calendars);
+    assert_eq!(restored.events, original.events);
+    until(
+        ui,
+        "сервер удерживает сверку каталога",
+        |_| fixture.warm.catalog_wait.lock().unwrap().is_none(),
+    );
+    assert_eq!(reads(fixture), (2, 5));
+    release.send(()).unwrap();
+    until(
+        ui,
+        "в каталоге осталось одно переименованное расписание",
+        |ui| {
+            let state = calendar_state(ui, &client);
+            state.calendars.len() == 1 && state.calendars[0].name == "Renamed Calendar"
+        },
+    );
+    let confirmed = calendar_state(ui, &client);
+    assert_eq!(confirmed.load, LoadState::Ready);
+    assert_eq!(confirmed.calendars[0].id, Uuid::from_u128(A_CALENDAR));
+    assert!(!confirmed.calendars[0].visible);
+    assert_eq!(confirmed.events, original.events);
+    assert_eq!(reads(fixture), (2, 5));
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
 /// Переводит границу локальной даты в UTC тем же адаптером, что и Calendar.
 fn utc_midnight(date: chrono::NaiveDate) -> DateTime<chrono::FixedOffset> {
     let midnight = date.and_hms_opt(0, 0, 0).unwrap();
@@ -247,7 +454,7 @@ fn reconciles_stale_calendar_and_drops_ranges_on_forbidden(cx: &mut TestAppConte
 
     leave_calendar(ui, &client);
     for _ in 0..3 {
-        invalidate_hidden_calendar(ui, &client);
+        invalidate_calendar(ui, &client);
     }
     assert_eq!(reads(fixture), (1, 5));
     let (release, wait) = oneshot::channel();
@@ -306,7 +513,7 @@ fn reconciles_stale_calendar_and_drops_ranges_on_forbidden(cx: &mut TestAppConte
     );
 
     leave_calendar(ui, &client);
-    invalidate_hidden_calendar(ui, &client);
+    invalidate_calendar(ui, &client);
     *fixture.warm.failure.lock().unwrap() = Some(StatusCode::FORBIDDEN);
     open_calendar(ui);
     until(
@@ -351,7 +558,7 @@ fn calendar_switch_drops_snapshot_and_pending_refresh(cx: &mut TestAppContext) {
     });
     let old_event = visible_event_id(&calendar_state(ui, &client));
     leave_calendar(ui, &client);
-    invalidate_hidden_calendar(ui, &client);
+    invalidate_calendar(ui, &client);
     let (release, wait) = oneshot::channel();
     *fixture.warm.wait.lock().unwrap() = Some(wait);
     open_calendar(ui);
