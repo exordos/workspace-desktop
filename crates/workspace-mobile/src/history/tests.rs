@@ -793,6 +793,7 @@ async fn send_text_validates_target_and_merges_duplicate_confirmation() {
         metadata: metadata.clone(),
         read: None,
         reactions: vec![],
+        starred: None,
     };
     assert!(
         sync.confirm_http_send(&alice, generation, &delivered)
