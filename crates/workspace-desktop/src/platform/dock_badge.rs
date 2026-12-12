@@ -1,4 +1,4 @@
-//! Показывает системный индикатор непрочитанного в Dock на macOS.
+//! Показывает системный индикатор непрочитанного в Dock или на панели задач.
 //! Поддерживает снятие индикатора, системное число и красную точку поверх значка.
 
 /// Состояние системного индикатора, выбранное оболочкой.
@@ -13,8 +13,15 @@ pub(crate) enum BadgeState {
 #[cfg(target_os = "macos")]
 pub(crate) use macos::DockBadge;
 
+#[cfg(any(target_os = "windows", test))]
+mod taskbar_state;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "windows")]
+pub(crate) use windows::DockBadge;
+
 /// Адаптер для платформ, где системный индикатор пока не подключён.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 #[derive(Default)]
 pub(crate) struct DockBadge {
     _unsupported: (), // Позволяет использовать единый способ создания адаптера на всех ОС.
@@ -22,7 +29,7 @@ pub(crate) struct DockBadge {
     state: BadgeState, // Последнее состояние, переданное оболочкой в тесте.
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 impl DockBadge {
     /// Принимает состояние без обращения к ОС.
     pub(crate) fn set(&mut self, _state: BadgeState) {

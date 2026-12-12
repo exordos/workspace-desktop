@@ -4,6 +4,8 @@
   "desktop.menu.calendar": "Календарь",
   "desktop.menu.mail": "Почта",
   "desktop.menu.quit": "Выход",
+  "desktop.taskbar.unreadCount": "Непрочитанных: %{count}",
+  "desktop.taskbar.unreadOther": "Есть непрочитанное в другой организации",
   "desktop.window.minimize": "Свернуть",
   "desktop.window.maximize": "Развернуть",
   "desktop.window.restore": "Восстановить",

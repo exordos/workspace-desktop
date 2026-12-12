@@ -314,6 +314,8 @@ impl Client {
         .detach();
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
+            #[cfg(target_os = "windows")]
+            client.sync_system_badge(cx);
             client.sync_mail(cx);
             client.sync_calendar(cx);
             client.sidebar.update(cx, |_, cx| cx.notify());
@@ -857,6 +859,19 @@ impl Client {
         cx.notify();
     }
 
+    /// Подключает индикатор до первого показа окна и передаёт уже известное состояние.
+    #[cfg(target_os = "windows")]
+    pub(super) fn attach_taskbar_badge(
+        &mut self,
+        hwnd: std::num::NonZeroIsize,
+        cx: &Context<Self>,
+    ) {
+        if let Some(badge) = &mut self.dock_badge {
+            badge.attach(hwnd);
+        }
+        self.sync_system_badge(cx);
+    }
+
     /// Применяет счётчики текущих входов независимо от открытого раздела окна.
     fn sync_system_badge(&mut self, cx: &Context<Self>) {
         use crate::platform::dock_badge::BadgeState;
@@ -872,13 +887,50 @@ impl Client {
             BadgeState::Hidden
         };
         if let Some(badge) = &mut self.dock_badge {
+            #[cfg(target_os = "windows")]
+            {
+                use super::preferences::Preferences;
+
+                let language = self
+                    .shell
+                    .selected()
+                    .map_or_else(
+                        || Preferences::read(cx),
+                        |session| Preferences::read_for(cx, &session.owner),
+                    )
+                    .language;
+                badge
+                    .set_with_description(state, &Self::taskbar_badge_description(state, language));
+            }
+            #[cfg(not(target_os = "windows"))]
             badge.set(state);
+        }
+    }
+
+    /// Готовит подпись для экранного диктора с точным числом непрочитанного.
+    #[cfg(any(target_os = "windows", all(test, feature = "gpui-test")))]
+    fn taskbar_badge_description(
+        state: crate::platform::dock_badge::BadgeState,
+        language: super::preferences::Language,
+    ) -> String {
+        use crate::platform::dock_badge::BadgeState;
+
+        match state {
+            BadgeState::Count(count) => language.tr_with(
+                "desktop.taskbar.unreadCount",
+                &[("count", &count.to_string())],
+            ),
+            BadgeState::Dot => language.tr("desktop.taskbar.unreadOther").to_owned(),
+            BadgeState::Hidden => String::new(),
         }
     }
 
     /// Снимает индикатор при выходе и запрещает поздним ответам показать его снова.
     fn clear_system_badge(&mut self) {
         if let Some(mut badge) = self.dock_badge.take() {
+            #[cfg(target_os = "windows")]
+            badge.set_with_description(crate::platform::dock_badge::BadgeState::Hidden, "");
+            #[cfg(not(target_os = "windows"))]
             badge.set(crate::platform::dock_badge::BadgeState::Hidden);
         }
     }
@@ -2030,7 +2082,32 @@ mod tests {
         }
     }
 
-    /// Проверяет смену владельца Dock, старое поколение и очистку после завершения worker.
+    /// Проверяет локализацию и точное число для экранного диктора.
+    #[test]
+    fn taskbar_badge_description_uses_exact_count_and_selected_language() {
+        use crate::gpui_client::preferences::Language;
+        use crate::platform::dock_badge::BadgeState::{Count, Dot, Hidden};
+
+        assert_eq!(
+            Client::taskbar_badge_description(Count(123), Language::En),
+            "Unread: 123"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Count(123), Language::Ru),
+            "Непрочитанных: 123"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Dot, Language::En),
+            "Unread items in another organization"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Dot, Language::Ru),
+            "Есть непрочитанное в другой организации"
+        );
+        assert!(Client::taskbar_badge_description(Hidden, Language::Ru).is_empty());
+    }
+
+    /// Проверяет смену владельца индикатора, старое поколение и очистку после завершения worker.
     #[gpui::test]
     fn dock_badge_follows_shell_selection_and_runtime_lifecycle(cx: &mut TestAppContext) {
         use crate::platform::dock_badge::BadgeState::{Count, Dot, Hidden};

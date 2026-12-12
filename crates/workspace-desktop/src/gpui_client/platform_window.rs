@@ -30,7 +30,7 @@ use gpui::{
 use gpui::{Menu, MenuItem};
 #[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use workspace_core::context::{AccountId, OwnerContext};
 
@@ -57,6 +57,22 @@ pub(super) fn install_app_icon(window: &mut Window, app: &mut App) {
     macos_icon::install(window, app);
     #[cfg(target_os = "windows")]
     windows_icon::install(window, app);
+}
+
+/// Берёт HWND рабочего окна для индикатора на панели задач.
+#[cfg(target_os = "windows")]
+pub(super) fn windows_hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
+    // У тестового окна GPUI системного дескриптора нет.
+    if cfg!(test) {
+        return None;
+    }
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        return Some(handle.hwnd);
+    }
+    log::warn!("event=workspace_windows_taskbar_missing_hwnd");
+    None
 }
 
 /// Привязывает локальный монитор левой и правой Command к нативному окну GPUI.
@@ -135,6 +151,9 @@ impl WindowPlatform {
                 px(window_size::MIN_HEIGHT),
             )),
             window_bounds: Some(WindowBounds::centered(window_size::load(profile), app)),
+            // Окно Windows покажем после установки обработчика TaskbarButtonCreated.
+            #[cfg(target_os = "windows")]
+            show: false,
             titlebar: Some(TitlebarOptions {
                 title: Some(WINDOW_TITLE.into()),
                 appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),

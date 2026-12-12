@@ -239,6 +239,22 @@ fn run_in(
         // Передаём первый снимок той же подписке, которая затем обновляет живое окно.
         let subscription = events.attach(&client, app, Client::handle_runtime);
         client.update(app, |client, cx| client.attach(subscription, cx));
+        #[cfg(target_os = "windows")]
+        {
+            // GPUI применит начальный размер и покажет окно после подключения обработчика панели задач.
+            if window
+                .update(app, |client, window, cx| {
+                    if let Some(hwnd) = platform_window::windows_hwnd(window) {
+                        client.attach_taskbar_badge(hwnd, cx);
+                    }
+                    window.activate_window();
+                })
+                .is_err()
+            {
+                startup_failure.set(true);
+                return quit_after_window_failure(app, runtime);
+            }
+        }
         app.activate(true);
     });
     if failed.get() {
