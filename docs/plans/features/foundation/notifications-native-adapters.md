@@ -1,23 +1,29 @@
 # Срез уведомлений Windows и Linux
 
-Связанный сценарий: [NTF-001/002](notifications.md). База реализации: `8c06a0c2c4c3a945aed59288891196b9598db2bf`; референс `workspace_ui@fa6eb9f6ca71cf667c0032d6a8197182401bfed5`.
+Связанный сценарий: [NTF-001/002](notifications.md). База Linux — `8c06a0c2c4c3a945aed59288891196b9598db2bf`, база Windows — `55631691a70594583684479f37e4bff36228e715`. Референс — `workspace_ui@fa6eb9f6ca71cf667c0032d6a8197182401bfed5`.
 
 ## Цель и границы
 
-Показ баннера входящего личного сообщения и возврат исходной `NotificationClick` в уже работающем приложении через имеющийся фасад. Shell, правила мессенджера, macOS, tray и deep links не меняются. Клик при завершённом процессе, настройка разрешений, группировка и история не входят в срез.
+Показ баннера входящего личного сообщения и возврат исходной `NotificationClick` в уже работающем приложении через имеющийся фасад. На Windows проверяем клик по видимому баннеру. Активация из Центра уведомлений, запуск закрытого приложения, экран разрешений и группировка находятся за пределами итерации.
 
 ## Выполнение
 
 - Linux: D-Bus session notification adapter отправляет `Notify` с действием `default`, сохраняет цель по ID службы и передаёт `ActionInvoked` через существующий поток кликов. Нет session bus/службы — фасад сообщает `Unavailable`; sync не зависит от доставки.
-- Windows: не завершено. Для текущей границы «клик только при работающем процессе» подтверждён более простой кандидат: inbox WinRT `ToastNotificationManager` из crate `windows`, событие `ToastNotification.Activated` и существующий ярлык MSI с `System.AppUserModel.ID`. В MSI уже есть ярлык «Пуск» и `InstallerVersion=500`; interop потребует добавить `ShortcutProperty`. Если процесс завершён, этот путь не даёт нашему приложению обработать клик без COM activator, что остаётся за пределами среза. `AppNotificationManager` — актуальный рекомендуемый API, но для unpackaged приложения требует Windows App SDK runtime и `NotificationInvoked` до `Register()`; он сейчас увеличил бы поставку и interop без пользы для принятой границы. В checkout есть только `windows-sys`, не WinRT проекция; Windows target/toolchain отсутствует в текущей среде, поэтому реализацию нельзя собрать и проверить здесь. Следующий шаг — прототип `windows` crate с `ToastNotificationManager`, добавить AUMID через MSI `ShortcutProperty`, затем собрать на Windows и проверить баннер плюс клик в живом процессе. Фасад пока возвращает контролируемый `Unavailable`.
+- Windows: адаптер на системном WinRT передаёт заголовок и текст в `ToastNotificationManager`. Обработчик `Activated` передаёт через существующий поток кликов исходную цель и поколение входа. Для процесса, запущенного из установленного приложения, адаптер использует `Exordos.WorkspaceDesktop`. Такое же значение установщик записывает в `System.AppUserModel.ID` ярлыка меню «Пуск». Скрипт упаковки проверяет это свойство в таблице `MsiShortcutProperty` готового MSI. [Отправка баннера](https://learn.microsoft.com/en-us/windows/win32/shell/quickstart-sending-desktop-toast) · [Свойства ярлыка MSI](https://learn.microsoft.com/en-us/windows/win32/msi/msishortcutproperty-table)
 - Проверка цели и возврат в `shell` остаются прежними. Linux и Windows проверки видимого баннера и клика требуют нативных интерактивных окружений.
 
-## Итог итерации
+## Проверки Linux
 
-Фактически проверено: `cargo check-architecture`; `rustfmt --check` и `git diff --check`. Текущий Cargo.lock фиксирует `dbus 0.9.12`; проверка его API подтвердила, что callback-и идут через `Connection::process`, поэтому один worker сначала завершает `Notify`, сохраняет ID, затем обрабатывает сигналы. Реальные compile fixes: клон click sender до closure, tuple `(u32,)` для ответа и `actions.as_slice()`. Удалён буфер неизвестных ID. В harness `/private/tmp/notifications-linux-check` скопирован точный `linux.rs`; `cargo test --offline -- --nocapture` прошёл: 3 теста, включая регистрацию/клик, неизвестный и закрытый ID, статус после остановки worker-а. Это compile/logic-проверка на macOS с реальным dbus crate, без системного notification service. Полная Linux runtime-проверка через Docker недоступна из-за отсутствующих образа/доступа; установлен только `aarch64-apple-darwin`. Прошлый workspace test также упирался в нехватку диска. Не проверено: Linux target/package/runtime и D-Bus actions, Windows target/MSI/banner/click. NTF-001/002 остаются без отметок до полного двухплатформенного и ручного критерия.
+Фактически проверено: `cargo check-architecture`, `rustfmt --check` и `git diff --check`. Cargo.lock фиксирует `dbus 0.9.12`. Обратные вызовы идут через `Connection::process`: один поток сначала завершает `Notify` и сохраняет ID, затем обрабатывает сигналы. В изолированной проверке исходного `linux.rs` на macOS прошли три теста: регистрация и клик, неизвестный и закрытый ID, статус после остановки потока. Проверка Linux через Docker была недоступна из-за отсутствующих образа и доступа. Нативная проверка Linux и D-Bus actions остаётся открытой.
+
+## Проверки Windows
+
+- На macOS прошли четыре теста `platform::notifications::windows_toast` в пакете `workspace-desktop` с `--no-default-features --features macos-adapters`. Они проверяют экранирование XML, точную цель и поколение клика, освобождение подписки при отказе показа и резервную очистку. Прошли также `cargo check-architecture`, проверка формата изменённых Rust-файлов и `git diff --check`.
+- На macOS установили Rust target `x86_64-pc-windows-msvc`. Команды `cargo check -p workspace-desktop --no-default-features --target x86_64-pc-windows-msvc` и тот же вызов с `--tests` остановились в `ring` из-за отсутствующего заголовка Windows `assert.h`. Изолированный `cargo check --tests --target x86_64-pc-windows-msvc` прошёл с исходными файлами фасада, Windows-адаптера и тестов, общими типами цели и сессии и `windows 0.61.3`. Это подтверждает типы WinRT без линковки и запуска.
+- Статическая проверка подтвердила совпадение AUMID в адаптере, WiX и проверке пакета. Запрос к таблице проверен на тестовых записях. Сборка MSI, чтение реальной базы через Windows Installer и интерактивная проверка Windows остаются открытыми.
 
 ## Остаток
 
-1. Реализовать прототип Windows `ToastNotificationManager` через crate `windows`, добавить `System.AppUserModel.ID` в Start Menu shortcut MSI и проверить compile плюс живой клик на Windows.
-2. Принять Linux на Ubuntu GNOME и Windows на установленном MSI в интерактивных сессиях, включая клик при свёрнутом окне.
-3. Прогнать target/package проверки Windows MSI и Linux архив; только после всех критериев обновить NTF-001/002.
+1. Собрать MSI на Windows 10/11, установить и проверить `System.AppUserModel.ID=Exordos.WorkspaceDesktop` у установленного ярлыка меню «Пуск».
+2. Запустить установленное приложение. Получить сообщение для фонового аккаунта при свёрнутом окне. Проверить появление баннера, восстановление окна по клику и переход к исходному UUID сообщения. Отключить уведомления в ОС и проверить, что синхронизация и счётчик продолжают работать.
+3. Принять Linux в интерактивной сессии Ubuntu GNOME и проверить архив. После обеих нативных проверок обновить отметки NTF-001/002.

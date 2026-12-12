@@ -160,7 +160,7 @@ pub(crate) mod microphone;
 #[cfg(all(target_os = "macos", feature = "gpui"))]
 pub(crate) mod command_keys;
 
-#[cfg(feature = "macos-adapters")]
+#[cfg(any(feature = "macos-adapters", target_os = "windows"))]
 pub mod notifications;
 
 #[cfg(all(target_os = "macos", feature = "macos-adapters"))]

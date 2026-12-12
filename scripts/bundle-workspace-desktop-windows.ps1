@@ -1,4 +1,4 @@
-# Упаковывает клиент в MSI и проверяет значки и запуск установленного файла.
+# Упаковывает клиент в MSI и проверяет AUMID ярлыка, значки и запуск установленного файла.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Executable,
@@ -7,6 +7,29 @@ param(
     [switch]$Prerelease,
     [string]$WixBin = (Join-Path $env:WIX 'bin')
 )
+
+# Проверяет, какой AUMID Windows Installer запишет в ярлык меню «Пуск».
+function Assert-MsiStartMenuAumid([string]$MsiPath) {
+    $installerApi = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installerApi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installerApi, @($MsiPath, 0))
+    $query = @'
+SELECT `PropVariantValue` FROM `MsiShortcutProperty`
+WHERE `Shortcut_` = 'StartMenuShortcut' AND `PropertyKey` = 'System.AppUserModel.ID'
+'@
+    $view = $database.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $database, @($query))
+    try {
+        $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+        $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+        if (!$record -or $record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1)) -cne 'Exordos.WorkspaceDesktop') {
+            throw 'The Windows installer must set System.AppUserModel.ID to Exordos.WorkspaceDesktop on StartMenuShortcut'
+        }
+        if ($view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)) {
+            throw 'The Windows installer sets System.AppUserModel.ID on StartMenuShortcut more than once'
+        }
+    } finally {
+        $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+    }
+}
 
 # Проверяет, что список установленных приложений получит ожидаемый значок из MSI.
 function Assert-MsiAppIcon([string]$MsiPath, [string]$IconPath, [string]$ScratchPath) {
@@ -101,6 +124,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
+    Assert-MsiStartMenuAumid $installerPath
 
     $expanded = Join-Path $scratch.FullName 'expanded'
     $log = Join-Path $scratch.FullName 'expand.log'

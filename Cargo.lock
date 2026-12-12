@@ -8432,6 +8432,7 @@ dependencies = [
  "tracing",
  "unicode-segmentation",
  "uuid",
+ "windows 0.61.3",
  "windows-sys 0.61.2",
  "workspace-core",
  "x11rb",

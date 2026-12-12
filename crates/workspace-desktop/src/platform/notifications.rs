@@ -13,13 +13,16 @@ mod linux;
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(any(target_os = "windows", test))]
+#[path = "notifications/windows/toast.rs"]
+mod windows_toast;
 
-/// Настройки macOS, от которых зависит показ системного баннера.
+/// Системные настройки, от которых зависит показ баннера.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum NotificationPermission {
     NeedsPermission, // Пользователь ещё не отвечал на запрос macOS.
-    NeedsSettings,   // macOS не показывает баннеры при текущих настройках.
-    Enabled,         // macOS разрешает показывать баннеры.
+    NeedsSettings,   // ОС не показывает баннеры при текущих настройках.
+    Enabled,         // ОС разрешает показывать баннеры.
 }
 
 /// Ошибка системной операции, независимой от синхронизации чатов.
@@ -38,8 +41,13 @@ impl fmt::Display for NotificationError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("Системные уведомления недоступны"),
+            #[cfg(not(target_os = "windows"))]
             Self::PermissionDenied => {
                 formatter.write_str("Уведомления отключены в настройках macOS")
+            }
+            #[cfg(target_os = "windows")]
+            Self::PermissionDenied => {
+                formatter.write_str("Уведомления отключены в настройках Windows")
             }
             Self::System(reason) => formatter.write_str(reason),
         }
@@ -118,14 +126,14 @@ impl Notifications {
         #[cfg(target_os = "linux")]
         let available = self.linux.as_ref().is_some_and(linux::Center::is_available);
         #[cfg(target_os = "windows")]
-        let available = self.windows.is_some();
+        let settings = self.windows.as_ref().map(windows::Center::permission);
 
         async move {
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             if let Some(settings) = settings {
                 return settings.await;
             }
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(target_os = "linux")]
             if available {
                 return Ok(NotificationPermission::Enabled);
             }
