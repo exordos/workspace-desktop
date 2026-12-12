@@ -87,14 +87,23 @@ impl MobileTopicNotificationMode {
     }
 }
 
+/// Автор подтверждённого превью: свой текст локализует оболочка.
+#[derive(uniffi::Enum, Debug, Clone, Eq, PartialEq)]
+pub enum MobilePreviewAuthor {
+    Own,                    // Сообщение текущего пользователя.
+    Named { name: String }, // Известное имя другого автора.
+}
+
 /// Строка доступной темы.
 #[derive(uniffi::Record, Debug, Clone, Eq, PartialEq)]
 pub struct MobileFolderTopic {
-    pub id: String,                      // UUID темы внутри разговора.
-    pub title: String,                   // Название темы из каталога.
-    pub preview: Option<String>,         // Видимый текст последнего сообщения, если он доступен.
+    pub id: String,                          // UUID темы внутри разговора.
+    pub title: String,                       // Название темы из каталога.
+    pub preview: Option<String>, // Видимый текст последнего сообщения, если он доступен.
+    pub author: Option<MobilePreviewAuthor>, // Автор подтверждённого превью, если известен.
+    pub color: Option<u32>,      // Корректный RGB доступной темы, если задан.
     pub last_message_at: Option<String>, // Известная дата последнего сообщения в UTC.
-    pub unread: Option<u64>,             // Известный серверный счётчик темы.
+    pub unread: Option<u64>,     // Известный серверный счётчик темы.
     pub notification_mode: Option<MobileTopicNotificationMode>, // Подтверждённая настройка темы.
     pub notification_choices: Vec<MobileTopicNotificationMode>, // Разрешённые Core варианты при известных настройках.
 }
@@ -102,14 +111,15 @@ pub struct MobileFolderTopic {
 /// Строка доступного разговора в конкретной папке.
 #[derive(uniffi::Record, Debug, Clone, Eq, PartialEq)]
 pub struct MobileFolderRow {
-    pub id: String,                       // UUID стрима разговора.
-    pub title: String,                    // Имя разговора из каталога.
-    pub kind: MobileFolderRowKind,        // Маршрут личного чата или раскрытие тем.
-    pub default_topic_id: Option<String>, // Подтверждённая тема личного чата, если известна.
-    pub peer_username: Option<String>,    // Имя собеседника для поиска личного чата.
-    pub peer_email: Option<String>,       // Адрес собеседника для поиска личного чата.
-    pub preview: Option<String>,          // Видимый текст последнего сообщения, если он доступен.
-    pub last_message_at: Option<String>,  // Известная дата последнего сообщения в UTC.
+    pub id: String,                          // UUID стрима разговора.
+    pub title: String,                       // Имя разговора из каталога.
+    pub kind: MobileFolderRowKind,           // Маршрут личного чата или раскрытие тем.
+    pub default_topic_id: Option<String>,    // Подтверждённая тема личного чата, если известна.
+    pub peer_username: Option<String>,       // Имя собеседника для поиска личного чата.
+    pub peer_email: Option<String>,          // Адрес собеседника для поиска личного чата.
+    pub preview: Option<String>, // Видимый текст последнего сообщения, если он доступен.
+    pub author: Option<MobilePreviewAuthor>, // Автор подтверждённого превью канала, если известен.
+    pub last_message_at: Option<String>, // Известная дата последнего сообщения в UTC.
     pub item_id: Option<String>, // UUID связи в этой папке, None у строки из дополнения каталога.
     pub pinned: bool,            // Закрепление именно в этой папке.
     pub unread: Option<u64>,     // Известное число непрочитанных.
@@ -484,7 +494,13 @@ fn project(snapshot: &FolderSnapshot, previews: &[Chat]) -> MobileFolderSnapshot
                 .rows(id)
                 .unwrap_or_default()
                 .into_iter()
-                .map(|row| project_row(&row, previews.get(&row.chat.id).copied()))
+                .map(|row| {
+                    project_row(
+                        &row,
+                        previews.get(&row.chat.id).copied(),
+                        &snapshot.owner.user_id,
+                    )
+                })
                 .collect(),
         }
     };
@@ -515,7 +531,7 @@ fn project(snapshot: &FolderSnapshot, previews: &[Chat]) -> MobileFolderSnapshot
 }
 
 /// Берёт превью только для разрешённых разговора, темы и последнего сообщения.
-fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>) -> MobileFolderRow {
+fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>, owner_id: &str) -> MobileFolderRow {
     let chat = row.chat;
     let previews = previews.filter(|view| view.direct == chat.direct);
     let chat_preview = previews
@@ -543,6 +559,8 @@ fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>) -> MobileFolderRow 
                     id: topic.id.to_string(),
                     title: topic.name.clone(),
                     preview: preview.and_then(preview_text),
+                    author: preview.and_then(|preview| preview_author(preview, owner_id)),
+                    color: topic.metadata.color.filter(|color| *color <= 0xFF_FF_FF),
                     last_message_at: preview.map(preview_date),
                     unread: topic.metadata.unread_count,
                     notification_mode: topic
@@ -596,8 +614,24 @@ fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>) -> MobileFolderRow 
             .map(|item| u64::from(item.unread_count))
             .or(chat.metadata.unread_count),
         preview: chat_preview.and_then(preview_text),
+        author: (!chat.direct)
+            .then(|| chat_preview.and_then(|preview| preview_author(preview, owner_id)))
+            .flatten(),
         last_message_at: chat_preview.map(preview_date),
         topics,
+    }
+}
+
+/// Возвращает автора только по известному идентификатору или имени.
+fn preview_author(preview: &SidebarPreview, owner_id: &str) -> Option<MobilePreviewAuthor> {
+    if !preview.author_id.is_nil() && Uuid::parse_str(owner_id).ok() == Some(preview.author_id) {
+        Some(MobilePreviewAuthor::Own)
+    } else {
+        preview
+            .author_name
+            .as_ref()
+            .filter(|name| !name.trim().is_empty())
+            .map(|name| MobilePreviewAuthor::Named { name: name.clone() })
     }
 }
 

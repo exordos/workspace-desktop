@@ -66,16 +66,21 @@ private extension WorkspaceFolderChannelSource {
                     title: "Release",
                     preview: "It’s ready for review.",
                     lastMessageAt: .now,
-                    unreadCount: 7
+                    unreadCount: 7,
+                    author: String(localized: "You"),
+                    color: 0xFF8438
                 ),
                 .init(
                     id: UUID(uuidString: "B65FB405-63BF-44B6-AC40-60E326360907")!,
                     title: "Design",
                     preview: "Let’s meet after the demo.",
                     lastMessageAt: nil,
-                    unreadCount: 0
+                    unreadCount: 0,
+                    author: "Alex Morgan",
+                    color: 0x7786F6
                 ),
-            ]
+            ],
+            author: "Alex Morgan"
         )
         let secondChannel = WorkspaceFolderChannelChannel(
             id: UUID(uuidString: "DF62E04B-95E0-4A60-B60E-7DB4DAAD34A6")!,

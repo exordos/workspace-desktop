@@ -6,6 +6,7 @@ struct WorkspaceTopicRow: View {
 
     let title: String
     let preview: String?
+    var author: String? = nil
     var time: String? = nil
     let unreadCount: UInt64?
     let isSelected: Bool
@@ -16,13 +17,10 @@ struct WorkspaceTopicRow: View {
             HStack(alignment: .top, spacing: 8) {
             VStack(alignment: .leading, spacing: 0) {
                 Text(verbatim: title)
-                    .font(.footnote.weight(.medium))
+                    .font(WorkspaceType.messengerListTitle)
                     .foregroundStyle(WorkspaceColors.primaryText)
                 if let preview, !preview.isEmpty {
-                    Text(verbatim: preview)
-                        .font(.caption)
-                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    previewText(preview)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -35,6 +33,7 @@ struct WorkspaceTopicRow: View {
         .padding(.trailing, 8)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
+        .contentShape(Rectangle())
         .background {
             if isSelected {
                 RoundedRectangle(cornerRadius: 8)
@@ -55,6 +54,14 @@ struct WorkspaceTopicRow: View {
         .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
+    private func previewText(_ preview: String) -> some View {
+        (Text(verbatim: author.map { "\($0): " } ?? "")
+            .foregroundColor(WorkspaceColors.Chat.accent)
+         + Text(verbatim: preview).foregroundColor(WorkspaceColors.Chat.secondaryText))
+            .font(WorkspaceType.messengerListCaption)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+    }
+
     private var metadata: some View {
         VStack(alignment: .trailing, spacing: 0) {
             if let unreadCount, unreadCount > 0 {
@@ -68,7 +75,7 @@ struct WorkspaceTopicRow: View {
             }
             if let time, !time.isEmpty {
                 Text(verbatim: time)
-                    .font(.caption)
+                    .font(WorkspaceType.messengerListCaption)
                     .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                     .lineLimit(1)
             }

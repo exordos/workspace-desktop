@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		E1F000000000000000000008 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000009 /* Localizable.xcstrings */; };
+		E1F000000000000000000001 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000004 /* Inter-Regular.ttf */; };
+		E1F000000000000000000002 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000005 /* Inter-Medium.ttf */; };
+		E1F000000000000000000003 /* OFL.txt in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000006 /* OFL.txt */; };
 		A11C0BFAAA00000000000004 /* WorkspaceTopicRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11C0BFAAA00000000000003 /* WorkspaceTopicRow.swift */; };
 		A11C0BFAAA00000000000002 /* WorkspaceStreamRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11C0BFAAA00000000000001 /* WorkspaceStreamRow.swift */; };
 		80773ECAF582D340C7882F4F /* ServerAddressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2B3CF3B7318AC96A9E5DD2E6 /* ServerAddressTests.swift */; };
@@ -100,6 +104,10 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
+		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
+		E1F000000000000000000006 /* OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = OFL.txt; sourceTree = "<group>"; };
 		A11C0BFAAA00000000000003 /* WorkspaceTopicRow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceTopicRow.swift; sourceTree = "<group>"; };
 		A11C0BFAAA00000000000001 /* WorkspaceStreamRow.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceStreamRow.swift; sourceTree = "<group>"; };
 		2B3CF3B7318AC96A9E5DD2E6 /* ServerAddressTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ServerAddressTests.swift; sourceTree = "<group>"; };
@@ -203,6 +211,16 @@
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
+		E1F000000000000000000007 /* Fonts */ = {
+			isa = PBXGroup;
+			children = (
+				E1F000000000000000000004 /* Inter-Regular.ttf */,
+				E1F000000000000000000005 /* Inter-Medium.ttf */,
+				E1F000000000000000000006 /* OFL.txt */,
+			);
+			path = Assets/Fonts;
+			sourceTree = "<group>";
+		};
 		135C8E7C807CB07D22F5F48E = {
 			isa = PBXGroup;
 			children = (
@@ -247,6 +265,8 @@
 				34F54231EFB74D3298875BFD /* Calls */,
 				BDEBEBA8B47945FFA2B08C55 /* Platform */,
 				062125534DC11136BEEDCFE4 /* DesignSystem */,
+				E1F000000000000000000007 /* Fonts */,
+				E1F000000000000000000009 /* Localizable.xcstrings */,
 			);
 			name = Workspace;
 			path = Workspace;
@@ -473,6 +493,10 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E1F000000000000000000008 /* Localizable.xcstrings in Resources */,
+				E1F000000000000000000001 /* Inter-Regular.ttf in Resources */,
+				E1F000000000000000000002 /* Inter-Medium.ttf in Resources */,
+				E1F000000000000000000003 /* OFL.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

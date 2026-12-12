@@ -7,6 +7,7 @@ struct WorkspaceStreamRow<Avatar: View>: View {
     let title: String
     var topicTitle: String? = nil
     let preview: String?
+    var author: String? = nil
     let time: String?
     let unreadCount: UInt64?
     let isPinned: Bool
@@ -21,6 +22,7 @@ struct WorkspaceStreamRow<Avatar: View>: View {
         .foregroundStyle(WorkspaceColors.primaryText)
         .padding(WorkspaceMetrics.Chat.rowPadding)
         .frame(maxWidth: .infinity, minHeight: WorkspaceMetrics.Chat.rowMinHeight, alignment: .leading)
+        .contentShape(Rectangle())
         .background(
             isSelected ? WorkspaceColors.Chat.rowFill : Color.clear,
             in: RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
@@ -41,14 +43,11 @@ struct WorkspaceStreamRow<Avatar: View>: View {
                         Text(verbatim: "# \(topicTitle)")
                     }
                 }
-                .font(.system(.footnote).weight(.medium))
+                .font(WorkspaceType.messengerListTitle)
                 .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
 
                 if let preview, !preview.isEmpty {
-                    Text(verbatim: preview)
-                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-                        .font(.system(.caption))
-                        .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
+                    previewText(preview)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -57,6 +56,14 @@ struct WorkspaceStreamRow<Avatar: View>: View {
                 metadata
             }
         }
+    }
+
+    private func previewText(_ preview: String) -> some View {
+        (Text(verbatim: author.map { "\($0): " } ?? "")
+            .foregroundColor(WorkspaceColors.Chat.accent)
+         + Text(verbatim: preview).foregroundColor(WorkspaceColors.Chat.secondaryText))
+            .font(WorkspaceType.messengerListCaption)
+            .lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1)
     }
 
     private var metadata: some View {
@@ -75,12 +82,12 @@ struct WorkspaceStreamRow<Avatar: View>: View {
                             .accessibilityHidden(true)
                     }
                 }
-                .font(.system(.caption))
+                .font(WorkspaceType.messengerListCaption)
                 .frame(minHeight: 20, alignment: .trailing)
 
                 if let time, !time.isEmpty {
                     Text(verbatim: time)
-                        .font(.system(.caption))
+                        .font(WorkspaceType.messengerListCaption)
                         .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                         .lineLimit(1)
                 }
