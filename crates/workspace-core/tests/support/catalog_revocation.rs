@@ -533,7 +533,27 @@ async fn revoke_stream_updates_catalog_and_rejects_old_response() {
         .unwrap();
     assert!(!saved.contains(STREAM));
     assert!(saved.contains(OTHER));
-    assert!(catalog.retry(b.clone(), generation));
+    lists.borrow_and_update();
+    assert!(
+        timeout(DEADLINE, catalog.retry_and_wait(b.clone(), generation))
+            .await
+            .expect("повтор не подтвердил публикацию")
+    );
+    assert!(
+        lists.has_changed().unwrap(),
+        "подтверждение пришло до публикации"
+    );
+    assert!(
+        !timeout(
+            DEADLINE,
+            catalog.retry_and_wait(
+                b.clone(),
+                workspace_core::context::SessionGeneration(generation.0 + 1)
+            ),
+        )
+        .await
+        .expect("повтор старого входа не получил отказ")
+    );
     timeout(DEADLINE, async {
         loop {
             let ready = {

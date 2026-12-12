@@ -505,15 +505,50 @@ impl MessengerSource {
         scope: HistoryScope,
         window_id: i64,
     ) -> Result<HistoryWindow, OpenHistoryError> {
-        self.extend_history(
-            sync,
-            owner,
-            generation,
-            scope,
-            window_id,
-            HistoryDirection::Older,
-        )
-        .await
+        match self
+            .extend_history(
+                sync,
+                owner,
+                generation,
+                scope,
+                window_id,
+                HistoryDirection::Older,
+            )
+            .await
+        {
+            Err(OpenHistoryError::MessageMissing) => Err(OpenHistoryError::AccessLost),
+            result => result,
+        }
+    }
+
+    /// Догружает старый край. При 404 проверяет, доступен ли сам разговор.
+    /// При сохранённом доступе возвращает StaleWindow, чтобы клиент перечитал хвост.
+    pub async fn load_older_history_rechecking_marker(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        window_id: i64,
+    ) -> Result<HistoryWindow, OpenHistoryError> {
+        match self
+            .extend_history(
+                sync,
+                owner,
+                generation,
+                scope,
+                window_id,
+                HistoryDirection::Older,
+            )
+            .await
+        {
+            Err(OpenHistoryError::MessageMissing) => {
+                self.verify_conversation_access(sync, owner, generation, scope)
+                    .await?;
+                Err(OpenHistoryError::StaleWindow)
+            }
+            result => result,
+        }
     }
 
     /// Догружает новый край окна после подтверждения доступа к области.

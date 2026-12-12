@@ -311,26 +311,27 @@ impl MessengerSource {
             _ = inactive_session(auth, owner, generation) => Err(AuthError::SessionUnavailable.into()),
             result = attempt => result,
         };
-        let result = result.and_then(|(upload, destination, version)| {
-            let current = destination.verify(|| {
-                auth.with_active_generation(owner, generation, || {
-                    if storage.media_access_revision(owner, destination.scope)? != version {
-                        return Err(DirectSendError::AccessLost.into());
-                    }
-                    Ok(())
-                })?
-            });
-            if let Err(error) = current {
-                // Сервер успел подтвердить файл, но редактор больше не может принять ссылку.
-                let rest = self.rest.clone();
-                let auth = auth.clone();
-                tokio::spawn(async move {
-                    let _ = discard(&rest, &auth, upload).await;
+        let result = match result {
+            Ok((upload, destination, version)) => {
+                let current = destination.verify(|| {
+                    auth.with_active_generation(owner, generation, || {
+                        if storage.media_access_revision(owner, destination.scope)? != version {
+                            return Err(DirectSendError::AccessLost.into());
+                        }
+                        Ok(())
+                    })?
                 });
-                return Err(error);
+                if let Err(error) = current {
+                    // Рабочий поток может завершиться сразу после результата. Очистка подтверждённого
+                    // файла выполняется до возврата ошибки, пока сетевой runtime ещё работает.
+                    let _ = discard(&self.rest, auth, upload).await;
+                    Err(error)
+                } else {
+                    Ok(upload)
+                }
             }
-            Ok(upload)
-        });
+            Err(error) => Err(error),
+        };
         let status = match &result {
             Ok(_) => "uploaded",
             Err(UploadAttachmentError::Canceled) => "canceled",

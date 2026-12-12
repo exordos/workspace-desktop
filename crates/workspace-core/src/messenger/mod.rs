@@ -54,6 +54,12 @@ use socket::SocketFrame;
 pub const SOURCE_ID: &str = "messenger";
 const NOTIFICATION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Публичные сведения об организации для показа перед входом.
+#[derive(Debug, Eq, PartialEq)]
+pub struct OrganizationSettings {
+    pub name: String, // Название организации, объявленное сервером.
+}
+
 /// Источник событий мессенджера. При первом подключении берёт текущую позицию журнала.
 /// При следующих подключениях читает события после последней сохранённой позиции.
 pub struct MessengerSource {
@@ -86,6 +92,14 @@ impl MessengerSource {
     /// Получает объявленную сервером HTTPS-ссылку регистрации, доступную до входа.
     pub async fn registration_url(&self, server: &str) -> Result<Option<String>, SourceError> {
         self.rest.registration_url(server).await
+    }
+
+    /// Проверяет, что публичные настройки Workspace содержат название организации.
+    pub async fn organization_settings(
+        &self,
+        server: &str,
+    ) -> Result<OrganizationSettings, SourceError> {
+        self.rest.organization_settings(server).await
     }
 
     /// Создаёт источник и подготавливает HTTP-клиент.

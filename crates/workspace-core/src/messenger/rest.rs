@@ -47,6 +47,7 @@ use crate::{
     workspace_direct::{WorkspaceRoute, https_origin},
 };
 
+use super::OrganizationSettings;
 use super::catalog::CatalogCounts;
 use super::details::{DetailsError, SidebarChange, StreamNotificationMode, TopicNotificationMode};
 use super::history::OpenHistoryError;
@@ -309,6 +310,26 @@ impl RestClient {
             .get("registration_url")
             .and_then(Value::as_str)
             .and_then(registration_target))
+    }
+
+    /// Принимает только успешный ответ Workspace с непустым названием организации.
+    pub(super) async fn organization_settings(
+        &self,
+        server: &str,
+    ) -> Result<OrganizationSettings, SourceError> {
+        let settings = self.public_settings(server).await?;
+        if settings.get("result").and_then(Value::as_str) != Some("success") {
+            return Err(SourceError::InvalidResponse);
+        }
+        let name = settings
+            .get("realm_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or(SourceError::InvalidResponse)?;
+        Ok(OrganizationSettings {
+            name: name.to_owned(),
+        })
     }
 
     /// Читает публичную конфигурацию организации без передачи токена.
@@ -834,13 +855,14 @@ impl RestClient {
             None => request,
         };
         let response = request.send().await.map_err(request_error)?;
-        if matches!(
-            response.status(),
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ) {
-            return Err(OpenHistoryError::AccessLost);
+        match response.status() {
+            StatusCode::FORBIDDEN => return Err(OpenHistoryError::AccessLost),
+            StatusCode::NOT_FOUND if marker.is_some() => {
+                return Err(OpenHistoryError::MessageMissing);
+            }
+            StatusCode::NOT_FOUND => return Err(OpenHistoryError::AccessLost),
+            status => check_status(status)?,
         }
-        check_status(response.status())?;
         Ok(self
             .decode_history_page(response, owner, token, scope)
             .await?)

@@ -1,0 +1,156 @@
+import Foundation
+import XCTest
+@testable import Workspace
+
+@MainActor
+final class WorkspaceTextComposerTests: XCTestCase {
+    func testBlankDraftAndUnreadyComposerCannotSubmit() async {
+        let model = WorkspaceTextComposerModel(route: route())
+        model.edit("First message")
+        await model.submit { _ in
+            XCTFail("Checking composer submitted")
+            return UUID().uuidString
+        }
+        model.updateAvailability(.unavailable)
+        await model.submit { _ in
+            XCTFail("Unavailable composer submitted")
+            return UUID().uuidString
+        }
+        model.updateAvailability(.ready)
+        model.edit(" \n\t ")
+        await model.submit { _ in
+            XCTFail("Whitespace-only message submitted")
+            return UUID().uuidString
+        }
+        XCTAssertFalse(model.canSubmit)
+    }
+
+    func testSubmissionPreservesNewerRevisionEvenWhenTextMatches() async {
+        let model = readyComposer()
+        let input = "  First line\nSecond line"
+        model.edit(input)
+
+        let operation = PendingSubmission()
+        let task = Task { await model.submit(sendText: operation.send) }
+        let queued = await operation.request()
+        XCTAssertEqual(queued, input)
+        XCTAssertTrue(model.isSubmitting)
+        await model.submit { _ in
+            XCTFail("Second submission started before the first finished")
+            return UUID().uuidString
+        }
+
+        model.edit("Newer draft")
+        model.edit(input)
+        operation.accept()
+        await task.value
+
+        XCTAssertEqual(model.draft, input)
+        XCTAssertFalse(model.isSubmitting)
+        XCTAssertTrue(model.canSubmit)
+    }
+
+    func testQueueFailureKeepsDraftAndRetryClearsAcceptedRevision() async {
+        let model = readyComposer()
+        model.edit("First message")
+
+        await model.submit { _ in throw WorkspaceTextComposerFailure.queueWriteFailed }
+        XCTAssertEqual(model.failure, .queueWriteFailed)
+        XCTAssertEqual(model.draft, "First message")
+        XCTAssertTrue(model.canSubmit)
+
+        await model.submit {
+            XCTAssertEqual($0, "First message")
+            return UUID().uuidString
+        }
+        XCTAssertNil(model.failure)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertFalse(model.canSubmit)
+    }
+
+    func testInvalidMessageRequiresAnEditBeforeRetry() async {
+        let model = readyComposer()
+        model.edit("First message")
+        await model.submit { _ in throw WorkspaceTextComposerFailure.invalidMessage }
+
+        XCTAssertEqual(model.failure, .invalidMessage)
+        XCTAssertFalse(model.canSubmit)
+        model.edit("Edited message")
+        XCTAssertNil(model.failure)
+        XCTAssertTrue(model.canSubmit)
+    }
+
+    func testAccessLossInvalidatesPendingFailureWithoutAffectingAnotherRoute() async {
+        let old = readyComposer()
+        old.edit("Old session draft")
+
+        let replacement = WorkspaceTextComposerModel(route: route(generation: 2))
+        replacement.updateAvailability(.ready)
+        replacement.edit("New session draft")
+        XCTAssertNotEqual(old.route, replacement.route)
+
+        let operation = PendingSubmission()
+        let task = Task { await old.submit(sendText: operation.send) }
+        let queued = await operation.request()
+        XCTAssertEqual(queued, "Old session draft")
+        old.invalidate()
+        operation.reject()
+        await task.value
+
+        old.updateAvailability(.ready)
+        old.edit("Stale text binding")
+        XCTAssertEqual(old.availability, .unavailable)
+        XCTAssertEqual(old.draft, "")
+        XCTAssertFalse(old.isSubmitting)
+        XCTAssertNil(old.failure)
+        XCTAssertEqual(replacement.draft, "New session draft")
+        XCTAssertTrue(replacement.canSubmit)
+    }
+
+    private func readyComposer() -> WorkspaceTextComposerModel {
+        let model = WorkspaceTextComposerModel(route: route())
+        model.updateAvailability(.ready)
+        return model
+    }
+
+    private func route(generation: UInt64 = 1) -> WorkspaceHistoryRoute {
+        .init(
+            scopeID: .init(owner: .init(
+                accountID: "account",
+                organizationID: "organization",
+                server: "https://example.test",
+                projectID: "project",
+                userID: "user"
+            ), generation: generation),
+            chatID: .init(rawValue: "chat")
+        )
+    }
+}
+
+@MainActor
+private final class PendingSubmission {
+    private let requests = AsyncStream<String>.makeStream()
+    private var completion: CheckedContinuation<String, any Error>?
+
+    func request() async -> String? {
+        var iterator = requests.stream.makeAsyncIterator()
+        return await iterator.next()
+    }
+
+    func send(_ text: String) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            completion = continuation
+            requests.continuation.yield(text)
+        }
+    }
+
+    func accept() {
+        completion?.resume(returning: UUID().uuidString)
+        completion = nil
+    }
+
+    func reject() {
+        completion?.resume(throwing: WorkspaceTextComposerFailure.queueWriteFailed)
+        completion = nil
+    }
+}

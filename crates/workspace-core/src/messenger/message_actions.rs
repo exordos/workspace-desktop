@@ -8,10 +8,16 @@ use crate::{
     auth::{Auth, AuthError, Service},
     context::{OwnerContext, SessionGeneration},
     runtime::SourceError,
-    storage::HistoryScope,
+    storage::{HistoryMessage, HistoryScope},
+    sync::{MAX_MESSAGE_CHARACTERS, Sync, SyncError},
 };
 
-use super::{MessengerSource, history::OpenHistoryError};
+use super::{
+    MessengerSource,
+    encryption::fragments::{fragment_display_spans, has_protected_draft},
+    history::OpenHistoryError,
+    send::{DirectSendError, MarkdownOrigin, SendError},
+};
 
 /// Сообщение и его фактическое размещение в открытой области истории.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,7 +122,109 @@ pub enum MutationStatusError {
     Source(#[from] SourceError), // Сбой запроса или ответ для другого UUID или владельца.
 }
 
+/// Причина, по которой не удалось сохранить обычную правку.
+#[derive(Debug, Error)]
+pub enum PlainEditError {
+    #[error("the message is not editable as plain text")]
+    Unavailable, // Формат, автор или размещение не допускают обычную правку.
+    #[error("the editor no longer matches the original message")]
+    Stale, // Исходная версия или её доступ изменились.
+    #[error("the new text is not valid plain markdown")]
+    InvalidText, // Пустой текст, превышен лимит или обнаружен защищённый фрагмент.
+    #[error(transparent)]
+    Auth(#[from] AuthError), // Вход завершился во время проверки или запроса.
+    #[error(transparent)]
+    History(#[from] OpenHistoryError), // Не удалось прочитать точную исходную строку.
+    #[error(transparent)]
+    Target(#[from] DirectSendError), // Не подтверждены нативный чат без шифрования и точная тема.
+    #[error(transparent)]
+    Send(#[from] SendError), // Сервер отклонил запрос или итог требует сверки.
+    #[error(transparent)]
+    Sync(#[from] SyncError), // Не удалось сверить или применить подтверждение в истории.
+}
+
+/// Проверяет, что видимую строку своего нативного сообщения можно предложить для правки.
+pub fn is_plain_edit_candidate(owner: &OwnerContext, message: &HistoryMessage) -> bool {
+    message.metadata.native_source == Some(true)
+        && message.metadata.author_id.is_some()
+        && message.metadata.author_id == owner.user_id.parse().ok()
+        && message.body.markdown().is_some_and(unprotected_markdown)
+}
+
+/// Оставляет работу с маркерами и ссылками на конверты специализированному редактору.
+fn unprotected_markdown(markdown: &str) -> bool {
+    !has_protected_draft(markdown) && fragment_display_spans(markdown).is_empty()
+}
+
 impl MessengerSource {
+    /// Сверяет версию редактора, отправляет один PUT и обновляет историю в том же входе.
+    pub async fn edit_plain_message(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        expected: &HistoryMessage,
+        markdown: &str,
+    ) -> Result<(), PlainEditError> {
+        if !target.is_valid()
+            || (expected.stream_id, expected.topic_id, expected.id)
+                != (target.scope.stream_id, target.topic_id, target.message_id)
+            || !is_plain_edit_candidate(owner, expected)
+        {
+            return Err(PlainEditError::Unavailable);
+        }
+        if markdown.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || !unprotected_markdown(markdown)
+        {
+            return Err(PlainEditError::InvalidText);
+        }
+        let version = sync
+            .prepare_message_edit(owner, generation, expected)?
+            .ok_or(PlainEditError::Stale)?;
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+
+        // Для лички проверяем тему самого сообщения, которая может отличаться от темы отправки.
+        let origin = self
+            .rest
+            .check_markdown_topic(
+                owner,
+                &token,
+                target.scope.stream_id,
+                target.topic_id,
+                false,
+            )
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        if origin? != MarkdownOrigin::Native {
+            return Err(PlainEditError::Unavailable);
+        }
+        // Точный GET идёт после метаданных, чтобы сверить самую свежую доступную версию.
+        let source = self.rest.markdown_edit_source(owner, &token, target).await;
+        auth.with_active_generation(owner, generation, || ())?;
+        if !source?.same_content(expected)
+            || sync.prepare_message_edit(owner, generation, expected)? != Some(version)
+        {
+            return Err(PlainEditError::Stale);
+        }
+        if expected.body.markdown() == Some(markdown) {
+            return Ok(());
+        }
+        let result = self
+            .rest
+            .edit_markdown_once(owner, &token, target, markdown)
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        if !sync.confirm_message_edit(owner, generation, expected, version, &result?)? {
+            return Err(PlainEditError::Stale);
+        }
+        Ok(())
+    }
+
     /// Проверяет исходную строку и делает один DELETE с токеном её автора.
     /// Само состояние истории обновляется из серверного журнала и чтения.
     pub async fn delete_message(

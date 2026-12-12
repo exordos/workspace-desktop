@@ -7,8 +7,11 @@ use crate::{
     auth::{AuthError, Service},
     context::{OwnerContext, SessionGeneration},
     runtime::SourceError,
-    storage::{DraftScope, HistoryMessage, HistoryScope, PreparedSend},
-    sync::Sync,
+    storage::{
+        DraftAccess, DraftOpening, DraftScope, HistoryMessage, HistoryScope, PreparedSend,
+        StorageError,
+    },
+    sync::{Sync, SyncError},
 };
 
 use super::{MessengerSource, history::OpenHistoryError};
@@ -49,6 +52,51 @@ impl PlainSendTarget {
     /// Проверяет, что разрешение относится к переданному владельцу, входу и теме.
     pub(crate) fn address(&self) -> (&OwnerContext, SessionGeneration, DraftScope) {
         (&self.owner, self.generation, self.scope)
+    }
+}
+
+/// Подтверждённое сетевое назначение для записи с проверкой локального доступа.
+#[derive(Clone)]
+pub struct CurrentPlainSendTarget {
+    target: PlainSendTarget, // Вход, точная тема и происхождение Markdown.
+    access: DraftAccess,     // Версия отзыва точной темы для транзакции очереди.
+}
+
+impl CurrentPlainSendTarget {
+    /// Возвращает точную тему, включая разрешённую тему личного чата.
+    pub fn history_scope(&self) -> HistoryScope {
+        HistoryScope {
+            stream_id: self.target.scope.stream_id,
+            topic_id: Some(self.target.scope.topic_id),
+        }
+    }
+
+    /// Сверяет точную тему и допустимость буквальных маркеров двух проверенных ответов.
+    pub fn same_destination(&self, frozen: &Self) -> bool {
+        self.target.address() == frozen.target.address()
+            && self.target.literal_markers_allowed() == frozen.target.literal_markers_allowed()
+    }
+
+    /// Передаёт хранилищу подтверждённое назначение и версию доступа.
+    pub(crate) fn parts(&self) -> (&PlainSendTarget, &DraftAccess) {
+        (&self.target, &self.access)
+    }
+}
+
+/// Версия доступа до REST. В личке точную тему ещё нужно узнать у сервера.
+enum SendAccessOpening {
+    Exact(DraftAccess),   // Для канала тема уже известна.
+    Direct(DraftOpening), // Для лички учитываем отзыв любой темы до ответа сервера.
+}
+
+impl From<SyncError> for DirectSendError {
+    /// Превращает локальный отказ в результат проверки назначения.
+    fn from(error: SyncError) -> Self {
+        match error {
+            SyncError::Auth(error) => Self::Auth(error),
+            SyncError::Storage(StorageError::StaleDraftAccess) => Self::AccessLost,
+            SyncError::Storage(_) => Self::Source(SourceError::Temporary),
+        }
     }
 }
 
@@ -128,6 +176,52 @@ impl MessengerSource {
             },
             origin,
         })
+    }
+
+    /// Проверяет назначение для записи, учитывая отзывы Core, пришедшие во время REST.
+    pub async fn resolve_current_plain_send(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+    ) -> Result<CurrentPlainSendTarget, DirectSendError> {
+        let auth = sync.auth();
+        let storage = sync.storage();
+        let opening = auth
+            .with_active_generation(owner, generation, || match scope.topic_id {
+                Some(topic_id) => storage
+                    .prepare_draft_access(
+                        owner,
+                        DraftScope {
+                            stream_id: scope.stream_id,
+                            topic_id,
+                        },
+                    )
+                    .map(SendAccessOpening::Exact),
+                None => storage
+                    .prepare_draft_opening(owner, scope.stream_id)
+                    .map(SendAccessOpening::Direct),
+            })?
+            .map_err(SyncError::from)?;
+        let target = self
+            .resolve_plain_send(sync, owner, generation, scope)
+            .await?;
+        let access = auth
+            .with_active_generation(owner, generation, || match opening {
+                SendAccessOpening::Exact(access) => {
+                    let current = storage.prepare_draft_access(owner, target.scope)?;
+                    if current != access {
+                        return Err(StorageError::StaleDraftAccess);
+                    }
+                    Ok(access)
+                }
+                SendAccessOpening::Direct(opening) => {
+                    storage.finish_draft_opening(owner, opening, target.scope)
+                }
+            })?
+            .map_err(SyncError::from)?;
+        Ok(CurrentPlainSendTarget { target, access })
     }
 
     /// Возвращает явную тему лички из подтверждённого ответа для того же поколения.

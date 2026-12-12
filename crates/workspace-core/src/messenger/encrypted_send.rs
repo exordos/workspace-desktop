@@ -202,7 +202,7 @@ impl MessengerSource {
         let version = profile
             .keys
             .authorize_outgoing(&key, false, || {
-                sync.prepare_encrypted_edit(&session.owner, session.generation, expected)
+                sync.prepare_message_edit(&session.owner, session.generation, expected)
             })??
             .ok_or(EncryptedMessageError::StaleEdit)?;
         let result = self
@@ -211,7 +211,7 @@ impl MessengerSource {
             .await;
         let confirmed = result?;
         if !profile.keys.authorize_outgoing(&key, false, || {
-            sync.confirm_encrypted_edit(
+            sync.confirm_message_edit(
                 &session.owner,
                 session.generation,
                 expected,

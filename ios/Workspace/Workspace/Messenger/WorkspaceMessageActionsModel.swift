@@ -1,0 +1,114 @@
+import Foundation
+
+/// Адрес подтверждённого сообщения в текущем поколении сессии.
+struct WorkspaceMessageActionTarget: Hashable, Sendable {
+    let route: WorkspaceHistoryRoute
+    let messageID: String
+}
+
+/// Эмодзи с идентификатором из ядра, независимым от видимого символа.
+struct WorkspaceMessageReactionEmoji: Identifiable, Equatable, Sendable {
+    let id: String
+    let glyph: String
+    let name: String
+}
+
+extension WorkspaceMessageReactionEmoji {
+    /// Базовый набор Core для быстрого выбора, с теми же серверными именами.
+    static let quick: [Self] = [
+        .init(id: "heart", glyph: "❤️", name: String(localized: "Heart")),
+        .init(id: "thumbs_up", glyph: "👍", name: String(localized: "Thumbs up")),
+        .init(id: "joy", glyph: "😂", name: String(localized: "Tears of joy")),
+        .init(id: "open_mouth", glyph: "😮", name: String(localized: "Surprised")),
+        .init(id: "cry", glyph: "😢", name: String(localized: "Crying")),
+        .init(id: "clap", glyph: "👏", name: String(localized: "Clapping"))
+    ]
+
+    /// Сохраняет серверный идентификатор даже для реакции вне быстрого набора.
+    init(serverID: String) {
+        self = Self.quick.first { $0.id == serverID } ??
+            .init(id: serverID, glyph: serverID, name: serverID.replacingOccurrences(of: "_", with: " "))
+    }
+}
+
+/// Счётчик и отметка собственной реакции из снимка ядра.
+struct WorkspaceMessageReaction: Identifiable, Equatable, Sendable {
+    let emoji: WorkspaceMessageReactionEmoji
+    let count: Int
+    let isOwn: Bool
+
+    var id: String { emoji.id }
+
+    var accessibilityValue: String {
+        if isOwn {
+            String(localized: "Reactions: \(count). You reacted.")
+        } else {
+            String(localized: "Reactions: \(count).")
+        }
+    }
+}
+
+/// Действия над сообщением, доступность которых подтверждена ядром.
+struct WorkspaceMessageActions: Equatable, Sendable {
+    enum Action: Hashable, Sendable {
+        case reaction(emojiID: String, add: Bool)
+        case edit
+    }
+
+    /// Ключ содержит маршрут и сообщение, чтобы запрос не блокировал другую строку.
+    struct Request: Hashable, Sendable {
+        let target: WorkspaceMessageActionTarget
+        let action: Action
+    }
+
+    let target: WorkspaceMessageActionTarget
+    let reactions: [WorkspaceMessageReaction]
+    let quickEmoji: [WorkspaceMessageReactionEmoji]
+    let allowsReactions: Bool
+    let editableText: String?
+
+    /// Определяет действие по подтверждённой реакции текущего пользователя.
+    func toggle(_ emoji: WorkspaceMessageReactionEmoji) -> Request? {
+        guard allowsReactions,
+              reactions.contains(where: { $0.id == emoji.id }) ||
+              quickEmoji.contains(where: { $0.id == emoji.id }) else { return nil }
+        let isOwn = reactions.contains { $0.id == emoji.id && $0.isOwn }
+        return Request(target: target, action: .reaction(emojiID: emoji.id, add: !isOwn))
+    }
+
+    /// Блокирует обе операции над тем же эмодзи, пока выполняется одна из них.
+    func isReactionPending(_ emojiID: String, in pending: Set<Request>) -> Bool {
+        pending.contains(Request(target: target, action: .reaction(emojiID: emojiID, add: true))) ||
+        pending.contains(Request(target: target, action: .reaction(emojiID: emojiID, add: false)))
+    }
+
+    var editRequest: Request? {
+        editableText.map { _ in Request(target: target, action: .edit) }
+    }
+}
+
+/// Состояние редактирования поверх отдельного черновика отправки.
+struct WorkspaceMessageEditMode: Equatable, Sendable {
+    let target: WorkspaceMessageActionTarget
+    let originalText: String
+    private(set) var text: String
+    private(set) var revision = UUID()
+
+    init?(actions: WorkspaceMessageActions, route: WorkspaceHistoryRoute) {
+        guard actions.target.route == route, let text = actions.editableText else { return nil }
+        target = actions.target
+        originalText = text
+        self.text = text
+    }
+
+    var canSave: Bool {
+        text != originalText && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Меняет ревизию, чтобы запоздавший ответ не сбросил более свежий текст.
+    mutating func updateText(_ text: String) {
+        guard self.text != text else { return }
+        self.text = text
+        revision = UUID()
+    }
+}

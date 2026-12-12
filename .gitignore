@@ -2,3 +2,6 @@
 /.env.test.local
 /.workspace-desktop-observer/
 .DS_Store
+
+# Локальные настройки Xcode
+xcuserdata/
