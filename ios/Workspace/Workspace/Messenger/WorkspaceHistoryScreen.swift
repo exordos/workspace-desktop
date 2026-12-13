@@ -338,16 +338,20 @@ private struct WorkspaceHistoryTimeline: View {
     let reportVisibility: (Set<String>) -> Void
 
     @Namespace private var viewport
+    @State private var frames: [String: CGRect] = [:]
+    @State private var framesFirstID: String?
 
     var body: some View {
         let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         GeometryReader { geometry in
             ScrollViewReader { scroll in
             ScrollView {
-                // При догрузке старые строки добавляются за существующими.
-                // Координаты строк с теми же UUID остаются прежними даже у края экрана.
+                // Строки идут от старых к новым, а короткая история остаётся у нижнего края.
                 LazyVStack(spacing: WorkspaceMetrics.Chat.rowPadding) {
-                    ForEach(Array(rows.enumerated().reversed()), id: \.element.id) { index, row in
+                    if older != .end {
+                        olderControl.accessibilitySortPriority(Double(rows.count + 1))
+                    }
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         WorkspaceHistoryBubble(
                             row: row,
                             maxWidth: geometry.size.width * 0.8,
@@ -368,31 +372,23 @@ private struct WorkspaceHistoryTimeline: View {
                             thumbnailEnabled: visibleIDs.contains(row.id),
                             openAttachment: openAttachment
                         )
-                            .scaleEffect(x: 1, y: -1)
                             .background {
-                                if row.unread || row.deletable || !row.receivedAttachments.isEmpty {
-                                    GeometryReader { rowGeometry in
-                                        Color.clear.preference(
-                                            key: WorkspaceHistoryFrames.self,
-                                            value: [row.id: rowGeometry.frame(in: .named(viewport))]
-                                        )
-                                    }
+                                GeometryReader { rowGeometry in
+                                    Color.clear.preference(
+                                        key: WorkspaceHistoryFrames.self,
+                                        value: [row.id: rowGeometry.frame(in: .named(viewport))]
+                                    )
                                 }
                             }
                             .accessibilitySortPriority(Double(rows.count - index))
                     }
-                    if older != .end {
-                        olderControl
-                            .scaleEffect(x: 1, y: -1)
-                            .accessibilitySortPriority(Double(rows.count + 1))
-                    }
                 }
                 .padding(WorkspaceMetrics.Chat.horizontalInset)
-                .frame(minHeight: geometry.size.height, alignment: .top)
+                .frame(minHeight: geometry.size.height, alignment: .bottom)
                 .accessibilityElement(children: .contain)
             }
             .modifier(WorkspaceHistoryScrollEdges())
-            .scaleEffect(x: 1, y: -1)
+            .defaultScrollAnchor(.bottom)
             .clipped()
             .task(id: position?.token) {
                 if let position {
@@ -400,8 +396,25 @@ private struct WorkspaceHistoryTimeline: View {
                     scroll.scrollTo(position.messageID, anchor: .center)
                 }
             }
-            .onPreferenceChange(WorkspaceHistoryFrames.self) { frames in
-                reportVisibility(WorkspaceHistoryFrames.visible(frames, in: geometry.size))
+            .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
+                if framesFirstID == nil { framesFirstID = rows.first?.id }
+                if framesFirstID == rows.first?.id { frames = latest }
+                let relevant = latest.filter { id, _ in
+                    guard let row = byID[id] else { return false }
+                    return row.unread || row.deletable || !row.receivedAttachments.isEmpty
+                }
+                reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
+            }
+            .onChange(of: rows.first?.id) { previous, firstID in
+                framesFirstID = firstID
+                guard position == nil, let previous, firstID != previous,
+                      rows.dropFirst().contains(where: { $0.id == previous }),
+                      let visible = frames.filter({ $0.value.maxY > 0 && $0.value.minY < geometry.size.height })
+                        .min(by: { $0.value.minY < $1.value.minY }) else { return }
+                let available = geometry.size.height - visible.value.height
+                let y = available > 0 ? visible.value.minY / available : 0
+                // Якорь применяется к строке и окну одновременно, сохраняя её положение после добавления страниц.
+                scroll.scrollTo(visible.key, anchor: UnitPoint(x: 0.5, y: y))
             }
             }
         }
