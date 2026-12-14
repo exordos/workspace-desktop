@@ -38,6 +38,7 @@ use crate::{
 #[derive(uniffi::Object)]
 pub struct MobileAuth {
     state: Mutex<Option<OpenAuth>>, // None после закрытия профиля.
+    pub(crate) topic_notification_locks: Arc<Mutex<std::collections::HashSet<(workspace_core::context::OwnerContext, uuid::Uuid, uuid::Uuid)>>>, // Незавершённые изменения тем этого профиля.
     calendar_profile: Arc<()>,      // Различает ссылки календаря разных экземпляров профиля.
     #[cfg(test)]
     calendar_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-календаря.
@@ -71,6 +72,7 @@ impl MobileAuth {
         history: Option<HistoryServices>,
     ) -> Self {
         Self {
+            topic_notification_locks: Arc::new(Mutex::new(std::collections::HashSet::new())),
             calendar_profile: Arc::new(()),
             #[cfg(test)]
             calendar_ca: None,
@@ -87,6 +89,13 @@ impl MobileAuth {
                 folder_subscriptions: Vec::new(),
             })),
         }
+    }
+
+    /// Передаёт сервисы профиля для поиска и открытия личного чата.
+    pub(crate) fn direct_chat_services(&self) -> Option<(Auth, HistoryServices)> {
+        let open = self.state.lock().unwrap();
+        let profile = open.as_ref()?;
+        Some((profile.auth.clone(), profile.history.clone()?))
     }
 
     /// Получает Auth для очередной команды, если профиль ещё открыт.
@@ -173,6 +182,34 @@ impl MobileAuth {
     pub fn session_snapshot(&self) -> Result<Vec<SessionSnapshot>, SessionError> {
         let auth = self.auth().ok_or(SessionError::Closed)?;
         Ok(auth.snapshot().into_iter().map(Into::into).collect())
+    }
+
+    /// Читает идентификатор выбора профиля, который Swift сопоставит со снимком восстановления.
+    pub fn preferred_account(&self) -> Result<Option<String>, SessionError> {
+        let auth = self.auth().ok_or(SessionError::Closed)?;
+        Ok(auth.preferred_account()?.map(|account_id| account_id.0))
+    }
+
+    /// Запоминает только владельца и поколение, которые всё ещё активны в общем Auth.
+    pub fn save_preferred_account(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<(), SessionError> {
+        let auth = self.auth().ok_or(SessionError::Closed)?;
+        Ok(auth.save_preferred_account(&owner.into(), SessionGeneration(generation))?)
+    }
+
+    /// После выхода заполняет пустой выбор активным входом и возвращает итоговый ID.
+    pub fn save_fallback_account(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<String, SessionError> {
+        let auth = self.auth().ok_or(SessionError::Closed)?;
+        let account_id =
+            auth.save_fallback_account(&owner.into(), SessionGeneration(generation))?;
+        Ok(account_id.0)
     }
 
     /// Создаёт подписку на первый и последующие снимки из того же Auth.
@@ -293,7 +330,14 @@ impl MobileAuth {
         generation: u64,
         chat_id: String,
     ) -> Result<Arc<MobileHistorySubscription>, MobileHistoryError> {
-        self.open_history(owner, generation, &chat_id, None)
+        self.open_history(owner, generation, &chat_id, None, None)
+    }
+
+    /// Открывает личку упоминания только пока её тема совпадает с подтверждённым каталогом.
+    pub fn open_direct_mention_history(
+        &self, owner: OwnerContext, generation: u64, chat_id: String, expected_topic_id: String,
+    ) -> Result<Arc<MobileHistorySubscription>, MobileHistoryError> {
+        self.open_history(owner, generation, &chat_id, None, Some(&expected_topic_id))
     }
 
     /// Открывает историю точной темы видимого разговора. Core проверит доступ на сервере.
@@ -304,7 +348,7 @@ impl MobileAuth {
         stream_id: String,
         topic_id: String,
     ) -> Result<Arc<MobileHistorySubscription>, MobileHistoryError> {
-        self.open_history(owner, generation, &stream_id, Some(&topic_id))
+        self.open_history(owner, generation, &stream_id, Some(&topic_id), None)
     }
 }
 
@@ -526,6 +570,7 @@ impl MobileAuth {
         generation: u64,
         stream_id: &str,
         topic_id: Option<&str>,
+        expected_direct_topic: Option<&str>,
     ) -> Result<Arc<MobileHistorySubscription>, MobileHistoryError> {
         let mut state = self.state.lock().unwrap();
         let state = state.as_mut().ok_or(MobileHistoryError::Closed)?;
@@ -540,6 +585,7 @@ impl MobileAuth {
             SessionGeneration(generation),
             stream_id,
             topic_id,
+            expected_direct_topic,
         )?);
         state
             .history_subscriptions
@@ -563,6 +609,35 @@ impl MobileAuth {
             .as_ref()
             .ok_or(SessionError::WorkerUnavailable)?
             .wake()
+    }
+
+    /// Будит поток профиля и запрашивает сверку каталога и истории выбранного входа.
+    pub fn resume_messenger(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<(), SessionError> {
+        let state = self.state.lock().unwrap();
+        let profile = state.as_ref().ok_or(SessionError::Closed)?;
+        let runtime = profile
+            .runtime
+            .as_ref()
+            .ok_or(SessionError::WorkerUnavailable)?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
+        for subscription in profile
+            .history_subscriptions
+            .iter()
+            .filter_map(Weak::upgrade)
+        {
+            subscription.resume_for(&owner, generation);
+        }
+        runtime.wake()?;
+        runtime
+            .catalog
+            .refresh(owner, generation)
+            .then_some(())
+            .ok_or(SessionError::WorkerUnavailable)
     }
 
     /// Запускает восстановление или его повтор. Итог каждого аккаунта публикуется в снимках.
@@ -699,10 +774,12 @@ fn open_system_profile(
         .map_err(|_| SessionError::WorkerUnavailable)?;
     let folders = source.folders(Arc::clone(&storage));
     let runtime = ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime)?;
+    let read_executor = Some(runtime.executor.clone());
     Ok((
         auth,
         runtime,
         HistoryServices {
+            read_executor,
             previews: Some(Arc::new(previews)),
             source,
             sync,

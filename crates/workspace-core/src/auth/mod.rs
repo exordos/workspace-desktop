@@ -177,6 +177,39 @@ impl Auth {
         self.inner.publication.lock().unwrap().snapshot()
     }
 
+    /// Читает выбранный аккаунт профиля. Его текущий контекст и поколение берутся из снимка.
+    pub fn preferred_account(&self) -> Result<Option<AccountId>, AuthError> {
+        self.inner.accounts.preferred_account().map_err(Into::into)
+    }
+
+    /// Сохраняет аккаунт, только пока на экране подтверждённый контекст актуального входа.
+    pub fn save_preferred_account(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), AuthError> {
+        self.with_active_generation(context, generation, || {
+            self.inner
+                .accounts
+                .save_preferred_account(&context.account_id)
+        })?
+        .map_err(Into::into)
+    }
+
+    /// После выхода сохраняет запасной активный вход, если другого выбора уже нет.
+    pub fn save_fallback_account(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<AccountId, AuthError> {
+        self.with_active_generation(context, generation, || {
+            self.inner
+                .accounts
+                .save_fallback_account(&context.account_id)
+        })?
+        .map_err(Into::into)
+    }
+
     /// Выполняет запись под той же блокировкой, что и отзыв сессии.
     /// Переданная функция не должна обращаться к авторизации или выполнять сетевые запросы.
     pub(crate) fn with_active_generation<T>(

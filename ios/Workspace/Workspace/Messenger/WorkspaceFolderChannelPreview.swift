@@ -77,12 +77,28 @@ private extension WorkspaceFolderChannelSource {
                 ),
             ]
         )
+        let secondChannel = WorkspaceFolderChannelChannel(
+            id: UUID(uuidString: "DF62E04B-95E0-4A60-B60E-7DB4DAAD34A6")!,
+            title: "Engineering",
+            preview: "The next milestone is ready.",
+            lastMessageAt: .now,
+            unreadCount: 2,
+            topics: [
+                .init(
+                    id: UUID(uuidString: "87F72E98-7B7B-4727-B57B-FCFC7AC1036E")!,
+                    title: "Milestone",
+                    preview: "The next milestone is ready.",
+                    lastMessageAt: .now,
+                    unreadCount: 2
+                ),
+            ]
+        )
         let chat = WorkspaceChatListRow(id: "fixture-1", title: "Alex Morgan", preview: nil, lastMessageAt: nil)
         let snapshot = WorkspaceFolderChannelSnapshot(
             scopeID: scopeID,
             status: state,
             folders: state == .ready ? [
-                .init(id: .allChats, title: "All chats", unreadCount: 7, rows: [.chat(chat, unreadCount: nil), .channel(channel)]),
+                .init(id: .allChats, title: "All chats", unreadCount: 7, rows: [.chat(chat, unreadCount: nil), .channel(channel), .channel(secondChannel)]),
                 .init(
                     id: .folder(UUID(uuidString: "D7FD44AE-934C-45FB-8D4F-5122CE5F5E94")!),
                     title: "Projects",

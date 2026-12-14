@@ -63,6 +63,11 @@ pub struct CurrentPlainSendTarget {
 }
 
 impl CurrentPlainSendTarget {
+    /// Сообщает, поддерживает ли точная тема внутренние цитаты Workspace.
+    pub fn supports_reply(&self) -> bool {
+        !self.target.literal_markers_allowed()
+    }
+
     /// Возвращает точную тему, включая разрешённую тему личного чата.
     pub fn history_scope(&self) -> HistoryScope {
         HistoryScope {
@@ -71,10 +76,11 @@ impl CurrentPlainSendTarget {
         }
     }
 
-    /// Сверяет точную тему и допустимость буквальных маркеров двух проверенных ответов.
+    /// Сверяет точную тему, допустимость буквальных маркеров и версию доступа.
     pub fn same_destination(&self, frozen: &Self) -> bool {
         self.target.address() == frozen.target.address()
             && self.target.literal_markers_allowed() == frozen.target.literal_markers_allowed()
+            && self.access == frozen.access
     }
 
     /// Передаёт хранилищу подтверждённое назначение и версию доступа.

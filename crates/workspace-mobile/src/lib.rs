@@ -1,7 +1,9 @@
 //! Связывает мобильные приложения с общим ядром. Здесь проверка адреса, вход, список чатов и личная переписка через UniFFI.
 
+mod activity;
 mod calendar;
 mod catalog;
+mod direct_chat;
 mod folders;
 mod history;
 mod incoming_links;
@@ -16,23 +18,27 @@ mod organization;
 mod profile_runtime;
 mod session;
 
+pub use activity::{MobileMention, MobileMentionError, MobileMentionPage};
 pub use calendar::{
     MobileCalendarError, MobileCalendarEvent, MobileCalendarEventRef, MobileCalendarRow,
 };
 pub use catalog::{
     MobileChatList, MobileChatListStatus, MobileChatListSubscription, MobileChatRow,
 };
+pub use direct_chat::{MobileDirectChatError, MobileDirectChatPeer};
 pub use folders::{
     MobileFolder, MobileFolderRow, MobileFolderRowKind, MobileFolderSnapshot, MobileFolderStatus,
-    MobileFolderSubscription, MobileFolderTopic,
+    MobileFolderSubscription, MobileFolderTopic, MobileTopicNotificationMode,
 };
 pub use history::{
     MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
-    MobileAttachmentUploadStatus, MobileComposerAvailability, MobileHistoryDelivery,
-    MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder, MobileHistoryRow,
-    MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription, MobileMessageReaction,
-    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
-    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, mobile_attachment_max_bytes,
+    MobileAttachmentUploadStatus, MobileComposerAvailability, MobileFileGalleryItem,
+    MobileFileGalleryPage, MobileForwardCard, MobileForwardChat, MobileForwardTopic,
+    MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder,
+    MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription,
+    MobileMessageReaction, MobileQuoteHeader, MobileReactionToggle, MobileReceivedAttachment,
+    MobileReceivedAttachmentError, MobileReceivedAttachmentKind, MobileReceivedAttachmentLease,
+    MobileTextDraft, MobileTextDraftVersion, mobile_attachment_max_bytes,
 };
 pub use incoming_links::MobileWorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};
@@ -47,6 +53,42 @@ pub use session::{SessionError, SessionSnapshot, SessionStatus, SessionSubscript
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
 
 uniffi::setup_scaffolding!();
+
+/// Проверяет строку каталога тем же правилом, что Desktop.
+#[uniffi::export]
+pub fn mobile_catalog_matches(query: String, text: String) -> bool {
+    let query = workspace_core::messenger::search::normalize_query(&query);
+    !query.is_empty() && workspace_core::messenger::search::matches(&query, &text)
+}
+
+/// Эмодзи из общего каталога реакций.
+#[derive(uniffi::Record)]
+pub struct MobileReactionEmoji {
+    pub id: String,    // Каноническое имя, используемое сервером.
+    pub glyph: String, // Символ для отображения в выборе.
+}
+
+/// Передаёт мобильному интерфейсу тот же каталог, что использует Core.
+#[uniffi::export]
+pub fn mobile_reaction_catalog() -> Vec<MobileReactionEmoji> {
+    workspace_core::messenger::quick_reactions::reaction_catalog()
+        .into_iter()
+        .map(|(id, glyph)| MobileReactionEmoji {
+            id: id.into(),
+            glyph: glyph.into(),
+        })
+        .collect()
+}
+
+/// Нормализует имя реакции и возвращает символ из общего каталога.
+#[uniffi::export]
+pub fn mobile_reaction_emoji(value: String) -> MobileReactionEmoji {
+    use workspace_core::messenger::quick_reactions::{canonical_reaction_name, reaction_glyph};
+    MobileReactionEmoji {
+        id: canonical_reaction_name(&value).into_owned(),
+        glyph: reaction_glyph(&value).into_owned(),
+    }
+}
 
 /// Результат локальной проверки адреса для Swift и Kotlin.
 #[derive(uniffi::Enum, Debug, PartialEq, Eq)]

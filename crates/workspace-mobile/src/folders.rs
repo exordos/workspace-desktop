@@ -1,10 +1,11 @@
 //! Передаёт мобильной оболочке подписку на папки и доступные строки общего каталога.
-//! Здесь описаны снимки, их чтение, повтор сверки и проверка адреса темы.
+//! Здесь описаны снимки, чтение, команды изменения, повтор сверки и проверка адреса темы.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex}};
 
 use futures::{StreamExt, lock::Mutex as AsyncMutex};
 use tokio::sync::watch;
+use uuid::Uuid;
 use workspace_core::{
     auth::Auth,
     bootstrap::{ChatCatalog, ChatLists},
@@ -12,23 +13,26 @@ use workspace_core::{
     messenger::{
         FolderRow, FolderSnapshot,
         catalog::{Chat, SidebarPreview},
-        folders::{ALL_CHATS_ID, Folder, FolderError, Folders},
+        folders::{ALL_CHATS_ID, Folder, FolderChanges, FolderError, FolderKind, Folders},
     },
     storage::HistoryScope,
 };
 
 use crate::{
+    MobileAuth,
     catalog::preview_text,
     login::OwnerContext,
+    mobile_auth::on_worker,
     session::{SessionError, SessionStream},
 };
 
 /// Состояние полного списка папок.
 #[derive(uniffi::Enum, Debug, Clone, Copy, Eq, PartialEq)]
 pub enum MobileFolderStatus {
-    Pending,      // Полного списка ещё нет.
-    Ready,        // Полный список сохранён, отложенной сверки нет.
-    NeedsRefresh, // Полный список сохранён, ожидается сверка.
+    Pending,       // Полного списка ещё нет.
+    Ready,         // Полный список сохранён, отложенной сверки нет.
+    NeedsRefresh,  // Полный список сохранён, ожидается сверка.
+    RefreshFailed, // Сверка списка завершилась ошибкой; сохранённое остаётся доступным.
 }
 
 /// Маршрут, доступный при выборе строки.
@@ -36,6 +40,32 @@ pub enum MobileFolderStatus {
 pub enum MobileFolderRowKind {
     Direct,  // Открывает историю личного чата.
     Channel, // Раскрывает доступные темы разговора.
+}
+
+/// Подтверждённая личная настройка уведомлений темы.
+#[derive(uniffi::Enum, Debug, Clone, Copy, Eq, PartialEq)]
+pub enum MobileTopicNotificationMode {
+    Default, // Наследует настройку канала.
+    Mute, // Отключает уведомления темы.
+    Unmute, // Включает уведомления темы.
+    Follow, // Включает слежение за темой.
+}
+
+impl MobileTopicNotificationMode {
+    /// Преобразует серверное значение без подстановки неизвестного режима.
+    fn parse(value: &str) -> Option<Self> {
+        match value { "default" => Some(Self::Default), "mute" => Some(Self::Mute), "unmute" => Some(Self::Unmute), "follow" => Some(Self::Follow), _ => None }
+    }
+    /// Возвращает общую настройку Core.
+    fn core(self) -> workspace_core::messenger::details::TopicNotificationMode {
+        use workspace_core::messenger::details::TopicNotificationMode as Mode;
+        match self { Self::Default => Mode::Default, Self::Mute => Mode::Mute, Self::Unmute => Mode::Unmute, Self::Follow => Mode::Follow }
+    }
+    /// Возвращает мобильное представление общей настройки Core.
+    fn from_core(mode: workspace_core::messenger::details::TopicNotificationMode) -> Self {
+        use workspace_core::messenger::details::TopicNotificationMode as Mode;
+        match mode { Mode::Default => Self::Default, Mode::Mute => Self::Mute, Mode::Unmute => Self::Unmute, Mode::Follow => Self::Follow }
+    }
 }
 
 /// Строка доступной темы.
@@ -46,6 +76,8 @@ pub struct MobileFolderTopic {
     pub preview: Option<String>,         // Видимый текст последнего сообщения, если он доступен.
     pub last_message_at: Option<String>, // Известная дата последнего сообщения в UTC.
     pub unread: Option<u64>,             // Известный серверный счётчик темы.
+    pub notification_mode: Option<MobileTopicNotificationMode>, // Подтверждённая настройка темы.
+    pub notification_choices: Vec<MobileTopicNotificationMode>, // Разрешённые Core варианты при известных настройках.
 }
 
 /// Строка доступного разговора в конкретной папке.
@@ -54,11 +86,87 @@ pub struct MobileFolderRow {
     pub id: String,                      // UUID стрима разговора.
     pub title: String,                   // Имя разговора из каталога.
     pub kind: MobileFolderRowKind,       // Маршрут личного чата или раскрытие тем.
+    pub default_topic_id: Option<String>, // Подтверждённая тема личного чата, если известна.
+    pub peer_username: Option<String>,   // Имя собеседника для поиска личного чата.
+    pub peer_email: Option<String>,      // Адрес собеседника для поиска личного чата.
     pub preview: Option<String>,         // Видимый текст последнего сообщения, если он доступен.
     pub last_message_at: Option<String>, // Известная дата последнего сообщения в UTC.
-    pub pinned: bool,                    // Закрепление именно в этой папке.
-    pub unread: Option<u64>,             // Известное число непрочитанных.
-    pub topics: Vec<MobileFolderTopic>,  // Доступные темы, пусто у личного чата.
+    pub item_id: Option<String>, // UUID связи в этой папке, None у строки из дополнения каталога.
+    pub pinned: bool,            // Закрепление именно в этой папке.
+    pub unread: Option<u64>,     // Известное число непрочитанных.
+    pub topics: Vec<MobileFolderTopic>, // Доступные темы, пусто у личного чата.
+}
+
+/// Команда изменения папки в одном подтверждённом входе.
+#[derive(uniffi::Enum)]
+pub enum MobileFolderCommand {
+    Create {
+        id: String,    // UUID новой папки, сохраняется между попытками.
+        title: String, // Название для проверки и нормализации в Core.
+    },
+    Rename {
+        id: String,    // UUID пользовательской папки.
+        title: String, // Новое название.
+    },
+    Delete {
+        id: String, // UUID папки из подтверждения удаления.
+    },
+    AddChat {
+        folder_id: String, // UUID пользовательской папки.
+        stream_id: String, // UUID разговора из разрешённого каталога.
+    },
+    RemoveChat {
+        folder_id: String, // UUID пользовательской папки.
+        item_id: String,   // UUID связи разговора именно с этой папкой.
+    },
+    SetPinned {
+        folder_id: String, // UUID папки, где закрепляется разговор.
+        item_id: String,   // UUID связи разговора именно с этой папкой.
+        pinned: bool,      // Желаемое состояние закрепления.
+    },
+}
+
+/// Причина сбоя изменения папки, доступная оболочке.
+#[derive(uniffi::Error, Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MobileFolderCommandError {
+    StaleSession, // Вход завершился, его экран больше не может менять папки.
+    InvalidTitle, // Название не прошло проверку Core.
+    Unavailable,  // Папка исчезла, недоступна или её тип не допускает действие.
+    Failed,       // Команда не была подтверждена и её можно повторить.
+    NeedsRefresh, // Сервер мог принять команду, сначала нужна сверка.
+}
+
+impl std::fmt::Display for MobileFolderCommandError {
+    /// Возвращает название причины без данных запроса.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self, formatter)
+    }
+}
+
+impl std::error::Error for MobileFolderCommandError {}
+
+impl From<FolderError> for MobileFolderCommandError {
+    /// Различает отмену контекста, исправление ввода и неоднозначный результат.
+    fn from(error: FolderError) -> Self {
+        match error {
+            FolderError::Auth(error) => match SessionError::from(error) {
+                SessionError::Storage | SessionError::WorkerUnavailable => Self::Failed,
+                _ => Self::StaleSession,
+            },
+            FolderError::InvalidChanges => Self::InvalidTitle,
+            FolderError::InvalidFolderId
+            | FolderError::Unavailable
+            | FolderError::ReadOnly
+            | FolderError::Rejected(401 | 403 | 404) => Self::Unavailable,
+            FolderError::Unknown | FolderError::Refresh(_) => Self::NeedsRefresh,
+            FolderError::Source(workspace_core::runtime::SourceError::Forbidden) => {
+                Self::Unavailable
+            }
+            FolderError::Source(_) | FolderError::Storage(_) | FolderError::Rejected(_) => {
+                Self::Failed
+            }
+        }
+    }
 }
 
 /// Папка и её доступные строки в порядке Core.
@@ -67,6 +175,8 @@ pub struct MobileFolder {
     pub id: String,                 // UUID папки, нулевой UUID обозначает «Все чаты».
     pub title: String, // Название сервера. Для «Все чаты» может быть пустым до загрузки.
     pub unread: Option<u64>, // Подтверждённое число непрочитанных.
+    pub allows_pin: bool, // Core разрешает закреплять связи папки известного типа.
+    pub is_custom: bool, // Core допускает изменение названия и состава.
     pub rows: Vec<MobileFolderRow>, // Видимые разговоры в порядке этой папки.
 }
 
@@ -142,7 +252,12 @@ impl MobileFolderSubscription {
                 return None;
             }
         };
-        let snapshot = project(&snapshot, previews.as_deref().unwrap_or_default());
+        let mut snapshot = project(&snapshot, previews.as_deref().unwrap_or_default());
+        if snapshot.status != MobileFolderStatus::Ready
+            && folders.refresh_failed(&self.owner, self.generation)
+        {
+            snapshot.status = MobileFolderStatus::RefreshFailed;
+        }
         auth.with_confirmed_generation(&self.owner, self.generation, || snapshot)
             .ok()
     }
@@ -192,11 +307,136 @@ impl MobileFolderSubscription {
             })
     }
 
+    /// Выполняет команду через Core; результат каталога поступает через next.
+    pub async fn execute(
+        &self,
+        command: MobileFolderCommand,
+    ) -> Result<(), MobileFolderCommandError> {
+        let (auth, folders) = self
+            .source
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or(MobileFolderCommandError::StaleSession)?;
+        let owner = self.owner.clone();
+        let generation = self.generation;
+        let result = on_worker(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| MobileFolderCommandError::Failed)?;
+            runtime.block_on(execute_folder_command(
+                &auth, &folders, &owner, generation, command,
+            ))
+        })
+        .await
+        .unwrap_or(Err(MobileFolderCommandError::NeedsRefresh));
+
+        let source = self.source.lock().unwrap();
+        let (auth, _) = source
+            .as_ref()
+            .ok_or(MobileFolderCommandError::StaleSession)?;
+        auth.with_confirmed_generation(&self.owner, generation, || result)
+            .map_err(|_| MobileFolderCommandError::StaleSession)?
+    }
+
     /// Освобождает службы подписки и прерывает ожидающее чтение.
     pub fn close(&self) {
         self.source.lock().unwrap().take();
         self.closed.send_replace(true);
     }
+}
+
+/// Передаёт действие в существующие операции Core и запускает сверку при сомнительном результате.
+async fn execute_folder_command(
+    auth: &Auth,
+    folders: &Folders,
+    owner: &CoreOwnerContext,
+    generation: SessionGeneration,
+    command: MobileFolderCommand,
+) -> Result<(), MobileFolderCommandError> {
+    let parse_id =
+        |id: &str| Uuid::parse_str(id).map_err(|_| MobileFolderCommandError::Unavailable);
+    auth.with_confirmed_generation(owner, generation, || ())
+        .map_err(|_| MobileFolderCommandError::StaleSession)?;
+    let result = match command {
+        MobileFolderCommand::Create { id, title } => folders
+            .create_folder(auth, owner, generation, parse_id(&id)?, &title, None)
+            .await
+            .map(|_| ()),
+        MobileFolderCommand::Rename { id, title } => {
+            folders
+                .update_folder(
+                    auth,
+                    owner,
+                    generation,
+                    parse_id(&id)?,
+                    FolderChanges {
+                        title: Some(title),
+                        ..FolderChanges::default()
+                    },
+                )
+                .await
+        }
+        MobileFolderCommand::Delete { id } => {
+            folders
+                .delete_folder(auth, owner, generation, parse_id(&id)?)
+                .await
+        }
+        MobileFolderCommand::AddChat {
+            folder_id,
+            stream_id,
+        } => folders
+            .add_chat(
+                auth,
+                owner,
+                generation,
+                parse_id(&folder_id)?,
+                parse_id(&stream_id)?,
+            )
+            .await
+            .map(|_| ()),
+        MobileFolderCommand::RemoveChat { folder_id, item_id } => {
+            folders
+                .remove_chat(
+                    auth,
+                    owner,
+                    generation,
+                    parse_id(&folder_id)?,
+                    parse_id(&item_id)?,
+                )
+                .await
+        }
+        MobileFolderCommand::SetPinned {
+            folder_id,
+            item_id,
+            pinned,
+        } => {
+            folders
+                .set_pinned(
+                    auth,
+                    owner,
+                    generation,
+                    parse_id(&folder_id)?,
+                    parse_id(&item_id)?,
+                    pinned,
+                )
+                .await
+        }
+    };
+    if let Err(error) = &result {
+        log::debug!(
+            "Core вернул ошибку команды папки: {:?}",
+            std::mem::discriminant(error)
+        );
+        if matches!(error, FolderError::Unknown | FolderError::Refresh(_)) {
+            // Core мог сохранить точечную сверку. Полная нужна, если эта запись не удалась.
+            if let Err(error) = folders.retry(auth, owner, generation) {
+                log::warn!("Не удалось поставить сверку папок после команды: {error}");
+            }
+        }
+    }
+    result.map_err(Into::into)
 }
 
 /// Проверяет, что точный адрес темы ещё есть в активном каталоге этого входа.
@@ -219,6 +459,8 @@ fn project(snapshot: &FolderSnapshot, previews: &[Chat]) -> MobileFolderSnapshot
             id: id.to_string(),
             title: folder.map_or_else(String::new, |folder| folder.title.clone()),
             unread: snapshot.unread_count(id).map(u64::from),
+            allows_pin: folder.is_some_and(|folder| folder.kind != FolderKind::Unknown),
+            is_custom: folder.is_some_and(|folder| folder.kind == FolderKind::Custom),
             rows: snapshot
                 .rows(id)
                 .unwrap_or_default()
@@ -284,6 +526,11 @@ fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>) -> MobileFolderRow 
                     preview: preview.and_then(preview_text),
                     last_message_at: preview.map(preview_date),
                     unread: topic.metadata.unread_count,
+                    notification_mode: topic.metadata.notification_mode.as_deref().and_then(MobileTopicNotificationMode::parse),
+                    notification_choices: topic.metadata.notification_mode.as_deref().and_then(MobileTopicNotificationMode::parse)
+                        .zip(chat.metadata.notification_mode.as_deref().filter(|mode| matches!(*mode, "muted" | "all_messages" | "mentions_only")))
+                        .map(|(mode, stream)| workspace_core::messenger::details::TopicNotificationMode::choices(false, stream == "muted", mode.core()).iter().copied().map(MobileTopicNotificationMode::from_core).collect())
+                        .unwrap_or_default(),
                 }
             })
             .collect()
@@ -296,6 +543,10 @@ fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>) -> MobileFolderRow 
         } else {
             MobileFolderRowKind::Channel
         },
+        default_topic_id: chat.direct.then_some(chat.metadata.default_topic_id).flatten().map(|id| id.to_string()),
+        peer_username: chat.metadata.direct_peer_username.clone(),
+        peer_email: chat.metadata.direct_peer_email.clone(),
+        item_id: row.item.map(|item| item.id.to_string()),
         pinned: row.item.is_some_and(|item| item.pinned_at.is_some()),
         unread: row
             .item
@@ -314,3 +565,179 @@ fn preview_date(preview: &SidebarPreview) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Создаёт обычную тему только в канале актуального снимка текущего входа.
+#[uniffi::export]
+impl MobileAuth {
+    /// Повтор принимает прежний UUID и передаёт проверку имени и прав в Core.
+    pub async fn create_mobile_topic(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        stream_id: String,
+        topic_id: String,
+        name: String,
+    ) -> Result<(), crate::direct_chat::MobileDirectChatError> {
+        use crate::direct_chat::MobileDirectChatError as Error;
+        use workspace_core::messenger::sidebar_actions::SidebarStreamAction;
+        let owner: CoreOwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let stream_id = Uuid::parse_str(&stream_id).map_err(|_| Error::Rejected)?;
+        let topic_id = Uuid::parse_str(&topic_id).map_err(|_| Error::Rejected)?;
+        let (auth, services) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        let snapshot = services
+            .folders
+            .snapshot(&auth, &owner, generation)
+            .map_err(|_| Error::StaleSession)?;
+        if !snapshot
+            .chats
+            .iter()
+            .any(|chat| chat.id == stream_id && !chat.direct)
+        {
+            return Err(Error::Rejected);
+        }
+        let request_owner = owner.clone();
+        let result = on_worker(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| Error::Unavailable)?;
+            runtime.block_on(async move {
+                services
+                    .source
+                    .update_sidebar_stream(
+                        &services.sync,
+                        &request_owner,
+                        generation,
+                        stream_id,
+                        SidebarStreamAction::CreateTopic { id: topic_id, name },
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(Error::from)
+            })
+        })
+        .await
+        .unwrap_or(Err(Error::Unavailable));
+        let (auth, _) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        auth.with_confirmed_generation(&owner, generation, || result)
+            .map_err(Error::from)?
+    }
+}
+
+/// Переименовывает только тему, доступную в снимке текущего входа.
+#[uniffi::export]
+impl MobileAuth {
+    /// Повтор того же названия безопасен после принятого сервером запроса.
+    pub async fn rename_mobile_topic(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        stream_id: String,
+        topic_id: String,
+        name: String,
+    ) -> Result<(), crate::direct_chat::MobileDirectChatError> {
+        use crate::direct_chat::MobileDirectChatError as Error;
+        use workspace_core::messenger::details::SidebarTopicAction;
+        let owner: CoreOwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let stream_id = Uuid::parse_str(&stream_id).map_err(|_| Error::Rejected)?;
+        let topic_id = Uuid::parse_str(&topic_id).map_err(|_| Error::Rejected)?;
+        let name = name.trim().to_owned();
+        if name.is_empty() {
+            return Err(Error::Rejected);
+        }
+        let (auth, services) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        let snapshot = services
+            .folders
+            .snapshot(&auth, &owner, generation)
+            .map_err(|_| Error::StaleSession)?;
+        let topic = snapshot
+            .chats
+            .iter()
+            .find(|chat| chat.id == stream_id && !chat.direct)
+            .and_then(|chat| chat.topics.iter().find(|topic| topic.id == topic_id))
+            .ok_or(Error::Rejected)?;
+        if topic.name == name {
+            return Ok(());
+        }
+        let request_owner = owner.clone();
+        let result = on_worker(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|_| Error::Unavailable)?;
+            runtime.block_on(async move {
+                services
+                    .source
+                    .update_sidebar_topic(
+                        &services.sync,
+                        &request_owner,
+                        generation,
+                        stream_id,
+                        topic_id,
+                        SidebarTopicAction::Rename(name),
+                    )
+                    .await
+                    .map_err(Error::from)
+            })
+        })
+        .await
+        .unwrap_or(Err(Error::Unavailable));
+        let (auth, _) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        auth.with_confirmed_generation(&owner, generation, || result)
+            .map_err(Error::from)?
+    }
+}
+
+/// Удерживает запрет конкурирующих запросов до завершения фонового потока.
+struct TopicNotificationGuard {
+    locks: Arc<Mutex<HashSet<(CoreOwnerContext, Uuid, Uuid)>>>, // Общие незавершённые запросы профиля.
+    key: (CoreOwnerContext, Uuid, Uuid), // Владелец и адрес темы запроса.
+}
+
+impl TopicNotificationGuard {
+    /// Занимает тему на время фонового запроса или отклоняет параллельную команду.
+    fn acquire(locks: Arc<Mutex<HashSet<(CoreOwnerContext, Uuid, Uuid)>>>, key: (CoreOwnerContext, Uuid, Uuid)) -> Option<Self> {
+        if !locks.lock().unwrap().insert(key.clone()) { return None; }
+        Some(Self { locks, key })
+    }
+}
+
+impl Drop for TopicNotificationGuard {
+    /// Освобождает адрес только после завершения фоновой операции.
+    fn drop(&mut self) {
+        self.locks.lock().unwrap().remove(&self.key);
+    }
+}
+
+/// Изменяет личную настройку только темы текущего подтверждённого канала.
+#[uniffi::export]
+impl MobileAuth {
+    /// Повтор того же значения безопасен благодаря проверке Core на сервере.
+    pub async fn set_mobile_topic_notifications(&self, owner: OwnerContext, generation: u64, stream_id: String, topic_id: String, mode: MobileTopicNotificationMode) -> Result<(), crate::direct_chat::MobileDirectChatError> {
+        use crate::direct_chat::MobileDirectChatError as Error;
+        use workspace_core::messenger::details::{SidebarTopicAction, TopicNotificationMode};
+        let owner: CoreOwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let stream_id = Uuid::parse_str(&stream_id).map_err(|_| Error::Rejected)?;
+        let topic_id = Uuid::parse_str(&topic_id).map_err(|_| Error::Rejected)?;
+        let (auth, services) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        let snapshot = services.folders.snapshot(&auth, &owner, generation).map_err(|_| Error::StaleSession)?;
+        let chat = snapshot.chats.iter().find(|chat| chat.id == stream_id && !chat.direct).ok_or(Error::Rejected)?;
+        let topic = chat.topics.iter().find(|topic| topic.id == topic_id).ok_or(Error::Rejected)?;
+        let current = topic.metadata.notification_mode.as_deref().and_then(MobileTopicNotificationMode::parse).ok_or(Error::Rejected)?;
+        let stream = chat.metadata.notification_mode.as_deref().filter(|value| matches!(*value, "muted" | "all_messages" | "mentions_only")).ok_or(Error::Rejected)?;
+        if !TopicNotificationMode::choices(false, stream == "muted", current.core()).contains(&mode.core()) { return Err(Error::Rejected); }
+        let key = (owner.clone(), stream_id, topic_id);
+        let guard = TopicNotificationGuard::acquire(self.topic_notification_locks.clone(), key).ok_or(Error::Unavailable)?;
+        let request_owner = owner.clone();
+        let result = on_worker(move || {
+            let _guard = guard;
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Error::Unavailable)?;
+            runtime.block_on(async move { services.source.update_sidebar_topic(&services.sync, &request_owner, generation, stream_id, topic_id, SidebarTopicAction::SetNotifications(mode.core())).await.map_err(Error::from) })
+        }).await.unwrap_or(Err(Error::Unavailable));
+        let (auth, _) = self.direct_chat_services().ok_or(Error::StaleSession)?;
+        auth.with_confirmed_generation(&owner, generation, || result).map_err(Error::from)?
+    }
+}

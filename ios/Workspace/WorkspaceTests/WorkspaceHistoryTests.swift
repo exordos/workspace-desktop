@@ -5,6 +5,75 @@ import XCTest
 
 @MainActor
 final class WorkspaceHistoryTests: XCTestCase {
+    func testHistoryViewportExcludesOffscreenAndPrefetchedRows() {
+        let frames: [String: CGRect] = [
+            "above": .init(x: 0, y: -50, width: 10, height: 50),
+            "partial": .init(x: 0, y: -25, width: 10, height: 30),
+            "visible": .init(x: 0, y: 20, width: 10, height: 50),
+            "tall": .init(x: 0, y: -100, width: 10, height: 200),
+            "below": .init(x: 0, y: 150, width: 10, height: 50)
+        ]
+        XCTAssertEqual(
+            WorkspaceHistoryFrames.visible(frames, in: .init(width: 100, height: 100)),
+            ["visible", "tall"]
+        )
+    }
+
+    func testDirectMentionMobileSnapshotKeepsOnlyMatchingRoute() async throws {
+        let owner = OwnerContext(accountId: "current", organizationId: "org", server: "https://example.test", projectId: "project", userId: "user")
+        let expected = WorkspaceHistoryRoute(scopeID: route().scopeID, chatID: .init(rawValue: "chat"), expectedTopicID: UUID())
+        func mobile(_ owner: OwnerContext, _ chat: String) -> MobileHistorySnapshot {
+            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, older: .end, rows: [])
+        }
+        let accepted = try XCTUnwrap(WorkspaceHistorySnapshot(mobile: mobile(owner, "chat"), expectedRoute: expected))
+        XCTAssertEqual(accepted.route, expected)
+        let otherOwner = OwnerContext(accountId: "other", organizationId: "org", server: "https://example.test", projectId: "project", userId: "user")
+        XCTAssertNotEqual(WorkspaceHistorySnapshot(mobile: mobile(otherOwner, "chat"), expectedRoute: expected)?.route, expected)
+        XCTAssertNotEqual(WorkspaceHistorySnapshot(mobile: mobile(owner, "other"), expectedRoute: expected)?.route, expected)
+        let direct = route()
+        XCTAssertEqual(WorkspaceHistorySnapshot(mobile: mobile(owner, "chat"), expectedRoute: direct)?.route, direct)
+
+        let feed = HistoryTestFeed()
+        let model = WorkspaceHistoryModel(route: expected, source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        feed.send(accepted)
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.status, .ready)
+    }
+
+    func testReadReportChecksCurrentRowsAndCanBeWithdrawn() async throws {
+        let reports = OSAllocatedUnfairLock(initialState: [[String]?]())
+        let feed = HistoryTestFeed(reportVisibleRows: { ids in reports.withLock { $0.append(ids) } })
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+
+        var visible = row("visible")
+        visible.unread = true
+        var offscreen = row("offscreen")
+        offscreen.unread = true
+        let sent = WorkspaceHistoryRow(
+            id: "sending", body: "Queued", sentAt: nil, direction: .outgoing, delivery: .sending, unread: true
+        )
+        feed.send(.init(
+            route: route(), status: .ready, older: .end, composer: .ready,
+            rows: [visible, offscreen, row("already-read"), sent]
+        ))
+        try await feed.waitUntilWaiting()
+        model.reportVisibleRows(["visible", "already-read", "sending", "earlier-screen"])
+        model.reportVisibleRows([])
+        model.reportVisibleRows(nil)
+        XCTAssertEqual(reports.withLock { $0 }, [["visible"], [], nil])
+
+        feed.send(.init(route: route(), status: .accessLost, older: .end, composer: .unavailable, rows: []))
+        await task.value
+        model.reportVisibleRows(["visible"])
+        XCTAssertEqual(reports.withLock { $0 }, [["visible"], [], nil])
+    }
+
     func testOnlyExactRouteUpdatesRowsAndAccessLostClearsHistory() async throws {
         let route = route()
         let feed = HistoryTestFeed()
@@ -44,6 +113,46 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertTrue(model.rows.isEmpty)
         model.retry()
         XCTAssertNil(model.command)
+    }
+
+    func testDraftDestinationChangeResavesEditsMadeDuringRevalidation() async {
+        let composer = WorkspaceTextComposerModel(route: route())
+        let writes = OSAllocatedUnfairLock(initialState: [String]())
+        let started = XCTestExpectation(description: "Отправка ждёт подтверждения назначения")
+        var revalidate: CheckedContinuation<Void, Never>?
+        composer.bindDraftSource(.init(
+            load: { completion in MainActor.assumeIsolated { completion(.success(nil)) } },
+            save: { text, _, completion in
+                let version = writes.withLock { values in
+                    values.append(text)
+                    return UInt64(values.count)
+                }
+                MainActor.assumeIsolated { completion(.success(.init(id: "draft", version: version))) }
+            },
+            send: { _, _, _ in throw WorkspaceTextComposerFailure.unavailable }
+        ))
+        composer.updateAvailability(.ready)
+        composer.edit("Первый текст")
+        let submission = Task {
+            await composer.submit(
+                sendDraft: { _, _, _ in
+                    await withCheckedContinuation { reply in
+                        revalidate = reply
+                        started.fulfill()
+                    }
+                    throw WorkspaceTextComposerFailure.draftDestinationChanged
+                },
+                sendText: { _ in XCTFail("Ожидалась отправка с версией"); return "" }
+            )
+        }
+        await fulfillment(of: [started], timeout: 1)
+        composer.edit("Новый текст")
+        XCTAssertEqual(writes.withLock { $0 }, ["Первый текст", "Новый текст"])
+        revalidate?.resume()
+        await submission.value
+        XCTAssertEqual(writes.withLock { $0 }, ["Первый текст", "Новый текст", "Новый текст"])
+        XCTAssertEqual(composer.draft, "Новый текст")
+        XCTAssertTrue(composer.canSubmit)
     }
 
     func testAttachmentTargetFollowsAuthoritativeHistoryPage() async throws {
@@ -209,6 +318,47 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertTrue(model.rows.isEmpty)
     }
 
+    func testDeleteUsesCurrentConfirmedRowAndWaitsForSnapshot() async throws {
+        let route = route()
+        let feed = HistoryTestFeed()
+        let model = WorkspaceHistoryModel(route: route, source: feed.source)
+        let observation = observe(model)
+        defer { observation.cancel() }
+        try await feed.waitUntilWaiting()
+
+        let own = WorkspaceHistoryRow(
+            id: "own", body: "Original", sentAt: nil, direction: .outgoing,
+            delivery: .confirmed, deletable: true
+        )
+        let unsent = WorkspaceHistoryRow(
+            id: "unsent", body: "Queued", sentAt: nil, direction: .outgoing,
+            delivery: .sending, deletable: true
+        )
+        let incoming = row("incoming")
+        feed.send(.init(route: route, status: .ready, older: .end, composer: .ready, rows: [own, incoming, unsent]))
+        try await feed.waitUntilWaiting()
+
+        XCTAssertNil(model.actions(for: unsent))
+        XCTAssertNil(model.actions(for: incoming)?.deleteRequest)
+        let request = try XCTUnwrap(model.actions(for: own)?.deleteRequest)
+        let wrongRoute = try XCTUnwrap(own.actions(in: self.route(generation: 2), enabled: true)?.deleteRequest)
+        await model.perform(wrongRoute)
+        var calls = await feed.commands.deletedIDs
+        XCTAssertTrue(calls.isEmpty)
+
+        await model.perform(request)
+        calls = await feed.commands.deletedIDs
+        XCTAssertEqual(calls, ["own"])
+        XCTAssertTrue(model.rows.contains(own))
+
+        feed.send(.init(route: route, status: .ready, older: .end, composer: .ready, rows: [incoming, unsent]))
+        try await feed.waitUntilWaiting()
+        await model.perform(request)
+        calls = await feed.commands.deletedIDs
+        XCTAssertEqual(calls, ["own"])
+        XCTAssertFalse(model.rows.contains(own))
+    }
+
     func testMessageActionsUseCurrentRouteAndWaitForObservedRows() async throws {
         let route = route()
         let feed = HistoryTestFeed()
@@ -309,15 +459,18 @@ private struct HistoryTestFeed: Sendable {
     private let events = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
     private let requests = AsyncStream<Void>.makeStream()
     let commands: HistoryTestCommands
+    let reportVisibleRows: @Sendable ([String]?) -> Void
     let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
     let receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource?
 
     init(
         commands: HistoryTestCommands = HistoryTestCommands(),
+        reportVisibleRows: @escaping @Sendable ([String]?) -> Void = { _ in },
         startUpload: WorkspaceAttachmentDraftModel.StartUpload? = nil,
         receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource? = nil
     ) {
         self.commands = commands
+        self.reportVisibleRows = reportVisibleRows
         self.startUpload = startUpload
         self.receivedAttachmentPreview = receivedAttachmentPreview
     }
@@ -337,10 +490,12 @@ private struct HistoryTestFeed: Sendable {
                 loadOlder: { try await commands.loadOlder() },
                 retry: { await commands.retry() },
                 sendText: { await commands.sendText($0) },
+                reportVisibleRows: reportVisibleRows,
                 toggleReaction: { await commands.toggleReaction($0, $1) },
                 startAttachmentUpload: startUpload,
                 receivedAttachmentPreview: receivedAttachmentPreview,
-                editText: { await commands.editText($0, $1, $2, $3) }
+                editText: { await commands.editText($0, $1, $2, $3) },
+                deleteMessage: { await commands.deleteMessage($0) }
             )
         })
     }
@@ -377,6 +532,7 @@ private actor HistoryTestCommands {
     private(set) var queuedText: String?
     private(set) var reactionCalls: [String] = []
     private(set) var savedEdit: [String?]?
+    private(set) var deletedIDs: [String] = []
     let reactionStarted = XCTestExpectation(description: "Действие передали подписке")
     private var reactionReply: CheckedContinuation<Void, Never>?
 
@@ -397,6 +553,10 @@ private actor HistoryTestCommands {
 
     func editText(_ id: String, _ original: String, _ version: String?, _ text: String) {
         savedEdit = [id, original, version, text]
+    }
+
+    func deleteMessage(_ id: String) {
+        deletedIDs.append(id)
     }
 
     func sendText(_ markdown: String) -> String {

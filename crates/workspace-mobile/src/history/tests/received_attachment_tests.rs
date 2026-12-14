@@ -128,3 +128,80 @@ async fn received_attachment_preview_matches_window_and_cleans_up() {
     assert!(cached.file_path().is_none());
     assert!(!cached_path.exists());
 }
+
+/// Проверяет страницы индекса файлов и отзыв доступа после выхода.
+#[tokio::test]
+async fn file_gallery_pages_and_logout() {
+    let cache = tempfile::tempdir().unwrap();
+    let (api, auth, mobile, _, _) = Api::profile_with_cache(None, Some(cache.path())).await;
+    let alice = sign_in(&auth, ALICE);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), generation(&auth, &alice), CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    let files = (1..=51)
+        .map(|id| format!("[file{id}](urn:file:00000000-0000-0000-0000-{id:012})"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let row = message(LAST, "03", ALICE, BORIS, &files);
+    Api::reply(latest, "200 OK", None, &format!("[{row}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |shot| {
+        shot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+    assert!(matches!(
+        history.list_files(false).await,
+        Err(MobileHistoryError::ActionFailed)
+    ));
+    let first = history.list_files(true).await.unwrap();
+    assert_eq!(first.items.len(), 50);
+    assert!(first.has_more);
+    assert!(matches!(
+        history
+            .open_gallery_file(FIRST.into(), first.items[0].file_id.clone())
+            .await,
+        Err(MobileReceivedAttachmentError::Unavailable)
+    ));
+    let item = &first.items[0];
+    let body = "gallery preview";
+    let (_, lease) = tokio::join!(
+        async {
+            let request = api
+                .request(
+                    ALICE,
+                    &format!("/files/{}/actions/download", item.file_id),
+                    None,
+                )
+                .await;
+            file_response(request, body.len() as u64, body).await;
+        },
+        history.open_gallery_file(item.message_id.clone(), item.file_id.clone()),
+    );
+    let lease = lease.unwrap();
+    let path = std::path::PathBuf::from(lease.file_path().unwrap());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    let second = history.list_files(false).await.unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert!(!second.has_more);
+    assert!(matches!(
+        history.list_files(false).await,
+        Err(MobileHistoryError::ActionFailed)
+    ));
+    history.list_files(true).await.unwrap();
+    step(
+        "отзыв после обновления галереи",
+        lease.wait_for_revocation(),
+    )
+    .await;
+    assert!(!path.exists());
+    auth.logout(&alice.account_id).unwrap();
+    assert!(history.list_files(true).await.is_err());
+    assert!(
+        history
+            .open_gallery_file(item.message_id.clone(), item.file_id.clone())
+            .await
+            .is_err()
+    );
+}

@@ -136,7 +136,7 @@ impl Storage {
     }
 
     /// Будит читателей после фиксации изменений в базе.
-    pub(super) fn notify_folder_change(&self) {
+    pub(crate) fn notify_folder_change(&self) {
         self.folder_changes
             .send_modify(|version| *version = version.wrapping_add(1));
     }

@@ -11,6 +11,8 @@ extension WorkspaceHistorySource {
                     generation: route.scopeID.generation,
                     chatId: chatID.rawValue
                 )
+            case let .directMention(chatID, expectedTopicID):
+                try auth.openDirectMentionHistory(owner: owner, generation: route.scopeID.generation, chatId: chatID.rawValue, expectedTopicId: expectedTopicID.uuidString)
             case let .topic(streamID, topicID):
                 try auth.openTopicHistory(
                     owner: owner,
@@ -19,9 +21,10 @@ extension WorkspaceHistorySource {
                     topicId: topicID.uuidString
                 )
             }
+            let draftIO = WorkspaceTextDraftIO(history: history)
             return WorkspaceHistorySubscription(
-                next: { await history.next().flatMap(WorkspaceHistorySnapshot.init(mobile:)) },
-                close: { history.close() },
+                next: { await history.next().flatMap { WorkspaceHistorySnapshot(mobile: $0, expectedRoute: route) } },
+                close: { draftIO.close() },
                 loadOlder: { try history.loadOlder() },
                 retry: { try history.retry() },
                 sendText: { markdown in
@@ -30,6 +33,28 @@ extension WorkspaceHistorySource {
                     } catch let error as MobileHistoryError {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
+                },
+                textDraft: .init(
+                    load: { draftIO.load($0) },
+                    save: { draftIO.save($0, replySource: $1, $2) },
+                    send: { markdown, version, replySource in
+                        do {
+                            return try await history.sendComposerDraft(markdown: markdown, draft: version, replySource: replySource)
+                        } catch let error as MobileHistoryError {
+                            throw WorkspaceTextComposerFailure(mobile: error)
+                        }
+                    }
+                ),
+                reportVisibleRows: { history.reportVisibleRows(messageIds: $0) },
+                openFirstUnread: { try await history.openFirstUnread() },
+                confirmFirstUnread: { try await history.confirmFirstUnreadPosition(token: $0) },
+                cancelFirstUnread: { try await history.cancelFirstUnreadPosition(token: $0) },
+                forward: .init(
+                    load: { try history.forwardChats() },
+                    send: { try await history.forwardMessage(messageId: $0, chatId: $1, topicId: $2) }
+                ),
+                openQuoteSource: { id, quotedID in
+                    .init(mobile: try await history.openQuoteSource(sourceId: id, quotedId: quotedID))
                 },
                 toggleReaction: { id, emoji in
                     do {
@@ -65,6 +90,23 @@ extension WorkspaceHistorySource {
                             } catch let error as MobileHistoryError {
                                 throw WorkspaceTextComposerFailure(mobile: error)
                             }
+                        },
+                        sendDraft: { markdown, version, replySource in
+                            do {
+                                return try await history.sendAttachmentDraft(
+                                    upload: upload, markdown: markdown, draft: version, replySource: replySource
+                                )
+                            } catch let error as MobileHistoryError {
+                                throw WorkspaceTextComposerFailure(mobile: error)
+                            }
+                        },
+                        mobile: upload,
+                        sendGroup: { uploads, markdown, version, replySource in
+                            do {
+                                return try await history.sendAttachmentsDraft(uploads: uploads, markdown: markdown, draft: version, replySource: replySource)
+                            } catch let error as MobileHistoryError {
+                                throw WorkspaceTextComposerFailure(mobile: error)
+                            }
                         }
                     )
                 },
@@ -83,6 +125,20 @@ extension WorkspaceHistorySource {
                         release: { lease.close() }
                     )
                 }),
+                files: .init(
+                    list: { try await history.listFiles(reset: $0) },
+                    preview: .init(acquire: { target in
+                        guard target.route == route else { throw WorkspaceMessageActionFailure.unavailable }
+                        let lease = try await history.openGalleryFile(messageId: target.messageID, fileId: target.referenceID)
+                        guard let path = lease.filePath(), path.hasPrefix("/") else {
+                            lease.close()
+                            throw WorkspaceMessageActionFailure.unavailable
+                        }
+                        return .init(fileURL: URL(fileURLWithPath: path, isDirectory: false),
+                                     waitForRevocation: { await lease.waitForRevocation() },
+                                     release: { lease.close() })
+                    })
+                ),
                 editText: { id, body, updatedAt, markdown in
                     do {
                         try await history.editText(
@@ -91,15 +147,30 @@ extension WorkspaceHistorySource {
                     } catch let error as MobileHistoryError {
                         throw WorkspaceMessageActionFailure(mobile: error)
                     }
+                },
+                copyLink: { id in
+                    try await history.copyLink(messageId: id)
+                },
+                deleteMessage: { id in
+                    do {
+                        try await history.deleteMessage(messageId: id)
+                    } catch let error as MobileHistoryError {
+                        throw switch error {
+                        case .ActionUnconfirmed: WorkspaceMessageActionFailure.deleteUnconfirmed
+                        case .DeleteForbidden: WorkspaceMessageActionFailure.deleteForbidden
+                        case .ActionBusy, .ActionFailed: WorkspaceMessageActionFailure.deleteFailed
+                        default: WorkspaceMessageActionFailure.unavailable
+                        }
+                    }
                 }
             )
         }
     }
 }
 
-private extension WorkspaceHistorySnapshot {
+extension WorkspaceHistorySnapshot {
     /// Берёт адрес из ответа ядра, чтобы модель могла проверить его перед отрисовкой.
-    init?(mobile: MobileHistorySnapshot) {
+    init?(mobile: MobileHistorySnapshot, expectedRoute: WorkspaceHistoryRoute) {
         let scopeID = WorkspaceSignedInScope(
             context: mobile.owner,
             generation: mobile.generation,
@@ -110,7 +181,14 @@ private extension WorkspaceHistorySnapshot {
                   let topicID = UUID(uuidString: topic) else { return nil }
             route = .init(scopeID: scopeID, streamID: streamID, topicID: topicID)
         } else {
-            route = .init(scopeID: scopeID, chatID: .init(rawValue: mobile.chatId))
+            let chatID = WorkspaceChatListRow.ID(rawValue: mobile.chatId)
+            if scopeID == expectedRoute.scopeID,
+               case let .directMention(expectedChatID, _) = expectedRoute.conversation,
+               chatID == expectedChatID {
+                route = expectedRoute
+            } else {
+                route = .init(scopeID: scopeID, chatID: chatID)
+            }
         }
         status = switch mobile.status {
         case .loading: .loading
@@ -128,6 +206,8 @@ private extension WorkspaceHistorySnapshot {
         case .ready: .ready
         case .unavailable: .unavailable
         }
+        firstUnreadPosition = mobile.firstUnreadPosition.map { .init(token: $0.token, messageID: $0.messageId) }
+        replyTopic = mobile.replyTopic
         rows = mobile.rows.map(WorkspaceHistoryRow.init(mobile:))
     }
 }
@@ -152,8 +232,15 @@ private extension WorkspaceHistoryRow {
             reactions: mobile.reactions.map {
                 .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn)
             },
+            unread: mobile.unread,
             editable: mobile.editable,
+            deletable: mobile.deletable,
+            copyLink: mobile.copyLink,
+            forwardable: mobile.forwardTopic != nil,
+            forwardCard: mobile.forwardCard,
             updatedAt: mobile.updatedAt,
+            replyTopic: mobile.replyTopic,
+            quote: mobile.quote.map { .init(sourceID: $0.sourceId, author: $0.author, fragment: $0.fragment, answer: $0.answer) },
             receivedAttachments: mobile.receivedAttachments.map {
                 .init(id: $0.id, displayName: $0.displayName)
             }
@@ -171,7 +258,7 @@ private extension WorkspaceMessageActionFailure {
         case .ActionBusy, .ActionFailed, .QueueWriteFailed: .failed
         case .InvalidChat, .InvalidTopic, .ConversationUnavailable, .SessionUnavailable,
              .WorkerUnavailable, .Closed, .InvalidMessage, .ComposerUnavailable,
-             .MessageUnavailable, .EditUnavailable: .unavailable
+             .MessageUnavailable, .EditUnavailable, .DeleteForbidden, .DraftDestinationChanged: .unavailable
         }
     }
 }
@@ -181,6 +268,8 @@ private extension WorkspaceTextComposerFailure {
     init(mobile: MobileHistoryError) {
         self = switch mobile {
         case .InvalidMessage: .invalidMessage
+        case .MessageUnavailable: .quoteUnavailable
+        case .DraftDestinationChanged: .draftDestinationChanged
         case .QueueWriteFailed: .queueWriteFailed
         default: .unavailable
         }

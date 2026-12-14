@@ -18,6 +18,20 @@ final class WorkspaceAccountSelectionTests: XCTestCase {
         XCTAssertEqual(selection.active, a)
     }
 
+    /// Устаревшая строка не подтверждает новый вход с тем же владельцем.
+    func testSwitchTargetRequiresRenderedGeneration() {
+        let a = snapshot()
+        let b = snapshot(project: "other-project")
+        let nextB = snapshot(project: "other-project", generation: 2)
+        var selection = WorkspaceAccountSelection()
+        selection.update([a, b])
+        XCTAssertEqual(selection.switchTarget(from: scope(b)), b)
+
+        selection.update([a, nextB])
+        XCTAssertNil(selection.switchTarget(from: scope(b)))
+        XCTAssertEqual(selection.switchTarget(from: scope(nextB)), nextB)
+    }
+
     /// Обновление поколения сохраняет владельца и делает прежнюю кнопку выхода устаревшей.
     func testLogoutRequiresCurrentOwnerAndRenderedGeneration() {
         let a = snapshot()
@@ -152,8 +166,70 @@ final class WorkspaceAccountSelectionTests: XCTestCase {
         XCTAssertNil(selection.addedRetryTarget(intent, scope: scope(b), snapshots: [a, offline]))
     }
 
+    /// Восстановление ждёт сохранённый аккаунт и получает проект из свежего снимка.
+    func testRestoresPreferredAccountAfterItBecomesActive() {
+        let a = snapshot(account: "a")
+        let restoring = snapshot(account: "b", status: .restoring, generation: 9)
+        let b = snapshot(account: "b", project: "restored-project", generation: 9)
+        var selection = WorkspaceAccountSelection()
+
+        selection.update([a, restoring], preferredAccountID: "b")
+        XCTAssertNil(selection.visible)
+        selection.update([a, b], preferredAccountID: "b")
+        XCTAssertEqual(selection.active, b)
+    }
+
+    /// Временный сбой даёт работать в доступном проекте, пока предпочтительный восстанавливается.
+    func testTemporarilyUnavailablePreferenceAllowsFallbackAndRecovery() {
+        let a = snapshot(account: "a")
+        let offline = snapshot(account: "b", status: .temporarilyUnavailable, generation: 4)
+        let b = snapshot(account: "b", generation: 4)
+        var selection = WorkspaceAccountSelection()
+
+        selection.update([a, offline], preferredAccountID: "b")
+        XCTAssertEqual(selection.active, a)
+        selection.update([a, b], preferredAccountID: "b")
+        XCTAssertEqual(selection.active, b)
+        selection.update([a], preferredAccountID: "b")
+        XCTAssertEqual(selection.active, a)
+    }
+
+    /// Замена проекта в том же слоте скрывает отозванный экран и ждёт точную попытку.
+    func testProjectReplacementWaitsForCurrentAddResult() {
+        let a = snapshot()
+        let b = snapshot(project: "replacement", generation: 2)
+        var selection = WorkspaceAccountSelection()
+        selection.update([a], preferredAccountID: a.owner.accountId)
+        let intent = selection.beginAdd()
+
+        selection.update([b], preferredAccountID: a.owner.accountId)
+        XCTAssertNil(selection.visible)
+        XCTAssertFalse(selection.promoteAdded(intent, scope: scope(a)))
+        XCTAssertTrue(selection.promoteAdded(intent, scope: scope(b)))
+        XCTAssertEqual(selection.visible, b)
+    }
+
+    /// Даже прежнее поколение получает новый ключ при повторном выборе после другого входа.
+    func testPresentationInvalidatesActionsAfterSelectingAnotherAccountAndReturning() {
+        let a = scope(snapshot(account: "a"))
+        let b = scope(snapshot(account: "b"))
+        var presentation = WorkspaceAccountPresentation()
+        presentation.update(a)
+        let oldA = presentation.id
+        presentation.update(a)
+        XCTAssertEqual(presentation.id, oldA)
+
+        presentation.update(b)
+        presentation.update(a)
+        XCTAssertNotEqual(presentation.id, oldA)
+        let currentA = presentation.id
+        presentation.update(nil)
+        XCTAssertNotEqual(presentation.id, currentA)
+    }
+
     /// Создаёт снимок той же формы, которую возвращает подписка профиля.
     private func snapshot(
+        account: String = "account",
         project: String = "default-project",
         user: String = "user",
         status: SessionStatus = .active,
@@ -161,7 +237,7 @@ final class WorkspaceAccountSelectionTests: XCTestCase {
     ) -> SessionSnapshot {
         .init(
             owner: .init(
-                accountId: "account",
+                accountId: account,
                 organizationId: "organization",
                 server: "https://workspace.example",
                 projectId: project,

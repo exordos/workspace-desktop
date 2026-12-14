@@ -1,6 +1,8 @@
 //! Выполняет действия над подтверждённой строкой истории.
 //! Проверяет сессию перед запросом и связывает серверную квитанцию с этим входом.
 
+use std::{collections::HashSet, sync::Mutex, time::Duration};
+
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -94,6 +96,10 @@ pub enum DeleteError {
     Unsupported, // Тип строки или разговора пока не поддерживается.
     #[error("the server rejected deletion with HTTP {0}")]
     Rejected(u16), // Сервер явно отклонил команду.
+    #[error("the mutation receipt reports a rejection")]
+    MutationRejected, // Сервер завершил принятую команду отказом.
+    #[error("deletion was already requested")]
+    AwaitingHistory, // Команда уже отправлена. Точный итог ещё может прийти из журнала.
     #[error("deletion outcome is unknown")]
     Unknown, // Сервер мог принять действие. Повтор без сверки может создать новую команду.
     #[error(transparent)]
@@ -109,6 +115,32 @@ impl From<OpenHistoryError> for DeleteError {
             _ => Self::Source(SourceError::InvalidResponse),
         }
     }
+}
+
+/// Удаления, для которых нельзя отправлять повтор в этом поколении входа.
+#[derive(Default)]
+pub(super) struct HistoryDeletions(
+    Mutex<HashSet<(OwnerContext, SessionGeneration, Uuid)>>, // Владелец, поколение и строка.
+);
+
+/// Даёт цель удаления по сохранённой строке. Сервер повторно проверяет права и формат.
+pub fn history_delete_target(
+    owner: &OwnerContext,
+    scope: HistoryScope,
+    message: &HistoryMessage,
+) -> Option<MessageTarget> {
+    let target = MessageTarget {
+        scope,
+        topic_id: message.topic_id,
+        message_id: message.id,
+    };
+    (target.is_valid()
+        && message.stream_id == scope.stream_id
+        && message.metadata.author_id.is_some()
+        && message.metadata.author_id == owner.user_id.parse().ok()
+        && message.metadata.native_source == Some(true)
+        && message.body.markdown().is_some())
+    .then_some(target)
 }
 
 /// Причина, по которой не удалось перечитать серверную квитанцию.
@@ -234,6 +266,19 @@ impl MessengerSource {
         generation: SessionGeneration,
         target: MessageTarget,
     ) -> Result<MutationReceipt, DeleteError> {
+        self.delete_message_checked(auth, owner, generation, target, || Ok(()))
+            .await
+    }
+
+    /// Проверяет локальное окно непосредственно перед передачей DELETE в транспорт.
+    async fn delete_message_checked(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        before_delete: impl FnOnce() -> Result<(), DeleteError> + Send,
+    ) -> Result<MutationReceipt, DeleteError> {
         if !target.is_valid() {
             return Err(DeleteError::InvalidTarget);
         }
@@ -246,6 +291,7 @@ impl MessengerSource {
             .await;
         auth.with_active_generation(owner, generation, || ())?;
         checked?;
+        before_delete()?;
         let result = self
             .rest
             .delete_message_once(owner, &token, target.message_id)
@@ -255,6 +301,78 @@ impl MessengerSource {
             Some(id) => MutationReceipt::Accepted(MutationTicket::new(owner, generation, id)),
             None => MutationReceipt::Applied,
         })
+    }
+
+    /// Сообщает, ожидает ли исходная строка сверки с историей после DELETE.
+    pub fn awaits_history_deletion(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+    ) -> bool {
+        self.history_deletions
+            .0
+            .lock()
+            .unwrap()
+            .contains(&(owner.clone(), generation, id))
+    }
+
+    /// Выполняет удаление из открытой истории и ограниченно читает выданную квитанцию.
+    /// При неизвестном результате повтор в том же входе блокируется даже после закрытия чата.
+    pub async fn delete_history_message(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        still_visible: impl FnOnce() -> bool + Send,
+    ) -> Result<(), DeleteError> {
+        let address = (owner.clone(), generation, target.message_id);
+        if self.awaits_history_deletion(owner, generation, target.message_id) {
+            return Err(DeleteError::AwaitingHistory);
+        }
+        let mut reserved = false;
+        let result = self
+            .delete_message_checked(auth, owner, generation, target, || {
+                if !still_visible() {
+                    return Err(DeleteError::AccessLost);
+                }
+                let mut requests = self.history_deletions.0.lock().unwrap();
+                requests.retain(|(context, session, _)| context != owner || *session == generation);
+                if !requests.insert(address.clone()) {
+                    return Err(DeleteError::AwaitingHistory);
+                }
+                reserved = true;
+                Ok(())
+            })
+            .await;
+        let result = match result {
+            Ok(MutationReceipt::Applied) => Ok(()),
+            Ok(MutationReceipt::Accepted(ticket)) => {
+                tokio::time::timeout(Duration::from_secs(8), async {
+                    loop {
+                        match self.mutation_status(auth, &ticket).await {
+                            Ok(MutationStatus::Applied) => return Ok(()),
+                            Ok(MutationStatus::Rejected) => {
+                                return Err(DeleteError::MutationRejected);
+                            }
+                            Ok(MutationStatus::Pending) => {}
+                            Err(_) => return Err(DeleteError::Unknown),
+                        }
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                })
+                .await
+                .unwrap_or(Err(DeleteError::Unknown))
+            }
+            Err(error) => Err(error),
+        };
+        if reserved
+            && matches!(&result, Err(error) if !matches!(error, DeleteError::Unknown | DeleteError::Auth(_)))
+        {
+            self.history_deletions.0.lock().unwrap().remove(&address);
+        }
+        result
     }
 
     /// Читает серверный статус команды, сохраняя исходного владельца из квитанции.

@@ -104,6 +104,7 @@ impl Api {
             ProfileRuntime::start(auth.clone(), source.catalog(storage.clone()), realtime).unwrap()
         });
         let services = HistoryServices {
+            read_executor: runtime.as_ref().map(|worker| worker.executor.clone()),
             previews: cache
                 .map(|path| Arc::new(preview_directory::PreviewDirectory::open(path).unwrap())),
             folders: source.folders(storage.clone()),
@@ -138,6 +139,20 @@ impl Api {
             assert!(query.contains(&format!("stream_uuid={CHAT}")));
             assert!(query.contains("sort_dir=desc"));
         }
+        socket
+    }
+
+    /// Подтверждает страницу после точного UUID нового края текущего окна.
+    async fn newer(&self, user: &str, marker: &str) -> Socket {
+        let (path, query, socket) = self.next_request(user).await;
+        assert!(path.ends_with("/messages/"));
+        assert!(query.contains(&format!("stream_uuid={CHAT}")));
+        assert!(query.contains("sort_dir=asc"));
+        assert!(
+            query
+                .split('&')
+                .any(|part| part == format!("page_marker={marker}"))
+        );
         socket
     }
 
@@ -277,6 +292,253 @@ async fn state(
         }
     })
     .await
+}
+
+/// Сверяет хвост после фонового сообщения и сохраняет старые страницы и подписку.
+#[tokio::test]
+async fn foreground_history_catches_up_in_place_and_retries_without_duplicates() {
+    const REPLY: &str = "00000000-0000-0000-0000-000000000005";
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let boris = sign_in(&auth, BORIS);
+    let current = generation(&auth, &alice);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    let first = message(FIRST, "02", ALICE, BORIS, "ранняя запись");
+    let last = message(LAST, "03", ALICE, ALICE, "до фона");
+    let reply = message(REPLY, "04", ALICE, BORIS, "ответ из фона");
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", Some("prev"), &format!("[{last}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |snapshot| {
+        snapshot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+    history.load_older().unwrap();
+    let older = api.request(ALICE, "/messages/", Some("prev")).await;
+    Api::reply(older, "200 OK", None, &format!("[{first}]")).await;
+    let previous = state(
+        &history,
+        MobileHistoryStatus::Ready,
+        MobileHistoryOlder::End,
+    )
+    .await;
+
+    // Изменение за подтверждённым хвостом продвигает курсор, но не делает окно непрерывным.
+    sync.apply(
+        &alice,
+        SessionGeneration(current),
+        SOURCE_ID,
+        Event::MessageCreated {
+            cursor: Cursor {
+                epoch_generation: "test".into(),
+                epoch_version: 1,
+            },
+            message: Message {
+                id: REPLY.into(),
+                body: MessageBody::Markdown("ответ из фона".into()),
+            },
+            placement: Some(MessagePlacement {
+                stream_id: CHAT.into(),
+                topic_id: TOPIC.into(),
+            }),
+            metadata: Some(HistoryMetadata {
+                author_id: Some(BORIS.parse().unwrap()),
+                created_at: HistoryTime::parse("2026-01-01T12:04:00Z").unwrap(),
+                updated_at: None,
+                native_source: Some(true),
+            }),
+            read: None,
+        },
+    )
+    .unwrap();
+    api.allow(ALICE).await;
+    let newer = api.newer(ALICE, LAST).await;
+    Api::reply(newer, "500 Internal Server Error", None, "null").await;
+    let failed = state(
+        &history,
+        MobileHistoryStatus::Failed,
+        MobileHistoryOlder::End,
+    )
+    .await;
+    assert!(failed.rows == previous.rows);
+    assert!(failed.composer == MobileComposerAvailability::Ready);
+    history.retry().unwrap();
+
+    api.allow(ALICE).await;
+    let newer = api.newer(ALICE, LAST).await;
+    // К моменту первого ответа REST ещё не увидел событие, записанное выше.
+    Api::reply(newer, "200 OK", None, "[]").await;
+    let stale = state(
+        &history,
+        MobileHistoryStatus::Ready,
+        MobileHistoryOlder::End,
+    )
+    .await;
+    assert!(stale.rows == previous.rows);
+
+    // Без нового события короткий повтор должен найти именно известное сообщение.
+    api.allow(ALICE).await;
+    let newer = api.newer(ALICE, LAST).await;
+    Api::reply(newer, "200 OK", None, &format!("[{reply}]")).await;
+    let caught_up = state(
+        &history,
+        MobileHistoryStatus::Ready,
+        MobileHistoryOlder::End,
+    )
+    .await;
+    assert!(
+        caught_up
+            .rows
+            .iter()
+            .map(|row| row.id.as_str())
+            .eq([FIRST, LAST, REPLY])
+    );
+
+    // Чужой аккаунт и прежнее поколение не запускают запрос у этого окна.
+    history.resume_for(&boris, SessionGeneration(generation(&auth, &boris)));
+    history.resume_for(&alice, SessionGeneration(current + 1));
+    assert!(
+        timeout(Duration::from_millis(100), api.listener.accept())
+            .await
+            .is_err()
+    );
+
+    // Неизменившийся итог не должен публиковаться как новая история.
+    let saved_windows = || {
+        sync.history_windows(&alice, SessionGeneration(current), history.address.scope)
+            .unwrap()
+            .len()
+    };
+    let before = saved_windows();
+    history.resume_for(&alice, SessionGeneration(current));
+    api.allow(ALICE).await;
+    let newer = api.newer(ALICE, REPLY).await;
+    Api::reply(newer, "200 OK", None, "[]").await;
+    assert!(
+        timeout(Duration::from_millis(100), history.next())
+            .await
+            .is_err()
+    );
+    assert!(history.snapshots.borrow().rows == caught_up.rows);
+    assert_eq!(saved_windows(), before);
+
+    // Ни одна опора не сохранилась. Старый снимок остаётся видимым до ответа хвоста.
+    history.resume_for(&alice, SessionGeneration(current));
+    api.allow(ALICE).await;
+    for marker in [REPLY, LAST] {
+        let deleted = api.newer(ALICE, marker).await;
+        Api::reply(deleted, "404 Not Found", None, "null").await;
+    }
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    assert!(history.snapshots.borrow().rows == caught_up.rows);
+    assert!(history.snapshots.borrow().composer == MobileComposerAvailability::Ready);
+    Api::reply(latest, "200 OK", None, &format!("[{first}]")).await;
+    let recovered = state(
+        &history,
+        MobileHistoryStatus::Ready,
+        MobileHistoryOlder::End,
+    )
+    .await;
+    assert_eq!(recovered.rows.len(), 1);
+    assert_eq!(recovered.rows[0].id, FIRST);
+    assert!(recovered.composer == MobileComposerAvailability::Ready);
+}
+
+/// Пропущенное создание запускает сверку, а пропущенный отзыв закрывает историю.
+#[tokio::test]
+async fn lagged_history_rechecks_dirty_edge_and_fails_closed_after_revocation() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let generation = SessionGeneration(current);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    let first = message(FIRST, "02", ALICE, BORIS, "первая запись");
+    let last = message(LAST, "03", ALICE, BORIS, "запись из пропущенного события");
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, &format!("[{first}]")).await;
+    let target = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+
+    let cursor = |epoch_version| Cursor {
+        epoch_generation: "test".into(),
+        epoch_version,
+    };
+    let apply = |event| sync.apply(&alice, generation, SOURCE_ID, event).unwrap();
+    let flood = |versions| {
+        for version in versions {
+            apply(Event::HistoryRead {
+                cursor: cursor(version),
+                flags: Vec::new(),
+                scope: None,
+                revalidate: false,
+            });
+        }
+    };
+    // Пока проверка редактора держит загрузчик, событие вытесняется из буфера.
+    apply(Event::MessageCreated {
+        cursor: cursor(1),
+        message: Message {
+            id: LAST.into(),
+            body: MessageBody::Markdown("запись из пропущенного события".into()),
+        },
+        placement: Some(MessagePlacement {
+            stream_id: CHAT.into(),
+            topic_id: TOPIC.into(),
+        }),
+        metadata: Some(HistoryMetadata {
+            author_id: Some(BORIS.parse().unwrap()),
+            created_at: HistoryTime::parse("2026-01-01T12:03:00Z").unwrap(),
+            updated_at: None,
+            native_source: Some(true),
+        }),
+        read: None,
+    });
+    let observed_access = sync.subscribe();
+    flood(2..140);
+    assert!(
+        timeout(
+            Duration::from_millis(100),
+            Worker::wait_for_revocation(&history.address, Some(&sync), observed_access),
+        )
+        .await
+        .is_err()
+    );
+    Api::reply_target(target, ALICE, TOPIC, "native").await;
+    api.allow(ALICE).await;
+    let newer = api.newer(ALICE, FIRST).await;
+    Api::reply(newer, "200 OK", None, &format!("[{last}]")).await;
+    let fresh = composer_state(&history, |snapshot| snapshot.rows.len() == 2).await;
+    assert_eq!(fresh.rows[1].id, LAST);
+    assert!(
+        timeout(Duration::from_millis(350), api.listener.accept())
+            .await
+            .is_err()
+    );
+
+    let missed_revocation = sync.subscribe();
+    apply(Event::HistoryChanged {
+        cursor: cursor(140),
+        change: HistoryChange::RemoveStream(CHAT.into()),
+    });
+    flood(141..280);
+    step(
+        "отзыв, вытесненный из журнала",
+        Worker::wait_for_revocation(&history.address, Some(&sync), missed_revocation),
+    )
+    .await;
+    let lost = state(
+        &history,
+        MobileHistoryStatus::AccessLost,
+        MobileHistoryOlder::End,
+    )
+    .await;
+    assert!(lost.rows.is_empty());
 }
 
 /// Сверяет окно двух владельцев, перекрывающиеся и пустые страницы и повтор после сбоя.
@@ -953,6 +1215,143 @@ async fn late_plain_send_response_cannot_restore_revoked_topic() {
     assert!(storage.pending_sends(&alice).unwrap().is_empty());
 }
 
+/// Цитата проходит перепроверку оригинала. Отказ не удаляет ответ из черновика.
+#[tokio::test]
+async fn reply_draft_queues_only_after_original_is_verified_in_the_same_topic() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    let original = message(FIRST, "02", ALICE, BORIS, "Оригинал");
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, &format!("[{original}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    let ready = composer_state(&history, |snapshot| {
+        snapshot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+    assert_eq!(ready.reply_topic.as_deref(), Some(TOPIC));
+
+    assert!(matches!(
+        history.save_composer_draft("Ответ".into(), None, Some(LAST.into())),
+        Err(MobileHistoryError::MessageUnavailable)
+    ));
+    history
+        .save_composer_draft("Ответ".into(), None, Some(FIRST.into()))
+        .unwrap();
+    let draft = history.read_text_draft().unwrap().unwrap();
+    assert_eq!(draft.reply_source.as_deref(), Some(FIRST));
+    let wrong = original.replace(TOPIC, LAST);
+    let (rejected, ()) = tokio::join!(
+        history.send_composer_draft(draft.markdown, Some(draft.version), Some(FIRST.into())),
+        async {
+            api.allow_target(ALICE, TOPIC, "native").await;
+            let source = api
+                .request(ALICE, &format!("/messages/{FIRST}"), None)
+                .await;
+            Api::reply(source, "200 OK", None, &wrong).await;
+        },
+    );
+    assert_eq!(rejected, Err(MobileHistoryError::MessageUnavailable));
+    let draft = history.read_text_draft().unwrap().unwrap();
+    assert_eq!(draft.markdown, "Ответ");
+
+    let (queued, ()) = tokio::join!(
+        history.send_composer_draft(draft.markdown, Some(draft.version), Some(FIRST.into())),
+        async {
+            api.allow_target(ALICE, TOPIC, "native").await;
+            let source = api
+                .request(ALICE, &format!("/messages/{FIRST}"), None)
+                .await;
+            Api::reply(source, "200 OK", None, &original).await;
+            let access = api
+                .request(ALICE, &format!("/stream_topics/{TOPIC}"), None)
+                .await;
+            let topic = format!(
+                r#"{{"uuid":"{TOPIC}","stream_uuid":"{CHAT}","project_id":"project","user_uuid":"{ALICE}","notification_mode":"default","is_done":false}}"#
+            );
+            Api::reply(access, "200 OK", None, &topic).await;
+        },
+    );
+    let queued = queued.unwrap();
+    let outbox = sync
+        .outbox(&alice, SessionGeneration(current), history.address.scope)
+        .unwrap();
+    let message = outbox
+        .iter()
+        .find(|row| row.snapshot.public_id.to_string() == queued)
+        .unwrap();
+    assert_eq!(
+        message.snapshot.body.markdown(),
+        Some(format!("[Participant](urn:quote:{FIRST})\n\nОтвет").as_str())
+    );
+    let draft = history.read_text_draft().unwrap().unwrap();
+    assert_eq!(draft.markdown, "");
+    assert!(draft.reply_source.is_none());
+}
+
+/// У получателя оригинал ищется по теме входящего ответа, а не по теме его редактора.
+#[tokio::test]
+async fn received_quote_opens_original_in_actual_topic() {
+    let (api, auth, mobile) = Api::profile().await;
+    let boris = sign_in(&auth, BORIS);
+    let history = mobile
+        .open_direct_history(boris.clone().into(), generation(&auth, &boris), CHAT.into())
+        .unwrap();
+    let original = message(FIRST, "02", BORIS, BORIS, "Оригинал получателя");
+    let received = message(
+        LAST,
+        "03",
+        BORIS,
+        ALICE,
+        &format!("[Автор](urn:quote:{FIRST})\\n\\nОтвет"),
+    );
+    api.allow(BORIS).await;
+    let latest = api.request(BORIS, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, &format!("[{original},{received}]")).await;
+    let other_topic = "00000000-0000-0000-0000-000000000022";
+    api.allow_target(BORIS, other_topic, "native").await;
+    let ready = composer_state(&history, |snapshot| {
+        snapshot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+    assert_eq!(ready.reply_topic.as_deref(), Some(other_topic));
+    let quoted = ready
+        .rows
+        .iter()
+        .find(|row| row.id == LAST)
+        .unwrap()
+        .quote
+        .as_ref()
+        .unwrap();
+    assert_eq!(quoted.source_id, FIRST);
+    assert_eq!(quoted.answer, "Ответ");
+
+    let source = step(
+        "открытие оригинала из окна получателя",
+        history.open_quote_source(FIRST.into(), Some(LAST.into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source.id, FIRST);
+    assert_eq!(source.body, "Оригинал получателя");
+    assert!(matches!(source.direction, MobileHistoryDirection::Outgoing));
+
+    let fake_source = "00000000-0000-0000-0000-000000000011";
+    let rejected = step(
+        "отказ в открытии другого источника",
+        history.open_quote_source(fake_source.into(), Some(LAST.into())),
+    )
+    .await;
+    assert!(matches!(
+        rejected,
+        Err(MobileHistoryError::MessageUnavailable)
+    ));
+}
+
 /// Буквальный маркер проходит через подготовку Core только у подтверждённого внешнего провайдера.
 #[tokio::test]
 async fn send_text_accepts_literal_markers_for_external_markdown() {
@@ -970,9 +1369,37 @@ async fn send_text_accepts_literal_markers_for_external_markdown() {
         snapshot.composer == MobileComposerAvailability::Ready
     })
     .await;
+    let pasted = format!("[Файл](urn:file:{FIRST})\n\n[Цитата](urn:quote:{LAST})\n\n::: текст");
+    let version = history.save_text_draft(pasted.clone(), None).unwrap();
+    assert_eq!(history.read_text_draft().unwrap().unwrap().markdown, pasted);
     let markdown = "Обычный текст ::: внешнего провайдера";
+    history
+        .save_text_draft(markdown.into(), Some(version))
+        .unwrap();
+    history.close();
+
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, "[]").await;
+    api.allow_target(ALICE, TOPIC, "zulip").await;
+    composer_state(&history, |snapshot| {
+        snapshot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+    let draft = history.read_text_draft().unwrap().unwrap();
+    assert_eq!(draft.markdown, markdown);
+    let clear = history
+        .save_text_draft(String::new(), Some(draft.version))
+        .unwrap();
+    assert_eq!(history.read_text_draft().unwrap().unwrap().markdown, "");
+    let version = history
+        .save_text_draft(markdown.into(), Some(clear))
+        .unwrap();
     let (queued, ()) = tokio::join!(
-        history.send_text(markdown.into()),
+        history.send_text_draft(markdown.into(), Some(version)),
         api.allow_target(ALICE, TOPIC, "zulip"),
     );
     let stored = sync
@@ -981,6 +1408,170 @@ async fn send_text_accepts_literal_markers_for_external_markdown() {
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].snapshot.body.markdown(), Some(markdown));
     assert_eq!(queued.unwrap(), stored[0].snapshot.public_id.to_string());
+}
+
+/// Внешняя отметка первого непрочитанного снимает разрыв без повторного отчёта Swift.
+#[tokio::test]
+async fn read_retries_same_visible_rows_after_earlier_message_is_read() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let (_, mut services) = mobile.direct_chat_services().unwrap();
+    services.read_executor = Some(tokio::runtime::Handle::current());
+    let history = MobileHistorySubscription::open(
+        &auth,
+        services,
+        alice.clone(),
+        SessionGeneration(current),
+        CHAT,
+        None,
+        None,
+    )
+    .unwrap();
+    let first = message(FIRST, "02", ALICE, BORIS, "вне кадра").replacen(
+        '{',
+        r#"{"source_name":"native","read":false,"#,
+        1,
+    );
+    let last = message(LAST, "03", ALICE, BORIS, "в кадре").replacen(
+        '{',
+        r#"{"source_name":"native","read":false,"#,
+        1,
+    );
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, &format!("[{last},{first}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |shot| {
+        shot.composer == MobileComposerAvailability::Ready && shot.rows.iter().all(|row| row.unread)
+    })
+    .await;
+
+    history.report_visible_rows(Some(vec![LAST.into()]));
+    for (unread_page, change) in [
+        (format!("[{first},{last}]"), true),
+        (format!("[{last}]"), false),
+    ] {
+        for _ in 0..2 {
+            let (path, query, request) = api.next_request(ALICE).await;
+            if path.ends_with("/messages/") {
+                assert!(query.contains("read=false"));
+                assert!(query.contains(&format!("topic_uuid={TOPIC}")));
+                if change {
+                    // Событие приходит, пока первая заявка ещё проверяет устаревший префикс.
+                    sync.apply(
+                        &alice,
+                        SessionGeneration(current),
+                        SOURCE_ID,
+                        Event::HistoryRead {
+                            cursor: Cursor {
+                                epoch_generation: "read-test".into(),
+                                epoch_version: 1,
+                            },
+                            flags: vec![(FIRST.parse().unwrap(), true)],
+                            scope: Some(HistoryScope {
+                                stream_id: CHAT.parse().unwrap(),
+                                topic_id: Some(TOPIC.parse().unwrap()),
+                            }),
+                            revalidate: false,
+                        },
+                    )
+                    .unwrap();
+                }
+                Api::reply(request, "200 OK", None, &unread_page).await;
+            } else {
+                assert!(path.ends_with(&format!("/streams/{CHAT}")));
+                Api::reply_target(request, ALICE, TOPIC, "native").await;
+            }
+        }
+    }
+
+    let read = last.replace(r#""read":false"#, r#""read":true"#);
+    let result = api
+        .request(
+            ALICE,
+            &format!("/messages/{LAST}/actions/read_up_to/invoke"),
+            None,
+        )
+        .await;
+    Api::reply(result, "200 OK", None, &read).await;
+    let confirmed = composer_state(&history, |shot| shot.rows.iter().all(|row| !row.unread)).await;
+    assert_eq!(confirmed.rows.len(), 2);
+}
+
+/// Неудачная сверка повторяется при восстановлении связи даже с пустым видимым кадром.
+#[tokio::test]
+async fn read_revalidation_recovers_on_ready_without_scroll() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    let unread = message(LAST, "03", ALICE, BORIS, "непрочитано").replacen(
+        '{',
+        r#"{"source_name":"native","read":false,"#,
+        1,
+    );
+    Api::reply(latest, "200 OK", None, &format!("[{unread}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |shot| {
+        shot.composer == MobileComposerAvailability::Ready && shot.rows[0].unread
+    })
+    .await;
+
+    let cursor = Cursor {
+        epoch_generation: "read-test".into(),
+        epoch_version: 1,
+    };
+    let scope = HistoryScope {
+        stream_id: CHAT.parse().unwrap(),
+        topic_id: Some(TOPIC.parse().unwrap()),
+    };
+    history.report_visible_rows(Some(Vec::new()));
+    sync.apply(
+        &alice,
+        SessionGeneration(current),
+        SOURCE_ID,
+        Event::HistoryRead {
+            cursor: cursor.clone(),
+            flags: Vec::new(),
+            scope: Some(scope),
+            revalidate: true,
+        },
+    )
+    .unwrap();
+    let (path, query, failed) = api.next_request(ALICE).await;
+    assert!(path.ends_with("/messages/"));
+    assert!(query.contains(&format!("topic_uuid={TOPIC}")));
+    assert!(query.contains("sort_dir=asc"));
+    Api::reply(failed, "500 Internal Server Error", None, "{}").await;
+    assert!(
+        timeout(Duration::from_millis(150), api.listener.accept())
+            .await
+            .is_err(),
+        "сверка повторилась без сигнала восстановления"
+    );
+
+    sync.apply(
+        &alice,
+        SessionGeneration(current),
+        SOURCE_ID,
+        Event::SourceReady(cursor),
+    )
+    .unwrap();
+    let (retry_path, retry_query, retry) = api.next_request(ALICE).await;
+    assert_eq!((retry_path, retry_query), (path, query));
+    let read = unread.replace(r#""read":false"#, r#""read":true"#);
+    Api::reply(retry, "200 OK", None, &format!("[{read}]")).await;
+    composer_state(&history, |shot| !shot.rows[0].unread).await;
+    assert!(
+        timeout(Duration::from_millis(150), api.listener.accept())
+            .await
+            .is_err()
+    );
 }
 
 /// Личка переключает реакцию только для строки окна и обновляет её подтверждённый счётчик.
@@ -1090,4 +1681,369 @@ async fn message_actions_follow_confirmed_direct_history() {
         history.toggle_reaction(LAST.into(), "👍".into()).await,
         Err(MobileHistoryError::Closed)
     ));
+}
+
+/// Хранит новый ввод при принятии прежней версии и изолирует одинаковые UUID чата.
+#[tokio::test]
+async fn text_draft_survives_reopen_account_switch_and_older_send() {
+    let (api, auth, mobile, sync, storage) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let boris = sign_in(&auth, BORIS);
+    let alice_generation = generation(&auth, &alice);
+    let boris_generation = generation(&auth, &boris);
+    let open = |owner: CoreOwnerContext, generation, user| {
+        let api = &api;
+        let mobile = &mobile;
+        async move {
+            let history = mobile
+                .open_direct_history(owner.into(), generation, CHAT.into())
+                .unwrap();
+            api.allow(user).await;
+            let latest = api.request(user, "/messages/", None).await;
+            Api::reply(latest, "200 OK", None, "[]").await;
+            api.allow_target(user, TOPIC, "native").await;
+            composer_state(&history, |snapshot| {
+                snapshot.composer == MobileComposerAvailability::Ready
+            })
+            .await;
+            history
+        }
+    };
+    let history = open(alice.clone(), alice_generation, ALICE).await;
+    assert!(history.read_text_draft().unwrap().is_none());
+    let first = history.save_text_draft("Alice".into(), None).unwrap();
+    let version = MobileTextDraftVersion {
+        id: first.id.clone(),
+        version: first.version,
+    };
+    let (queued, ()) = tokio::join!(
+        history.send_text_draft("Alice".into(), Some(first)),
+        async {
+            let stream = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+            history
+                .save_text_draft("Next from Alice".into(), Some(version))
+                .unwrap();
+            Api::reply_target(stream, ALICE, TOPIC, "native").await;
+        }
+    );
+    queued.unwrap();
+    history.close();
+    assert!(matches!(
+        history.save_text_draft("late".into(), None),
+        Err(MobileHistoryError::Closed)
+    ));
+
+    let other = open(boris.clone(), boris_generation, BORIS).await;
+    assert!(other.read_text_draft().unwrap().is_none());
+    other.save_text_draft("Boris".into(), None).unwrap();
+    other.close();
+
+    let reopened = open(alice.clone(), alice_generation, ALICE).await;
+    let restored = reopened.read_text_draft().unwrap().unwrap();
+    assert_eq!(restored.markdown, "Next from Alice");
+    let (queued, ()) = tokio::join!(
+        reopened.send_text_draft(restored.markdown, Some(restored.version)),
+        api.allow_target(ALICE, TOPIC, "native"),
+    );
+    queued.unwrap();
+    reopened.close();
+    let reopened = open(alice.clone(), alice_generation, ALICE).await;
+    assert_eq!(reopened.read_text_draft().unwrap().unwrap().markdown, "");
+    assert_eq!(storage.pending_sends(&alice).unwrap().len(), 2);
+    assert!(storage.pending_sends(&boris).unwrap().is_empty());
+
+    // Полный контекст цитаты остаётся в записи Desktop, даже когда iOS пишет новый текст.
+    let scope = workspace_core::storage::DraftScope {
+        stream_id: CHAT.parse().unwrap(),
+        topic_id: TOPIC.parse().unwrap(),
+    };
+    let access = storage.prepare_draft_access(&alice, scope).unwrap();
+    reopened.save_text_draft("Separate".into(), None).unwrap();
+    let rich = workspace_core::storage::PlaintextDraft {
+        id: Uuid::new_v4(),
+        version: 1,
+        markdown: "Desktop".into(),
+        replies: Some(workspace_core::storage::DraftReplies {
+            active: Uuid::new_v4(),
+            tabs: vec![],
+        }),
+    };
+    sync.save_draft(&alice, SessionGeneration(alice_generation), &access, &rich)
+        .unwrap();
+    assert_eq!(
+        reopened.read_text_draft().unwrap().unwrap().markdown,
+        "Separate"
+    );
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(rich.id))
+            .unwrap()
+            == Some(rich)
+    );
+}
+
+/// Смена темы лички сохраняет обе версии и требует нового подтверждения отправки.
+#[tokio::test]
+async fn text_draft_rebinds_direct_destination_without_consuming_other_scope() {
+    let (api, auth, mobile, _, storage) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, "[]").await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |snapshot| {
+        snapshot.composer == MobileComposerAvailability::Ready
+    })
+    .await;
+
+    let old = history
+        .save_text_draft("Исходный текст".into(), None)
+        .unwrap();
+    let next = history
+        .save_text_draft(
+            "Параллельная правка".into(),
+            Some(MobileTextDraftVersion {
+                id: old.id.clone(),
+                version: old.version,
+            }),
+        )
+        .unwrap();
+    let recovered = history
+        .save_text_draft("Моя правка".into(), Some(old))
+        .unwrap();
+    assert_ne!(recovered.id, next.id);
+
+    let new_topic = "00000000-0000-0000-0000-000000000022";
+    let (first, ()) = tokio::join!(
+        history.send_text_draft(
+            "Моя правка".into(),
+            Some(MobileTextDraftVersion {
+                id: recovered.id.clone(),
+                version: recovered.version,
+            }),
+        ),
+        api.allow_target(ALICE, new_topic, "native"),
+    );
+    assert_eq!(first, Err(MobileHistoryError::DraftDestinationChanged));
+    assert!(storage.pending_sends(&alice).unwrap().is_empty());
+    let rebound = history
+        .save_text_draft("Моя правка".into(), Some(recovered))
+        .unwrap();
+
+    let (sent, ()) = tokio::join!(
+        history.send_text_draft("Моя правка".into(), Some(rebound)),
+        api.allow_target(ALICE, new_topic, "native"),
+    );
+    sent.unwrap();
+    let queued = storage.pending_sends(&alice).unwrap();
+    assert_eq!(queued[0].topic_id.to_string(), new_topic);
+    assert_eq!(history.read_text_draft().unwrap().unwrap().markdown, "");
+
+    let old_access = storage
+        .prepare_draft_access(
+            &alice,
+            workspace_core::storage::DraftScope {
+                stream_id: CHAT.parse().unwrap(),
+                topic_id: TOPIC.parse().unwrap(),
+            },
+        )
+        .unwrap();
+    let concurrent = storage
+        .read_plaintext_draft(&old_access, Some(next.id.parse().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(concurrent.markdown, "Параллельная правка");
+}
+
+/// Открывает профиль с подтверждённым каталогом для проверки условий удаления.
+async fn deletion_fixture(
+    archived: bool,
+    source: &str,
+) -> (Api, Auth, MobileAuth, Arc<CoreSync>, CoreOwnerContext) {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(Some(PROJECT)).await;
+    let attempt = auth
+        .begin_login("demo.example", ALICE, "password", None)
+        .unwrap();
+    let owner = auth.complete_login(attempt.id, PROJECT).unwrap();
+    let catalog = mobile
+        .subscribe_to_chat_list(owner.clone().into(), generation(&auth, &owner))
+        .unwrap();
+    for _ in 0..2 {
+        let (path, _, socket) = api.next_request(ALICE).await;
+        let body = if path.ends_with("/streams/") {
+            format!("[{}]", deletion_stream(archived, source))
+        } else {
+            assert!(path.ends_with("/stream_topics/"));
+            "[]".into()
+        };
+        Api::reply(socket, "200 OK", None, &body).await;
+    }
+    if !archived {
+        let users = api.request(ALICE, "/users/", None).await;
+        Api::reply(users, "200 OK", None, "[]").await;
+    }
+    step(
+        "подтверждение каталога удаления",
+        async {
+            while let Some(snapshot) = catalog.next().await {
+                if snapshot.status == crate::catalog::MobileChatListStatus::Ready {
+                    return;
+                }
+            }
+            panic!("каталог закрылся до публикации");
+        },
+    )
+    .await;
+    (api, auth, mobile, sync, owner)
+}
+
+/// Возвращает метаданные лички, которые подтверждает каталог и проверка доступа.
+fn deletion_stream(archived: bool, source: &str) -> String {
+    format!(
+        r#"{{"uuid":"{CHAT}","private":true,"is_archived":{archived},"direct_user_uuid":"{BORIS}","name":"Личка","notification_mode":"all_messages","project_id":"{PROJECT}","user_uuid":"{ALICE}","default_topic_uuid":"{TOPIC}","source_name":"{source}","encryption":false}}"#
+    )
+}
+
+/// Подтверждает доступ к личке или возвращает её текущее назначение.
+async fn allow_deletion_stream(api: &Api, archived: bool, source: &str) {
+    let stream = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+    Api::reply(stream, "200 OK", None, &deletion_stream(archived, source)).await;
+}
+
+/// Создаёт нативную строку в проекте, владельца которого проверяет каталог.
+fn deletion_message(id: &str, minute: &str, author: &str, content: &str) -> String {
+    message(id, minute, ALICE, author, content)
+        .replace(
+            r#""project_id":"project""#,
+            &format!(r#""project_id":"{PROJECT}""#),
+        )
+        .replacen('{', r#"{"source_name":"native","#, 1)
+}
+
+/// В архиве и внешней личке нативная строка не даёт меню или сетевую команду удаления.
+#[tokio::test]
+async fn deletion_requires_active_native_conversation() {
+    for (archived, source) in [(true, "native"), (false, "zulip")] {
+        let (api, auth, mobile, _, owner) = deletion_fixture(archived, source).await;
+        let history = mobile
+            .open_direct_history(owner.clone().into(), generation(&auth, &owner), CHAT.into())
+            .unwrap();
+        allow_deletion_stream(&api, archived, source).await;
+        let latest = api.request(ALICE, "/messages/", None).await;
+        let own = deletion_message(LAST, "03", ALICE, "своё сообщение");
+        Api::reply(latest, "200 OK", None, &format!("[{own}]")).await;
+        allow_deletion_stream(&api, archived, source).await;
+        let ready = composer_state(&history, |shot| {
+            shot.status == MobileHistoryStatus::Ready
+                && shot.composer != MobileComposerAvailability::Checking
+        })
+        .await;
+        assert_eq!(ready.rows.len(), 1);
+        assert!(!ready.rows[0].deletable);
+        history.report_visible_rows(Some(Vec::new()));
+        let result = tokio::select! {
+            result = step("проверка запрета удаления", history.delete_message(LAST.into())) => result,
+            _ = api.next_request(ALICE) => panic!("недоступное удаление вызвало сетевой запрос"),
+        };
+        assert_eq!(result, Err(MobileHistoryError::MessageUnavailable));
+        history.close();
+    }
+}
+
+/// После отказа строка остаётся, а подтверждённое удаление обе истории получают из Core.
+#[tokio::test]
+async fn deletion_checks_permissions_and_waits_for_history_event() {
+    let (api, auth, mobile, sync, alice) = deletion_fixture(false, "native").await;
+    let current = generation(&auth, &alice);
+    let own = deletion_message(LAST, "03", ALICE, "своё сообщение").replace(TOPIC, FIRST);
+    let incoming = deletion_message(FIRST, "02", BORIS, "чужое сообщение");
+    let open = async || {
+        let history = mobile
+            .open_direct_history(alice.clone().into(), current, CHAT.into())
+            .unwrap();
+        allow_deletion_stream(&api, false, "native").await;
+        let latest = api.request(ALICE, "/messages/", None).await;
+        Api::reply(latest, "200 OK", None, &format!("[{own},{incoming}]")).await;
+        allow_deletion_stream(&api, false, "native").await;
+        composer_state(&history, |shot| {
+            shot.composer == MobileComposerAvailability::Ready
+        })
+        .await;
+        history.report_visible_rows(Some(Vec::new()));
+        history
+    };
+    let history = open().await;
+    let other_window = open().await;
+    let rows = history.snapshots.borrow().rows.clone();
+    assert!(!rows[0].deletable);
+    assert!(rows[1].deletable);
+    for id in [FIRST, TOPIC] {
+        assert_eq!(
+            history.delete_message(id.into()).await,
+            Err(MobileHistoryError::MessageUnavailable),
+        );
+    }
+
+    let delete_at_server = async |status| {
+        allow_deletion_stream(&api, false, "native").await;
+        let topic = api
+            .request(ALICE, &format!("/stream_topics/{FIRST}"), None)
+            .await;
+        let body = format!(
+            r#"{{"uuid":"{FIRST}","stream_uuid":"{CHAT}","project_id":"{PROJECT}","user_uuid":"{ALICE}","notification_mode":"default","is_done":false}}"#
+        );
+        Api::reply(topic, "200 OK", None, &body).await;
+        let resource = api.request(ALICE, &format!("/messages/{LAST}"), None).await;
+        Api::reply(resource, "200 OK", None, &own).await;
+        let request = api.request(ALICE, &format!("/messages/{LAST}"), None).await;
+        Api::reply(request, status, None, "").await;
+    };
+    let (denied, ()) = tokio::join!(
+        history.delete_message(LAST.into()),
+        delete_at_server("403 Forbidden"),
+    );
+    assert_eq!(denied, Err(MobileHistoryError::DeleteForbidden));
+    assert_eq!(history.snapshots.borrow().rows.len(), 2);
+
+    let (applied, ()) = tokio::join!(
+        history.delete_message(LAST.into()),
+        delete_at_server("204 No Content"),
+    );
+    assert_eq!(applied, Ok(()));
+    assert_eq!(history.snapshots.borrow().rows.len(), 2);
+    assert_eq!(
+        other_window.delete_message(LAST.into()).await,
+        Err(MobileHistoryError::ActionUnconfirmed),
+    );
+
+    sync.apply(
+        &alice,
+        SessionGeneration(current),
+        SOURCE_ID,
+        Event::HistoryChanged {
+            cursor: Cursor {
+                epoch_generation: "test".into(),
+                epoch_version: 1,
+            },
+            change: HistoryChange::RemoveMessage(LAST.into()),
+        },
+    )
+    .unwrap();
+    for window in [&history, &other_window] {
+        let remainder = composer_state(window, |shot| shot.rows.len() == 1).await;
+        assert_eq!(remainder.rows[0].id, FIRST);
+        assert_eq!(
+            window.delete_message(LAST.into()).await,
+            Err(MobileHistoryError::MessageUnavailable),
+        );
+    }
+    history.close();
+    assert_eq!(
+        history.delete_message(LAST.into()).await,
+        Err(MobileHistoryError::Closed),
+    );
 }

@@ -52,11 +52,11 @@ fn chat(id: &str, direct: bool) -> Chat {
     }
 }
 
-/// Создаёт серверную связь. Идентификатор совпадает со стримом только в фикстуре.
+/// Создаёт серверную связь с идентификатором, отличным от UUID разговора.
 fn item(id: &str, pinned: bool) -> FolderItem {
-    let stream_id = id.parse().unwrap();
+    let stream_id: Uuid = id.parse().unwrap();
     FolderItem {
-        id: stream_id,
+        id: Uuid::from_u128(stream_id.as_u128() + 1),
         stream_id,
         chat_type: if id == DIRECT {
             ChatType::Private
@@ -121,12 +121,21 @@ fn filters_hidden_stream_preserves_order_and_revokes_exact_topic() {
     assert_eq!(ready.status, MobileFolderStatus::Ready);
     assert_eq!(ready.all_chats.unread, None);
     assert_eq!(ready.all_chats.rows[0].id, DIRECT);
+    assert!(ready.all_chats.rows[0].item_id.is_none());
+    assert!(!ready.all_chats.is_custom);
+    assert!(!ready.all_chats.allows_pin);
     assert_eq!(ready.all_chats.rows[1].unread, None);
     let custom = ready.folders.unwrap().remove(0);
     assert_eq!(custom.unread, Some(3));
+    assert!(custom.is_custom);
+    assert!(custom.allows_pin);
     assert_eq!(custom.rows.len(), 2);
     assert_eq!(custom.rows[0].id, CHANNEL);
     assert!(custom.rows[0].pinned);
+    assert_eq!(
+        custom.rows[0].item_id,
+        Some(item(CHANNEL, true).id.to_string())
+    );
     assert_eq!(custom.rows[0].unread, Some(7));
     assert_eq!(custom.rows[0].topics[0].unread, Some(0));
     assert_eq!(custom.rows[1].kind, MobileFolderRowKind::Direct);
@@ -164,6 +173,7 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         auth.clone(),
         Some(worker),
         Some(HistoryServices {
+            read_executor: None,
             previews: None,
             source,
             sync,
@@ -199,7 +209,38 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         mobile.subscribe_to_folders(alice.clone().into(), alice_generation.0 + 1),
         Err(SessionError::SessionUnavailable)
     ));
+    let invalid_create = || MobileFolderCommand::Create {
+        id: FOLDER.into(),
+        title: "   ".into(),
+    };
+    assert_eq!(
+        a.execute(invalid_create()).await,
+        Err(MobileFolderCommandError::InvalidTitle)
+    );
+    // Несуществующий канал отклоняется до обращения к серверу.
+    let create_topic = || {
+        mobile.create_mobile_topic(
+            alice.clone().into(),
+            alice_generation.0,
+            CHANNEL.into(),
+            TOPIC.into(),
+            "Тема".into(),
+        )
+    };
+    assert_eq!(
+        create_topic().await,
+        Err(crate::direct_chat::MobileDirectChatError::Rejected)
+    );
     auth.logout(&alice.account_id).unwrap();
+    assert_eq!(
+        create_topic().await,
+        Err(crate::direct_chat::MobileDirectChatError::StaleSession)
+    );
+    // Отозванная сессия прекращает команду до проверки названия и до обращения к сети.
+    assert_eq!(
+        a.execute(invalid_create()).await,
+        Err(MobileFolderCommandError::StaleSession)
+    );
     assert_eq!(a.next().await, None);
     assert_eq!(a.retry(), Err(SessionError::SessionUnavailable));
     let mut waiting = std::pin::pin!(b.next());
@@ -219,4 +260,52 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
     assert_eq!(b.retry(), Err(SessionError::Closed));
     mobile.close();
     assert_eq!(a.retry(), Err(SessionError::Closed));
+}
+
+/// Не показывает настройки без известных данных и применяет политику общего ядра.
+#[test]
+fn topic_notification_choices_require_known_server_modes() {
+    let mut channel = chat(CHANNEL, false);
+    let row = || FolderRow { chat: &channel, item: None };
+    assert!(project_row(&row(), None).topics[0].notification_choices.is_empty());
+    channel.metadata.notification_mode = Some("muted".into());
+    channel.topics[0].metadata.notification_mode = Some("default".into());
+    let row = FolderRow { chat: &channel, item: None };
+    let topic = &project_row(&row, None).topics[0];
+    assert_eq!(topic.notification_mode, Some(MobileTopicNotificationMode::Default));
+    assert_eq!(topic.notification_choices, vec![MobileTopicNotificationMode::Mute, MobileTopicNotificationMode::Default, MobileTopicNotificationMode::Unmute, MobileTopicNotificationMode::Follow]);
+    channel.topics[0].metadata.notification_mode = Some("future".into());
+    let row = FolderRow { chat: &channel, item: None };
+    assert!(project_row(&row, None).topics[0].notification_choices.is_empty());
+}
+
+/// Параллельная команда той же темы отклоняется до завершения фонового запроса.
+#[test]
+fn notification_guard_is_scoped_and_released_after_worker_finishes() {
+    let auth = auth();
+    let owner = sign_in(&auth, "alice");
+    let other = sign_in(&auth, "boris");
+    let locks = Arc::new(Mutex::new(HashSet::new()));
+    let key = (owner, CHANNEL.parse().unwrap(), TOPIC.parse().unwrap());
+    let guard = TopicNotificationGuard::acquire(locks.clone(), key.clone()).unwrap();
+    assert!(TopicNotificationGuard::acquire(locks.clone(), key.clone()).is_none());
+    assert!(TopicNotificationGuard::acquire(locks.clone(), (other, key.1, key.2)).is_some());
+    let (release, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || { wait.recv().unwrap(); drop(guard); });
+    assert!(TopicNotificationGuard::acquire(locks.clone(), key.clone()).is_none());
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(TopicNotificationGuard::acquire(locks, key).is_some());
+}
+
+/// Передаёт тему по умолчанию только для личного чата.
+#[test]
+fn direct_folder_row_exposes_confirmed_default_topic() {
+    let mut direct = chat(DIRECT, true);
+    direct.metadata.default_topic_id = Some(TOPIC.parse().unwrap());
+    let row = FolderRow { chat: &direct, item: None };
+    assert_eq!(project_row(&row, None).default_topic_id.as_deref(), Some(TOPIC));
+    direct.direct = false;
+    let row = FolderRow { chat: &direct, item: None };
+    assert_eq!(project_row(&row, None).default_topic_id, None);
 }

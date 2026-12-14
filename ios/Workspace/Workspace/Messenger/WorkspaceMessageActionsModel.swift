@@ -24,11 +24,20 @@ extension WorkspaceMessageReactionEmoji {
         .init(id: "clap", glyph: "👏", name: String(localized: "Clapping"))
     ]
 
-    /// Сохраняет серверный идентификатор даже для реакции вне быстрого набора.
-    init(serverID: String) {
-        self = Self.quick.first { $0.id == serverID } ??
-            .init(id: serverID, glyph: serverID, name: serverID.replacingOccurrences(of: "_", with: " "))
+    /// Общий каталог содержит только поддерживаемые Core реакции.
+    static let catalog: [Self] = mobileReactionCatalog().map {
+        .init(id: $0.id, glyph: $0.glyph, name: $0.id.replacingOccurrences(of: "_", with: " "))
     }
+    private static let catalogIDs = Set(catalog.map(\.id))
+
+    /// Сопоставляет серверный идентификатор с общим каталогом Core.
+    init(serverID: String) {
+        let emoji = mobileReactionEmoji(value: serverID)
+        self = .init(id: emoji.id, glyph: emoji.glyph, name: emoji.id.replacingOccurrences(of: "_", with: " "))
+    }
+
+    /// Проверяет, что новый выбор принадлежит общему каталогу.
+    static func supports(_ id: String) -> Bool { catalogIDs.contains(id) }
 }
 
 /// Счётчик и отметка собственной реакции из снимка ядра.
@@ -53,6 +62,8 @@ struct WorkspaceMessageActions: Equatable, Sendable {
     enum Action: Hashable, Sendable {
         case reaction(emojiID: String, add: Bool)
         case edit
+        case delete
+        case copyLink
     }
 
     /// Ключ содержит маршрут и сообщение, чтобы запрос не блокировал другую строку.
@@ -66,12 +77,15 @@ struct WorkspaceMessageActions: Equatable, Sendable {
     let quickEmoji: [WorkspaceMessageReactionEmoji]
     let allowsReactions: Bool
     let editableText: String?
+    var canDelete = false
+    var canCopyLink = false
 
     /// Определяет действие по подтверждённой реакции текущего пользователя.
     func toggle(_ emoji: WorkspaceMessageReactionEmoji) -> Request? {
         guard allowsReactions,
               reactions.contains(where: { $0.id == emoji.id }) ||
-              quickEmoji.contains(where: { $0.id == emoji.id }) else { return nil }
+              quickEmoji.contains(where: { $0.id == emoji.id }) ||
+              WorkspaceMessageReactionEmoji.supports(emoji.id) else { return nil }
         let isOwn = reactions.contains { $0.id == emoji.id && $0.isOwn }
         return Request(target: target, action: .reaction(emojiID: emoji.id, add: !isOwn))
     }
@@ -84,6 +98,10 @@ struct WorkspaceMessageActions: Equatable, Sendable {
 
     var editRequest: Request? {
         editableText.map { _ in Request(target: target, action: .edit) }
+    }
+
+    var deleteRequest: Request? {
+        canDelete ? Request(target: target, action: .delete) : nil
     }
 }
 

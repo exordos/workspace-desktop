@@ -30,14 +30,14 @@ use crate::{
     },
     notification_target::{NotificationTarget, NotificationTargetError},
     storage::{
-        AvatarEvent, ConfirmedEdit, Cursor, DeliveryStatus, DraftAccess, DraftOpening, DraftScope,
-        DraftVersion, DraftWriteOutcome, EventReadMarks, EventWrite, FolderChange, HistoryChange,
-        HistoryMessage, HistoryMetadata, HistoryPageEdges, HistoryPageGuard, HistoryPageOutcome,
-        HistoryPageTarget, HistoryReadFence, HistoryReadGuard, HistoryReadRow, HistoryScope,
-        HistoryTime, HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor,
-        KeyResponsePage, KeyServicePayload, Message, MessageBody, MessageEditVersion,
-        MessagePlacement, OutboxEntry, PlaintextDraft, PreparedSend, PreparedSendBody, Storage,
-        StorageError,
+        AvatarEvent, ComposerDraftMatch, ConfirmedEdit, Cursor, DeliveryStatus, DraftAccess,
+        DraftOpening, DraftReplies, DraftReply, DraftScope, DraftVersion, DraftWriteOutcome,
+        EventReadMarks, EventWrite, FolderChange, HistoryChange, HistoryMessage, HistoryMetadata,
+        HistoryPageEdges, HistoryPageGuard, HistoryPageOutcome, HistoryPageTarget,
+        HistoryReadFence, HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryTime,
+        HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage,
+        KeyServicePayload, Message, MessageBody, MessageEditVersion, MessagePlacement, OutboxEntry,
+        PlaintextDraft, PreparedSend, PreparedSendBody, Storage, StorageError, is_mobile_draft,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -315,7 +315,12 @@ pub(crate) struct ForwardPermit<'a> {
 
 /// Дополнительные условия, проверяемые под блокировкой Auth при записи тела.
 enum SendPermit<'a> {
-    Plain(&'a DraftAccess), // Ревизия отзыва проверенной темы обычного сообщения.
+    Plain(&'a DraftAccess, ComposerDraftMatch<'a>), // Ревизия темы и снимок редактора.
+    Reply(
+        &'a DraftAccess,
+        ComposerDraftMatch<'a>,
+        &'a crate::messenger::quote::PlainReplySource,
+    ), // Исходная строка и её ревизия.
     Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
 }
 
@@ -676,6 +681,12 @@ impl Sync {
             if changed {
                 self.publish(owner, generation, SyncChange::HistoryReadChanged { scope });
                 self.publish(owner, generation, SyncChange::ActivityChanged);
+                // Если отдельное событие счётчиков не пришло, каталог и папки сверятся с сервером.
+                if let Err(error) = self.storage.request_catalog_and_folder_refresh(owner) {
+                    log::warn!(
+                        "Не удалось поставить сверку счётчиков прочтения в очередь: {error}"
+                    );
+                }
             }
             Ok(changed)
         })?
@@ -1225,11 +1236,142 @@ impl Sync {
         )
     }
 
+    /// Восстанавливает обычный текст для подтверждённой темы. Сложные черновики остаются в базе.
+    pub fn read_current_text_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+    ) -> Result<Option<PlaintextDraft>, SyncError> {
+        let (target, access) = target.parts();
+        let (owner, generation, _) = target.address();
+        let draft = self.auth.with_active_generation(owner, generation, || {
+            self.storage.read_composer_draft(access, None, true)
+        })??;
+        Ok(draft.map(|(draft, _)| draft))
+    }
+
+    /// Восстанавливает обычный текст из каталога, когда отправка недоступна.
+    pub fn read_cached_text_draft(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        history: HistoryScope,
+    ) -> Result<Option<PlaintextDraft>, SyncError> {
+        let draft = self
+            .auth
+            .with_confirmed_generation(owner, generation, || {
+                self.storage
+                    .read_catalog_composer_draft(owner, history, None, true)
+            })??;
+        Ok(draft.flatten().map(|(draft, _)| draft))
+    }
+
+    /// Повышает локальную версию текста или начинает отдельный черновик.
+    pub fn save_current_text_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+    ) -> Result<DraftVersion, SyncError> {
+        self.save_current_composer_draft(target, previous, markdown, None)
+    }
+
+    /// Сохраняет обычный ввод или один ответ на целое сообщение в том же формате, что Desktop.
+    pub fn save_current_composer_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+        source: Option<Uuid>,
+    ) -> Result<DraftVersion, SyncError> {
+        let (target, access) = target.parts();
+        let (owner, generation, _) = target.address();
+        if !target.literal_markers_allowed() && has_protected_draft(&markdown) {
+            return Err(StorageError::InvalidDraftRecord.into());
+        }
+        if source.is_some_and(|source| source.is_nil() || target.literal_markers_allowed()) {
+            return Err(StorageError::InvalidDraftRecord.into());
+        }
+        let snapshot = |id, version| {
+            let replies = source.map(|message_id| {
+                let active = Uuid::new_v4();
+                DraftReplies {
+                    active,
+                    tabs: vec![DraftReply {
+                        id: active,
+                        message_id,
+                        fragment: None,
+                        answer: markdown.clone(),
+                        creation: 0,
+                    }],
+                }
+            });
+            PlaintextDraft {
+                id,
+                version,
+                markdown: if replies.is_some() {
+                    String::new()
+                } else {
+                    markdown.clone()
+                },
+                replies,
+            }
+        };
+        self.auth.with_confirmed_generation(owner, generation, || {
+            // При смене темы или конфликте версии сохраняем введённый текст отдельно.
+            // Чужая правка остаётся в исходной записи.
+            if let Some(previous) = previous
+                && let Some((current, composer_text)) =
+                    self.storage
+                        .read_composer_draft(access, Some(previous.id), false)?
+                && current.version == previous.version
+                && is_mobile_draft(&current, composer_text)
+                && let Some(version) = previous
+                    .version
+                    .checked_add(1)
+                    .filter(|version| i64::try_from(*version).is_ok())
+            {
+                let draft = snapshot(previous.id, version);
+                if matches!(
+                    self.storage
+                        .save_plaintext_draft_with_origin(access, &draft, true)?,
+                    DraftWriteOutcome::Saved | DraftWriteOutcome::Unchanged
+                ) {
+                    return Ok(DraftVersion {
+                        id: draft.id,
+                        version,
+                    });
+                }
+            }
+
+            let draft = snapshot(Uuid::new_v4(), 1);
+            match self
+                .storage
+                .save_plaintext_draft_with_origin(access, &draft, true)?
+            {
+                DraftWriteOutcome::Saved | DraftWriteOutcome::Unchanged => Ok(DraftVersion {
+                    id: draft.id,
+                    version: draft.version,
+                }),
+                _ => Err(StorageError::InvalidDraftVersion.into()),
+            }
+        })?
+    }
+
     /// Готовит проверенный открытый текст, пока точная тема сохраняет выданный доступ.
     pub fn prepare_current_plain_send(
         &self,
         target: &CurrentPlainSendTarget,
         markdown: String,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        self.prepare_current_plain_send_with_draft(target, markdown, None)
+    }
+
+    /// Передаёт очереди именно ту версию текста, которую приняло нажатие «Отправить».
+    pub fn prepare_current_plain_send_with_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        markdown: String,
+        draft: Option<(DraftVersion, &str)>,
     ) -> Result<PreparedSend, PrepareSendError> {
         let (target, access) = target.parts();
         if markdown.trim().is_empty()
@@ -1244,8 +1386,58 @@ impl Sync {
             generation,
             scope,
             PreparedSendBody::Markdown(markdown),
-            None,
-            Some(SendPermit::Plain(access)),
+            draft.map(|(version, _)| (access, version)),
+            Some(SendPermit::Plain(
+                access,
+                ComposerDraftMatch {
+                    text: draft.map_or("", |(_, text)| text),
+                    source: None,
+                },
+            )),
+        )
+    }
+
+    /// Формирует ссылку на подтверждённый оригинал и ставит ответ в очередь обычной темы.
+    pub fn prepare_current_plain_reply(
+        &self,
+        target: &CurrentPlainSendTarget,
+        answer: String,
+        draft: Option<DraftVersion>,
+        source: &crate::messenger::quote::PlainReplySource,
+        author: &str,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, access) = target.parts();
+        let (owner, generation, scope) = target.address();
+        let original = &source.original;
+        if original.stream_id != scope.stream_id
+            || original.topic_id != scope.topic_id
+            || !source.belongs_to(owner, generation)
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        let reference = crate::messenger::quote::reference(original.id, author, None);
+        let markdown = format!("{reference}\n\n{answer}");
+        if target.literal_markers_allowed()
+            || answer.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || has_protected_draft(&answer)
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            draft.map(|version| (access, version)),
+            Some(SendPermit::Reply(
+                access,
+                ComposerDraftMatch {
+                    text: &answer,
+                    source: Some(original.id),
+                },
+                source,
+            )),
         )
     }
 
@@ -1284,7 +1476,7 @@ impl Sync {
         } = scope;
         self.auth
             .with_active_generation(owner, generation, || {
-                let save = |access: Option<&DraftAccess>| {
+                let save = |plain: Option<(&DraftAccess, ComposerDraftMatch<'_>)>| {
                     let canonical_id = uuid::Uuid::new_v4();
                     let message = PreparedSend {
                         canonical_id,
@@ -1295,7 +1487,7 @@ impl Sync {
                     };
                     if !self
                         .storage
-                        .save_prepared_send_with_access(owner, &message, draft, access)
+                        .save_prepared_send_with_access(owner, &message, draft, plain)
                         .map_err(SyncError::from)?
                     {
                         return Err(PrepareSendError::IdCollision);
@@ -1304,7 +1496,16 @@ impl Sync {
                     Ok(message)
                 };
                 match permit {
-                    Some(SendPermit::Plain(access)) => save(Some(access)),
+                    Some(SendPermit::Plain(access, expected)) => save(Some((access, expected))),
+                    Some(SendPermit::Reply(access, expected, source)) => {
+                        if !source
+                            .fence
+                            .still_matches(&self.storage, owner, &source.original)?
+                        {
+                            return Err(PrepareSendError::SourceChanged);
+                        }
+                        save(Some((access, expected)))
+                    }
                     Some(SendPermit::Forward(permit)) => permit
                         .streams
                         .with_current(|| {

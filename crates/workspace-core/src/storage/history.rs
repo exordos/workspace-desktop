@@ -174,6 +174,9 @@ pub enum HistoryPageEdges {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryPageTarget {
     New, // Создание отдельного окна. Пропуски между окнами сохраняются.
+    RecheckNewer {
+        window_id: i64, // ID окна, чей новый край надо сверить даже после конца истории.
+    },
     Extend {
         window_id: i64,              // ID окна, которому принадлежит маркер.
         direction: HistoryDirection, // Какой край обновляем.
@@ -789,8 +792,26 @@ impl Storage {
         target: HistoryPageTarget,
     ) -> Result<Option<HistoryPageGuard>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        let (marker, edge_revision) = match target {
-            HistoryPageTarget::New => (None, 0),
+        let (target, marker, edge_revision) = match target {
+            HistoryPageTarget::New => (target, None, 0),
+            HistoryPageTarget::RecheckNewer { window_id } => {
+                let Some(window) = read_window(&connection, owner, scope, window_id)? else {
+                    return Ok(None);
+                };
+                if window.needs_refresh {
+                    return Ok(None);
+                }
+                let direction = HistoryDirection::Newer;
+                let (edge, revision) = window.edge(direction);
+                (
+                    HistoryPageTarget::Extend {
+                        window_id,
+                        direction,
+                    },
+                    edge.marker.clone(),
+                    revision,
+                )
+            }
             HistoryPageTarget::Extend {
                 window_id,
                 direction,
@@ -802,7 +823,7 @@ impl Storage {
                 if window.needs_refresh || edge.kind != 1 {
                     return Ok(None);
                 }
-                (edge.marker.clone(), revision)
+                (target, edge.marker.clone(), revision)
             }
         };
         let state = read_state(&connection, owner)?;

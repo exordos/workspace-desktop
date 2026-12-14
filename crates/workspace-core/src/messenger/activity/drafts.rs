@@ -190,6 +190,26 @@ impl Sync {
             })??)
     }
 
+    /// Читает только поддерживаемый снимок выбранной версии из подтверждённого каталога.
+    pub fn read_local_mobile_draft(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: DraftScope,
+        version: DraftVersion,
+    ) -> Result<Option<PlaintextDraft>, SyncError> {
+        let history = crate::storage::HistoryScope {
+            stream_id: scope.stream_id,
+            topic_id: Some(scope.topic_id),
+        };
+        let draft = self.auth().with_confirmed_generation(owner, generation, || {
+            self.storage().read_catalog_composer_draft(owner, history, Some(version.id), true)
+        })??;
+        Ok(draft.flatten().map(|(draft, _)| draft).filter(|draft| {
+            draft.id == version.id && draft.version == version.version
+        }))
+    }
+
     /// Удаляет ровно ту локальную версию, которую пользователь видел при выборе.
     pub fn delete_local_draft(
         &self,

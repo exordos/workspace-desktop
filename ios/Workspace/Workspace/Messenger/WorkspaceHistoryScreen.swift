@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Назначение системного стека мессенджера с отдельной историей для каждого маршрута.
 struct WorkspaceHistoryScreen: View {
@@ -16,7 +17,19 @@ struct WorkspaceHistoryScreen: View {
 
 /// Состояние экрана и его задачи живут, пока открыт выбранный чат.
 private struct WorkspaceHistoryContent: View {
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.workspaceHistoryTabActive) private var activeTab
     @State private var model: WorkspaceHistoryModel
+    @State private var appeared = false
+    @State private var clipboardActive = false
+    @State private var clipboardEpoch = UUID()
+    @State private var visibleIDs: Set<String> = []
+    @State private var forwardRequest: WorkspaceForwardRequest?
+    @State private var deleteConfirmation: WorkspaceMessageActions.Request?
+    @State private var showingFiles = false
+    @State private var positionTask: Task<Void, Never>?
+    @State private var positioning = false
+    @State private var viewportRevision = UUID()
 
     /// Создаёт новое состояние при смене владельца, поколения или чата.
     init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
@@ -27,7 +40,131 @@ private struct WorkspaceHistoryContent: View {
         let attempt = model.attempt
         let command = model.command
 
-        VStack(spacing: 0) {
+        timelineContent
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button { Task { await model.openFirstUnread() } } label: {
+                    Label("First unread message", systemImage: "envelope.badge")
+                }
+                .disabled(model.status != .ready || !activeTab || !model.supportsFirstUnread || model.findingFirstUnread || positioning)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                Button { showingFiles = true } label: { Label("Files", systemImage: "folder") }
+                    .disabled(model.status != .ready || model.files == nil || !activeTab || !model.supportsFiles)
+            }
+        }
+        .alert("Unread messages", isPresented: Binding(
+            get: { model.firstUnreadMessage != nil },
+            set: { if !$0 { model.dismissFirstUnreadMessage() } }
+        )) { Button("OK", role: .cancel) { model.dismissFirstUnreadMessage() } } message: {
+            Text(verbatim: model.firstUnreadMessage ?? "")
+        }
+        .sheet(isPresented: $showingFiles) {
+            if let source = model.files {
+                WorkspaceHistoryFilesScreen(route: model.routeForFiles, source: source)
+            }
+        }
+        .sheet(item: Binding(get: { model.openedQuote }, set: { _ in model.closeQuoteSource() })) { row in
+            NavigationStack {
+                ScrollView {
+                    Group {
+                        if let card = row.forwardCard {
+                            WorkspaceForwardMessage(card: card)
+                        } else {
+                            Text(verbatim: row.quote?.answer ?? row.body)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding()
+                }
+                .navigationTitle("Original message")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close", action: model.closeQuoteSource)
+                    }
+                }
+            }
+        }
+        .alert("Original message unavailable",
+               isPresented: Binding(get: { model.failedToOpenQuote }, set: { _ in model.closeQuoteSource() })) {
+            Button("OK", role: .cancel, action: model.closeQuoteSource)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if model.status != .accessLost {
+                WorkspaceTextComposer(model: model.composer, sendText: model.sendText, history: model, openQuote: { openQuote($0, nil) })
+            }
+        }
+        .background { WorkspaceColors.background.ignoresSafeArea() }
+        .confirmationDialog(
+            "Delete message?",
+            isPresented: Binding(
+                get: { deleteConfirmation != nil },
+                set: { if !$0 { deleteConfirmation = nil } }
+            ),
+            titleVisibility: .visible,
+            presenting: deleteConfirmation
+        ) { request in
+            Button("Delete", role: .destructive) {
+                guard canConfirmDelete(request) else { return }
+                Task { await model.perform(request) }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This deletes the message for everyone. It can’t be undone.")
+        }
+        .sheet(item: $forwardRequest) { request in
+            WorkspaceForwardPicker(request: request, isCurrent: {
+                forwardRequest?.id == request.id && appeared && activeTab && model.canForward(request.messageID)
+            }) {
+                if forwardRequest?.id == request.id { forwardRequest = nil }
+            }
+        }
+        .onChange(of: forwardRequest.map { activeTab && model.canForward($0.messageID) }) { _, allowed in
+            if allowed == false { forwardRequest = nil }
+        }
+        .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
+        .onAppear { appeared = true }
+        .onDisappear {
+            model.closeQuoteSource()
+            showingFiles = false
+            forwardRequest = nil
+            deleteConfirmation = nil
+            appeared = false
+            clipboardActive = false
+            clipboardEpoch = UUID()
+            visibleIDs = []
+            model.reportVisibleRows(nil)
+        }
+        .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
+            clipboardActive = active
+            clipboardEpoch = UUID()
+            if !active { model.closeQuoteSource(); showingFiles = false }
+        }
+        .onChange(of: model.status) { _, status in
+            if status != .ready { showingFiles = false }
+        }
+        .onChange(of: deleteConfirmationAvailable) { _, available in
+            if !available { deleteConfirmation = nil }
+        }
+        .onChange(of: model.firstUnreadPosition) { _, position in
+            positionFirstUnread(position)
+        }
+        .onChange(of: readableRows, initial: true) { _, ids in
+            model.reportVisibleRows(ids)
+        }
+        .task(id: attempt) { await model.observe(attempt: attempt) }
+        .task(id: command) {
+            if let command { await model.run(command) }
+        }
+    }
+
+    /// Показывает историю и состояние загрузки сообщений.
+    private var timelineContent: some View {
+        let command = model.command
+
+        return VStack(spacing: 0) {
             if model.rows.isEmpty && model.older == .end {
                 if let status {
                     WorkspaceScreenStatus(state: status)
@@ -39,6 +176,7 @@ private struct WorkspaceHistoryContent: View {
                 }
                 WorkspaceHistoryTimeline(
                     rows: model.rows,
+                    position: model.firstUnreadPosition,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
                     canLoadOlder: model.status == .ready && command == nil,
@@ -46,27 +184,102 @@ private struct WorkspaceHistoryContent: View {
                     actions: model.actions(for:),
                     pendingActions: model.pendingActions,
                     perform: perform,
+                    openQuote: openQuote,
+                    canReply: model.canReply(to:),
+                    reply: { row in
+                        guard appeared, activeTab, scenePhase == .active else { return }
+                        model.reply(to: row)
+                    },
+                    canForward: { model.canForward($0.id) },
+                    forward: { row in
+                        guard appeared, activeTab, scenePhase == .active else { return }
+                        forwardRequest = model.forwardRequest(for: row.id)
+                    },
                     canOpenAttachment: model.receivedAttachmentPreview?.hasAccess == true,
-                    openAttachment: model.openReceivedAttachment(_:in:)
+                    openAttachment: model.openReceivedAttachment(_:in:),
+                    reportVisibility: { visibleIDs = $0 }
                 )
+                .id(viewportRevision)
             }
-        }
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            if model.status != .accessLost {
-                WorkspaceTextComposer(model: model.composer, sendText: model.sendText, history: model)
-            }
-        }
-        .background { WorkspaceColors.background.ignoresSafeArea() }
-        .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
-        .task(id: attempt) { await model.observe(attempt: attempt) }
-        .task(id: command) {
-            if let command { await model.run(command) }
         }
     }
 
-    /// Запускает действие для строки, которую выбрал пользователь.
+    /// Ожидает устойчивый кадр после перехода к первому непрочитанному сообщению.
+    private func positionFirstUnread(_ position: WorkspaceFirstUnreadPosition?) {
+        guard let position else { return }
+        positioning = true
+        visibleIDs = []
+        model.reportVisibleRows(nil)
+        viewportRevision = UUID()
+        positionTask?.cancel()
+        positionTask = Task {
+            // Требуется новый устойчивый кадр после прокрутки, а не старый набор UUID.
+            var stableFrames = 0
+            for _ in 0..<30 {
+                try? await Task.sleep(for: .milliseconds(100))
+                if Task.isCancelled || !appeared || !activeTab || scenePhase != .active || showingFiles
+                    || model.openedQuote != nil || model.receivedAttachmentPreview?.presentation != nil { break }
+                if visibleIDs.contains(position.messageID) {
+                    stableFrames += 1
+                    if stableFrames >= 2 { break }
+                } else { stableFrames = 0 }
+            }
+            let confirm = stableFrames >= 2 && appeared && activeTab && scenePhase == .active
+                && visibleIDs.contains(position.messageID) && !showingFiles && model.openedQuote == nil
+                && model.receivedAttachmentPreview?.presentation == nil
+            if await model.finishFirstUnread(position, cancel: !confirm) {
+                if confirm {
+                    positioning = false
+                    model.reportVisibleRows(readableRows)
+                } else {
+                    visibleIDs = []
+                    viewportRevision = UUID()
+                    positioning = false
+                }
+            }
+        }
+    }
+
+    /// Передаёт нажатие по цитате только из активного экрана.
+    private func openQuote(_ id: String, _ quotedID: String?) {
+        guard appeared, activeTab, scenePhase == .active else { return }
+        Task { await model.openQuoteSource(id, quotedID: quotedID) }
+    }
+
+    /// Берёт видимый кадр только у активного экрана без открытого превью.
+    private var readableRows: Set<String>? {
+        guard !positioning, appeared, activeTab, scenePhase == .active, model.status == .ready,
+              model.receivedAttachmentPreview?.presentation == nil, model.openedQuote == nil else { return nil }
+        return Set(model.rows.filter { $0.unread && visibleIDs.contains($0.id) }.map(\.id))
+    }
+
+    /// Закрывает системное подтверждение, если сообщение или экран уже недоступны.
+    private var deleteConfirmationAvailable: Bool {
+        deleteConfirmation.map(canConfirmDelete) ?? false
+    }
+
+    /// Проверяет активный экран и тот же адрес строки при открытии и подтверждении.
+    private func canConfirmDelete(_ request: WorkspaceMessageActions.Request) -> Bool {
+        appeared && activeTab && scenePhase == .active && visibleIDs.contains(request.target.messageID)
+            && model.rows.first(where: { $0.id == request.target.messageID })
+                .flatMap(model.actions(for:))?.deleteRequest == request
+    }
+
+    /// Открывает подтверждение удаления или передаёт обычное действие модели.
     private func perform(_ request: WorkspaceMessageActions.Request) {
-        Task { await model.perform(request) }
+        if request.action == .copyLink {
+            guard appeared, activeTab, scenePhase == .active, visibleIDs.contains(request.target.messageID) else { return }
+            let epoch = clipboardEpoch
+            Task {
+                guard let link = await model.copyLink(request), clipboardActive, clipboardEpoch == epoch,
+                      visibleIDs.contains(request.target.messageID) else { return }
+                UIPasteboard.general.string = link
+            }
+        } else if request.action == .delete {
+            if canConfirmDelete(request) { deleteConfirmation = request }
+        } else {
+            Task { await model.perform(request) }
+        }
     }
 
     /// Сообщает о пустой истории только после загрузки всех доступных страниц.
@@ -100,6 +313,7 @@ private struct WorkspaceHistoryContent: View {
 /// Нативная прокрутка отсчитывает смещение от новых сообщений.
 private struct WorkspaceHistoryTimeline: View {
     let rows: [WorkspaceHistoryRow]
+    let position: WorkspaceFirstUnreadPosition?
     let older: WorkspaceHistorySnapshot.Older
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
@@ -107,11 +321,21 @@ private struct WorkspaceHistoryTimeline: View {
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let openQuote: (String, String?) -> Void
+    let canReply: (WorkspaceHistoryRow) -> Bool
+    let reply: (WorkspaceHistoryRow) -> Void
+    let canForward: (WorkspaceHistoryRow) -> Bool
+    let forward: (WorkspaceHistoryRow) -> Void
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
+    let reportVisibility: (Set<String>) -> Void
+
+    @Namespace private var viewport
 
     var body: some View {
+        let byID = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         GeometryReader { geometry in
+            ScrollViewReader { scroll in
             ScrollView {
                 // При догрузке старые строки добавляются за существующими.
                 // Координаты строк с теми же UUID остаются прежними даже у края экрана.
@@ -123,10 +347,28 @@ private struct WorkspaceHistoryTimeline: View {
                             actions: actions(row),
                             pendingActions: pendingActions,
                             perform: perform,
+                            reply: canReply(row) ? { reply(row) } : nil,
+                            forward: canForward(row) ? { forward(row) } : nil,
+                            openQuote: openQuote,
+                            quoteOriginal: row.quote.flatMap { quote in
+                                byID[quote.sourceID].flatMap { original in
+                                    original.replyTopic != nil && original.replyTopic == row.replyTopic ? original : nil
+                                }
+                            },
                             canOpenAttachment: canOpenAttachment,
                             openAttachment: openAttachment
                         )
                             .scaleEffect(x: 1, y: -1)
+                            .background {
+                                if row.unread || row.deletable {
+                                    GeometryReader { rowGeometry in
+                                        Color.clear.preference(
+                                            key: WorkspaceHistoryFrames.self,
+                                            value: [row.id: rowGeometry.frame(in: .named(viewport))]
+                                        )
+                                    }
+                                }
+                            }
                             .accessibilitySortPriority(Double(rows.count - index))
                     }
                     if older != .end {
@@ -142,7 +384,18 @@ private struct WorkspaceHistoryTimeline: View {
             .modifier(WorkspaceHistoryScrollEdges())
             .scaleEffect(x: 1, y: -1)
             .clipped()
+            .task(id: position?.token) {
+                if let position {
+                    await Task.yield()
+                    scroll.scrollTo(position.messageID, anchor: .center)
+                }
+            }
+            .onPreferenceChange(WorkspaceHistoryFrames.self) { frames in
+                reportVisibility(WorkspaceHistoryFrames.visible(frames, in: geometry.size))
+            }
+            }
         }
+        .coordinateSpace(name: viewport)
     }
 
     /// Кнопка занимает место только пока ядро сообщает о ранних сообщениях.
@@ -166,6 +419,25 @@ private struct WorkspaceHistoryTimeline: View {
     }
 }
 
+/// Хранит кадры строк в координатах обрезанного окна прокрутки.
+struct WorkspaceHistoryFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+
+    /// Для высокой строки достаточно половины доступного окна.
+    static func visible(_ frames: [String: CGRect], in size: CGSize) -> Set<String> {
+        let viewport = CGRect(origin: .zero, size: size)
+        return Set(frames.compactMap { id, frame in
+            let intersection = frame.intersection(viewport)
+            let requiredHeight = min(frame.height, viewport.height) / 2
+            return requiredHeight > 0 && !intersection.isEmpty && intersection.height >= requiredHeight ? id : nil
+        })
+    }
+}
+
 /// Убирает системное размытие, которое перекрывает перевёрнутую историю на iOS 26.
 private struct WorkspaceHistoryScrollEdges: ViewModifier {
     func body(content: Content) -> some View {
@@ -184,16 +456,36 @@ private struct WorkspaceHistoryBubble: View {
     let actions: WorkspaceMessageActions?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let reply: (() -> Void)?
+    let forward: (() -> Void)?
+    let openQuote: (String, String?) -> Void
+    let quoteOriginal: WorkspaceHistoryRow?
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
+
+    @State private var showingReactionPicker = false
 
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let actions, actions.allowsReactions || actions.editRequest != nil {
+            if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil {
                 bubble.contextMenu {
-                    WorkspaceMessageActionsMenu(actions: actions, pending: pendingActions, perform: perform)
+                    if let reply {
+                        Button(action: reply) {
+                            Label("Reply with quote", systemImage: "arrowshape.turn.up.left")
+                        }
+                        .accessibilityIdentifier("workspace.history.reply")
+                    }
+                    if let forward {
+                        Button(action: forward) {
+                            Label("Forward", systemImage: "arrowshape.turn.up.right")
+                        }
+                        .accessibilityIdentifier("workspace.history.forward")
+                    }
+                    WorkspaceMessageActionsMenu(actions: actions, pending: pendingActions, perform: perform) {
+                        showingReactionPicker = true
+                    }
                 }
             } else {
                 bubble
@@ -204,11 +496,39 @@ private struct WorkspaceHistoryBubble: View {
         }
         .frame(maxWidth: maxWidth, alignment: outgoing ? .trailing : .leading)
         .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
+        .sheet(isPresented: $showingReactionPicker) {
+            WorkspaceReactionPicker { emoji in
+                if let request = actions?.toggle(emoji) { perform(request) }
+            }
+        }
     }
 
     /// Оставляет текст и время одним элементом, а чипы доступны отдельно.
     private var bubble: some View {
         VStack(alignment: .leading, spacing: 0) {
+            if let quote = row.quote {
+                Button {
+                    openQuote(quote.sourceID, row.delivery == .confirmed ? row.id : nil)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: quoteOriginal?.direction == .outgoing
+                             ? String(localized: "You") : quote.author)
+                            .font(WorkspaceType.label)
+                            .foregroundStyle(WorkspaceColors.accent)
+                        Text(verbatim: quote.fragment ?? quoteOriginal?.quote?.answer
+                             ?? quoteOriginal?.body ?? String(localized: "Original message"))
+                            .font(WorkspaceType.caption)
+                            .foregroundStyle(WorkspaceColors.secondaryText)
+                            .lineLimit(2)
+                    }
+                    .padding(.leading, 8)
+                    .overlay(alignment: .leading) {
+                        Capsule().fill(WorkspaceColors.accent).frame(width: 2)
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("workspace.history.open-quote")
+            }
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .firstTextBaseline, spacing: WorkspaceMetrics.Chat.rowSpacing) {
                     message.fixedSize(horizontal: true, vertical: false)
@@ -235,10 +555,14 @@ private struct WorkspaceHistoryBubble: View {
     }
 
     /// Отображает переданный моделью текст напрямую.
-    private var message: some View {
-        Text(verbatim: row.body)
-            .font(WorkspaceType.body)
-            .foregroundStyle(WorkspaceColors.primaryText)
+    @ViewBuilder private var message: some View {
+        if let card = row.forwardCard {
+            WorkspaceForwardMessage(card: card)
+        } else {
+            Text(verbatim: row.quote?.answer ?? row.body)
+                .font(WorkspaceType.body)
+                .foregroundStyle(WorkspaceColors.primaryText)
+        }
     }
 
     /// Показывает состояние исходящего сообщения, пока сервер не подтвердил его.
@@ -274,4 +598,95 @@ private struct WorkspaceHistoryBubble: View {
                 .fixedSize()
         }
     }
+}
+
+/// Доступный только в рамках подписки источник страниц и проверенных копий.
+struct WorkspaceHistoryFilesSource: Sendable {
+    let list: @Sendable (Bool) async throws -> MobileFileGalleryPage
+    let preview: WorkspaceReceivedAttachmentPreviewSource
+}
+
+/// Нативный список обычных файлов текущего разговора.
+private struct WorkspaceHistoryFilesScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    let route: WorkspaceHistoryRoute
+    let source: WorkspaceHistoryFilesSource
+    @State private var items: [MobileFileGalleryItem] = []
+    @State private var hasMore = false
+    @State private var loading = false
+    @State private var failed = false
+    @State private var started = false
+    @State private var generation = UUID()
+    @State private var preview: WorkspaceReceivedAttachmentPreviewModel
+
+    init(route: WorkspaceHistoryRoute, source: WorkspaceHistoryFilesSource) {
+        self.route = route
+        self.source = source
+        _preview = State(initialValue: .init(route: route, source: source.preview))
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(items, id: \.galleryID) { item in
+                    Button {
+                        preview.open(.init(route: route, messageID: item.messageId, referenceID: item.fileId))
+                    } label: {
+                        HStack {
+                            Image(systemName: "doc")
+                            VStack(alignment: .leading) {
+                                Text(verbatim: item.name ?? String(localized: "File"))
+                                if let size = item.sizeBytes {
+                                    Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                    }
+                }
+                if loading { ProgressView() }
+                if failed { Button("Try again") { Task { await load(reset: !started) } } }
+                if !loading && !failed && hasMore {
+                    Button("Load more") { Task { await load(reset: false) } }
+                }
+                if started && items.isEmpty && !loading && !failed { Text("No files yet") }
+            }
+            .navigationTitle("Files")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
+        }
+        .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: preview))
+        .task { preview.setAccess(true); await load(reset: true) }
+        .onDisappear { generation = UUID(); preview.setAccess(false); items = [] }
+    }
+
+    /// Применяет страницу только к текущему открытию листа.
+    private func load(reset: Bool) async {
+        guard !loading else { return }
+        loading = true
+        failed = false
+        let token = generation
+        do {
+            let page = try await source.list(reset)
+            guard generation == token, !Task.isCancelled else { return }
+            if reset { items = page.items } else {
+                let known = Set(items.map(\.galleryID))
+                items.append(contentsOf: page.items.filter { !known.contains($0.galleryID) })
+            }
+            hasMore = page.hasMore
+            started = true
+            preview.synchronize(visibleTargets: Set(items.map {
+                .init(route: route, messageID: $0.messageId, referenceID: $0.fileId)
+            }))
+        } catch {
+            guard generation == token, !Task.isCancelled else { return }
+            failed = true
+        }
+        loading = false
+    }
+}
+
+private extension MobileFileGalleryItem {
+    /// Два сообщения могут содержать один и тот же файл.
+    var galleryID: String { messageId + ":" + fileId }
 }

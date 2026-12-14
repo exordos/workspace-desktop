@@ -4,6 +4,11 @@ import SwiftUI
 struct WorkspaceChatDestination: Hashable {
     let route: WorkspaceHistoryRoute
     let title: String
+
+    /// Создаёт общий экран истории для выбора из каталога или поиска сотрудника.
+    func historyScreen(source: (WorkspaceHistoryRoute) -> WorkspaceHistorySource) -> some View {
+        WorkspaceHistoryScreen(route: route, title: title, source: source(route))
+    }
 }
 
 /// Экран каталога создаёт новое состояние при смене владельца или сессии.
@@ -17,7 +22,9 @@ struct WorkspaceChatListScreen: View {
         let catalog = WorkspaceChatListContent(scopeID: scopeID, source: source)
         Group {
             if registersHistory {
-                catalog.workspaceDirectHistory(scopeID: scopeID, source: historySource)
+                catalog
+                    .workspaceDirectHistory(scopeID: scopeID, source: historySource)
+                    .workspaceDirectChatSearch(scopeID: scopeID)
             } else {
                 catalog
             }
@@ -36,11 +43,7 @@ extension View {
     ) -> some View {
         navigationDestination(for: WorkspaceChatDestination.self) { destination in
             if destination.route.scopeID == scopeID {
-                WorkspaceHistoryScreen(
-                    route: destination.route,
-                    title: destination.title,
-                    source: source(destination.route)
-                )
+                destination.historyScreen(source: source)
             }
         }
     }

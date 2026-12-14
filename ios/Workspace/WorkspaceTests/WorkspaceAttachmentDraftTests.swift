@@ -40,7 +40,9 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         XCTAssertEqual(model.failure, .tooLarge)
         XCTAssertNil(model.draft)
         XCTAssertTrue(try files.stagingEntries().isEmpty)
-        XCTAssertTrue(model.canPick)
+        XCTAssertTrue(model.hasPendingAttachment)
+        XCTAssertFalse(model.canPick)
+        model.removeFirst()
         let small = try files.source(named: "small.data", bytes: Data([65]))
         let retry = try XCTUnwrap(model.beginSelection())
         await model.stageSelection(small, selection: retry)
@@ -195,6 +197,32 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         XCTAssertNil(model.draft)
         XCTAssertFalse(model.isReady)
         XCTAssertTrue(try files.stagingEntries().isEmpty)
+    }
+
+    func testFailedFirstCardCanBeRemovedWithoutDiscardingOtherCopies() async throws {
+        let files = try Fixture()
+        let bad = try files.source(named: "large.data", bytes: Data(repeating: 65, count: 17))
+        let good = try files.source(named: "good.data", bytes: Data([66]))
+        let model = readyModel(files, maxBytes: 16)
+        model.bindUpload { _ in
+            .init(next: { .ready }, cancel: {}, send: { _ in "queued" })
+        }
+        let selection = try XCTUnwrap(model.beginSelection())
+        await model.stageSelections([bad, good], selection: selection)
+        for _ in 0..<100 where model.additional.first?.isReady != true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let child = try XCTUnwrap(model.additional.first)
+        let copy = try XCTUnwrap(child.draft?.fileURL)
+        XCTAssertEqual(model.failure, .tooLarge)
+        XCTAssertTrue(model.hasPendingAttachment)
+        XCTAssertFalse(model.canPick)
+        model.removeFirst()
+        XCTAssertTrue(model.isReady)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: copy.path))
+        let sent = try await model.send("caption")
+        XCTAssertEqual(sent, "queued")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: copy.path))
     }
 
     private func waitForCopy(_ gate: ReturnGate) async {

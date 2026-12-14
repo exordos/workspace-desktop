@@ -31,6 +31,21 @@ pub trait AccountStore: Send + Sync + 'static {
     fn save(&self, record: &AccountRecord) -> Result<(), StoreError>;
     /// Удаляет запись по идентификатору аккаунта.
     fn remove(&self, account_id: &AccountId) -> Result<(), StoreError>;
+
+    /// Загружает выбор аккаунта для этого профиля, если хранилище поддерживает такую настройку.
+    fn preferred_account(&self) -> Result<Option<AccountId>, StoreError> {
+        Ok(None)
+    }
+
+    /// Сохраняет выбор аккаунта. Хранилище без этой настройки сообщает об ошибке.
+    fn save_preferred_account(&self, _account_id: &AccountId) -> Result<(), StoreError> {
+        Err(StoreError)
+    }
+
+    /// Сохраняет запасной аккаунт, если нет действующего выбора, и возвращает итоговый ID.
+    fn save_fallback_account(&self, _account_id: &AccountId) -> Result<AccountId, StoreError> {
+        Err(StoreError)
+    }
 }
 
 /// Операции с защищённым хранилищем токенов.

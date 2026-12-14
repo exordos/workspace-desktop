@@ -464,11 +464,11 @@ impl Storage {
         owner: &OwnerContext,
         message: &PreparedSend,
         draft: Option<(&DraftAccess, DraftVersion)>,
-        access: Option<&DraftAccess>,
+        plain: Option<(&DraftAccess, drafts::ComposerDraftMatch<'_>)>,
     ) -> Result<bool, StorageError> {
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(access) = access {
+        if let Some((access, _)) = plain {
             if !access.belongs_to(owner)
                 || access.scope().stream_id != message.stream_id
                 || access.scope().topic_id != message.topic_id
@@ -530,7 +530,11 @@ impl Storage {
             {
                 return Err(StorageError::StaleDraftAccess);
             }
-            drafts::consume(&transaction, access, version)?;
+            if let Some((_, text)) = plain {
+                drafts::consume_composer(&transaction, access, version, text)?;
+            } else {
+                drafts::consume(&transaction, access, version)?;
+            }
         }
         transaction.commit()?;
         Ok(inserted == 1)

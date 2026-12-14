@@ -15,6 +15,7 @@ struct WorkspaceTextComposer: View {
     let sendText: (String) async throws -> String
 
     var history: WorkspaceHistoryModel? = nil
+    var openQuote: ((String) -> Void)? = nil
 
     @FocusState private var isEditing: Bool
 
@@ -28,6 +29,15 @@ struct WorkspaceTextComposer: View {
             if let history, let mode = history.editMode {
                 WorkspaceMessageEditBanner(mode: mode, cancel: history.cancelEdit)
                     .disabled(history.isSavingEdit)
+            } else if model.hasDraftWriteFailure {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Couldn’t save the draft.")
+                        .font(.footnote)
+                        .foregroundStyle(WorkspaceColors.error)
+                    Button("Try again", action: model.retryDraftSave)
+                        .font(.footnote.weight(.semibold))
+                        .frame(minHeight: Metrics.sendHitSize)
+                }
             } else if let failure = model.failure {
                 failureNotice(failure)
             } else if model.availability == .unavailable {
@@ -36,6 +46,9 @@ struct WorkspaceTextComposer: View {
                     .foregroundStyle(WorkspaceColors.secondaryText)
             }
 
+            if history?.editMode == nil, model.replySource != nil {
+                quotePreview
+            }
             if let attachment {
                 WorkspaceAttachmentDraftNotice(model: attachment)
             }
@@ -55,9 +68,51 @@ struct WorkspaceTextComposer: View {
         .onChange(of: model.availability) { _, value in
             if value != .ready, history?.editMode == nil { isEditing = false }
         }
+        .onChange(of: model.replySelection) { _, _ in
+            if model.availability == .ready { isEditing = true }
+        }
         .onChange(of: history?.editMode?.target) { _, target in
             if target != nil { isEditing = true }
         }
+    }
+
+    /// Показывает оригинал отдельной короткой строкой над полем и позволяет убрать ссылку.
+    private var quotePreview: some View {
+        let row = history?.replyPreview
+        return HStack(spacing: 8) {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(WorkspaceColors.accent)
+                .frame(width: 3, height: 32)
+                .accessibilityHidden(true)
+            Button {
+                if let source = model.replySource { openQuote?(source) }
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(row?.direction == .outgoing ? "Replying to yourself" : "Replying to a message")
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(WorkspaceColors.accent)
+                    Text(verbatim: row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
+                        .font(.footnote)
+                        .foregroundStyle(WorkspaceColors.secondaryText)
+                        .lineLimit(1)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .buttonStyle(.plain)
+            .disabled(model.availability != .ready)
+            Button {
+                model.selectReply(nil)
+            } label: {
+                Image(systemName: "xmark")
+                    .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(WorkspaceColors.secondaryText)
+            .disabled(model.isSubmitting)
+            .accessibilityLabel("Remove quote")
+            .accessibilityIdentifier("workspace.composer.remove-quote")
+        }
+        .accessibilityIdentifier("workspace.composer.quote")
     }
 
     @ViewBuilder
@@ -99,7 +154,7 @@ struct WorkspaceTextComposer: View {
     }
 
     private var hasSendAction: Bool {
-        history?.editMode != nil || model.hasMessage || attachment?.draft != nil
+        history?.editMode != nil || model.hasMessage || attachment?.hasPendingAttachment == true
     }
 
     private var canSend: Bool {
@@ -162,7 +217,7 @@ struct WorkspaceTextComposer: View {
             Text(verbatim: failure.message)
                 .font(.footnote)
                 .foregroundStyle(WorkspaceColors.error)
-            if failure == .queueWriteFailed {
+            if failure == .queueWriteFailed || failure == .quoteUnavailable {
                 Button("Try again", action: submit)
                     .font(.footnote.weight(.semibold))
                     .frame(minHeight: Metrics.sendHitSize)
@@ -179,7 +234,11 @@ struct WorkspaceTextComposer: View {
                 // Проверяем карточку ещё раз после перехода в задачу.
                 guard canSend, history?.editMode == nil else { return }
                 if let attachment, attachment.isReady {
-                    await model.submit(includesAttachment: true, sendText: attachment.send)
+                    await model.submit(
+                        includesAttachment: true,
+                        sendDraft: attachment.sendDraft,
+                        sendText: attachment.send
+                    )
                 } else {
                     await model.submit(sendText: sendText)
                 }

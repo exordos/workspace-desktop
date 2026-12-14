@@ -178,6 +178,35 @@ fn local_draft_read_requires_plain_catalog_scope() {
             .unwrap()
             .is_none()
     );
+    chat.direct = true;
+    chat.topics.clear();
+    chat.metadata.default_topic_id = Some(scope.topic_id);
+    save(&chat);
+    let direct = crate::storage::HistoryScope {
+        stream_id: chat.id,
+        topic_id: None,
+    };
+    // Более свежая цитата Desktop не скрывает обычный текст для мобильного редактора.
+    let quote = crate::messenger::quote::reference(Uuid::from_u128(9), "Автор", None);
+    let rich = draft(8, 1, &quote);
+    storage.save_plaintext_draft(&access, &rich).unwrap();
+    assert!(
+        storage
+            .read_catalog_composer_draft(&owner, direct, None, true)
+            .unwrap()
+            == Some(Some((snapshot.clone(), false)))
+    );
+    assert!(storage.read_composer_draft(&access, None, true).unwrap() == Some((snapshot.clone(), false)));
+    assert!(storage.read_plaintext_draft(&access, None).unwrap() == Some(rich.clone()));
+    // Выбор UUID не должен подменяться более свежей неподдерживаемой записью.
+    assert!(storage.read_catalog_composer_draft(&owner, direct, Some(snapshot.id), true).unwrap()
+        == Some(Some((snapshot.clone(), false))));
+    assert!(storage.read_catalog_composer_draft(&owner, direct, Some(rich.id), true).unwrap()
+        == Some(None));
+    let mut other_owner = owner.clone();
+    other_owner.project_id = "other-project".into();
+    assert!(storage.read_catalog_composer_draft(&other_owner, direct, Some(snapshot.id), true).unwrap()
+        .is_none());
     chat.metadata.encrypted = Some(true);
     save(&chat);
     assert!(
@@ -193,6 +222,136 @@ fn local_draft_read_requires_plain_catalog_scope() {
             .read_catalog_plaintext_draft(&owner, scope, None)
             .unwrap()
             .is_none()
+    );
+}
+
+/// Очистка проверяет текст и оставляет более раннюю параллельную запись доступной.
+#[test]
+fn queued_composer_text_preserves_another_draft_in_same_scope() {
+    let storage = Storage::in_memory().unwrap();
+    let owner = owner();
+    let scope = scope(15, 16);
+    let access = storage.prepare_draft_access(&owner, scope).unwrap();
+    let concurrent = draft(1, 2, "Параллельная правка");
+    let own = draft(2, 1, "Моя правка");
+    for snapshot in [&concurrent, &own] {
+        storage
+            .save_plaintext_draft_with_origin(&access, snapshot, true)
+            .unwrap();
+    }
+    let version = DraftVersion {
+        id: own.id,
+        version: own.version,
+    };
+    let message = |id, text: &str| crate::storage::PreparedSend {
+        canonical_id: Uuid::from_u128(id),
+        public_id: Uuid::from_u128(id + 10),
+        stream_id: scope.stream_id,
+        topic_id: scope.topic_id,
+        body: PreparedSendBody::Markdown(text.into()),
+    };
+    let enqueue = |id, text| {
+        storage
+            .save_prepared_send_with_access(
+                &owner,
+                &message(id, text),
+                Some((&access, version)),
+                Some((&access, super::ComposerDraftMatch { text, source: None })),
+            )
+            .unwrap();
+    };
+    enqueue(16, "Другой текст");
+    assert!(storage.read_plaintext_draft(&access, None).unwrap() == Some(own.clone()));
+    enqueue(17, &own.markdown);
+    assert!(storage.read_plaintext_draft(&access, None).unwrap() == Some(concurrent));
+    assert_eq!(storage.pending_sends(&owner).unwrap().len(), 2);
+}
+
+/// Ответ iOS очищается только при совпадении владельца, темы, версии, текста и оригинала.
+#[test]
+fn queued_mobile_reply_consumes_only_matching_draft_snapshot() {
+    let storage = Storage::in_memory().unwrap();
+    let owner = owner();
+    let scope = scope(15, 16);
+    let access = storage.prepare_draft_access(&owner, scope).unwrap();
+    let source = Uuid::from_u128(8);
+    let tab = Uuid::from_u128(9);
+    let mut reply = draft(1, 1, "");
+    reply.replies = Some(DraftReplies {
+        active: tab,
+        tabs: vec![DraftReply {
+            id: tab,
+            message_id: source,
+            fragment: None,
+            answer: "Ответ".into(),
+            creation: 0,
+        }],
+    });
+    let desktop = reply_draft(1);
+    storage
+        .save_plaintext_draft_with_origin(&access, &reply, true)
+        .unwrap();
+    storage.save_plaintext_draft(&access, &desktop).unwrap();
+    assert!(
+        storage.read_composer_draft(&access, None, true).unwrap() == Some((reply.clone(), true))
+    );
+
+    let enqueue = |id, source, answer: &str| {
+        let message = crate::storage::PreparedSend {
+            canonical_id: Uuid::from_u128(id),
+            public_id: Uuid::from_u128(id + 10),
+            stream_id: scope.stream_id,
+            topic_id: scope.topic_id,
+            body: PreparedSendBody::Markdown(answer.into()),
+        };
+        storage
+            .save_prepared_send_with_access(
+                &owner,
+                &message,
+                Some((
+                    &access,
+                    DraftVersion {
+                        id: reply.id,
+                        version: 1,
+                    },
+                )),
+                Some((
+                    &access,
+                    super::ComposerDraftMatch {
+                        text: answer,
+                        source,
+                    },
+                )),
+            )
+            .unwrap();
+    };
+
+    enqueue(16, Some(Uuid::from_u128(11)), "Ответ");
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(reply.id))
+            .unwrap()
+            == Some(reply.clone())
+    );
+    enqueue(17, Some(source), "Другая версия текста");
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(reply.id))
+            .unwrap()
+            == Some(reply.clone())
+    );
+    enqueue(18, Some(source), "Ответ");
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(reply.id))
+            .unwrap()
+            == Some(draft(1, 1, ""))
+    );
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(desktop.id))
+            .unwrap()
+            == Some(desktop)
     );
 }
 

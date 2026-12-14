@@ -30,6 +30,9 @@ struct WorkspaceAttachmentUpload: Sendable {
     let next: @Sendable () async -> WorkspaceAttachmentUploadUpdate?
     let cancel: @Sendable () -> Void
     let send: @Sendable (String) async throws -> String
+    var sendDraft: (@Sendable (String, MobileTextDraftVersion?, String?) async throws -> String)? = nil
+    var mobile: MobileAttachmentUpload? = nil
+    var sendGroup: (@Sendable ([MobileAttachmentUpload], String, MobileTextDraftVersion?, String?) async throws -> String)? = nil
 }
 
 /// Временная копия одного вложения. Путь действует, пока черновик удерживает копию.
@@ -194,12 +197,15 @@ final class WorkspaceAttachmentDraftModel {
 
     typealias Stage = @Sendable (URL, WorkspaceAttachmentPolicy) async throws -> WorkspaceStagedAttachment
 
+    var identity: ObjectIdentifier { ObjectIdentifier(self) }
     let route: WorkspaceHistoryRoute
     private(set) var draft: WorkspaceStagedAttachment?
     private(set) var failure: WorkspaceAttachmentDraftFailure?
     private(set) var isStaging = false
     private(set) var progress: Double?
-    private(set) var isReady = false
+    private var ownReady = false
+    private(set) var additional: [WorkspaceAttachmentDraftModel] = []
+    var isReady: Bool { (ownReady || (!hasOwnAttachment && !additional.isEmpty)) && additional.allSatisfy(\.isReady) }
     private(set) var isQueueing = false
     @ObservationIgnored private var startUpload: StartUpload?
     @ObservationIgnored private var upload: WorkspaceAttachmentUpload?
@@ -207,10 +213,13 @@ final class WorkspaceAttachmentDraftModel {
     typealias StartUpload = @Sendable (WorkspaceStagedAttachment) throws -> WorkspaceAttachmentUpload
 
     /// Во время выбора, загрузки и после ошибки отправка ждёт готового файла или снятия карточки.
-    var hasPendingAttachment: Bool { selection != nil || draft != nil }
+    private var hasOwnAttachment: Bool { selection != nil || draft != nil || failedSource != nil }
+    var hasPendingAttachment: Bool { hasOwnAttachment || !additional.isEmpty }
     private(set) var isAvailable = false
     private var isInvalidated = false
     private var selection: Selection?
+    private var failedSource: URL?
+    var canRetryPreparation: Bool { failedSource != nil }
     @ObservationIgnored private var worker: Task<WorkspaceStagedAttachment, Error>?
     private let policy: WorkspaceAttachmentPolicy
     private let stage: Stage
@@ -226,7 +235,7 @@ final class WorkspaceAttachmentDraftModel {
     }
 
     var canPick: Bool {
-        isAvailable && selection == nil && draft == nil
+        isAvailable && !hasPendingAttachment && failure == nil
     }
 
     /// Меняет источник вместе с подпиской истории, которая проверила маршрут.
@@ -238,6 +247,7 @@ final class WorkspaceAttachmentDraftModel {
     func updateAvailability(_ available: Bool) {
         guard !isInvalidated else { return }
         isAvailable = available
+        additional.forEach { $0.updateAvailability(available) }
     }
 
     func beginSelection() -> Selection? {
@@ -261,6 +271,24 @@ final class WorkspaceAttachmentDraftModel {
         guard self.selection == selection else { return }
         remove()
         failure = .unreadable
+    }
+
+    /// Сохраняет отдельное состояние каждой выбранной копии и запускает загрузки.
+    func stageSelections(_ sources: [URL], selection: Selection) async {
+        guard self.selection == selection, let first = sources.first else { return }
+        let children = sources.dropFirst().map { _ in
+            let child = WorkspaceAttachmentDraftModel(route: route, policy: policy, stage: stage)
+            child.bindUpload(startUpload)
+            child.updateAvailability(isAvailable)
+            return child
+        }
+        additional = children
+        for (child, source) in zip(children, sources.dropFirst()) {
+            if let childSelection = child.beginSelection() {
+                Task { await child.stageSelection(source, selection: childSelection) }
+            }
+        }
+        await stageSelection(first, selection: selection)
     }
 
     func stageSelection(_ source: URL, selection: Selection) async {
@@ -292,11 +320,13 @@ final class WorkspaceAttachmentDraftModel {
         isStaging = false
         switch result {
         case let .success(staged):
+            failedSource = nil
             draft = staged
             return staged
         case .failure(is CancellationError):
             return nil
         case let .failure(error):
+            failedSource = source
             failure = (error as? WorkspaceAttachmentDraftFailure) ?? .unreadable
             return nil
         }
@@ -324,14 +354,14 @@ final class WorkspaceAttachmentDraftModel {
                 progress = totalBytes == 0 ? 0 : min(1, Double(loadedBytes) / Double(totalBytes))
             case .ready:
                 progress = nil
-                isReady = true
+                ownReady = true
                 return
             case let .failed(failure):
                 progress = nil
                 self.failure = failure
                 return
             case .canceled:
-                remove()
+                removeOwn()
                 return
             }
         }
@@ -340,28 +370,101 @@ final class WorkspaceAttachmentDraftModel {
         failure = .uploadFailed
     }
 
+    /// Повторяет чтение исходного файла, сохраняя остальные выбранные копии.
+    func retryPreparation() {
+        guard isAvailable, let source = failedSource, selection == nil, draft == nil else { return }
+        let selection = Selection(route: route)
+        self.selection = selection
+        failure = nil
+        Task { await stageSelection(source, selection: selection) }
+    }
+
+    /// Повторяет неуспешную загрузку сохранённой копии в прежний разговор.
+    func retryUpload() {
+        guard isAvailable, !isQueueing, let draft, failure == .uploadFailed else { return }
+        upload?.cancel()
+        upload = nil
+        failure = nil
+        Task { await uploadStagedCopy(draft) }
+    }
+
     /// Повтор очереди использует прежнюю квитанцию. Успешная запись передаёт её очереди.
     func send(_ markdown: String) async throws -> String {
-        guard isAvailable, isReady, !isQueueing, let draft, let upload else {
+        try await sendDraft(markdown, nil, nil)
+    }
+
+    /// Передаёт очереди версию подписи вместе с файлом.
+    func sendDraft(_ markdown: String, _ version: MobileTextDraftVersion?, _ replySource: String?) async throws -> String {
+        let primary = hasOwnAttachment ? self : additional.first
+        guard isAvailable, isReady, !isQueueing, let primary, let draft = primary.draft, let upload = primary.upload else {
             throw WorkspaceTextComposerFailure.unavailable
         }
         isQueueing = true
         defer {
-            if self.draft?.id == draft.id { isQueueing = false }
+            isQueueing = false
         }
-        let id = try await upload.send(markdown)
-        if self.draft?.id == draft.id {
-            self.upload = nil
+        let id: String
+        do {
+            let others = primary === self ? additional : Array(additional.dropFirst())
+            if !others.isEmpty {
+                guard let sendGroup = upload.sendGroup, let first = upload.mobile else {
+                    throw WorkspaceTextComposerFailure.unavailable
+                }
+                let uploads = others.compactMap { $0.upload?.mobile }
+                guard uploads.count == others.count else { throw WorkspaceTextComposerFailure.unavailable }
+                id = try await sendGroup([first] + uploads, markdown, version, replySource)
+            } else if let sendDraft = upload.sendDraft {
+                id = try await sendDraft(markdown, version, replySource)
+            } else {
+                guard replySource == nil else { throw WorkspaceTextComposerFailure.unavailable }
+                id = try await upload.send(markdown)
+            }
+        } catch WorkspaceTextComposerFailure.draftDestinationChanged {
+            // Квитанция прежней темы больше не подходит. Повторно используем локальную копию.
+            if primary.draft?.id == draft.id {
+                if primary === self { reuploadAfterDestinationChange() }
+                additional.forEach { $0.reuploadAfterDestinationChange() }
+            }
+            throw WorkspaceTextComposerFailure.draftDestinationChanged
+        }
+        if primary.draft?.id == draft.id {
+            primary.upload = nil
             remove()
         }
         return id
     }
 
+    private func reuploadAfterDestinationChange() {
+        guard let draft else { return }
+        upload?.cancel()
+        upload = nil
+        ownReady = false
+        failure = nil
+        Task { await uploadStagedCopy(draft) }
+    }
+
+    func removeAdditional(_ child: WorkspaceAttachmentDraftModel) {
+        guard !isQueueing, let index = additional.firstIndex(where: { $0 === child }) else { return }
+        additional.remove(at: index).remove()
+    }
+
+    /// Снимает первую карточку, сохраняя состояние остальных операций.
+    func removeFirst() {
+        guard !isQueueing else { return }
+        removeOwn()
+    }
+
     func remove() {
+        additional.forEach { $0.remove() }
+        additional = []
+        removeOwn()
+    }
+
+    private func removeOwn() {
         upload?.cancel()
         upload = nil
         progress = nil
-        isReady = false
+        ownReady = false
         isQueueing = false
         selection = nil
         worker?.cancel()
@@ -371,6 +474,7 @@ final class WorkspaceAttachmentDraftModel {
         draft?.removeCopy()
         draft = nil
         failure = nil
+        failedSource = nil
     }
 
     func invalidate() {
