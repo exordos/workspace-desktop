@@ -1,6 +1,42 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Reply with quote": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
+    },
+    "Edit": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Изменить" } } }
+    },
+    "Copy link": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать ссылку" } } }
+    },
+    "Copy text": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать текст" } } }
+    },
+    "Forward": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Переслать" } } }
+    },
+    "Delete": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить" } } }
+    },
+    "More reactions": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Другие реакции" } } }
+    },
+    "Heart": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сердце" } } }
+    },
+    "Thumbs up": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Нравится" } } }
+    },
+    "Beaming face": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Улыбка" } } }
+    },
+    "OK hand": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "ОК" } } }
+    },
+    "Crying": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Плач" } } }
+    },
     "You": {
       "localizations": {
         "ru": {

@@ -42,7 +42,8 @@ struct WorkspaceMessageReactionChips: View {
             reaction.isOwn ? WorkspaceColors.Chat.accent : WorkspaceColors.Chat.reactionFill,
             in: Capsule()
         )
-        .frame(minWidth: 44, minHeight: 44)
+        // Сохраняет зону нажатия 44 pt, а капсулу ставит у верхнего края для зазора из макета.
+        .frame(minWidth: 44, minHeight: 44, alignment: .top)
         .contentShape(Rectangle())
 
         if let request = actions.toggle(reaction.emoji) {
