@@ -263,16 +263,16 @@ private actor HistoryFixtureFeed {
         let quote = WorkspaceQuoteHeader(sourceID: "fixture-message-40", author: "Alex Morgan", fragment: "The build is ready for review.", answer: "Thanks, I will check it.")
         let photo = WorkspaceReceivedAttachment(id: "fixture-photo", displayName: "Landscape.png", kind: .image, contentType: "image/png")
         var result: [WorkspaceHistoryRow] = [
-            .init(id: "bubble-short", body: "Hello!", sentAt: date, direction: .incoming, delivery: .confirmed,
+            .init(id: "bubble-short", body: "Hello!", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
                   reactions: [.init(emoji: .init(serverID: "heart"), count: 4, isOwn: true)]),
-            .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, delivery: .confirmed),
-            .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
-            .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, delivery: .confirmed,
+            .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed),
+            .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
+            .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
                   quoteBlocks: [.text("First:"), .quote(sourceID: "first", author: "Alex Morgan", fragment: "A saved fragment"), .text("And another:"), .quote(sourceID: "second", author: "Taylor Chen", fragment: "Another saved fragment"), .text("A document is attached.")],
                   receivedAttachments: [attachment]),
-            .init(id: "bubble-forward", body: "Forwarded message", sentAt: date, direction: .incoming, delivery: .confirmed,
+            .init(id: "bubble-forward", body: "Forwarded message", sentAt: date, direction: .incoming, authorID: "fixture-peer-b", delivery: .confirmed,
                   forwardCard: .init(author: "Alex Morgan", text: "A forwarded message.")),
-            .init(id: "bubble-files", body: "Files", sentAt: date, direction: .incoming, delivery: .confirmed,
+            .init(id: "bubble-files", body: "Files", sentAt: date, direction: .incoming, authorID: "fixture-peer-b", delivery: .confirmed,
                   receivedAttachments: [photo, attachment])
         ]
         for (index, delivery) in [WorkspaceHistoryRow.Delivery.waiting, .sending, .unknown, .blocked, .rejected].enumerated() {

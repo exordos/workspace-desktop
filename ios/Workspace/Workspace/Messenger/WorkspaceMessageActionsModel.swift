@@ -14,14 +14,13 @@ struct WorkspaceMessageReactionEmoji: Identifiable, Equatable, Sendable {
 }
 
 extension WorkspaceMessageReactionEmoji {
-    /// Базовый набор Core для быстрого выбора, с теми же серверными именами.
+    /// Быстрые реакции идут в порядке и с символами из макета меню.
     static let quick: [Self] = [
         .init(id: "heart", glyph: "❤️", name: String(localized: "Heart")),
         .init(id: "thumbs_up", glyph: "👍", name: String(localized: "Thumbs up")),
-        .init(id: "joy", glyph: "😂", name: String(localized: "Tears of joy")),
-        .init(id: "open_mouth", glyph: "😮", name: String(localized: "Surprised")),
-        .init(id: "cry", glyph: "😢", name: String(localized: "Crying")),
-        .init(id: "clap", glyph: "👏", name: String(localized: "Clapping"))
+        .init(id: "grin", glyph: "😁", name: String(localized: "Beaming face")),
+        .init(id: "ok_hand", glyph: "👌", name: String(localized: "OK hand")),
+        .init(id: "cry", glyph: "😢", name: String(localized: "Crying"))
     ]
 
     /// Общий каталог содержит только поддерживаемые Core реакции.

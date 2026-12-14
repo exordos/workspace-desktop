@@ -65,6 +65,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     let body: String
     let sentAt: Date?
     let direction: Direction
+    var authorID: String? = nil
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
     var unread = false

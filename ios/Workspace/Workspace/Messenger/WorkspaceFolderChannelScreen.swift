@@ -373,6 +373,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         case let .topic(streamID, topicID):
             if let selection = model.topicSelection(streamID: streamID, topicID: topicID) {
                 topicDestination(selection)
+                    .toolbar(.hidden, for: .tabBar)
             } else {
                 unavailable
             }

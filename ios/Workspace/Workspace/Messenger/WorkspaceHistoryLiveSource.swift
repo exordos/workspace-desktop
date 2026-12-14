@@ -228,6 +228,7 @@ private extension WorkspaceHistoryRow {
             body: mobile.body,
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,
+            authorID: mobile.forwardAuthor,
             delivery: delivery,
             reactions: mobile.reactions.map {
                 .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn)

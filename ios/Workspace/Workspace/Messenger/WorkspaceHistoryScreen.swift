@@ -26,6 +26,9 @@ private struct WorkspaceHistoryContent: View {
     @State private var visibleIDs: Set<String> = []
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
+    @State private var messageMenu: WorkspaceMessageMenuSelection?
+    @State private var reactionPickerActions: WorkspaceMessageActions?
+    @State private var showingReactionPicker = false
     @State private var showingFiles = false
     @State private var positionTask: Task<Void, Never>?
     @State private var positioning = false
@@ -41,6 +44,8 @@ private struct WorkspaceHistoryContent: View {
         let command = model.command
 
         timelineContent
+        .overlay { messageMenuOverlay }
+        .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await model.openFirstUnread() } } label: {
@@ -62,6 +67,11 @@ private struct WorkspaceHistoryContent: View {
         .sheet(isPresented: $showingFiles) {
             if let source = model.files {
                 WorkspaceHistoryFilesScreen(route: model.routeForFiles, source: source)
+            }
+        }
+        .sheet(isPresented: $showingReactionPicker, onDismiss: { reactionPickerActions = nil }) {
+            WorkspaceReactionPicker { emoji in
+                if let request = reactionPickerActions?.toggle(emoji) { perform(request) }
             }
         }
         .sheet(item: Binding(get: { model.openedQuote }, set: { _ in model.closeQuoteSource() })) { row in
@@ -131,6 +141,9 @@ private struct WorkspaceHistoryContent: View {
             showingFiles = false
             forwardRequest = nil
             deleteConfirmation = nil
+            messageMenu = nil
+            reactionPickerActions = nil
+            showingReactionPicker = false
             appeared = false
             clipboardActive = false
             clipboardEpoch = UUID()
@@ -140,10 +153,10 @@ private struct WorkspaceHistoryContent: View {
         .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
             clipboardActive = active
             clipboardEpoch = UUID()
-            if !active { model.closeQuoteSource(); showingFiles = false }
+            if !active { model.closeQuoteSource(); showingFiles = false; messageMenu = nil }
         }
         .onChange(of: model.status) { _, status in
-            if status != .ready { showingFiles = false }
+            if status != .ready { showingFiles = false; messageMenu = nil }
         }
         .onChange(of: deleteConfirmationAvailable) { _, available in
             if !available { deleteConfirmation = nil }
@@ -155,9 +168,7 @@ private struct WorkspaceHistoryContent: View {
             model.reportVisibleRows(ids)
         }
         .task(id: attempt) { await model.observe(attempt: attempt) }
-        .task(id: command) {
-            if let command { await model.run(command) }
-        }
+        .task(id: command) { await runCommand() }
     }
 
     /// Показывает историю и состояние загрузки сообщений.
@@ -184,6 +195,14 @@ private struct WorkspaceHistoryContent: View {
                     actions: model.actions(for:),
                     pendingActions: model.pendingActions,
                     perform: perform,
+                    openMessageMenu: { row, actions, frame, showsTail, preview, reply, forward in
+                        guard appeared, activeTab, scenePhase == .active,
+                              model.actions(for: row) == actions else { return }
+                        messageMenu = WorkspaceMessageMenuSelection(
+                            row: row, actions: actions, bubbleFrame: frame, preview: preview,
+                            showsTail: showsTail, reply: reply, forward: forward
+                        )
+                    },
                     openQuote: openQuote,
                     canReply: model.canReply(to:),
                     reply: { row in
@@ -205,6 +224,35 @@ private struct WorkspaceHistoryContent: View {
                 )
                 .id(viewportRevision)
             }
+        }
+    }
+
+    /// Выполняет только актуальную команду загрузки, выбранную моделью истории.
+    private func runCommand() async {
+        guard let command = model.command else { return }
+        await model.run(command)
+    }
+
+    /// Расширяет область истории меню, не меняя размеры прокрутки.
+    private var messageMenuOverlay: some View {
+        GeometryReader { geometry in
+            if let messageMenu {
+                WorkspaceMessageActionsOverlay(
+                    selection: messageMenu,
+                    pending: model.pendingActions,
+                    perform: perform,
+                    chooseReaction: {
+                        reactionPickerActions = messageMenu.actions
+                        self.messageMenu = nil
+                        showingReactionPicker = true
+                    },
+                    dismiss: { self.messageMenu = nil }
+                )
+                .frame(width: geometry.size.width, height: geometry.size.height)
+            }
+        }
+        .sensoryFeedback(.impact(weight: .medium), trigger: messageMenu?.id) { oldID, newID in
+            oldID == nil && newID != nil
         }
     }
 
@@ -325,6 +373,7 @@ private struct WorkspaceHistoryTimeline: View {
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
@@ -352,12 +401,22 @@ private struct WorkspaceHistoryTimeline: View {
                         olderControl.accessibilitySortPriority(Double(rows.count + 1))
                     }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
+                        let nextRow = rows.dropFirst(index + 1).first
                         WorkspaceHistoryBubble(
                             row: row,
+                            showsTail: nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
                             pendingActions: pendingActions,
                             perform: perform,
+                            openMessageMenu: { frame, showsTail, preview in
+                                guard let actions = actions(row) else { return }
+                                openMessageMenu(
+                                    row, actions, frame, showsTail, preview,
+                                    canReply(row) ? { reply(row) } : nil,
+                                    canForward(row) ? { forward(row) } : nil
+                                )
+                            },
                             reply: canReply(row) ? { reply(row) } : nil,
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
@@ -440,6 +499,14 @@ private struct WorkspaceHistoryTimeline: View {
         .tint(WorkspaceColors.accent)
         .frame(minHeight: WorkspaceMetrics.Auth.controlMinHeight)
     }
+
+    /// Группирует только соседние сообщения с известным автором в один день.
+    private static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
+        guard first.direction == next.direction,
+              let authorID = first.authorID, authorID == next.authorID,
+              let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
+        return Calendar.current.isDate(firstDate, inSameDayAs: nextDate)
+    }
 }
 
 /// Хранит кадры строк в координатах обрезанного окна прокрутки.
@@ -475,10 +542,12 @@ private struct WorkspaceHistoryScrollEdges: ViewModifier {
 /// Пузырь сообщения использует общую типографику и цвета, которые учитывают тему.
 private struct WorkspaceHistoryBubble: View {
     let row: WorkspaceHistoryRow
+    let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let openMessageMenu: (CGRect, Bool, AnyView) -> Void
     let reply: (() -> Void)?
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
@@ -489,48 +558,30 @@ private struct WorkspaceHistoryBubble: View {
     let thumbnailEnabled: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
 
-    @State private var showingReactionPicker = false
-    @State private var bubbleWidth: CGFloat = 0
+    @State private var bubbleFrame = CGRect.zero
 
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil {
-                bubble().onGeometryChange(for: CGFloat.self) { $0.size.width } action: { bubbleWidth = $0 }
-                    .contextMenu {
-                    if let reply {
-                        Button(action: reply) {
-                            Label("Reply with quote", systemImage: "arrowshape.turn.up.left")
-                        }
-                        .accessibilityIdentifier("workspace.history.reply")
+            if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil || actions.canCopyLink {
+                bubble()
+                    .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
+                    .contentShape(.interaction, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("workspace.history.overlay")) } action: { bubbleFrame = $0 }
+                    .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 12) {
+                        openMessageMenu(bubbleFrame, showsTail, AnyView(bubble(preview: true)))
                     }
-                    if let forward {
-                        Button(action: forward) {
-                            Label("Forward", systemImage: "arrowshape.turn.up.right")
-                        }
-                        .accessibilityIdentifier("workspace.history.forward")
-                    }
-                    WorkspaceMessageActionsMenu(actions: actions, pending: pendingActions, perform: perform) {
-                        showingReactionPicker = true
-                    }
-                } preview: {
-                    bubble(preview: true).frame(width: bubbleWidth > 0 ? bubbleWidth : maxWidth)
-                }
             } else {
                 bubble()
             }
             if let actions, !actions.reactions.isEmpty {
                 WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform)
+                    .padding(.top, 4)
             }
         }
         .frame(maxWidth: maxWidth, alignment: outgoing ? .trailing : .leading)
         .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
-        .sheet(isPresented: $showingReactionPicker) {
-            WorkspaceReactionPicker { emoji in
-                if let request = actions?.toggle(emoji) { perform(request) }
-            }
-        }
     }
 
     /// Оставляет текст и время одним элементом, а чипы доступны отдельно.
@@ -579,10 +630,32 @@ private struct WorkspaceHistoryBubble: View {
             }
         }
         .padding(12)
-        .background(
-            outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill,
-            in: RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
-        )
+        .background {
+            if showsTail {
+                UnevenRoundedRectangle(
+                    topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
+                    bottomLeadingRadius: outgoing ? WorkspaceMetrics.Chat.cornerRadius : 0,
+                    bottomTrailingRadius: outgoing ? 0 : WorkspaceMetrics.Chat.cornerRadius,
+                    topTrailingRadius: WorkspaceMetrics.Chat.cornerRadius
+                ).fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+            } else {
+                RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
+                    .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+            }
+        }
+        .overlay(alignment: outgoing ? .bottomTrailing : .bottomLeading) {
+            if showsTail {
+                WorkspaceHistoryBubbleTail(outgoing: outgoing)
+                    .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+                    .frame(width: 8, height: 12)
+                    .offset(x: outgoing ? 7.42 : -7.42, y: 12)
+                    .allowsHitTesting(false)
+            }
+        }
+        .padding(.bottom, showsTail ? 12 : 0)
+        .padding(.leading, showsTail && !outgoing ? 8 : 0)
+        .padding(.trailing, showsTail && outgoing ? 8 : 0)
+        .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
     /// Показывает вложения в порядке, заданном типом сообщения.
@@ -670,6 +743,282 @@ private struct WorkspaceHistoryBubble: View {
                 .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                 .fixedSize()
         }
+    }
+}
+
+/// Сохраняет точную строку и проверенные действия для открытого меню.
+private struct WorkspaceMessageMenuSelection: Identifiable {
+    let id = UUID()
+    let row: WorkspaceHistoryRow
+    let actions: WorkspaceMessageActions
+    let bubbleFrame: CGRect
+    let preview: AnyView
+    let showsTail: Bool
+    let reply: (() -> Void)?
+    let forward: (() -> Void)?
+}
+
+/// Показывает оформленное меню поверх истории и удерживает его рядом с сообщением.
+private struct WorkspaceMessageActionsOverlay: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isPresented = false
+    @State private var isClosing = false
+
+    let selection: WorkspaceMessageMenuSelection
+    let pending: Set<WorkspaceMessageActions.Request>
+    let perform: (WorkspaceMessageActions.Request) -> Void
+    let chooseReaction: () -> Void
+    let dismiss: () -> Void
+
+    private let menuWidth: CGFloat = 252
+
+    private var transitionAnimation: Animation? {
+        reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)
+    }
+
+    private var hasReactions: Bool { selection.actions.allowsReactions && !selection.actions.quickEmoji.isEmpty }
+
+    private var rowCount: Int {
+        [selection.reply != nil, selection.actions.editRequest != nil, copyText != nil, selection.actions.canCopyLink,
+         selection.forward != nil, selection.actions.deleteRequest != nil].filter { $0 }.count
+    }
+
+    private var menuHeight: CGFloat { (hasReactions ? 44 : 0) + CGFloat(rowCount) * 36 }
+
+    private var copyText: String? {
+        let text = selection.row.renderBody ?? selection.row.quote?.answer ?? selection.row.body
+        return text.isEmpty ? nil : text
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let host = CGRect(origin: .zero, size: geometry.size)
+            let top: CGFloat = 8
+            let bottom = host.maxY - 8
+            let visibleMenuHeight = min(menuHeight, max(44, host.height - 16))
+            let above = selection.bubbleFrame.minY - visibleMenuHeight - 4
+            let preferredY = above >= top
+                ? above + visibleMenuHeight / 2
+                : selection.bubbleFrame.maxY + 4 + visibleMenuHeight / 2
+            let menuY = min(max(preferredY, top + visibleMenuHeight / 2), bottom - visibleMenuHeight / 2)
+            let menuX = min(max(selection.bubbleFrame.midX, menuWidth / 2 + 8), host.maxX - menuWidth / 2 - 8)
+
+            ZStack(alignment: .topLeading) {
+                Color.black.opacity(0.35)
+                    .opacity(isPresented ? 1 : 0)
+                    .onTapGesture { close() }
+                    .accessibilityHidden(true)
+
+                selection.preview
+                    .frame(width: selection.bubbleFrame.width, height: selection.bubbleFrame.height)
+                    .position(x: selection.bubbleFrame.midX, y: selection.bubbleFrame.midY)
+                    .scaleEffect(isPresented ? 1.045 : 1)
+                    .offset(y: isPresented ? -5 : 0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+
+                ScrollView(.vertical) { menu }
+                    .scrollIndicators(.hidden)
+                    .frame(width: menuWidth, height: visibleMenuHeight)
+                    .position(x: menuX, y: menuY)
+                    .opacity(isPresented ? 1 : 0)
+                    .scaleEffect(isPresented ? 1 : 0.94)
+                    .offset(y: isPresented ? 0 : 8)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("workspace.history.message-actions")
+                    .accessibilityAddTraits(.isModal)
+                    .accessibilityAction(.escape) { close() }
+            }
+            .frame(width: geometry.size.width, height: geometry.size.height)
+            .animation(transitionAnimation, value: isPresented)
+            .onAppear {
+                isClosing = false
+                withAnimation(transitionAnimation) { isPresented = true }
+            }
+        }
+    }
+
+    /// Расставляет только те команды, для которых у текущего сообщения есть обработчик.
+    private var menu: some View {
+        VStack(spacing: 0) {
+            if hasReactions { reactionRow }
+            if let reply = selection.reply {
+                row("Reply with quote", icon: "arrowshape.turn.up.left", id: "workspace.history.reply", action: reply)
+            }
+            if let request = selection.actions.editRequest {
+                row("Edit", icon: "pencil", id: "workspace.history.edit") { perform(request) }
+                    .disabled(pending.contains(request))
+            }
+            if let copyText {
+                row("Copy text", icon: "doc.on.doc", id: "workspace.history.copy-text") {
+                    UIPasteboard.general.string = copyText
+                }
+            }
+            if selection.actions.canCopyLink {
+                let request = WorkspaceMessageActions.Request(target: selection.actions.target, action: .copyLink)
+                row("Copy link", icon: "link", id: "workspace.history.copy-link") { perform(request) }
+            }
+            if let forward = selection.forward {
+                row("Forward", icon: "arrowshape.turn.up.right", id: "workspace.history.forward", action: forward)
+            }
+            if let request = selection.actions.deleteRequest {
+                row("Delete", icon: "trash", id: "workspace.history.delete") { perform(request) }
+                    .disabled(pending.contains(request))
+            }
+        }
+        .frame(width: menuWidth)
+        .background(Color(red: 0x33 / 255, green: 0x33 / 255, blue: 0x33 / 255))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    /// Показывает быстрые реакции Core и кнопку открытия полного каталога.
+    private var reactionRow: some View {
+        HStack(spacing: 12) {
+            ForEach(selection.actions.quickEmoji.prefix(5)) { emoji in
+                if let request = selection.actions.toggle(emoji) {
+                    Button {
+                        perform(request)
+                        close()
+                    } label: {
+                        Text(emoji.glyph).font(.system(size: 28)).frame(width: 28, height: 44)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(selection.actions.isReactionPending(emoji.id, in: pending))
+                    .accessibilityLabel(Text(emoji.name))
+                    .accessibilityHint(
+                        request.action == .reaction(emojiID: emoji.id, add: false)
+                            ? Text("Remove reaction") : Text("Add reaction")
+                    )
+                    .accessibilityAddTraits(
+                        request.action == .reaction(emojiID: emoji.id, add: false) ? .isSelected : []
+                    )
+                }
+            }
+            Button {
+                close { chooseReaction() }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 22, weight: .light))
+                    .foregroundStyle(Color(red: 0x70 / 255, green: 0x70 / 255, blue: 0x70 / 255))
+                    .frame(width: 28, height: 44)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text("More reactions"))
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 44)
+    }
+
+    /// Создаёт строку действия с размером и расположением из макета.
+    private func row(
+        _ key: LocalizedStringKey,
+        icon: String,
+        id: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button {
+            close(completion: action)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: icon)
+                    .font(.system(size: 22, weight: .regular))
+                    .foregroundStyle(Color(red: 0x70 / 255, green: 0x70 / 255, blue: 0x70 / 255))
+                    .frame(width: 28, height: 28)
+                Text(key)
+                    .font(.custom("Inter-Regular", size: 14))
+                    .foregroundStyle(.white)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 36)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceMessageMenuButtonStyle())
+        .accessibilityIdentifier(id)
+    }
+
+    /// Закрывает меню тем же переходом, а затем выполняет выбранную команду.
+    private func close(completion: @escaping () -> Void = {}) {
+        guard !isClosing else { return }
+        isClosing = true
+        withAnimation(transitionAnimation, completionCriteria: .logicallyComplete) {
+            isPresented = false
+        } completion: {
+            dismiss()
+            completion()
+        }
+    }
+}
+
+/// Подсвечивает строку по нажатию так же, как пример состояния Figma.
+private struct WorkspaceMessageMenuButtonStyle: ButtonStyle {
+    /// Рисует короткую подсветку, не меняя размеры строки.
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(configuration.isPressed ? Color(red: 0x4B / 255, green: 0x4B / 255, blue: 0x4B / 255) : .clear,
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+/// Рисует небольшой хвост пузыря по вектору из мобильного макета.
+private struct WorkspaceHistoryBubbleTail: Shape {
+    let outgoing: Bool
+
+    /// Строит зеркальный контур хвоста размером 8×12 pt.
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        let point: (CGFloat, CGFloat) -> CGPoint = { x, y in
+            CGPoint(x: rect.minX + x * rect.width / 8, y: rect.minY + y * rect.height / 12)
+        }
+        if outgoing {
+            path.move(to: point(6.63069, 9.29387))
+            path.addCurve(to: point(0.963161, 2.80058), control1: point(3.96701, 7.95137), control2: point(1.93325, 5.62129))
+            path.addLine(to: point(0, 0))
+            path.addLine(to: point(0, 12))
+            path.addLine(to: point(5.9873, 12))
+            path.addCurve(to: point(6.63069, 9.29387), control1: point(7.49332, 12), control2: point(7.97556, 9.97168))
+        } else {
+            path.move(to: point(0.788251, 9.29387))
+            path.addCurve(to: point(6.45578, 2.80058), control1: point(3.45194, 7.95137), control2: point(5.4857, 5.62129))
+            path.addLine(to: point(7.41895, 0))
+            path.addLine(to: point(7.41895, 12))
+            path.addLine(to: point(1.43165, 12))
+            path.addCurve(to: point(0.788251, 9.29387), control1: point(-0.0743742, 12), control2: point(-0.556617, 9.97168))
+        }
+        path.closeSubpath()
+        return path
+    }
+}
+
+/// Даёт системному превью тот же внешний контур, что виден у сообщения.
+private struct WorkspaceHistoryBubbleContextShape: Shape {
+    let outgoing: Bool
+    let showsTail: Bool
+
+    /// Собирает путь фона и хвоста в единый контур для системного превью.
+    func path(in rect: CGRect) -> Path {
+        guard showsTail else {
+            return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: rect)
+        }
+        let bodyRect = CGRect(
+            x: outgoing ? 0 : 8,
+            y: 0,
+            width: rect.width - 8,
+            height: rect.height - 12
+        )
+        var path = UnevenRoundedRectangle(
+            topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
+            bottomLeadingRadius: outgoing ? WorkspaceMetrics.Chat.cornerRadius : 0,
+            bottomTrailingRadius: outgoing ? 0 : WorkspaceMetrics.Chat.cornerRadius,
+            topTrailingRadius: WorkspaceMetrics.Chat.cornerRadius
+        ).path(in: bodyRect)
+        path.addPath(WorkspaceHistoryBubbleTail(outgoing: outgoing).path(in: CGRect(
+            x: outgoing ? bodyRect.maxX : 0,
+            y: bodyRect.maxY,
+            width: 8,
+            height: 12
+        )))
+        return path
     }
 }
 

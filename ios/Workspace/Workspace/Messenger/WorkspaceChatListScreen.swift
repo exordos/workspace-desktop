@@ -8,6 +8,7 @@ struct WorkspaceChatDestination: Hashable {
     /// Создаёт общий экран истории для выбора из каталога или поиска сотрудника.
     func historyScreen(source: (WorkspaceHistoryRoute) -> WorkspaceHistorySource) -> some View {
         WorkspaceHistoryScreen(route: route, title: title, source: source(route))
+            .toolbar(.hidden, for: .tabBar)
     }
 }
 
