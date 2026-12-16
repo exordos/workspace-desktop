@@ -969,6 +969,9 @@ impl TopBar {
                 let _ = target.update(app, |_, cx| cx.emit(TopBarAction::OpenSection(section)));
             },
         )
+        .when(section == TopBarSection::Chats, |button| {
+            button.tooltip(move |_, app| tooltip(palette, section.localized_title(app).into(), app))
+        })
     }
 
     /// Показывает активный аккаунт и открывает его панель профиля.
