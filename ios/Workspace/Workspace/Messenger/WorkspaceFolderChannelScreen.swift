@@ -16,6 +16,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     @Environment(\.workspaceSelectChannel) private var selectChannel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var topicEditor: TopicEditor?
     @State private var updatingNotifications = false
     @State private var notificationFailure: MobileDirectChatError?
@@ -33,6 +34,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     var body: some View {
         VStack(spacing: 0) {
             if model.hasFolderList {
+                searchField
                 if !model.folders.isEmpty {
                     folderSelector
                 }
@@ -51,7 +53,6 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .navigationTitle("Messenger")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search chats and topics")
         .toolbar {
             if model.canManageFolders || command != nil {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -95,6 +96,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         }
         .onDisappear {
             searchText = ""
+            searchFocused = false
             editor = nil
             command = nil
             commandFailure = nil
@@ -182,6 +184,40 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         command?.id == request.id && request.scopeID == scopeID && !Task.isCancelled
     }
 
+    /// Ищет по текущему каталогу и другим папкам, сохраняя системный ввод.
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                .accessibilityHidden(true)
+            TextField("Search chats and topics", text: $searchText)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+                .font(WorkspaceType.messengerListTitle)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(WorkspaceColors.Chat.rowFill)
+                .padding(.vertical, 4)
+        }
+        .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
+        .padding(.vertical, 8)
+    }
+
     /// Горизонтальная лента сохраняет порядок папок и системную доступность кнопок.
     private var folderSelector: some View {
         ScrollView(.horizontal) {
@@ -195,15 +231,15 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                             Text(verbatim: folder.title)
                             WorkspaceFolderChannelUnreadBadge(count: folder.unreadCount)
                         }
-                        .font(WorkspaceType.label)
+                        .font(WorkspaceType.messengerListTitle)
                         .padding(.horizontal, WorkspaceMetrics.Chat.rowPadding)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                         .overlay(alignment: .bottom) {
                             if selected {
                                 Capsule()
-                                    .fill(WorkspaceColors.Chat.accent)
-                                    .frame(height: 2)
+                                    .fill(WorkspaceColors.primaryText)
+                                    .frame(height: 1)
                             }
                         }
                     }

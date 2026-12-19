@@ -1,6 +1,12 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Search chats and topics": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Найти чаты и темы" } } }
+    },
+    "Clear search": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Очистить поиск" } } }
+    },
     "Reply with quote": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
     },
