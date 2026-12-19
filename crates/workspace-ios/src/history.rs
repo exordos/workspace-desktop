@@ -1250,17 +1250,30 @@ impl MobileHistorySubscription {
             if !self.address.visible(&self.auth) {
                 return Err(MobileHistoryError::ConversationUnavailable);
             }
-            let result = self
+            // UniFFI вызывает эту команду из Swift, поэтому сетевой шаг идёт на исполнителе профиля.
+            let executor = self
                 .services
-                .source
-                .prepare_encrypted_send_to_expected(
-                    &self.services.sync,
-                    activation,
-                    self.address.scope,
-                    topic,
-                    markdown,
-                )
+                .read_executor
+                .as_ref()
+                .ok_or(MobileHistoryError::WorkerUnavailable)?;
+            let services = self.services.clone();
+            let activation = activation.clone();
+            let scope = self.address.scope;
+            let result = executor
+                .spawn(async move {
+                    services
+                        .source
+                        .prepare_encrypted_send_to_expected(
+                            &services.sync,
+                            &activation,
+                            scope,
+                            topic,
+                            markdown,
+                        )
+                        .await
+                })
                 .await
+                .map_err(|_| MobileHistoryError::WorkerUnavailable)?
                 .map(|saved| saved.public_id.to_string())
                 .map_err(|_| MobileHistoryError::QueueWriteFailed);
             if result.is_ok() {
