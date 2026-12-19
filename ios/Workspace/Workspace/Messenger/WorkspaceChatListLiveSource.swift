@@ -40,6 +40,7 @@ private extension WorkspaceChatListRow {
     init(mobile: MobileChatRow) {
         let date = mobile.lastMessageAt.flatMap(workspaceMessengerDate)
         self.init(id: mobile.chatId, title: mobile.title, preview: mobile.preview, lastMessageAt: date)
+        peerID = mobile.peerId
     }
 }
 

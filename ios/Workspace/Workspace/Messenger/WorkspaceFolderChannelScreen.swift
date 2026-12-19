@@ -16,6 +16,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     @Environment(\.workspaceSelectChannel) private var selectChannel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var topicEditor: TopicEditor?
     @State private var updatingNotifications = false
     @State private var notificationFailure: MobileDirectChatError?
@@ -33,6 +34,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     var body: some View {
         VStack(spacing: 0) {
             if model.hasFolderList {
+                searchField
                 if !model.folders.isEmpty {
                     folderSelector
                 }
@@ -51,7 +53,6 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .navigationTitle("Messenger")
         .navigationBarTitleDisplayMode(.inline)
-        .searchable(text: $searchText, prompt: "Search chats and topics")
         .toolbar {
             if model.canManageFolders || command != nil {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -95,6 +96,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         }
         .onDisappear {
             searchText = ""
+            searchFocused = false
             editor = nil
             command = nil
             commandFailure = nil
@@ -182,6 +184,40 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         command?.id == request.id && request.scopeID == scopeID && !Task.isCancelled
     }
 
+    /// Ищет по текущему каталогу и другим папкам, сохраняя системный ввод.
+    private var searchField: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                .accessibilityHidden(true)
+            TextField("Search chats and topics", text: $searchText)
+                .focused($searchFocused)
+                .submitLabel(.search)
+                .onSubmit { searchFocused = false }
+                .font(WorkspaceType.messengerListTitle)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Clear search")
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(minHeight: 44)
+        .background {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(WorkspaceColors.Chat.rowFill)
+                .padding(.vertical, 4)
+        }
+        .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
+        .padding(.vertical, 8)
+    }
+
     /// Горизонтальная лента сохраняет порядок папок и системную доступность кнопок.
     private var folderSelector: some View {
         ScrollView(.horizontal) {
@@ -195,15 +231,15 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                             Text(verbatim: folder.title)
                             WorkspaceFolderChannelUnreadBadge(count: folder.unreadCount)
                         }
-                        .font(WorkspaceType.label)
+                        .font(WorkspaceType.messengerListTitle)
                         .padding(.horizontal, WorkspaceMetrics.Chat.rowPadding)
                         .frame(minHeight: 44)
                         .contentShape(Rectangle())
                         .overlay(alignment: .bottom) {
                             if selected {
                                 Capsule()
-                                    .fill(WorkspaceColors.Chat.accent)
-                                    .frame(height: 2)
+                                    .fill(WorkspaceColors.primaryText)
+                                    .frame(height: 1)
                             }
                         }
                     }
@@ -345,7 +381,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 time: chat.lastMessageAt,
                 symbol: "person.fill",
                 unreadCount: unreadCount,
-                pinned: folder.items[row.id]?.pinned == true
+                pinned: folder.items[row.id]?.pinned == true,
+                userID: chat.peerID
             )
         case let .channel(channel):
             rowLink(
@@ -498,7 +535,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                             switch row {
                             case let .chat(chat, unreadCount):
                                 NavigationLink(value: WorkspaceChatDestination(route: .init(scopeID: scopeID, chatID: chat.id), title: chat.title)) {
-                                    railItem(title: chat.title, symbol: "person.fill", unreadCount: unreadCount, selected: false)
+                                    railItem(title: chat.title, symbol: "person.fill", unreadCount: unreadCount, selected: false, userID: chat.peerID)
                                 }
                                 .buttonStyle(.plain)
                             case let .channel(channel):
@@ -518,8 +555,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         }
     }
 
-    private func railItem(title: String, symbol: String, unreadCount: UInt64?, selected: Bool) -> some View {
-        avatar(symbol: symbol)
+    private func railItem(title: String, symbol: String, unreadCount: UInt64?, selected: Bool, userID: String? = nil) -> some View {
+        avatar(title: title, symbol: symbol, userID: userID)
             .frame(width: 40, height: 40)
             .overlay(alignment: .bottomTrailing) {
                 if !dynamicTypeSize.isAccessibilitySize {
@@ -534,13 +571,18 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func avatar(symbol: String) -> some View {
-        Circle()
-            .fill(WorkspaceColors.Chat.rowFill)
-            .overlay {
-                Image(systemName: symbol)
-                    .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-            }
+    @ViewBuilder
+    private func avatar(title: String, symbol: String, userID: String? = nil) -> some View {
+        if symbol == "person.fill" {
+            WorkspaceCatalogAvatar(title: title, userID: userID)
+        } else {
+            Circle()
+                .fill(WorkspaceColors.Chat.rowFill)
+                .overlay {
+                    Image(systemName: symbol)
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                }
+        }
     }
 
     private func rowLink<Destination: Hashable>(
@@ -551,7 +593,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         time: Date?,
         symbol: String,
         unreadCount: UInt64?,
-        pinned: Bool = false
+        pinned: Bool = false,
+        userID: String? = nil
     ) -> some View {
         NavigationLink(value: route) {
             WorkspaceStreamRow(
@@ -562,7 +605,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 unreadCount: unreadCount,
                 isPinned: pinned
             ) {
-                avatar(symbol: symbol)
+                avatar(title: title, symbol: symbol, userID: userID)
             }
         }
         .buttonStyle(.plain)

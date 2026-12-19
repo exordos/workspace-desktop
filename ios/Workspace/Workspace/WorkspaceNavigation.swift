@@ -12,7 +12,7 @@ enum WorkspaceRoute: Hashable {
 }
 
 /// Идентификаторы контекста, возвращённые ядром после выбора проекта.
-struct WorkspaceNavigationOwner: Hashable {
+struct WorkspaceNavigationOwner: Hashable, Sendable {
     let accountID: String
     let organizationID: String
     let server: String
@@ -150,7 +150,7 @@ extension WorkspaceAuthCoordinator {
 
 /// Данные корневого экрана и ключ состояния SwiftUI для одного поколения сессии.
 struct WorkspaceSignedInScope: Identifiable {
-    struct ID: Hashable {
+    struct ID: Hashable, Sendable {
         let owner: WorkspaceNavigationOwner
         let generation: UInt64
     }

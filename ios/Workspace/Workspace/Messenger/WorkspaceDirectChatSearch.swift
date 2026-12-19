@@ -325,12 +325,11 @@ private struct WorkspaceDirectChatSearchScreen: View {
                 if model.selection?.peer.id == peer.id {
                     ProgressView()
                 } else {
-                    Circle()
-                        .fill(WorkspaceColors.Chat.rowFill)
-                        .overlay {
-                            Image(systemName: model.chosenPeer?.id == peer.id ? "checkmark" : "person.fill")
-                                .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-                        }
+                    if model.chosenPeer?.id == peer.id {
+                        Image(systemName: "checkmark")
+                    } else {
+                        WorkspaceCatalogAvatar(title: peer.name, userID: peer.id)
+                    }
                 }
             }
         }

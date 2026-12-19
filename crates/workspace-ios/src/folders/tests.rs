@@ -466,3 +466,18 @@ fn projects_preview_author_and_safe_topic_color() {
     assert!(result.topics.is_empty());
     assert_eq!(result.author, None);
 }
+
+
+/// Передаёт UUID собеседника только для личного чата с известным сотрудником.
+#[test]
+fn avatar_peer_id_is_only_projected_for_direct_chats() {
+    let peer = Uuid::from_u128(100);
+    let mut direct = chat(DIRECT, true);
+    direct.metadata.direct_peer_id = Some(peer);
+    let mut channel = chat(CHANNEL, false);
+    channel.metadata.direct_peer_id = Some(peer);
+    assert_eq!(project_row(&FolderRow { chat: &direct, item: None }, None, "").peer_id, Some(peer.to_string()));
+    assert_eq!(project_row(&FolderRow { chat: &channel, item: None }, None, "").peer_id, None);
+    direct.metadata.direct_peer_id = None;
+    assert_eq!(project_row(&FolderRow { chat: &direct, item: None }, None, "").peer_id, None);
+}
