@@ -24,6 +24,9 @@ struct WorkspaceDirectChatSource: Sendable {
     let open: @Sendable (String) async throws -> String
     var prepareChannel: (@Sendable (String, String) throws -> MobileChannelCreation)? = nil
     var createChannel: (@Sendable (MobileChannelCreation) async throws -> MobileCreatedChannel)? = nil
+    var pendingEncrypted: (@Sendable () async throws -> [MobilePendingEncryptedChannel])? = nil
+    var stageEncrypted: (@Sendable (String, String, [String]) async throws -> String)? = nil
+    var createEncrypted: (@Sendable (String) async throws -> MobileCreatedChannel)? = nil
     var loadChannels: (@Sendable () async throws -> [WorkspaceCatalogChannel])? = nil
     var archiveChannel: (@Sendable (String) async throws -> Void)? = nil
     var restoreChannel: (@Sendable (String) async throws -> Void)? = nil
@@ -45,6 +48,9 @@ struct WorkspaceDirectChatSource: Sendable {
             },
             prepareChannel: { try auth.prepareChannelCreation(name: $0, description: $1) },
             createChannel: { try await auth.createMobileChannel(owner: owner, generation: generation, attempt: $0) },
+            pendingEncrypted: { try await auth.pendingEncryptedChannels(owner: owner, generation: generation) },
+            stageEncrypted: { try await auth.stageEncryptedChannel(owner: owner, generation: generation, name: $0, description: $1, members: $2) },
+            createEncrypted: { try await auth.createStagedEncryptedChannel(owner: owner, generation: generation, operationId: $0) },
             loadChannels: {
                 try await auth.loadMobileChannels(owner: owner, generation: generation).map {
                     WorkspaceCatalogChannel(id: $0.id, name: $0.name, archived: $0.archived, topicID: $0.topicId)
@@ -340,6 +346,8 @@ private struct WorkspaceDirectChatSearchEntry: ViewModifier {
     @Environment(\.workspaceDirectChatSource) private var source
     @State private var searchPresented = false
     @State private var channelPresented = false
+    @State private var encryptedPresented = false
+    @State private var encryptedDraft = WorkspaceEncryptedChannelDraft()
     @State private var catalogPresented = false
     @State private var channelDraft = WorkspaceChannelCreationDraft()
     @State private var pendingDestination: WorkspaceChatDestination?
@@ -360,6 +368,7 @@ private struct WorkspaceDirectChatSearchEntry: ViewModifier {
                             if source?.loadChannels != nil { Button("Channels") { catalogPresented = true } }
                             Button("New chat") { searchPresented = true }
                             if source?.prepareChannel != nil { Button("New channel") { channelPresented = true } }
+                            if source?.stageEncrypted != nil { Button("New encrypted channel") { encryptedPresented = true } }
                         } label: {
                             Label("New conversation", systemImage: "square.and.pencil")
                         }
@@ -390,6 +399,15 @@ private struct WorkspaceDirectChatSearchEntry: ViewModifier {
                         guard channelPresented, result.route.scopeID == scopeID else { return }
                         pendingDestination = result
                         channelPresented = false
+                    }
+                }
+            }
+            .sheet(isPresented: $encryptedPresented, onDismiss: openPendingDestination) {
+                if let source, source.scopeID == scopeID {
+                    WorkspaceEncryptedChannelScreen(source: source, draft: encryptedDraft) { result in
+                        guard encryptedPresented, result.route.scopeID == scopeID else { return }
+                        pendingDestination = result
+                        encryptedPresented = false
                     }
                 }
             }
@@ -745,6 +763,179 @@ private struct WorkspaceChannelInviteScreen: View {
             guard active, !Task.isCancelled else { return }
             failure = error as? MobileDirectChatError ?? .Unavailable
             busy = false
+        }
+    }
+}
+
+/// Хранит выбранную незавершённую операцию между открытиями формы.
+@MainActor
+@Observable
+private final class WorkspaceEncryptedChannelDraft {
+    var operationID: String?
+    var name = ""
+    var description = ""
+    var members: Set<String> = []
+
+    /// Восстанавливает точные поля сохранённой Core операции.
+    func restore(_ operation: MobilePendingEncryptedChannel) {
+        operationID = operation.operationId
+        name = operation.name
+        description = operation.description
+        members = Set(operation.members)
+    }
+
+    /// Очищает форму после подтверждённого завершения или отказа.
+    func reset() {
+        operationID = nil
+        name = ""
+        description = ""
+        members = []
+    }
+}
+
+/// Выбирает участников и продолжает сохранённое создание защищённого канала.
+private struct WorkspaceEncryptedChannelScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    let source: WorkspaceDirectChatSource
+    let draft: WorkspaceEncryptedChannelDraft
+    let onOpen: (WorkspaceChatDestination) -> Void
+    @State private var peers: [WorkspaceDirectChatPeer] = []
+    @State private var pending: [MobilePendingEncryptedChannel] = []
+    @State private var query = ""
+    @State private var busy = false
+    @State private var loaded = false
+    @State private var directoryFailed = false
+    @State private var directoryLoaded = false
+    @State private var failed = false
+    @State private var stale = false
+    @State private var active = true
+    @State private var reload = UUID()
+
+    var body: some View {
+        @Bindable var draft = draft
+        NavigationStack {
+            Form {
+                if !loaded && !failed { ProgressView() }
+                if loaded {
+                    if draft.operationID == nil && !pending.isEmpty {
+                        Section("Unfinished creations") {
+                            ForEach(pending, id: \.operationId) { operation in
+                                Button(operation.name) { draft.restore(operation); failed = false }
+                            }
+                        }
+                    }
+                    Section {
+                        TextField("Channel name", text: $draft.name)
+                        TextField("Description (optional)", text: $draft.description, axis: .vertical)
+                    }
+                    .disabled(draft.operationID != nil)
+                    Section("Members") {
+                        if !directoryLoaded && !directoryFailed { ProgressView() }
+                        if directoryFailed && draft.operationID == nil {
+                            Button("Couldn’t load members. Try again.") { directoryFailed = false; reload = UUID() }
+                        }
+                        TextField("Find a member", text: $query)
+                        ForEach(peers.filter {
+                            query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)
+                                || ($0.email?.localizedCaseInsensitiveContains(query) ?? false)
+                        }) { peer in
+                            Button {
+                                if !draft.members.insert(peer.id).inserted { draft.members.remove(peer.id) }
+                            } label: {
+                                HStack {
+                                    Text(verbatim: peer.name)
+                                    Spacer()
+                                    if draft.members.contains(peer.id) { Image(systemName: "checkmark") }
+                                }
+                            }
+                            .accessibilityAddTraits(draft.members.contains(peer.id) ? .isSelected : [])
+                            .disabled(draft.operationID != nil)
+                        }
+                    }
+                }
+                if failed {
+                    Text(stale ? "This session is no longer available" : "Couldn’t confirm channel creation. Try again.")
+                    if !loaded && !stale { Button("Try again") { failed = false; reload = UUID() } }
+                }
+            }
+            .disabled(busy || stale)
+            .navigationTitle("New encrypted channel")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { active = false; dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(draft.operationID == nil ? "Create" : "Resume creation") { create() }
+                        .disabled(!loaded || busy || stale || (draft.operationID == nil && !directoryLoaded)
+                            || draft.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            .overlay { if busy { ProgressView() } }
+        }
+        .interactiveDismissDisabled(busy)
+        .task(id: reload) {
+            guard let loadPending = source.pendingEncrypted else { return }
+            do {
+                let operations = try await loadPending()
+                guard active, !Task.isCancelled else { return }
+                pending = operations
+                loaded = true
+            } catch {
+                guard active, !Task.isCancelled else { return }
+                stale = (error as? MobileDirectChatError) == .StaleSession
+                failed = true
+            }
+        }
+        .task(id: reload) {
+            do {
+                let directory = try await source.load()
+                guard active, !Task.isCancelled else { return }
+                peers = directory
+                directoryLoaded = true
+            } catch {
+                guard active, !Task.isCancelled else { return }
+                directoryFailed = true
+            }
+        }
+        .onDisappear { active = false }
+    }
+
+    /// Повторяет прежний UUID при неизвестном результате, сохраняя секреты в Core.
+    private func create() {
+        guard loaded, !busy, let stage = source.stageEncrypted, let create = source.createEncrypted else { return }
+        busy = true
+        failed = false
+        Task {
+            defer { busy = false }
+            do {
+                if draft.operationID == nil {
+                    let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let description = draft.description.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let id = try await stage(name, description, Array(draft.members))
+                    guard active, !Task.isCancelled else { return }
+                    draft.name = name
+                    draft.description = description
+                    draft.operationID = id
+                }
+                guard let id = draft.operationID else { return }
+                let result = try await create(id)
+                guard active, !Task.isCancelled,
+                      let stream = UUID(uuidString: result.streamId),
+                      let topic = UUID(uuidString: result.topicId) else {
+                    if active { failed = true }
+                    return
+                }
+                let name = draft.name
+                draft.reset()
+                onOpen(.init(route: .init(scopeID: source.scopeID, streamID: stream, topicID: topic), title: name))
+            } catch {
+                guard active, !Task.isCancelled else { return }
+                let error = error as? MobileDirectChatError
+                stale = error == .StaleSession
+                if error == .Rejected { draft.operationID = nil }
+                failed = true
+            }
         }
     }
 }

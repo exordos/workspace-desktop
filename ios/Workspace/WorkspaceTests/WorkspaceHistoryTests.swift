@@ -23,7 +23,7 @@ final class WorkspaceHistoryTests: XCTestCase {
         let owner = OwnerContext(accountId: "current", organizationId: "org", server: "https://example.test", projectId: "project", userId: "user")
         let expected = WorkspaceHistoryRoute(scopeID: route().scopeID, chatID: .init(rawValue: "chat"), expectedTopicID: UUID())
         func mobile(_ owner: OwnerContext, _ chat: String) -> MobileHistorySnapshot {
-            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, older: .end, rows: [], firstUnreadPosition: nil)
+            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, protectedChat: nil, older: .end, rows: [], firstUnreadPosition: nil)
         }
         let accepted = try XCTUnwrap(WorkspaceHistorySnapshot(mobile: mobile(owner, "chat"), expectedRoute: expected))
         XCTAssertEqual(accepted.route, expected)
@@ -41,6 +41,72 @@ final class WorkspaceHistoryTests: XCTestCase {
         feed.send(accepted)
         try await feed.waitUntilWaiting()
         XCTAssertEqual(model.status, .ready)
+    }
+
+    func testKeyRequestStateUsesExactKeyTopicAndRequest() async throws {
+        let feed = HistoryTestFeed()
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        var locked = row("locked")
+        locked.protection = .locked
+        locked.protectionKeyID = "key"
+        locked.protectionTopicID = "topic"
+        var request = row("request")
+        request.protection = .keyRequested
+        request.protectionKeyID = "key"
+        request.protectionTopicID = "topic"
+        request.keyRequestID = "request"
+        var rejection = row("rejection")
+        rejection.protection = .keyRejected
+        rejection.keyRequestID = "another-request"
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .encryptedLocked,
+                        rows: [locked, request, rejection], protectedChat: true))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayRows.first?.keyRequestState, .requested)
+        rejection.keyRequestID = "request"
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .encryptedLocked,
+                        rows: [locked, request, rejection], protectedChat: true))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayRows.first?.keyRequestState, .rejected)
+        request.protectionTopicID = "other-topic"
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .encryptedLocked,
+                        rows: [locked, request, rejection], protectedChat: true))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayRows.first?.keyRequestState, WorkspaceHistoryRow.KeyRequestState.none)
+    }
+
+    func testProtectedPanelRemainsAvailableAfterTemporaryFailure() async throws {
+        let calls = OSAllocatedUnfairLock(initialState: 0)
+        let protected = WorkspaceProtectedChatSource(
+            info: {
+                let count = calls.withLock { $0 += 1; return $0 }
+                if count == 1 { throw HistoryTestError.offline }
+                return MobileProtectedChatInfo(currentKeyId: "key", canRotate: false, keys: [], requests: [])
+            },
+            respond: { _, _ in [] }, rotate: { _ in }, remove: { _ in }, requestCurrent: {}
+        )
+        let feed = HistoryTestFeed(protectedChat: protected)
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .encryptedLocked,
+                        rows: [], protectedChat: true))
+        try await feed.waitUntilWaiting()
+        XCTAssertTrue(model.protectedAvailable)
+        await model.loadProtectedInfo()
+        XCTAssertTrue(model.protectedAvailable)
+        XCTAssertTrue(model.protectedInfoFailed)
+        await model.loadProtectedInfo()
+        XCTAssertEqual(model.protectedInfo?.currentKeyId, "key")
+        XCTAssertFalse(model.protectedInfoFailed)
+        feed.send(.init(route: route(), status: .accessLost, older: .end, composer: .unavailable, rows: []))
+        await task.value
+        XCTAssertFalse(model.protectedAvailable)
+        XCTAssertNil(model.protectedInfo)
+        XCTAssertFalse(model.protectedBusy)
     }
 
     func testReadReportChecksCurrentRowsAndCanBeWithdrawn() async throws {
@@ -462,17 +528,20 @@ private struct HistoryTestFeed: Sendable {
     let reportVisibleRows: @Sendable ([String]?) -> Void
     let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
     let receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource?
+    let protectedChat: WorkspaceProtectedChatSource?
 
     init(
         commands: HistoryTestCommands = HistoryTestCommands(),
         reportVisibleRows: @escaping @Sendable ([String]?) -> Void = { _ in },
         startUpload: WorkspaceAttachmentDraftModel.StartUpload? = nil,
-        receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource? = nil
+        receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource? = nil,
+        protectedChat: WorkspaceProtectedChatSource? = nil
     ) {
         self.commands = commands
         self.reportVisibleRows = reportVisibleRows
         self.startUpload = startUpload
         self.receivedAttachmentPreview = receivedAttachmentPreview
+        self.protectedChat = protectedChat
     }
 
     var source: WorkspaceHistorySource {
@@ -490,6 +559,7 @@ private struct HistoryTestFeed: Sendable {
                 loadOlder: { try await commands.loadOlder() },
                 retry: { await commands.retry() },
                 sendText: { await commands.sendText($0) },
+                protectedChat: protectedChat,
                 reportVisibleRows: reportVisibleRows,
                 toggleReaction: { await commands.toggleReaction($0, $1) },
                 startAttachmentUpload: startUpload,

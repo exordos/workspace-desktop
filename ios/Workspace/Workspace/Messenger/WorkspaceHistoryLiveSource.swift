@@ -40,6 +40,13 @@ extension WorkspaceHistorySource {
                     return (capabilities.canGrant, capabilities.canReject)
                 },
                 respondKey: { try await history.respondToKeyRequest(messageId: $0, grant: $1) },
+                protectedChat: .init(
+                    info: { try await history.protectedChatInfo() },
+                    respond: { try await history.respondProtectedRequests(ids: $0, grant: $1) },
+                    rotate: { try await history.rotateProtectedKey(expected: $0) },
+                    remove: { try await history.removeProtectedKey(id: $0) },
+                    requestCurrent: { try await history.requestCurrentProtectedKey() }
+                ),
                 textDraft: .init(
                     load: { draftIO.load($0) },
                     save: { draftIO.save($0, replySource: $1, $2) },
@@ -214,6 +221,7 @@ extension WorkspaceHistorySnapshot {
         case .encryptedReady: .encryptedReady
         case .encryptedLocked: .encryptedLocked
         }
+        protectedChat = mobile.protectedChat == true
         firstUnreadPosition = mobile.firstUnreadPosition.map { .init(token: $0.token, messageID: $0.messageId) }
         replyTopic = mobile.replyTopic
         rows = mobile.rows.map(WorkspaceHistoryRow.init(mobile:))
@@ -236,6 +244,10 @@ private extension WorkspaceHistoryRow {
         case .locked: .locked
         case .decrypted: .decrypted
         case .keyRequest: .keyRequest
+        case .keyRequested: .keyRequested
+        case .keyGranted: .keyGranted
+        case .keyRejected: .keyRejected
+        case .keyAnnounced: .keyAnnounced
         }
         self.init(
             id: mobile.id,
@@ -243,6 +255,9 @@ private extension WorkspaceHistoryRow {
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,
             protection: protection,
+            protectionKeyID: mobile.protectionKeyId,
+            protectionTopicID: mobile.protectionTopicId,
+            keyRequestID: mobile.keyRequestId,
             authorID: mobile.forwardAuthor,
             delivery: delivery,
             reactions: mobile.reactions.map {
