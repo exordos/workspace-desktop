@@ -720,14 +720,13 @@ private struct WorkspaceHistoryBubble: View {
             if showsTail {
                 WorkspaceHistoryBubbleTail(outgoing: outgoing)
                     .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
-                    .frame(width: 8, height: 12)
-                    .offset(x: outgoing ? 7.42 : -7.42, y: 12)
+                    .frame(width: WorkspaceHistoryBubbleTail.width, height: WorkspaceHistoryBubbleTail.height)
+                    .offset(x: outgoing ? WorkspaceHistoryBubbleTail.overlap : WorkspaceHistoryBubbleTail.width - 2 * WorkspaceHistoryBubbleTail.overlap)
                     .allowsHitTesting(false)
             }
         }
-        .padding(.bottom, showsTail ? 12 : 0)
-        .padding(.leading, showsTail && !outgoing ? 8 : 0)
-        .padding(.trailing, showsTail && outgoing ? 8 : 0)
+        .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
@@ -1068,6 +1067,13 @@ private struct WorkspaceMessageMenuButtonStyle: ButtonStyle {
 
 /// Рисует небольшой хвост пузыря по вектору из мобильного макета.
 private struct WorkspaceHistoryBubbleTail: Shape {
+    /// Ширина хвоста в точках.
+    static let width: CGFloat = 8
+    /// Высота хвоста в точках.
+    static let height: CGFloat = 12
+    /// Насколько хвост заходит внутрь пузыря.
+    static let overlap: CGFloat = 7.42
+
     let outgoing: Bool
 
     /// Строит зеркальный контур хвоста размером 8×12 pt.
@@ -1107,10 +1113,10 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
             return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: rect)
         }
         let bodyRect = CGRect(
-            x: outgoing ? 0 : 8,
+            x: outgoing ? 0 : WorkspaceHistoryBubbleTail.width,
             y: 0,
-            width: rect.width - 8,
-            height: rect.height - 12
+            width: rect.width - WorkspaceHistoryBubbleTail.width,
+            height: rect.height
         )
         var path = UnevenRoundedRectangle(
             topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
@@ -1119,10 +1125,10 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
             topTrailingRadius: WorkspaceMetrics.Chat.cornerRadius
         ).path(in: bodyRect)
         path.addPath(WorkspaceHistoryBubbleTail(outgoing: outgoing).path(in: CGRect(
-            x: outgoing ? bodyRect.maxX : 0,
-            y: bodyRect.maxY,
-            width: 8,
-            height: 12
+            x: outgoing ? bodyRect.maxX + WorkspaceHistoryBubbleTail.overlap - WorkspaceHistoryBubbleTail.width : bodyRect.minX + WorkspaceHistoryBubbleTail.width - 2 * WorkspaceHistoryBubbleTail.overlap,
+            y: bodyRect.maxY - WorkspaceHistoryBubbleTail.height,
+            width: WorkspaceHistoryBubbleTail.width,
+            height: WorkspaceHistoryBubbleTail.height
         )))
         return path
     }
