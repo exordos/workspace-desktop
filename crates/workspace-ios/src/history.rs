@@ -422,6 +422,7 @@ pub struct MobileHistorySnapshot {
     pub status: MobileHistoryStatus, // Состояние последнего запроса.
     pub reply_topic: Option<String>, // Тема, где ядро подтвердило отправку обычного ответа.
     pub composer: MobileComposerAvailability, // Разрешение Core на обычную отправку.
+    pub protected_chat: Option<bool>, // Последний режим из каталога, только для показа панели.
     pub older: MobileHistoryOlder, // Доступность предыдущей страницы.
     pub rows: Vec<MobileHistoryRow>, // Видимые сообщения в порядке от старых к новым.
     pub first_unread_position: Option<MobileFirstUnreadPosition>, // Цель прокрутки до подтверждения экраном.
@@ -543,6 +544,7 @@ impl Address {
             topic_id: self.scope.topic_id.map(|id| id.to_string()),
             status,
             reply_topic: None,
+            protected_chat: None,
             composer: if status == MobileHistoryStatus::Loading {
                 MobileComposerAvailability::Checking
             } else {
@@ -754,6 +756,7 @@ impl MobileHistorySubscription {
             updates,
             busy: Arc::clone(&busy),
             window: None,
+            protected_chat: None,
             first_unread_position: None,
             previous_first_unread_window: None,
             next_position_token: 0,
@@ -1342,6 +1345,7 @@ struct Worker {
     busy: Arc<Mutex<bool>>, // Синхронизирует принятие команды с публикацией результата.
     media_access: Option<MediaAccess>, // Допуск от последнего подтверждённого открытия.
     window: Option<HistoryWindow>, // Последнее подтверждённое окно Core.
+    protected_chat: Option<bool>, // Последний режим из каталога для показа панели.
     first_unread_position: Option<MobileFirstUnreadPosition>, // Цель до подтверждения экраном.
     previous_first_unread_window: Option<(HistoryWindow, Option<MediaAccess>)>, // Окно для отмены незавершённого перехода.
     next_position_token: u64, // Номер следующего перехода в этой подписке.
@@ -1487,6 +1491,7 @@ impl Worker {
         let mut retries = 0;
         let mut retry_at = None;
         let mut catalog_changes = self.services.folders.subscribe();
+        self.refresh_protected_chat();
         let mut key_changes = self.address.encryption.subscribe();
         loop {
             let opening = matches!(request, Request::Latest);
@@ -1576,7 +1581,10 @@ impl Worker {
                         retry_at = None;
                         break Request::CatchUp;
                     }
-                    Ok(()) = catalog_changes.changed() => self.refresh(status, availability),
+                    Ok(()) = catalog_changes.changed() => {
+                        self.refresh_protected_chat();
+                        self.refresh(status, availability);
+                    },
                     _ = key_changes.recv() => {
                         availability = self.check_composer(status).await;
                     },
@@ -1906,6 +1914,16 @@ impl Worker {
         AttachmentTransfer::commit_group(&attachment, address, &target, markdown, save)
     }
 
+    /// Обновляет подсказку интерфейсу при изменении каталога.
+    fn refresh_protected_chat(&mut self) {
+        self.protected_chat = self.services.source.cached_chat_encryption(
+            &self.services.sync,
+            &self.address.owner,
+            self.address.generation,
+            self.address.scope.stream_id,
+        );
+    }
+
     /// Читает очередь перед историей, чтобы подтверждение между чтениями не оставило дубль.
     fn snapshot(
         &mut self,
@@ -1914,9 +1932,11 @@ impl Worker {
     ) -> MobileHistorySnapshot {
         let address = &self.address;
         let sync = &self.services.sync;
+        let protected_chat = self.protected_chat;
         let Some(window) = &mut self.window else {
             let mut snapshot = address.snapshot(status, None);
             snapshot.composer = availability;
+            snapshot.protected_chat = protected_chat;
             return snapshot;
         };
         let outbox = sync
@@ -1936,6 +1956,7 @@ impl Worker {
             *window = refreshed;
         }
         let mut snapshot = address.snapshot(status, Some(window));
+        snapshot.protected_chat = protected_chat;
         snapshot.composer = availability;
         snapshot.first_unread_position = self.first_unread_position.clone();
         if availability == MobileComposerAvailability::Ready {
