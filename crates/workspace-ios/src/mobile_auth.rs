@@ -204,8 +204,21 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<(), SessionError> {
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        Ok(auth.save_preferred_account(&owner.into(), SessionGeneration(generation))?)
+        let state = self.state.lock().unwrap();
+        let profile = state.as_ref().ok_or(SessionError::Closed)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        profile.auth.save_preferred_account(&owner, generation)?;
+        if let Some(history) = &profile.history {
+            history.encryption.select_session(Some(
+                workspace_core::messenger::encryption::EncryptionSession {
+                    owner,
+                    generation,
+                    device_id: history.device_id,
+                },
+            ));
+        }
+        Ok(())
     }
 
     /// После выхода заполняет пустой выбор активным входом и возвращает итоговый ID.
@@ -214,9 +227,22 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<String, SessionError> {
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        let account_id =
-            auth.save_fallback_account(&owner.into(), SessionGeneration(generation))?;
+        let state = self.state.lock().unwrap();
+        let profile = state.as_ref().ok_or(SessionError::Closed)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let account_id = profile.auth.save_fallback_account(&owner, generation)?;
+        if account_id == owner.account_id
+            && let Some(history) = &profile.history
+        {
+            history.encryption.select_session(Some(
+                workspace_core::messenger::encryption::EncryptionSession {
+                    owner,
+                    generation,
+                    device_id: history.device_id,
+                },
+            ));
+        }
         Ok(account_id.0)
     }
 
@@ -678,6 +704,18 @@ impl MobileAuth {
 
     /// Завершает указанное поколение. При LogoutPending повторите со свежим снимком SigningOut.
     pub async fn logout(&self, owner: OwnerContext, generation: u64) -> Result<(), SessionError> {
+        {
+            let state = self.state.lock().unwrap();
+            if let Some(profile) = state.as_ref() {
+                let owner_core: workspace_core::context::OwnerContext = owner.clone().into();
+                if profile.auth.preferred_account().ok().flatten().as_ref()
+                    == Some(&owner_core.account_id)
+                    && let Some(history) = &profile.history
+                {
+                    history.encryption.select_session(None);
+                }
+            }
+        }
         let auth = self.auth().ok_or(SessionError::Closed)?;
         on_worker(move || auth.logout_generation(&owner.into(), SessionGeneration(generation)))
             .await
@@ -689,6 +727,9 @@ impl MobileAuth {
     pub fn close(&self) {
         let state = self.state.lock().unwrap().take();
         if let Some(state) = state {
+            if let Some(history) = &state.history {
+                history.encryption.select_session(None);
+            }
             for subscription in state
                 .history_subscriptions
                 .into_iter()
@@ -765,7 +806,15 @@ fn open_system_profile(
     let accounts = JsonAccountStore::open(&profile).map_err(|_| SessionError::Storage)?;
     let storage =
         Storage::open(profile.join("messenger.sqlite3")).map_err(|_| SessionError::Storage)?;
-    let source = MessengerSource::new().map_err(|_| SessionError::WorkerUnavailable)?;
+    let device_id = crate::chat_keys::device_id(&profile).map_err(|_| SessionError::Storage)?;
+    let encryption = Arc::new(
+        workspace_core::messenger::encryption::MessageEncryption::new(Arc::new(
+            crate::chat_keys::keychain(),
+        )),
+    );
+    let source = MessengerSource::new()
+        .map_err(|_| SessionError::WorkerUnavailable)?
+        .with_chat_encryption(encryption.clone(), device_id);
     let auth = Auth::new(
         Arc::new(WorkspaceIamHttp::new()),
         Arc::new(accounts),
@@ -785,13 +834,20 @@ fn open_system_profile(
     let realtime = Runtime::new(sync.clone(), vec![source.clone()])
         .map_err(|_| SessionError::WorkerUnavailable)?;
     let folders = source.folders(Arc::clone(&storage));
-    let runtime = ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime)?;
+    let runtime = ProfileRuntime::start(
+        auth.clone(),
+        source.catalog(storage),
+        realtime,
+        Some((source.clone(), sync.clone(), encryption.clone())),
+    )?;
     let read_executor = Some(runtime.executor.clone());
     Ok((
         auth,
         runtime,
         HistoryServices {
             read_executor,
+            encryption,
+            device_id,
             previews: Some(Arc::new(previews)),
             source,
             sync,

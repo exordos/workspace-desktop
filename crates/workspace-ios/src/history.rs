@@ -29,6 +29,7 @@ use workspace_core::{
     context::{OwnerContext as CoreOwnerContext, SessionGeneration},
     messenger::{
         MessengerSource,
+        encryption::{EncryptionActivation, EncryptionSession, MessageEncryption},
         folders::Folders,
         history::{MediaAccess, OpenHistoryError},
         message_actions::{history_delete_target, is_plain_edit_candidate},
@@ -93,9 +94,11 @@ pub enum MobileHistoryDirection {
 /// Доступность ввода открытого текста для точного адреса подписки.
 #[derive(uniffi::Enum, Clone, Copy, Eq, PartialEq)]
 pub enum MobileComposerAvailability {
-    Checking,    // Core ещё проверяет назначение.
-    Ready,       // Core разрешил обычный текст для точной темы.
-    Unavailable, // Core не подтвердил обычную отправку.
+    Checking,        // Core ещё проверяет назначение.
+    Ready,           // Core разрешил обычный текст для точной темы.
+    Unavailable,     // Core не подтвердил обычную отправку.
+    EncryptedReady,  // Core подтвердил защищённую отправку.
+    EncryptedLocked, // Для защищённой отправки нужен доступный ключ.
 }
 
 /// Доставка обычной строки в списке сообщений.
@@ -199,6 +202,9 @@ fn multiple_quote_blocks(
 #[derive(uniffi::Record, Clone, Eq, PartialEq)]
 pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
+    pub protection: MobileMessageProtection,                 // Доступность защищённого тела.
+    pub protection_key_id: Option<String>,                   // Точное поколение для запроса ключа.
+    pub protection_topic_id: Option<String>,                 // Тема исходного сообщения.
     pub body: String,                    // Исходный текст для действий с сообщением.
     pub render_body: Option<String>,     // Текст для показа без ссылок, заменённых карточками.
     pub sent_at: String,                 // Серверное время в UTC, пустая строка до подтверждения.
@@ -223,7 +229,81 @@ impl MobileHistoryRow {
     /// Преобразует серверное сообщение в видимую строку обычного текста.
     fn confirmed(row: &HistoryMessage, address: &Address) -> Option<Self> {
         let own_user = address.owner.user_id.parse().ok();
-        let body = row.body.markdown()?;
+        let decrypted;
+        let (body, protection, protection_key_id, protection_topic_id) = match &row.body {
+            workspace_core::storage::MessageBody::Markdown(body) => {
+                (body.as_str(), MobileMessageProtection::Plain, None, None)
+            }
+            workspace_core::storage::MessageBody::Encrypted { key_id, ciphertext } => {
+                let access = address.activation.as_ref().and_then(|activation| {
+                    address
+                        .encryption
+                        .prepare(activation, row.stream_id, *key_id)
+                        .ok()
+                        .and_then(|prepared| {
+                            address.encryption.accept(prepared.decrypt(ciphertext)).ok()
+                        })
+                });
+                decrypted = access.and_then(|access| access.with_body(str::to_owned));
+                let protection = if decrypted.is_some() {
+                    MobileMessageProtection::Decrypted
+                } else {
+                    MobileMessageProtection::Locked
+                };
+                (
+                    decrypted.as_deref().unwrap_or(""),
+                    protection,
+                    Some(key_id.to_string()),
+                    Some(row.topic_id.to_string()),
+                )
+            }
+            workspace_core::storage::MessageBody::KeyService {
+                payload:
+                    workspace_core::storage::KeyServicePayload::Request {
+                        key_uuid,
+                        device_name,
+                        ..
+                    },
+                ..
+            } => (
+                device_name.as_str(),
+                MobileMessageProtection::KeyRequest,
+                Some(key_uuid.to_string()),
+                Some(row.topic_id.to_string()),
+            ),
+            _ => return None,
+        };
+        // Защищённое тело показываем только в строке. Обычные действия могут сохранить его копию.
+        if protection != MobileMessageProtection::Plain {
+            return Some(Self {
+                id: row.id.to_string(),
+                protection,
+                protection_key_id,
+                protection_topic_id,
+                body: body.to_owned(),
+                render_body: None,
+                sent_at: row.metadata.created_at.as_str().to_owned(),
+                direction: if own_user.is_some() && row.metadata.author_id == own_user {
+                    MobileHistoryDirection::Outgoing
+                } else {
+                    MobileHistoryDirection::Incoming
+                },
+                delivery: MobileHistoryDelivery::Confirmed,
+                reactions: Vec::new(),
+                received_attachments: Vec::new(),
+                unread: false,
+                editable: false,
+                deletable: false,
+                copy_link: false,
+                forward_topic: None,
+                forward_author: None,
+                forward_card: None,
+                reply_topic: None,
+                quote: None,
+                quote_blocks: None,
+                updated_at: None,
+            });
+        }
         let attachments = received_attachments::references(row, address);
         let native = row.metadata.native_source != Some(false);
         let quote = native
@@ -240,6 +320,9 @@ impl MobileHistoryRow {
             .flatten();
         Some(Self {
             id: row.id.to_string(),
+            protection,
+            protection_key_id,
+            protection_topic_id,
             body: body.to_owned(),
             render_body,
             sent_at: row.metadata.created_at.as_str().to_owned(),
@@ -279,6 +362,22 @@ impl MobileHistoryRow {
                 .map(|time| time.as_str().to_owned()),
         })
     }
+}
+
+/// Состояние тела сообщения без раскрытия ключей.
+#[derive(uniffi::Enum, Clone, Copy, Eq, PartialEq)]
+pub enum MobileMessageProtection {
+    Plain,      // Обычное сообщение.
+    Locked,     // Ключ или доступ к нему отсутствует.
+    Decrypted,  // Core разрешил показать защищённое тело.
+    KeyRequest, // Запрос ключа другого устройства.
+}
+
+/// Разрешённые Core действия с запросом ключа.
+#[derive(uniffi::Record)]
+pub struct MobileKeyCapabilities {
+    pub can_grant: bool,  // Можно выдать ключ.
+    pub can_reject: bool, // Можно отклонить запрос.
 }
 
 /// Полное видимое состояние окна одного личного чата или темы.
@@ -338,7 +437,9 @@ impl std::error::Error for MobileHistoryError {}
 #[derive(Clone)]
 pub(crate) struct HistoryServices {
     pub(crate) source: Arc<MessengerSource>, // Общий источник REST для каталога и истории.
-    pub(crate) sync: Arc<CoreSync>,          // Тот же Auth и файл SQLite, что использует каталог.
+    pub(crate) encryption: Arc<workspace_core::messenger::encryption::MessageEncryption>, // Ключи текущего профиля.
+    pub(crate) device_id: Uuid,     // Постоянный идентификатор установки.
+    pub(crate) sync: Arc<CoreSync>, // Тот же Auth и файл SQLite, что использует каталог.
     pub(crate) previews: Option<Arc<preview_directory::PreviewDirectory>>, // Каталог копий, если включён локальный кэш.
     pub(crate) read_executor: Option<tokio::runtime::Handle>, // Живёт вместе с профилем.
     pub(crate) folders: Folders, // Активный каталог и папки из того же файла SQLite.
@@ -346,9 +447,11 @@ pub(crate) struct HistoryServices {
 
 /// Адрес одного подтверждённого входа и точной области истории.
 struct Address {
-    owner: CoreOwnerContext,             // Полный контекст владельца из Auth.
-    generation: SessionGeneration,       // Поколение на момент открытия.
-    scope: HistoryScope,                 // Личный чат или стрим с точной темой.
+    encryption: Arc<MessageEncryption>, // Общий менеджер ключей профиля.
+    activation: Option<EncryptionActivation>, // Разрешение только на выбранный вход.
+    owner: CoreOwnerContext,            // Полный контекст владельца из Auth.
+    generation: SessionGeneration,      // Поколение на момент открытия.
+    scope: HistoryScope,                // Личный чат или стрим с точной темой.
     expected_direct_topic: Option<Uuid>, // Тема упоминания, которую каталог должен подтверждать для лички.
     folders: Option<Folders>,            // Источник активного каталога для окна темы.
 }
@@ -447,6 +550,7 @@ struct SendText {
 #[derive(Default)]
 struct Composer {
     target: Option<CurrentPlainSendTarget>, // Разрешение Core на ввод в текущем окне.
+    encrypted_topic: Option<Uuid>,          // Тема защищённой отправки, подтверждённая Core.
     cached_draft_denied: bool,              // Сервер отказал, локального каталога недостаточно.
     closed: bool,                           // Окно закрылось. Новая запись в очередь запрещена.
 }
@@ -481,6 +585,64 @@ pub struct MobileHistorySubscription {
 }
 
 impl MobileHistorySubscription {
+    /// Находит адрес запроса только в подтверждённом снимке этого окна.
+    fn key_target(
+        &self,
+        message_id: &str,
+        protection: MobileMessageProtection,
+    ) -> Result<
+        (
+            EncryptionActivation,
+            workspace_core::messenger::encryption::key_exchange::KeyRequestTarget,
+            Uuid,
+        ),
+        MobileHistoryError,
+    > {
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if *self.close.borrow() || !self.address.visible(&self.auth) {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let activation = self
+            .address
+            .activation
+            .clone()
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if !self.address.encryption.is_active(&activation) {
+            return Err(MobileHistoryError::SessionUnavailable);
+        }
+        let snapshots = self.snapshots.borrow();
+        let row = snapshots
+            .rows
+            .iter()
+            .find(|row| row.id == message_id && row.protection == protection)
+            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        let key_id = row
+            .protection_key_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        let topic_id = row
+            .protection_topic_id
+            .as_deref()
+            .and_then(|id| id.parse().ok())
+            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        let id = row
+            .id
+            .parse()
+            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+        Ok((
+            activation,
+            workspace_core::messenger::encryption::key_exchange::KeyRequestTarget {
+                stream_id: self.address.scope.stream_id,
+                topic_id,
+                key_id,
+            },
+            id,
+        ))
+    }
+
     /// Привязывает историю к подтверждённому входу и запускает первый запрос.
     pub(crate) fn open(
         auth: &Auth,
@@ -504,7 +666,25 @@ impl MobileHistorySubscription {
             .map(str::parse)
             .transpose()
             .map_err(|_| MobileHistoryError::InvalidTopic)?;
+        let activation = auth
+            .preferred_account()
+            .ok()
+            .flatten()
+            .filter(|id| id == &owner.account_id)
+            .and_then(|_| {
+                auth.with_confirmed_generation(&owner, generation, || {
+                    services.encryption.select_session(Some(EncryptionSession {
+                        owner: owner.clone(),
+                        generation,
+                        device_id: services.device_id,
+                    }))
+                })
+                .ok()
+                .flatten()
+            });
         let address = Arc::new(Address {
+            encryption: services.encryption.clone(),
+            activation,
             owner,
             generation,
             scope,
@@ -742,6 +922,102 @@ impl MobileHistorySubscription {
 
 #[uniffi::export]
 impl MobileHistorySubscription {
+    /// Проверяет доступные действия для запроса ключа в текущем окне.
+    pub async fn key_request_capabilities(
+        &self,
+        message_id: String,
+    ) -> Result<MobileKeyCapabilities, MobileHistoryError> {
+        use workspace_core::messenger::encryption::key_exchange::KeyExchange;
+        let (activation, target, id) =
+            self.key_target(&message_id, MobileMessageProtection::KeyRequest)?;
+        let exchange = KeyExchange::new(
+            self.services.source.clone(),
+            self.services.sync.clone(),
+            self.services.encryption.clone(),
+        );
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let caps = executor
+            .spawn(async move {
+                exchange
+                    .key_reply_capabilities(&activation, target, id)
+                    .await
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+        Ok(MobileKeyCapabilities {
+            can_grant: caps.can_grant,
+            can_reject: caps.can_reject,
+        })
+    }
+
+    /// Публикует запрос точного отсутствующего ключа через Core.
+    pub async fn request_key(&self, message_id: String) -> Result<(), MobileHistoryError> {
+        use workspace_core::messenger::encryption::key_exchange::KeyExchange;
+        let (activation, target, _) =
+            self.key_target(&message_id, MobileMessageProtection::Locked)?;
+        let exchange = KeyExchange::new(
+            self.services.source.clone(),
+            self.services.sync.clone(),
+            self.services.encryption.clone(),
+        );
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        executor
+            .spawn(async move {
+                exchange
+                    .request_key(&activation, target, "Workspace iOS")
+                    .await
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+            .map(|_| ())
+            .map_err(|_| MobileHistoryError::MessageUnavailable)
+    }
+
+    /// Отвечает на подтверждённый запрос. Core повторно проверяет права и устройство.
+    pub async fn respond_to_key_request(
+        &self,
+        message_id: String,
+        grant: bool,
+    ) -> Result<(), MobileHistoryError> {
+        use workspace_core::messenger::encryption::key_exchange::{KeyExchange, KeyRequestOutcome};
+        let (activation, target, id) =
+            self.key_target(&message_id, MobileMessageProtection::KeyRequest)?;
+        let exchange = KeyExchange::new(
+            self.services.source.clone(),
+            self.services.sync.clone(),
+            self.services.encryption.clone(),
+        );
+        let outcome = if grant {
+            KeyRequestOutcome::Granted
+        } else {
+            KeyRequestOutcome::Rejected
+        };
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        executor
+            .spawn(async move {
+                exchange
+                    .respond_to_key_request(&activation, target, id, outcome)
+                    .await
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+            .map(|_| ())
+            .map_err(|_| MobileHistoryError::MessageUnavailable)
+    }
+
     /// Ждёт новый снимок. После отзыва передаёт пустое состояние, после закрытия возвращает None.
     pub async fn next(&self) -> Option<MobileHistorySnapshot> {
         let mut closed = self.close.subscribe();
@@ -762,8 +1038,12 @@ impl MobileHistorySubscription {
         reader.first = false;
         let snapshot = self
             .address
-            .visible(&self.auth)
-            .then(|| {
+            .activation
+            .as_ref()
+            .is_none_or(|activation| self.address.encryption.is_active(activation))
+            .then_some(())
+            .and_then(|_| self.address.visible(&self.auth).then_some(()))
+            .map(|_| {
                 self.address
                     .confirmed(&self.auth, || reader.snapshots.borrow_and_update().clone())
             })
@@ -890,6 +1170,37 @@ impl MobileHistorySubscription {
     pub async fn send_text(&self, markdown: String) -> Result<String, MobileHistoryError> {
         if markdown.trim().is_empty() {
             return Err(MobileHistoryError::InvalidMessage);
+        }
+        let encrypted_topic = self.composer.lock().unwrap().encrypted_topic;
+        if let Some(topic) = encrypted_topic {
+            let activation = self
+                .address
+                .activation
+                .as_ref()
+                .ok_or(MobileHistoryError::ComposerUnavailable)?;
+            self.address
+                .confirmed(&self.auth, || ())
+                .ok_or(MobileHistoryError::SessionUnavailable)?;
+            if !self.address.visible(&self.auth) {
+                return Err(MobileHistoryError::ConversationUnavailable);
+            }
+            let result = self
+                .services
+                .source
+                .prepare_encrypted_send_to_expected(
+                    &self.services.sync,
+                    activation,
+                    self.address.scope,
+                    topic,
+                    markdown,
+                )
+                .await
+                .map(|saved| saved.public_id.to_string())
+                .map_err(|_| MobileHistoryError::QueueWriteFailed);
+            if result.is_ok() {
+                self.foreground.send_replace(());
+            }
+            return result;
         }
         self.request_send(markdown, Vec::new(), None, None).await
     }
@@ -1113,6 +1424,7 @@ impl Worker {
         let mut retries = 0;
         let mut retry_at = None;
         let mut catalog_changes = self.services.folders.subscribe();
+        let mut key_changes = self.address.encryption.subscribe();
         loop {
             let opening = matches!(request, Request::Latest);
             let result = match request {
@@ -1202,6 +1514,9 @@ impl Worker {
                         break Request::CatchUp;
                     }
                     Ok(()) = catalog_changes.changed() => self.refresh(status, availability),
+                    _ = key_changes.recv() => {
+                        availability = self.check_composer(status).await;
+                    },
                     next = commands.recv() => match next {
                         Some(Command::FirstUnread(reply)) => {
                             let result = self.first_unread_anchor().await.map(|result| result.map(|(id, _, _)| id));
@@ -1391,8 +1706,25 @@ impl Worker {
     async fn check_composer(&mut self, status: MobileHistoryStatus) -> MobileComposerAvailability {
         use workspace_core::messenger::send::DirectSendError;
         let target = self.resolve_target().await;
+        let encrypted = if matches!(&target, Err(DirectSendError::EncryptionUnavailable)) {
+            if let Some(activation) = self.address.activation.as_ref() {
+                self.services
+                    .source
+                    .encrypted_send_key(&self.services.sync, activation, self.address.scope)
+                    .await
+                    .ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let availability = if target.is_ok() {
             MobileComposerAvailability::Ready
+        } else if encrypted.is_some() {
+            MobileComposerAvailability::EncryptedReady
+        } else if matches!(&target, Err(DirectSendError::EncryptionUnavailable)) {
+            MobileComposerAvailability::EncryptedLocked
         } else {
             MobileComposerAvailability::Unavailable
         };
@@ -1404,6 +1736,7 @@ impl Worker {
                     | DirectSendError::EncryptionUnavailable
                     | DirectSendError::TopicUnavailable)
             );
+            composer.encrypted_topic = encrypted.map(|target| target.topic_id);
             composer.target = target.ok();
         }
         let snapshot = self.snapshot(status, availability);
@@ -1616,13 +1949,52 @@ impl Worker {
         }
         let supports_quote = snapshot.reply_topic.is_some();
         snapshot.rows.extend(outbox.into_iter().filter_map(|entry| {
-            let body = entry.snapshot.body.markdown()?;
+            let decrypted;
+            let (body, protection, protection_key_id, protection_topic_id) = match &entry
+                .snapshot
+                .body
+            {
+                workspace_core::storage::PreparedSendBody::Markdown(body) => {
+                    (body.as_str(), MobileMessageProtection::Plain, None, None)
+                }
+                workspace_core::storage::PreparedSendBody::Encrypted {
+                    key_id, ciphertext, ..
+                } => {
+                    decrypted = address
+                        .activation
+                        .as_ref()
+                        .and_then(|activation| {
+                            address
+                                .encryption
+                                .prepare(activation, address.scope.stream_id, *key_id)
+                                .ok()
+                        })
+                        .and_then(|prepared| {
+                            address.encryption.accept(prepared.decrypt(ciphertext)).ok()
+                        })
+                        .and_then(|access| access.with_body(str::to_owned));
+                    let protection = if decrypted.is_some() {
+                        MobileMessageProtection::Decrypted
+                    } else {
+                        MobileMessageProtection::Locked
+                    };
+                    (
+                        decrypted.as_deref().unwrap_or(""),
+                        protection,
+                        Some(key_id.to_string()),
+                        None,
+                    )
+                }
+            };
             let id = entry.snapshot.public_id.to_string();
             if !ids.insert(id.clone()) {
                 return None;
             }
             Some(MobileHistoryRow {
                 id,
+                protection,
+                protection_key_id,
+                protection_topic_id,
                 body: body.to_owned(),
                 render_body: None,
                 sent_at: String::new(),
@@ -1636,9 +2008,11 @@ impl Worker {
                 copy_link: false,
                 forward_topic: None,
                 forward_author: None,
-                forward_card: MobileForwardCard::from_markdown(body),
+                forward_card: (protection == MobileMessageProtection::Plain)
+                    .then(|| MobileForwardCard::from_markdown(body))
+                    .flatten(),
                 reply_topic: None,
-                quote: supports_quote
+                quote: (supports_quote && protection == MobileMessageProtection::Plain)
                     .then(|| MobileQuoteHeader::from_markdown(body))
                     .flatten(),
                 quote_blocks: None,

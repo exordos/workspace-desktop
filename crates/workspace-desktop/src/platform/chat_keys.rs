@@ -106,7 +106,13 @@ impl ProfileChatKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workspace_core::messenger::encryption::{ChatKeyAddress, ChatKeyStore, GroupKey};
+    use workspace_core::{
+        context::OwnerContext,
+        messenger::encryption::{
+            ChatKeyAddress, ChatKeyStore, GroupKey,
+            key_exchange::{KeyRequestCompletion, KeyRequestOutcome, StoredKeyRequest},
+        },
+    };
 
     /// Сохраняет UUID через повторное открытие профиля и отделяет другой профиль.
     #[test]

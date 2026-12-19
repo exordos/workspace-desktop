@@ -3,6 +3,8 @@
 mod activity;
 mod calendar;
 mod catalog;
+#[cfg(target_os = "ios")]
+mod chat_keys;
 mod direct_chat;
 mod folders;
 mod history;
@@ -36,9 +38,10 @@ pub use history::{
     MobileFileGalleryPage, MobileForwardCard, MobileForwardChat, MobileForwardTopic,
     MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder,
     MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription,
-    MobileMessageReaction, MobileQuoteHeader, MobileReactionToggle, MobileReceivedAttachment,
-    MobileReceivedAttachmentError, MobileReceivedAttachmentKind, MobileReceivedAttachmentLease,
-    MobileTextDraft, MobileTextDraftVersion, mobile_attachment_max_bytes,
+    MobileKeyCapabilities, MobileMessageProtection, MobileMessageReaction, MobileQuoteHeader,
+    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
+    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, MobileTextDraft,
+    MobileTextDraftVersion, mobile_attachment_max_bytes,
 };
 pub use incoming_links::MobileWorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};

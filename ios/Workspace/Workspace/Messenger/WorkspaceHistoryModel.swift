@@ -61,10 +61,15 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
         case rejected
     }
 
+    enum Protection: Equatable, Sendable {
+        case plain, locked, decrypted, keyRequest
+    }
+
     let id: String
     let body: String
     let sentAt: Date?
     let direction: Direction
+    var protection: Protection = .plain
     var authorID: String? = nil
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
@@ -83,7 +88,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
 
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.
     func actions(in route: WorkspaceHistoryRoute, enabled: Bool) -> WorkspaceMessageActions? {
-        guard delivery == .confirmed else { return nil }
+        guard delivery == .confirmed, protection == .plain else { return nil }
         return .init(
             target: .init(route: route, messageID: id),
             reactions: reactions,
@@ -133,6 +138,9 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
+    var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
+    var respondKey: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
     var textDraft: WorkspaceTextDraftSource? = nil
     var reportVisibleRows: @Sendable ([String]?) -> Void = { _ in }
     var openFirstUnread: (@Sendable () async throws -> String?)? = nil
@@ -362,13 +370,39 @@ final class WorkspaceHistoryModel {
     /// Передаёт текст ядру через активную подписку на точный маршрут.
     func sendText(_ markdown: String) async throws -> String {
         guard let subscription, let observation = currentObservation, accepts(observation),
-              composer.availability == .ready else { throw WorkspaceTextComposerFailure.unavailable }
+              composer.availability.canType else { throw WorkspaceTextComposerFailure.unavailable }
         return try await subscription.sendText(markdown)
     }
 
     /// Использует текущий статус подписки, чтобы старые строки не давали доступ к командам.
     func actions(for row: WorkspaceHistoryRow) -> WorkspaceMessageActions? {
         row.actions(in: route, enabled: status == .ready)
+    }
+
+    /// Запрашивает ключ только для строки текущего экрана.
+    func requestKey(_ id: String) async {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .locked }),
+              let subscription else { return }
+        do { try await subscription.requestKey(id) }
+        catch { actionFailure = .failed }
+    }
+
+    /// Проверяет права на ответ через Core.
+    func keyCapabilities(_ id: String) async -> (Bool, Bool) {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .keyRequest }),
+              let subscription, let observation = currentObservation, accepts(observation) else { return (false, false) }
+        let capabilities = (try? await subscription.keyCapabilities(id)) ?? (false, false)
+        guard accepts(observation), status == .ready,
+              rows.contains(where: { $0.id == id && $0.protection == .keyRequest }) else { return (false, false) }
+        return capabilities
+    }
+
+    /// Отправляет выбранное пользователем решение через Core.
+    func respondKey(_ id: String, grant: Bool) async {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .keyRequest }),
+              let subscription else { return }
+        do { try await subscription.respondKey(id, grant) }
+        catch { actionFailure = .failed }
     }
 
     /// Предлагает пересылку для актуальной подтверждённой строки.

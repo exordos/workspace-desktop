@@ -123,7 +123,8 @@ async fn closing_profile_or_revoking_session_ends_catalog_read() {
     let storage = Arc::new(Storage::in_memory().unwrap());
     let realtime =
         Runtime::new(Arc::new(Sync::new(auth.clone(), storage.clone())), vec![]).unwrap();
-    let worker = ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime).unwrap();
+    let worker =
+        ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime, None).unwrap();
     let mobile = MobileAuth::with_profile(auth.clone(), Some(worker), None);
     let owner = sign_in(&auth, "alice");
     let generation = auth.snapshot()[0].generation.0;

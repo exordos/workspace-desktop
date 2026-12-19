@@ -30,6 +30,9 @@ private struct WorkspaceHistoryContent: View {
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
+    @State private var keyRequestID: String?
+    @State private var keyCanGrant = false
+    @State private var keyCanReject = false
     @State private var positionTask: Task<Void, Never>?
     @State private var positioning = false
     @State private var viewportRevision = UUID()
@@ -43,6 +46,51 @@ private struct WorkspaceHistoryContent: View {
         let attempt = model.attempt
         let command = model.command
 
+        timelineWithPresentations
+        .onAppear { appeared = true }
+        .onDisappear {
+            model.closeQuoteSource()
+            showingFiles = false
+            forwardRequest = nil
+            deleteConfirmation = nil
+            messageMenu = nil
+            reactionPickerActions = nil
+            showingReactionPicker = false
+            appeared = false
+            clipboardActive = false
+            clipboardEpoch = UUID()
+            visibleIDs = []
+            model.reportVisibleRows(nil)
+        }
+        .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
+            clipboardActive = active
+            clipboardEpoch = UUID()
+            if !active {
+                model.closeQuoteSource()
+                model.composer.clearProtectedInput()
+                keyRequestID = nil
+                showingFiles = false
+                messageMenu = nil
+            }
+        }
+        .onChange(of: model.status) { _, status in
+            if status != .ready { showingFiles = false; messageMenu = nil }
+        }
+        .onChange(of: deleteConfirmationAvailable) { _, available in
+            if !available { deleteConfirmation = nil }
+        }
+        .onChange(of: model.firstUnreadPosition) { _, position in
+            positionFirstUnread(position)
+        }
+        .onChange(of: readableRows, initial: true) { _, ids in
+            model.reportVisibleRows(ids)
+        }
+        .task(id: attempt) { await model.observe(attempt: attempt) }
+        .task(id: command) { await runCommand() }
+    }
+
+    /// Подключает окна и диалоги к истории.
+    private var timelineWithPresentations: some View {
         timelineContent
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
@@ -124,6 +172,9 @@ private struct WorkspaceHistoryContent: View {
         } message: { _ in
             Text("This deletes the message for everyone. It can’t be undone.")
         }
+        .confirmationDialog("Key request", isPresented: keyRequestPresented, titleVisibility: .visible) {
+            keyRequestActions
+        }
         .sheet(item: $forwardRequest) { request in
             WorkspaceForwardPicker(request: request, isCurrent: {
                 forwardRequest?.id == request.id && appeared && activeTab && model.canForward(request.messageID)
@@ -135,40 +186,38 @@ private struct WorkspaceHistoryContent: View {
             if allowed == false { forwardRequest = nil }
         }
         .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
-        .onAppear { appeared = true }
-        .onDisappear {
-            model.closeQuoteSource()
-            showingFiles = false
-            forwardRequest = nil
-            deleteConfirmation = nil
-            messageMenu = nil
-            reactionPickerActions = nil
-            showingReactionPicker = false
-            appeared = false
-            clipboardActive = false
-            clipboardEpoch = UUID()
-            visibleIDs = []
-            model.reportVisibleRows(nil)
+    }
+
+    private var keyRequestPresented: Binding<Bool> {
+        Binding(get: { keyRequestID != nil }, set: { if !$0 { keyRequestID = nil } })
+    }
+
+    @ViewBuilder private var keyRequestActions: some View {
+        if let id = keyRequestID {
+            if keyCanGrant {
+                Button("Grant access") { Task { await model.respondKey(id, grant: true) } }
+            }
+            if keyCanReject {
+                Button("Reject", role: .destructive) { Task { await model.respondKey(id, grant: false) } }
+            }
         }
-        .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
-            clipboardActive = active
-            clipboardEpoch = UUID()
-            if !active { model.closeQuoteSource(); showingFiles = false; messageMenu = nil }
+        Button("Cancel", role: .cancel) {}
+    }
+
+    /// Выполняет действие с ключом только на активном экране.
+    private func performKeyAction(_ row: WorkspaceHistoryRow) {
+        guard appeared, activeTab, scenePhase == .active else { return }
+        if row.protection == .locked {
+            Task { await model.requestKey(row.id) }
+        } else if row.protection == .keyRequest {
+            Task {
+                let (grant, reject) = await model.keyCapabilities(row.id)
+                guard appeared, activeTab, scenePhase == .active, grant || reject else { return }
+                keyCanGrant = grant
+                keyCanReject = reject
+                keyRequestID = row.id
+            }
         }
-        .onChange(of: model.status) { _, status in
-            if status != .ready { showingFiles = false; messageMenu = nil }
-        }
-        .onChange(of: deleteConfirmationAvailable) { _, available in
-            if !available { deleteConfirmation = nil }
-        }
-        .onChange(of: model.firstUnreadPosition) { _, position in
-            positionFirstUnread(position)
-        }
-        .onChange(of: readableRows, initial: true) { _, ids in
-            model.reportVisibleRows(ids)
-        }
-        .task(id: attempt) { await model.observe(attempt: attempt) }
-        .task(id: command) { await runCommand() }
     }
 
     /// Показывает историю и состояние загрузки сообщений.
@@ -186,7 +235,7 @@ private struct WorkspaceHistoryContent: View {
                     WorkspaceScreenStatus(state: status)
                 }
                 WorkspaceHistoryTimeline(
-                    rows: model.rows,
+                    rows: activeTab && scenePhase == .active ? model.rows : model.rows.filter { $0.protection == .plain },
                     position: model.firstUnreadPosition,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
@@ -204,6 +253,7 @@ private struct WorkspaceHistoryContent: View {
                         )
                     },
                     openQuote: openQuote,
+                    keyAction: performKeyAction,
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -375,6 +425,7 @@ private struct WorkspaceHistoryTimeline: View {
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
+    let keyAction: (WorkspaceHistoryRow) -> Void
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
@@ -420,6 +471,7 @@ private struct WorkspaceHistoryTimeline: View {
                             reply: canReply(row) ? { reply(row) } : nil,
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
+                            keyAction: { keyAction(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
                                     original.replyTopic != nil && original.replyTopic == row.replyTopic ? original : nil
@@ -551,6 +603,7 @@ private struct WorkspaceHistoryBubble: View {
     let reply: (() -> Void)?
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
+    let keyAction: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
@@ -675,7 +728,19 @@ private struct WorkspaceHistoryBubble: View {
 
     /// Отображает переданный моделью текст напрямую.
     @ViewBuilder private var message: some View {
-        if let blocks = row.quoteBlocks {
+        if row.protection == .locked {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Protected message")
+                Button("Request key", action: keyAction)
+            }
+            .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyRequest {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Key request from \(row.body)")
+                Button("Review request", action: keyAction)
+            }
+            .font(WorkspaceType.messageBody)
+        } else if let blocks = row.quoteBlocks {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                     switch block {

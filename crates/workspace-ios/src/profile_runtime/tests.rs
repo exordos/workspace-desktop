@@ -99,7 +99,8 @@ async fn profile_realtime_follows_auth_and_stops_before_close_returns() {
         })],
     )
     .unwrap();
-    let runtime = ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime).unwrap();
+    let runtime =
+        ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime, None).unwrap();
     let mobile = MobileAuth::with_profile(auth.clone(), Some(runtime), None);
 
     let owner = sign_in(&auth, "alice");

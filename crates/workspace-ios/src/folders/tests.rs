@@ -166,6 +166,7 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         auth.clone(),
         source.catalog(storage.clone()),
         Runtime::new(sync.clone(), vec![]).unwrap(),
+        None,
     )
     .unwrap();
     let folders = source.folders(storage);
@@ -173,6 +174,15 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         auth.clone(),
         Some(worker),
         Some(HistoryServices {
+            encryption: std::sync::Arc::new(
+                workspace_core::messenger::encryption::MessageEncryption::new(std::sync::Arc::new(
+                    workspace_core::messenger::encryption::store::StoredChatKeys::new(
+                        workspace_core::messenger::encryption::store::MemoryChatKeyRecords::default(
+                        ),
+                    ),
+                )),
+            ),
+            device_id: uuid::Uuid::new_v4(),
             read_executor: None,
             previews: None,
             source,

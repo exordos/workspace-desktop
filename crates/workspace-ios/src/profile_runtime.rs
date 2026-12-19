@@ -28,6 +28,11 @@ impl ProfileRuntime {
         auth: Auth,
         catalog: Catalog,
         realtime: Runtime,
+        keys: Option<(
+            std::sync::Arc<workspace_core::messenger::MessengerSource>,
+            std::sync::Arc<workspace_core::sync::Sync>,
+            std::sync::Arc<workspace_core::messenger::encryption::MessageEncryption>,
+        )>,
     ) -> Result<Self, SessionError> {
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -37,6 +42,7 @@ impl ProfileRuntime {
         let (catalog, startup) = chat_catalog(catalog);
         let (stop, mut catalog_stop) = watch::channel(());
         let mut realtime_stop = catalog_stop.clone();
+        let mut keys_stop = catalog_stop.clone();
         let (wake, wakes) = mpsc::channel::<()>(1);
         let thread = thread::Builder::new()
             .name("mobile-profile".into())
@@ -64,7 +70,16 @@ impl ProfileRuntime {
                             log::error!("Остановился поток событий мобильного профиля: {error}");
                         }
                     };
-                    tokio::join!(catalog, realtime);
+                    let keys = async move {
+                        if let Some((source, sync, encryption)) = keys {
+                            tokio::select! {
+                                biased;
+                                _ = keys_stop.changed() => {},
+                                () = receive_keys(source, sync, encryption) => {},
+                            }
+                        }
+                    };
+                    tokio::join!(catalog, realtime, keys);
                     log::debug!("Завершена фоновая работа мобильного профиля");
                 });
                 executor.shutdown_background();
@@ -96,3 +111,58 @@ impl ProfileRuntime {
 
 #[cfg(test)]
 mod tests;
+
+/// Сверяет сохранённые и новые ответы только для выбранного устройства.
+#[cfg(any(target_os = "ios", test))]
+async fn receive_keys(
+    source: std::sync::Arc<workspace_core::messenger::MessengerSource>,
+    sync: std::sync::Arc<workspace_core::sync::Sync>,
+    encryption: std::sync::Arc<workspace_core::messenger::encryption::MessageEncryption>,
+) {
+    use workspace_core::{messenger::encryption::key_exchange::KeyExchange, sync::SyncChange};
+    let mut selections = encryption.observe_selection();
+    let mut changes = sync.subscribe();
+    let exchange = KeyExchange::new(source, sync.clone(), encryption.clone());
+    loop {
+        if let Some(activation) = encryption.current_activation() {
+            let session = activation.session();
+            let mut cursor = None;
+            loop {
+                let page = sync.key_service_responses(
+                    &session.owner,
+                    session.generation,
+                    session.device_id,
+                    cursor,
+                );
+                let Ok(page) = page else { break };
+                for hint in page.responses {
+                    if !encryption.is_active(&activation) {
+                        break;
+                    }
+                    // Core проверяет ожидающий запрос и серверную запись перед сохранением.
+                    let _ = exchange
+                        .apply_persisted_key_response(&activation, &hint)
+                        .await;
+                }
+                cursor = page.next;
+                if cursor.is_none() || !encryption.is_active(&activation) {
+                    break;
+                }
+            }
+        }
+        loop {
+            tokio::select! {
+                result = selections.changed() => {
+                    if result.is_err() { return; }
+                    break;
+                }
+                result = changes.recv() => match result {
+                    Ok(update) if matches!(update.change, SyncChange::KeyServiceMessage { .. }) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                    _ => {},
+                },
+            }
+        }
+    }
+}

@@ -40,6 +40,10 @@ struct WorkspaceTextComposer: View {
                 }
             } else if let failure = model.failure {
                 failureNotice(failure)
+            } else if model.availability == .encryptedLocked {
+                Text("A key is required to send protected messages.")
+                    .font(.footnote)
+                    .foregroundStyle(WorkspaceColors.secondaryText)
             } else if model.availability == .unavailable {
                 Text("Sending is unavailable in this conversation.")
                     .font(.footnote)
@@ -66,7 +70,7 @@ struct WorkspaceTextComposer: View {
                 .ignoresSafeArea(edges: .bottom)
         }
         .onChange(of: model.availability) { _, value in
-            if value != .ready, history?.editMode == nil { isEditing = false }
+            if !value.canType, history?.editMode == nil { isEditing = false }
         }
         .onChange(of: model.replySelection) { _, _ in
             if model.availability == .ready { isEditing = true }
@@ -163,7 +167,7 @@ struct WorkspaceTextComposer: View {
     }
 
     private var isFieldDisabled: Bool {
-        guard let history, history.editMode != nil else { return model.availability != .ready }
+        guard let history, history.editMode != nil else { return !model.availability.canType }
         return history.status != .ready || history.isSavingEdit
     }
 

@@ -101,9 +101,24 @@ impl Api {
         });
         let runtime = project.map(|_| {
             let realtime = Runtime::new(sync.clone(), vec![]).unwrap();
-            ProfileRuntime::start(auth.clone(), source.catalog(storage.clone()), realtime).unwrap()
+            ProfileRuntime::start(
+                auth.clone(),
+                source.catalog(storage.clone()),
+                realtime,
+                None,
+            )
+            .unwrap()
         });
         let services = HistoryServices {
+            encryption: std::sync::Arc::new(
+                workspace_core::messenger::encryption::MessageEncryption::new(std::sync::Arc::new(
+                    workspace_core::messenger::encryption::store::StoredChatKeys::new(
+                        workspace_core::messenger::encryption::store::MemoryChatKeyRecords::default(
+                        ),
+                    ),
+                )),
+            ),
+            device_id: uuid::Uuid::new_v4(),
             read_executor: runtime.as_ref().map(|worker| worker.executor.clone()),
             previews: cache
                 .map(|path| Arc::new(preview_directory::PreviewDirectory::open(path).unwrap())),

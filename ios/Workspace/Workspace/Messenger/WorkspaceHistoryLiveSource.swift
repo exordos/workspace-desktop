@@ -34,6 +34,12 @@ extension WorkspaceHistorySource {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
                 },
+                requestKey: { try await history.requestKey(messageId: $0) },
+                keyCapabilities: {
+                    let capabilities = try await history.keyRequestCapabilities(messageId: $0)
+                    return (capabilities.canGrant, capabilities.canReject)
+                },
+                respondKey: { try await history.respondToKeyRequest(messageId: $0, grant: $1) },
                 textDraft: .init(
                     load: { draftIO.load($0) },
                     save: { draftIO.save($0, replySource: $1, $2) },
@@ -205,6 +211,8 @@ extension WorkspaceHistorySnapshot {
         case .checking: .checking
         case .ready: .ready
         case .unavailable: .unavailable
+        case .encryptedReady: .encryptedReady
+        case .encryptedLocked: .encryptedLocked
         }
         firstUnreadPosition = mobile.firstUnreadPosition.map { .init(token: $0.token, messageID: $0.messageId) }
         replyTopic = mobile.replyTopic
@@ -223,11 +231,18 @@ private extension WorkspaceHistoryRow {
         case .blocked: .blocked
         case .rejected: .rejected
         }
+        let protection: Protection = switch mobile.protection {
+        case .plain: .plain
+        case .locked: .locked
+        case .decrypted: .decrypted
+        case .keyRequest: .keyRequest
+        }
         self.init(
             id: mobile.id,
             body: mobile.body,
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,
+            protection: protection,
             authorID: mobile.forwardAuthor,
             delivery: delivery,
             reactions: mobile.reactions.map {
