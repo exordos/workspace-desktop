@@ -147,9 +147,11 @@ async fn requests(
             }
         })
         .buffered(8)
-        .filter_map(async move |row| row)
-        .collect()
-        .await;
+        .collect::<Vec<_>>()
+        .await
+        .into_iter()
+        .flatten()
+        .collect();
     Ok(rows)
 }
 
