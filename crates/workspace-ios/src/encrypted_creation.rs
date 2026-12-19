@@ -2,7 +2,9 @@
 //! Сначала возвращает параметры незавершённых попыток, затем выполняет команды.
 
 use uuid::Uuid;
-use workspace_core::messenger::encryption::lifecycle::{EncryptedChannelInput, KeyLifecycleIntent};
+use workspace_core::messenger::encryption::lifecycle::{
+    EncryptedChannelInput, KeyLifecycleError, KeyLifecycleIntent,
+};
 
 use crate::{MobileAuth, MobileCreatedChannel, MobileDirectChatError, OwnerContext};
 
@@ -111,7 +113,7 @@ pub(crate) async fn create(
                 .source
                 .create_encrypted_channel(&services.sync, &activation, id)
                 .await
-                .map_err(|_| MobileDirectChatError::Unavailable)?;
+                .map_err(creation_error)?;
             Ok(MobileCreatedChannel {
                 stream_id: created.stream_id.to_string(),
                 topic_id: created.topic_id.to_string(),
@@ -119,4 +121,37 @@ pub(crate) async fn create(
         })
         .await
         .map_err(|_| MobileDirectChatError::Unavailable)?
+}
+
+/// Отличает окончательный отказ от неизвестного исхода, который надо продолжать с тем же UUID.
+fn creation_error(error: KeyLifecycleError) -> MobileDirectChatError {
+    match error {
+        KeyLifecycleError::CreateRejected(_) | KeyLifecycleError::InvalidInput => {
+            MobileDirectChatError::Rejected
+        }
+        KeyLifecycleError::Auth(error) => error.into(),
+        _ => MobileDirectChatError::Unavailable,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Окончательный отказ разрешает новую попытку, неизвестный исход требует прежнего UUID.
+    #[test]
+    fn distinguishes_rejected_creation_from_uncertain_delivery() {
+        assert_eq!(
+            creation_error(KeyLifecycleError::CreateRejected(403)),
+            MobileDirectChatError::Rejected
+        );
+        assert_eq!(
+            creation_error(KeyLifecycleError::Uncertain),
+            MobileDirectChatError::Unavailable
+        );
+        assert_eq!(
+            creation_error(KeyLifecycleError::MissingStagedKey),
+            MobileDirectChatError::Unavailable
+        );
+    }
 }
