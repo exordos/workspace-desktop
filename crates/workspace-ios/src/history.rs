@@ -1791,26 +1791,31 @@ impl Worker {
         use workspace_core::messenger::send::DirectSendError;
         let target = self.resolve_target().await;
         let encrypted = if matches!(&target, Err(DirectSendError::EncryptionUnavailable)) {
-            if let Some(activation) = self.address.activation.as_ref() {
-                self.services
-                    .source
-                    .encrypted_send_key(&self.services.sync, activation, self.address.scope)
-                    .await
-                    .ok()
-            } else {
-                None
+            match self.address.activation.as_ref() {
+                Some(activation) => Some(
+                    self.services
+                        .source
+                        .encrypted_send_key(&self.services.sync, activation, self.address.scope)
+                        .await,
+                ),
+                None => None,
             }
         } else {
             None
         };
-        let availability = if target.is_ok() {
-            MobileComposerAvailability::Ready
-        } else if encrypted.is_some() {
-            MobileComposerAvailability::EncryptedReady
-        } else if matches!(&target, Err(DirectSendError::EncryptionUnavailable)) {
-            MobileComposerAvailability::EncryptedLocked
-        } else {
-            MobileComposerAvailability::Unavailable
+        let (availability, encrypted_topic) = match (&target, encrypted) {
+            (Ok(_), _) => (MobileComposerAvailability::Ready, None),
+            (_, Some(Ok(target))) => (
+                MobileComposerAvailability::EncryptedReady,
+                Some(target.topic_id),
+            ),
+            (
+                _,
+                Some(Err(workspace_core::messenger::encrypted_send::EncryptedMessageError::Key(
+                    workspace_core::messenger::encryption::EncryptionError::MissingKey,
+                ))),
+            ) => (MobileComposerAvailability::EncryptedLocked, None),
+            _ => (MobileComposerAvailability::Unavailable, None),
         };
         {
             let mut composer = self.composer.lock().unwrap();
@@ -1820,7 +1825,7 @@ impl Worker {
                     | DirectSendError::EncryptionUnavailable
                     | DirectSendError::TopicUnavailable)
             );
-            composer.encrypted_topic = encrypted.map(|target| target.topic_id);
+            composer.encrypted_topic = encrypted_topic;
             composer.target = target.ok();
         }
         let snapshot = self.snapshot(status, availability);
