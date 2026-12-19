@@ -71,6 +71,7 @@ struct WorkspaceSessionRoot: View {
             onShowAccounts: { session.showAccounts(presentationID: presentationID) }
         )
         .environment(\.workspaceDirectChatSource, .live(auth: auth, owner: owner, generation: scope.id.generation))
+        .environment(\.workspaceAvatarSource, .live(auth: auth, owner: owner, scopeID: scope.id))
         .id(presentationID)
         .safeAreaInset(edge: .top, spacing: 0) {
             if session.hasPendingLogout {

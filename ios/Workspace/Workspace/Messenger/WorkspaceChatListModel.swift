@@ -12,6 +12,7 @@ struct WorkspaceChatListRow: Identifiable, Equatable, Sendable {
     let title: String
     let preview: String?
     let lastMessageAt: Date?
+    var peerID: String? = nil
     var defaultTopicID: UUID? = nil
     var peerUsername: String? = nil
     var peerEmail: String? = nil

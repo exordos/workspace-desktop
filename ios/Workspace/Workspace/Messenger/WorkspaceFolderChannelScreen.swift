@@ -381,7 +381,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 time: chat.lastMessageAt,
                 symbol: "person.fill",
                 unreadCount: unreadCount,
-                pinned: folder.items[row.id]?.pinned == true
+                pinned: folder.items[row.id]?.pinned == true,
+                userID: chat.peerID
             )
         case let .channel(channel):
             rowLink(
@@ -534,7 +535,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                             switch row {
                             case let .chat(chat, unreadCount):
                                 NavigationLink(value: WorkspaceChatDestination(route: .init(scopeID: scopeID, chatID: chat.id), title: chat.title)) {
-                                    railItem(title: chat.title, symbol: "person.fill", unreadCount: unreadCount, selected: false)
+                                    railItem(title: chat.title, symbol: "person.fill", unreadCount: unreadCount, selected: false, userID: chat.peerID)
                                 }
                                 .buttonStyle(.plain)
                             case let .channel(channel):
@@ -554,8 +555,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         }
     }
 
-    private func railItem(title: String, symbol: String, unreadCount: UInt64?, selected: Bool) -> some View {
-        avatar(title: title, symbol: symbol)
+    private func railItem(title: String, symbol: String, unreadCount: UInt64?, selected: Bool, userID: String? = nil) -> some View {
+        avatar(title: title, symbol: symbol, userID: userID)
             .frame(width: 40, height: 40)
             .overlay(alignment: .bottomTrailing) {
                 if !dynamicTypeSize.isAccessibilitySize {
@@ -571,9 +572,9 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     }
 
     @ViewBuilder
-    private func avatar(title: String, symbol: String) -> some View {
+    private func avatar(title: String, symbol: String, userID: String? = nil) -> some View {
         if symbol == "person.fill" {
-            WorkspaceCatalogAvatar(title: title)
+            WorkspaceCatalogAvatar(title: title, userID: userID)
         } else {
             Circle()
                 .fill(WorkspaceColors.Chat.rowFill)
@@ -592,7 +593,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         time: Date?,
         symbol: String,
         unreadCount: UInt64?,
-        pinned: Bool = false
+        pinned: Bool = false,
+        userID: String? = nil
     ) -> some View {
         NavigationLink(value: route) {
             WorkspaceStreamRow(
@@ -603,7 +605,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 unreadCount: unreadCount,
                 isPinned: pinned
             ) {
-                avatar(title: title, symbol: symbol)
+                avatar(title: title, symbol: symbol, userID: userID)
             }
         }
         .buttonStyle(.plain)

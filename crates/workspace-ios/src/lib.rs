@@ -1,6 +1,7 @@
 //! Связывает мобильные приложения с общим ядром. Здесь проверка адреса, вход, список чатов и личная переписка через UniFFI.
 
 mod activity;
+mod avatar;
 mod calendar;
 mod catalog;
 mod direct_chat;
@@ -18,6 +19,7 @@ mod organization;
 mod profile_runtime;
 mod session;
 
+pub use avatar::{MobileAvatar, MobileAvatarSubscription};
 pub use activity::{MobileMention, MobileMentionError, MobileMentionPage};
 pub use calendar::{
     MobileCalendarError, MobileCalendarEvent, MobileCalendarEventRef, MobileCalendarRow,

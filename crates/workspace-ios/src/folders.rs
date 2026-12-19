@@ -114,6 +114,7 @@ pub struct MobileFolderRow {
     pub id: String,                          // UUID стрима разговора.
     pub title: String,                       // Имя разговора из каталога.
     pub kind: MobileFolderRowKind,           // Маршрут личного чата или раскрытие тем.
+    pub peer_id: Option<String>, // UUID собеседника личного чата для фото.
     pub default_topic_id: Option<String>,    // Подтверждённая тема личного чата, если известна.
     pub peer_username: Option<String>,       // Имя собеседника для поиска личного чата.
     pub peer_email: Option<String>,          // Адрес собеседника для поиска личного чата.
@@ -593,6 +594,8 @@ fn project_row(row: &FolderRow<'_>, previews: Option<&Chat>, owner_id: &str) -> 
             .collect()
     };
     MobileFolderRow {
+        peer_id: chat.direct.then_some(chat.metadata.direct_peer_id).flatten()
+            .filter(|id| !id.is_nil()).map(|id| id.to_string()),
         id: chat.id.to_string(),
         title: chat.name.clone(),
         kind: if chat.direct {

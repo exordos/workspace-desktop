@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Строка каталога показывает данные чата или стрима, подготовленные экраном.
 struct WorkspaceStreamRow<Avatar: View>: View {
@@ -98,24 +99,104 @@ struct WorkspaceStreamRow<Avatar: View>: View {
 }
 
 
-/// Показывает инициалы, когда каталог не передал изображение собеседника.
+/// Показывает фото собеседника или инициалы, если фото недоступно.
 struct WorkspaceCatalogAvatar: View {
     let title: String
+    var userID: String? = nil
+    @Environment(\.workspaceAvatarSource) private var source
+    @State private var photo: Photo?
+
+    /// Ключ не позволяет показать фото предыдущего входа или сотрудника.
+    private struct Key: Hashable {
+        let scope: WorkspaceSignedInScope.ID
+        let userID: String
+    }
+
+    /// Последнее изображение вместе с адресом его подписки.
+    private struct Photo {
+        let key: Key
+        let image: UIImage
+    }
+
+    /// Связывает имя для заглушки с необязательным UUID сотрудника.
+    init(title: String, userID: String? = nil) {
+        self.title = title
+        self.userID = userID
+    }
 
     /// Рисует запасной аватар для строк каталога и боковой панели.
     var body: some View {
+        let key = source.flatMap { source in userID.map { Key(scope: source.scopeID, userID: $0) } }
         Circle()
             .fill(WorkspaceColors.Chat.rowFill)
             .overlay {
-                Text(verbatim: initials)
-                    .font(WorkspaceType.label)
-                    .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                if let photo, photo.key == key {
+                    Image(uiImage: photo.image)
+                        .resizable()
+                        .scaledToFill()
+                        .clipShape(Circle())
+                } else {
+                    Text(verbatim: initials)
+                        .font(WorkspaceType.label)
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                }
             }
             .accessibilityHidden(true)
+            .task(id: key) {
+                photo = nil
+                guard let key, let source else { return }
+                do {
+                    let subscription = try await source.subscribe(key.userID)
+                    defer { subscription.close() }
+                    await withTaskCancellationHandler {
+                        while !Task.isCancelled, let update = await subscription.next() {
+                            guard !Task.isCancelled else { return }
+                            switch update {
+                            case let .ready(bytes):
+                                photo = UIImage(data: bytes).map { Photo(key: key, image: $0) }
+                            case .missing, .sessionEnded:
+                                photo = nil
+                            }
+                        }
+                    } onCancel: {
+                        subscription.close()
+                    }
+                } catch {
+                    // При ошибке остаются инициалы.
+                }
+            }
     }
 
     /// Берёт первые буквы первых двух частей имени.
     private var initials: String {
         title.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
     }
+}
+
+
+/// Привязывает подписку на фото к одному подтверждённому входу.
+struct WorkspaceAvatarSource: Sendable {
+    let scopeID: WorkspaceSignedInScope.ID
+    let subscribe: @Sendable (String) async throws -> WorkspaceAvatarSubscription
+
+    /// Использует общий кэш Core для выбранного аккаунта.
+    static func live(auth: MobileAuth, owner: OwnerContext, scopeID: WorkspaceSignedInScope.ID) -> Self {
+        Self(scopeID: scopeID, subscribe: { userID in
+            let subscription = try await auth.subscribeToAvatar(owner: owner, generation: scopeID.generation, userId: userID)
+            return WorkspaceAvatarSubscription(
+                next: { await subscription.next() },
+                close: { subscription.close() }
+            )
+        })
+    }
+}
+
+/// Одинаковый интерфейс для подписки Core и визуальной фикстуры.
+struct WorkspaceAvatarSubscription: Sendable {
+    let next: @Sendable () async -> MobileAvatar?
+    let close: @Sendable () -> Void
+}
+
+extension EnvironmentValues {
+    @Entry var workspaceAvatarSource: WorkspaceAvatarSource? = nil
 }

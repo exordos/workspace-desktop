@@ -115,7 +115,7 @@ private struct WorkspaceChatListContent: View {
                 preview: row.preview,
                 time: row.lastMessageAt?.formatted(.dateTime.hour().minute())
             ) {
-                WorkspaceCatalogAvatar(title: row.title)
+                WorkspaceCatalogAvatar(title: row.title, userID: row.peerID)
             }
         }
         .workspaceChatRowStyle()
