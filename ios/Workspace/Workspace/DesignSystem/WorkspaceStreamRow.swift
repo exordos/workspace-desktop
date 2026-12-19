@@ -96,3 +96,26 @@ struct WorkspaceStreamRow<Avatar: View>: View {
     }
 
 }
+
+
+/// Показывает инициалы, когда каталог не передал изображение собеседника.
+struct WorkspaceCatalogAvatar: View {
+    let title: String
+
+    /// Рисует запасной аватар для строк каталога и боковой панели.
+    var body: some View {
+        Circle()
+            .fill(WorkspaceColors.Chat.rowFill)
+            .overlay {
+                Text(verbatim: initials)
+                    .font(WorkspaceType.label)
+                    .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+            }
+            .accessibilityHidden(true)
+    }
+
+    /// Берёт первые буквы первых двух частей имени.
+    private var initials: String {
+        title.split(whereSeparator: \.isWhitespace).prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
+    }
+}

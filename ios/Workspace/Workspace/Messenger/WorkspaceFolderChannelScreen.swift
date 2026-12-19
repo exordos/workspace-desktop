@@ -519,7 +519,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     }
 
     private func railItem(title: String, symbol: String, unreadCount: UInt64?, selected: Bool) -> some View {
-        avatar(symbol: symbol)
+        avatar(title: title, symbol: symbol)
             .frame(width: 40, height: 40)
             .overlay(alignment: .bottomTrailing) {
                 if !dynamicTypeSize.isAccessibilitySize {
@@ -534,13 +534,18 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
             .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func avatar(symbol: String) -> some View {
-        Circle()
-            .fill(WorkspaceColors.Chat.rowFill)
-            .overlay {
-                Image(systemName: symbol)
-                    .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-            }
+    @ViewBuilder
+    private func avatar(title: String, symbol: String) -> some View {
+        if symbol == "person.fill" {
+            WorkspaceCatalogAvatar(title: title)
+        } else {
+            Circle()
+                .fill(WorkspaceColors.Chat.rowFill)
+                .overlay {
+                    Image(systemName: symbol)
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
+                }
+        }
     }
 
     private func rowLink<Destination: Hashable>(
@@ -562,7 +567,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 unreadCount: unreadCount,
                 isPinned: pinned
             ) {
-                avatar(symbol: symbol)
+                avatar(title: title, symbol: symbol)
             }
         }
         .buttonStyle(.plain)

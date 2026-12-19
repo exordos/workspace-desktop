@@ -115,12 +115,7 @@ private struct WorkspaceChatListContent: View {
                 preview: row.preview,
                 time: row.lastMessageAt?.formatted(.dateTime.hour().minute())
             ) {
-                Circle()
-                    .fill(WorkspaceColors.Chat.rowFill)
-                    .overlay {
-                        Image(systemName: "person.fill")
-                            .foregroundStyle(WorkspaceColors.Chat.secondaryText)
-                    }
+                WorkspaceCatalogAvatar(title: row.title)
             }
         }
         .workspaceChatRowStyle()
