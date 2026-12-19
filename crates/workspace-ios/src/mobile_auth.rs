@@ -37,7 +37,7 @@ use crate::{
 /// Авторизация мобильного приложения, которую оболочка открывает для системного профиля.
 #[derive(uniffi::Object)]
 pub struct MobileAuth {
-    state: Mutex<Option<OpenAuth>>, // None после закрытия профиля.
+    state: Arc<Mutex<Option<OpenAuth>>>, // None после закрытия профиля.
     pub(crate) topic_notification_locks: Arc<
         Mutex<
             std::collections::HashSet<(
@@ -47,10 +47,10 @@ pub struct MobileAuth {
             )>,
         >,
     >, // Незавершённые изменения тем этого профиля.
-    calendar_profile: Arc<()>,      // Различает ссылки календаря разных экземпляров профиля.
+    calendar_profile: Arc<()>,           // Различает ссылки календаря разных экземпляров профиля.
     #[cfg(test)]
     calendar_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-календаря.
-    mail_profile: Arc<()>,          // Различает ссылки разных экземпляров профиля.
+    mail_profile: Arc<()>,               // Различает ссылки разных экземпляров профиля.
     #[cfg(test)]
     mail_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-сервера.
 }
@@ -87,7 +87,7 @@ impl MobileAuth {
             mail_profile: Arc::new(()),
             #[cfg(test)]
             mail_ca: None,
-            state: Mutex::new(Some(OpenAuth {
+            state: Arc::new(Mutex::new(Some(OpenAuth {
                 auth,
                 subscriptions: Vec::new(),
                 runtime,
@@ -95,7 +95,7 @@ impl MobileAuth {
                 history_subscriptions: Vec::new(),
                 chat_subscriptions: Vec::new(),
                 folder_subscriptions: Vec::new(),
-            })),
+            }))),
         }
     }
 
@@ -777,23 +777,38 @@ impl MobileAuth {
 
     /// Завершает указанное поколение. При LogoutPending повторите со свежим снимком SigningOut.
     pub async fn logout(&self, owner: OwnerContext, generation: u64) -> Result<(), SessionError> {
-        {
-            let state = self.state.lock().unwrap();
-            if let Some(profile) = state.as_ref() {
-                let owner_core: workspace_core::context::OwnerContext = owner.clone().into();
-                if profile.auth.preferred_account().ok().flatten().as_ref()
-                    == Some(&owner_core.account_id)
-                    && let Some(history) = &profile.history
-                {
-                    history.encryption.select_session(None);
-                }
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let state = self.state.clone();
+        on_worker(move || {
+            // Выбор нового входа и выход используют одну блокировку профиля.
+            let state = state.lock().unwrap();
+            let profile = state.as_ref().ok_or(SessionError::Closed)?;
+            if let Some(history) = &profile.history {
+                // Проверяем вход под блокировкой Auth и отзываем только его выбор.
+                // При повторе SigningOut прежняя активация уже отозвана.
+                let _ = profile
+                    .auth
+                    .with_confirmed_generation(&owner, generation, || {
+                        if history
+                            .encryption
+                            .current_activation()
+                            .is_some_and(|activation| {
+                                let session = activation.session();
+                                session.owner == owner && session.generation == generation
+                            })
+                        {
+                            history.encryption.select_session(None);
+                        }
+                    });
             }
-        }
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        on_worker(move || auth.logout_generation(&owner.into(), SessionGeneration(generation)))
-            .await
-            .ok_or(SessionError::WorkerUnavailable)?
-            .map_err(Into::into)
+            profile
+                .auth
+                .logout_generation(&owner, generation)
+                .map_err(Into::into)
+        })
+        .await
+        .ok_or(SessionError::WorkerUnavailable)?
     }
 
     /// Закрывает подписки и отклоняет новые команды. Уже начатые операции завершаются в Auth.

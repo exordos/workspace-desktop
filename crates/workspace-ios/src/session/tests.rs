@@ -14,7 +14,7 @@ use super::*;
 
 /// Возвращает данные двух тестовых аккаунтов без сетевых запросов.
 #[derive(Default)]
-struct TestIam {
+pub(crate) struct TestIam {
     server: Option<String>,        // HTTPS стенд для тестов REST, если задан.
     project: Option<&'static str>, // UUID проекта для фикстур полного каталога.
     refreshes: AtomicUsize,        // Число продлений сохранённой сессии.

@@ -687,6 +687,46 @@ async fn older_forbidden_clears_rows_without_checking_chat_again() {
     );
 }
 
+/// Старый выход не отзывает защищённую активацию повторного входа.
+#[tokio::test]
+async fn stale_logout_preserves_new_protected_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let accounts = workspace_core::auth::JsonAccountStore::open(directory.path()).unwrap();
+    let auth = Auth::new(
+        Arc::new(crate::session::tests::TestIam::default()),
+        Arc::new(accounts),
+        Arc::new(crate::login_storage::LoginStorage::default()),
+    );
+    let (_, _, fixture) = Api::profile().await;
+    let (_, services) = fixture.direct_chat_services().unwrap();
+    let mobile = MobileAuth::with_profile(auth.clone(), None, Some(services.clone()));
+    let owner = sign_in(&auth, ALICE);
+    let old = generation(&auth, &owner);
+    mobile
+        .save_preferred_account(owner.clone().into(), old)
+        .unwrap();
+    auth.logout_generation(&owner, SessionGeneration(old))
+        .unwrap();
+
+    let current_owner = sign_in(&auth, ALICE);
+    let current = generation(&auth, &current_owner);
+    assert_ne!(old, current);
+    mobile
+        .save_preferred_account(current_owner.clone().into(), current)
+        .unwrap();
+    let (_, services) = mobile.direct_chat_services().unwrap();
+    let activation = services.encryption.current_activation().unwrap();
+
+    assert_eq!(
+        mobile.logout(owner.into(), old).await,
+        Err(crate::session::SessionError::SessionUnavailable)
+    );
+    assert!(services.encryption.is_active(&activation));
+
+    mobile.logout(current_owner.into(), current).await.unwrap();
+    assert!(!services.encryption.is_active(&activation));
+}
+
 /// Различает пропавший маркер и отзыв чата, отбрасывает запоздалый результат после выхода и close.
 #[tokio::test]
 async fn revoke_and_close_discard_history() {
