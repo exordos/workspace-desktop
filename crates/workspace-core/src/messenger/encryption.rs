@@ -6,6 +6,7 @@ pub mod grant;
 pub mod key_exchange;
 pub mod key_service;
 pub mod lifecycle;
+pub mod store;
 
 use std::{
     collections::HashMap,
@@ -319,9 +320,27 @@ impl MessageEncryption {
         selection.as_ref().map(|current| current.activation.clone())
     }
 
+    /// Проверяет, что разрешение всё ещё принадлежит выбранному входу.
+    pub fn is_active(&self, activation: &EncryptionActivation) -> bool {
+        self.selection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|selection| &selection.activation == activation)
+    }
+
     /// Дожидается начатого обращения к системному хранилищу. Вызывается после отзыва на рабочем потоке.
     pub fn wait_for_key_operations(&self) {
         drop(self.store_operations.lock().unwrap());
+    }
+
+    /// Возвращает разрешение выбранного входа для фоновой сверки ответов.
+    pub fn current_activation(&self) -> Option<EncryptionActivation> {
+        self.selection
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|selection| selection.activation.clone())
     }
 
     /// Подписывает экран на изменения ключей. При пропуске события экран обновляет снимок.
@@ -330,7 +349,7 @@ impl MessageEncryption {
     }
 
     /// Подписывает незавершённую сетевую работу на смену выбранного профиля.
-    pub(super) fn observe_selection(&self) -> watch::Receiver<()> {
+    pub fn observe_selection(&self) -> watch::Receiver<()> {
         self.selection_changes.subscribe()
     }
 

@@ -6,13 +6,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
-use workspace_core::messenger::encryption::{
+use super::super::{
     GroupKey, KeyStoreError,
     grant::RequestKeyPair,
     key_exchange::{KeyRecovery, KeyRequestCompletion, StoredKeyReply, StoredKeyRequest},
 };
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 use zeroize::Zeroize;
 
 /// Данные одного чата и устройства, которые адаптер заменяет одной записью Keychain.
