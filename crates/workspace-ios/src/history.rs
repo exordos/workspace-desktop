@@ -7,6 +7,7 @@ mod forward;
 mod gallery;
 mod message_actions;
 pub(crate) mod preview_directory;
+pub(crate) mod protected_chat;
 mod reading;
 mod received_attachments;
 mod replies;
@@ -204,10 +205,11 @@ pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
     pub protection: MobileMessageProtection,                 // Доступность защищённого тела.
     pub protection_key_id: Option<String>,                   // Точное поколение для запроса ключа.
-    pub protection_topic_id: Option<String>,                 // Тема исходного сообщения.
-    pub body: String,                    // Исходный текст для действий с сообщением.
-    pub render_body: Option<String>,     // Текст для показа без ссылок, заменённых карточками.
-    pub sent_at: String,                 // Серверное время в UTC, пустая строка до подтверждения.
+    pub key_request_id: Option<String>, // UUID запроса для связи со служебным ответом.
+    pub protection_topic_id: Option<String>, // Тема исходного сообщения.
+    pub body: String,                   // Исходный текст для действий с сообщением.
+    pub render_body: Option<String>,    // Текст для показа без ссылок, заменённых карточками.
+    pub sent_at: String,                // Серверное время в UTC, пустая строка до подтверждения.
     pub delivery: MobileHistoryDelivery, // Текущее состояние доставки.
     pub direction: MobileHistoryDirection, // Сторона сообщения.
     pub received_attachments: Vec<MobileReceivedAttachment>, // Прямые вложения подтверждённой строки.
@@ -230,6 +232,7 @@ impl MobileHistoryRow {
     fn confirmed(row: &HistoryMessage, address: &Address) -> Option<Self> {
         let own_user = address.owner.user_id.parse().ok();
         let decrypted;
+        let mut key_request_id = None;
         let (body, protection, protection_key_id, protection_topic_id) = match &row.body {
             workspace_core::storage::MessageBody::Markdown(body) => {
                 (body.as_str(), MobileMessageProtection::Plain, None, None)
@@ -257,20 +260,43 @@ impl MobileHistoryRow {
                     Some(row.topic_id.to_string()),
                 )
             }
-            workspace_core::storage::MessageBody::KeyService {
-                payload:
-                    workspace_core::storage::KeyServicePayload::Request {
+            workspace_core::storage::MessageBody::KeyService { payload, .. } => {
+                use workspace_core::storage::KeyServicePayload;
+                let activation = address.activation.as_ref()?;
+                let (status, key_id, text) = match payload {
+                    KeyServicePayload::Request {
                         key_uuid,
+                        device_id,
                         device_name,
                         ..
-                    },
-                ..
-            } => (
-                device_name.as_str(),
-                MobileMessageProtection::KeyRequest,
-                Some(key_uuid.to_string()),
-                Some(row.topic_id.to_string()),
-            ),
+                    } => {
+                        key_request_id = Some(row.id.to_string());
+                        let status = if *device_id == activation.session().device_id.to_string() {
+                            MobileMessageProtection::KeyRequested
+                        } else {
+                            MobileMessageProtection::KeyRequest
+                        };
+                        (status, *key_uuid, device_name.as_str())
+                    }
+                    KeyServicePayload::Grant { target, .. } => {
+                        key_request_id = Some(target.request_message_uuid.to_string());
+                        (MobileMessageProtection::KeyGranted, target.key_uuid, "")
+                    }
+                    KeyServicePayload::Reject(target) => {
+                        key_request_id = Some(target.request_message_uuid.to_string());
+                        (MobileMessageProtection::KeyRejected, target.key_uuid, "")
+                    }
+                    KeyServicePayload::Announced { key_uuid } => {
+                        (MobileMessageProtection::KeyAnnounced, *key_uuid, "")
+                    }
+                };
+                (
+                    text,
+                    status,
+                    Some(key_id.to_string()),
+                    Some(row.topic_id.to_string()),
+                )
+            }
             _ => return None,
         };
         // Защищённое тело показываем только в строке. Обычные действия могут сохранить его копию.
@@ -279,6 +305,7 @@ impl MobileHistoryRow {
                 id: row.id.to_string(),
                 protection,
                 protection_key_id,
+                key_request_id,
                 protection_topic_id,
                 body: body.to_owned(),
                 render_body: None,
@@ -322,6 +349,7 @@ impl MobileHistoryRow {
             id: row.id.to_string(),
             protection,
             protection_key_id,
+            key_request_id,
             protection_topic_id,
             body: body.to_owned(),
             render_body,
@@ -367,10 +395,14 @@ impl MobileHistoryRow {
 /// Состояние тела сообщения без раскрытия ключей.
 #[derive(uniffi::Enum, Clone, Copy, Eq, PartialEq)]
 pub enum MobileMessageProtection {
-    Plain,      // Обычное сообщение.
-    Locked,     // Ключ или доступ к нему отсутствует.
-    Decrypted,  // Core разрешил показать защищённое тело.
-    KeyRequest, // Запрос ключа другого устройства.
+    Plain,        // Обычное сообщение.
+    Locked,       // Ключ или доступ к нему отсутствует.
+    Decrypted,    // Core разрешил показать защищённое тело.
+    KeyRequest,   // Запрос ключа другого устройства.
+    KeyRequested, // Запрос локального устройства.
+    KeyGranted,   // Сервер подтвердил выдачу.
+    KeyRejected,  // Сервер подтвердил отказ.
+    KeyAnnounced, // Сервер объявил новое поколение.
 }
 
 /// Разрешённые Core действия с запросом ключа.
@@ -922,6 +954,37 @@ impl MobileHistorySubscription {
 
 #[uniffi::export]
 impl MobileHistorySubscription {
+    /// Загружает сведения и разрешения защищённого чата.
+    pub async fn protected_chat_info(
+        &self,
+    ) -> Result<protected_chat::MobileProtectedChatInfo, MobileHistoryError> {
+        protected_chat::info(self).await
+    }
+
+    /// Выдаёт или отклоняет выбранные запросы с отдельным результатом каждого.
+    pub async fn respond_protected_requests(
+        &self,
+        ids: Vec<String>,
+        grant: bool,
+    ) -> Result<Vec<bool>, MobileHistoryError> {
+        protected_chat::respond(self, ids, grant).await
+    }
+
+    /// Меняет поколение после подтверждения ожидаемого ключа.
+    pub async fn rotate_protected_key(&self, expected: String) -> Result<(), MobileHistoryError> {
+        protected_chat::rotate(self, expected).await
+    }
+
+    /// Удаляет локальный ключ выбранного чата.
+    pub async fn remove_protected_key(&self, id: String) -> Result<(), MobileHistoryError> {
+        protected_chat::remove(self, id).await
+    }
+
+    /// Запрашивает текущее поколение защищённого чата.
+    pub async fn request_current_protected_key(&self) -> Result<(), MobileHistoryError> {
+        protected_chat::request_current(self).await
+    }
+
     /// Проверяет доступные действия для запроса ключа в текущем окне.
     pub async fn key_request_capabilities(
         &self,
@@ -1994,6 +2057,7 @@ impl Worker {
                 id,
                 protection,
                 protection_key_id,
+                key_request_id: None,
                 protection_topic_id,
                 body: body.to_owned(),
                 render_body: None,

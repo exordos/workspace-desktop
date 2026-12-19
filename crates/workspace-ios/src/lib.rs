@@ -6,6 +6,7 @@ mod catalog;
 #[cfg(target_os = "ios")]
 mod chat_keys;
 mod direct_chat;
+mod encrypted_creation;
 mod folders;
 mod history;
 mod incoming_links;
@@ -27,10 +28,14 @@ pub use calendar::{
 pub use catalog::{
     MobileChatList, MobileChatListStatus, MobileChatListSubscription, MobileChatRow,
 };
-pub use direct_chat::{MobileDirectChatError, MobileDirectChatPeer};
+pub use direct_chat::{MobileCreatedChannel, MobileDirectChatError, MobileDirectChatPeer};
+pub use encrypted_creation::MobilePendingEncryptedChannel;
 pub use folders::{
     MobileFolder, MobileFolderRow, MobileFolderRowKind, MobileFolderSnapshot, MobileFolderStatus,
     MobileFolderSubscription, MobileFolderTopic, MobileTopicNotificationMode,
+};
+pub use history::protected_chat::{
+    MobileChatKey, MobileChatKeyRequest, MobileChatKeyRequestStatus, MobileProtectedChatInfo,
 };
 pub use history::{
     MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,

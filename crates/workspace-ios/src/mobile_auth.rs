@@ -99,6 +99,48 @@ impl MobileAuth {
         }
     }
 
+    /// Возвращает сервисы только для выбранного и подтверждённого входа.
+    pub(crate) fn selected_encrypted_services(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<
+        (
+            HistoryServices,
+            workspace_core::messenger::encryption::EncryptionActivation,
+        ),
+        crate::MobileDirectChatError,
+    > {
+        let state = self.state.lock().unwrap();
+        let profile = state
+            .as_ref()
+            .ok_or(crate::MobileDirectChatError::StaleSession)?;
+        let services = profile
+            .history
+            .clone()
+            .ok_or(crate::MobileDirectChatError::Unavailable)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        if profile.auth.preferred_account().ok().flatten().as_ref() != Some(&owner.account_id) {
+            return Err(crate::MobileDirectChatError::StaleSession);
+        }
+        let generation = SessionGeneration(generation);
+        let activation = profile
+            .auth
+            .with_confirmed_generation(&owner, generation, || {
+                services.encryption.select_session(Some(
+                    workspace_core::messenger::encryption::EncryptionSession {
+                        owner: owner.clone(),
+                        generation,
+                        device_id: services.device_id,
+                    },
+                ))
+            })
+            .ok()
+            .flatten()
+            .ok_or(crate::MobileDirectChatError::StaleSession)?;
+        Ok((services, activation))
+    }
+
     /// Передаёт сервисы профиля для поиска и открытия личного чата.
     pub(crate) fn direct_chat_services(&self) -> Option<(Auth, HistoryServices)> {
         let open = self.state.lock().unwrap();
@@ -118,6 +160,37 @@ impl MobileAuth {
 
 #[uniffi::export]
 impl MobileAuth {
+    /// Возвращает незавершённые создания защищённых каналов выбранного входа.
+    pub async fn pending_encrypted_channels(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Vec<crate::MobilePendingEncryptedChannel>, crate::MobileDirectChatError> {
+        crate::encrypted_creation::pending(self, owner, generation).await
+    }
+
+    /// Сохраняет намерение создания до отправки на сервер.
+    pub async fn stage_encrypted_channel(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        name: String,
+        description: String,
+        members: Vec<String>,
+    ) -> Result<String, crate::MobileDirectChatError> {
+        crate::encrypted_creation::stage(self, owner, generation, name, description, members).await
+    }
+
+    /// Продолжает сохранённое создание с тем же UUID.
+    pub async fn create_staged_encrypted_channel(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        operation_id: String,
+    ) -> Result<crate::MobileCreatedChannel, crate::MobileDirectChatError> {
+        crate::encrypted_creation::create(self, owner, generation, operation_id).await
+    }
+
     /// Подключает системные каталоги данных и кэша iOS. Записи аккаунтов читает restore.
     #[uniffi::constructor]
     pub fn new(
