@@ -5,12 +5,13 @@ struct WorkspaceMessageReactionChips: View {
     let actions: WorkspaceMessageActions
     let pending: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let loadNames: (String) async -> [String: String]
+    @State private var names: [String: String] = [:]
     @State private var selectedReaction: String?
 
     /// Возвращает участников только для полного списка с подтверждёнными именами.
     private func participants(_ reaction: WorkspaceMessageReaction) -> [String]? {
-        guard let users = reaction.completeUsers, (1...5).contains(users.count),
-              users.allSatisfy({ actions.participantNames[$0] != nil }) else { return nil }
+        guard let users = reaction.completeUsers else { return nil }
         return users
     }
 
@@ -40,9 +41,9 @@ struct WorkspaceMessageReactionChips: View {
                 NavigationStack {
                     List(selectedParticipants ?? [], id: \.self) { id in
                         HStack {
-                            WorkspaceCatalogAvatar(title: actions.participantNames[id] ?? "", userID: id, initialsSize: 14)
+                            WorkspaceCatalogAvatar(title: names[id] ?? String(localized: "Unknown member"), userID: id, initialsSize: 14)
                                 .frame(width: 36, height: 36)
-                            Text(verbatim: actions.participantNames[id] ?? "")
+                            Text(verbatim: names[id] ?? String(localized: "Unknown member"))
                         }
                     }
                     .navigationTitle("Reaction participants")
@@ -51,6 +52,12 @@ struct WorkspaceMessageReactionChips: View {
                             Button("Done") { selectedReaction = nil }
                         }
                     }
+                }
+                .task(id: selectedParticipants) {
+                    names = [:]
+                    guard let selectedReaction else { return }
+                    let result = await loadNames(selectedReaction)
+                    if !Task.isCancelled { names = result }
                 }
             }
     }
@@ -69,7 +76,8 @@ struct WorkspaceMessageReactionChips: View {
     private func chip(_ reaction: WorkspaceMessageReaction) -> some View {
         let label = HStack(spacing: 4) {
             Text(reaction.emoji.glyph)
-            if let users = participants(reaction) {
+            if let users = participants(reaction), (1...5).contains(users.count),
+               users.allSatisfy({ actions.participantNames[$0] != nil }) {
                 HStack(spacing: -3) {
                     ForEach(users, id: \.self) { id in
                         WorkspaceCatalogAvatar(title: actions.participantNames[id] ?? "", userID: id, initialsSize: 8)

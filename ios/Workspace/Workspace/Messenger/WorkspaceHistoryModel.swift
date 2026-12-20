@@ -542,6 +542,25 @@ final class WorkspaceHistoryModel {
     /// Закрывает сообщение о результате поиска.
     func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
+    /// Читает имена только для полного состава текущей реакции активной истории.
+    func reactionNames(rowID: String, emojiID: String) async -> [String: String] {
+        guard let observation = currentObservation, accepts(observation), let subscription else { return [:] }
+        func currentUsers() -> [String]? {
+            guard status == .ready, accepts(observation),
+                  let row = rows.first(where: { $0.id == rowID }) else { return nil }
+            return row.reactions.first(where: { $0.id == emojiID })?.completeUsers
+        }
+        guard let users = currentUsers() else { return [:] }
+        var names: [String: String] = [:]
+        for id in users {
+            guard !Task.isCancelled, currentUsers() == users else { return [:] }
+            if let name = participantNames[id] { names[id] = name }
+            else if let name = await subscription.reactionParticipantName(id) { names[id] = name }
+        }
+        guard !Task.isCancelled, currentUsers() == users else { return [:] }
+        return names
+    }
+
     /// Передаёт текст ядру через активную подписку на точный маршрут.
     func sendText(_ markdown: String) async throws -> String {
         guard let subscription, let observation = currentObservation, accepts(observation),

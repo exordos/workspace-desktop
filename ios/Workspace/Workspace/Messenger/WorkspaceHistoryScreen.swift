@@ -525,6 +525,7 @@ private struct WorkspaceHistoryContent: View {
                     isRequestingOlder: command == .loadOlder,
                     canLoadOlder: model.status == .ready && command == nil,
                     loadOlder: model.loadOlder,
+                    reactionNames: { row, emoji in await model.reactionNames(rowID: row, emojiID: emoji) },
                     actions: model.actions(for:),
                     authorName: { id in
                         switch model.routeForFiles.conversation {
@@ -850,6 +851,7 @@ private struct WorkspaceHistoryTimeline: View {
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
     let loadOlder: () -> Void
+    let reactionNames: (String, String) async -> [String: String]
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let authorName: (String) -> String?
     let pendingActions: Set<WorkspaceMessageActions.Request>
@@ -901,6 +903,7 @@ private struct WorkspaceHistoryTimeline: View {
                             showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
+                            reactionNames: { emoji in await reactionNames(row.id, emoji) },
                             pendingActions: pendingActions,
                             perform: perform,
                             openMessageMenu: { frame, showsTail, preview in
@@ -1071,6 +1074,7 @@ private struct WorkspaceHistoryBubble: View {
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
+    let reactionNames: (String) async -> [String: String]
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (CGRect, Bool, AnyView) -> Void
@@ -1105,7 +1109,7 @@ private struct WorkspaceHistoryBubble: View {
                 bubble()
             }
             if let actions, !actions.reactions.isEmpty {
-                WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform)
+                WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform, loadNames: reactionNames)
                     .padding(.top, 4)
             }
         }
