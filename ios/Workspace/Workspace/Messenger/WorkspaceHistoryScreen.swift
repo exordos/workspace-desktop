@@ -733,8 +733,8 @@ private struct WorkspaceHistoryContent: View {
     /// Выбирает последние видимые входящие строки групп канала для загрузки имени.
     private var avatarAuthorRows: Set<String> {
         guard case .topic = model.routeForFiles.conversation, let visible = reactionVisibleRows else { return [] }
-        let rows = model.displayRows
-        return Set(rows.indices.compactMap { index in
+        let rows = timelineRows
+        return Set(rows.indices.compactMap { index -> String? in
             let row = rows[index]
             guard row.direction == .incoming, row.authorID != nil, visible.contains(row.id) else { return nil }
             if index + 1 < rows.count, WorkspaceHistoryTimeline.sharesMessageGroup(row, rows[index + 1]) { return nil }
@@ -1133,6 +1133,29 @@ private struct WorkspaceHistoryTimeline: View {
                      enabled: canLoadOlder && older == .available
                          && (rows.isEmpty || settledFirstID == rows.first?.id))
     }
+    /// Связывает флажок с видимой подтверждённой строкой.
+    private func selectionControl(_ row: WorkspaceHistoryRow, selected: Bool) -> some View {
+        Button { toggleSelection(row.id) } label: {
+            Image(systemName: selected ? "checkmark.square.fill" : "square")
+                .foregroundStyle(selected ? WorkspaceColors.Chat.accent : WorkspaceColors.secondaryText)
+                .frame(width: 44, height: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .opacity(row.delivery == .confirmed && row.protection == .plain ? 1 : 0)
+        .disabled(row.delivery != .confirmed || row.protection != .plain)
+        .accessibilityHidden(row.delivery != .confirmed || row.protection != .plain)
+        .accessibilityLabel(selected ? "Deselect message" : "Select message")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    /// Группирует только соседние сообщения с известным автором в один день.
+    fileprivate static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
+        guard first.direction == next.direction,
+              let authorID = first.authorID, authorID == next.authorID,
+              let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
+        return Calendar.current.isDate(firstDate, inSameDayAs: nextDate)
+    }
 
 }
 
@@ -1180,29 +1203,6 @@ struct OlderTrigger: Equatable {
         return top >= -height
     }
 
-    /// Связывает флажок с видимой подтверждённой строкой.
-    private func selectionControl(_ row: WorkspaceHistoryRow, selected: Bool) -> some View {
-        Button { toggleSelection(row.id) } label: {
-            Image(systemName: selected ? "checkmark.square.fill" : "square")
-                .foregroundStyle(selected ? WorkspaceColors.Chat.accent : WorkspaceColors.secondaryText)
-                .frame(width: 44, height: 44)
-                .contentShape(.rect)
-        }
-        .buttonStyle(.plain)
-        .opacity(row.delivery == .confirmed && row.protection == .plain ? 1 : 0)
-        .disabled(row.delivery != .confirmed || row.protection != .plain)
-        .accessibilityHidden(row.delivery != .confirmed || row.protection != .plain)
-        .accessibilityLabel(selected ? "Deselect message" : "Select message")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
-
-    /// Группирует только соседние сообщения с известным автором в один день.
-    fileprivate static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
-        guard first.direction == next.direction,
-              let authorID = first.authorID, authorID == next.authorID,
-              let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
-        return Calendar.current.isDate(firstDate, inSameDayAs: nextDate)
-    }
 }
 
 /// Хранит кадры строк в координатах обрезанного окна прокрутки.
