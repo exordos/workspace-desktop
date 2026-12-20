@@ -75,10 +75,10 @@ struct WorkspaceTextComposer: View {
                 if model.quoteTabs.count > 1 {
                     ScrollView(.horizontal) {
                         HStack {
-                            ForEach(model.quoteTabs, id: \.id) { tab in
+                            ForEach(Array(model.quoteTabs.enumerated()), id: \.element.id) { index, tab in
                                 HStack(spacing: 0) {
                                     Button { model.selectQuote(tab.id) } label: {
-                                        Text(tab.creation + 1, format: .number).padding(8)
+                                        Text(index + 1, format: .number).padding(8)
                                     }
                                     Button { model.removeQuote(tab.id) } label: {
                                         Image(systemName: "xmark").font(.caption).padding(8)
