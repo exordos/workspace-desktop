@@ -101,6 +101,7 @@ impl QuoteSourceFence {
 pub struct PlainReplySource {
     pub(crate) original: HistoryMessage, // Подтверждённое сообщение из точной темы.
     pub(crate) fence: QuoteSourceFence,  // Ревизии оригинала и доступа.
+    pub(crate) fragment: Option<String>, // Точное выделение из оригинала.
     owner: OwnerContext,                 // Аккаунт, сервер и проект запроса.
     generation: SessionGeneration,       // Тот же подтверждённый вход.
 }
@@ -141,9 +142,36 @@ impl MessengerSource {
         Ok(PlainReplySource {
             original,
             fence,
+            fragment: None,
             owner: owner.clone(),
             generation,
         })
+    }
+
+    /// Проверяет выделение в подтверждённом обычном сообщении точной темы.
+    pub async fn verify_fragment_reply(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_id: Uuid,
+        fragment: String,
+    ) -> Result<PlainReplySource, SourceCheckError> {
+        let mut source = self
+            .verify_plain_reply(sync, owner, generation, scope, message_id)
+            .await?;
+        if fragment.trim().is_empty()
+            || !source
+                .original
+                .body
+                .markdown()
+                .is_some_and(|text| text.contains(&fragment))
+        {
+            return Err(SourceCheckError::Changed);
+        }
+        source.fragment = Some(fragment);
+        Ok(source)
     }
 
     /// Подтверждает точные версии целых защищённых оригиналов перед записью ответа.

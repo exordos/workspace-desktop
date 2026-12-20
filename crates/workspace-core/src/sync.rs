@@ -330,6 +330,7 @@ enum SendPermit<'a> {
         ComposerDraftMatch<'a>,
         &'a crate::messenger::quote::PlainReplySource,
     ), // Исходная строка и её ревизия.
+    Replies(&'a [crate::messenger::quote::PlainReplySource]), // Проверенные источники цитат.
     Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
 }
 
@@ -1576,7 +1577,8 @@ impl Sync {
         let (target, access) = target.parts();
         let (owner, generation, scope) = target.address();
         let original = &source.original;
-        if original.stream_id != scope.stream_id
+        if source.fragment.is_some()
+            || original.stream_id != scope.stream_id
             || original.topic_id != scope.topic_id
             || !source.belongs_to(owner, generation)
         {
@@ -1605,6 +1607,56 @@ impl Sync {
                 },
                 source,
             )),
+        )
+    }
+
+    /// Готовит ответ с несколькими проверенными цитатами в одной точной теме.
+    pub fn prepare_current_quoted_reply(
+        &self,
+        target: &CurrentPlainSendTarget,
+        answer: String,
+        sources: &[crate::messenger::quote::PlainReplySource],
+        authors: &[String],
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, _) = target.parts();
+        let (owner, generation, scope) = target.address();
+        if sources.is_empty()
+            || sources.len() != authors.len()
+            || sources.iter().any(|source| {
+                !source.belongs_to(owner, generation)
+                    || source.original.stream_id != scope.stream_id
+                    || source.original.topic_id != scope.topic_id
+            })
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        let mut blocks: Vec<String> = sources
+            .iter()
+            .zip(authors)
+            .map(|(source, author)| {
+                crate::messenger::quote::reference(
+                    source.original.id,
+                    author,
+                    source.fragment.as_deref(),
+                )
+            })
+            .collect();
+        blocks.push(answer.clone());
+        let markdown = blocks.join("\n\n");
+        if target.literal_markers_allowed()
+            || answer.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || has_protected_draft(&answer)
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            None,
+            Some(SendPermit::Replies(sources)),
         )
     }
 
@@ -1672,6 +1724,18 @@ impl Sync {
                             return Err(PrepareSendError::SourceChanged);
                         }
                         save(Some((access, expected)))
+                    }
+                    Some(SendPermit::Replies(sources)) => {
+                        for source in sources {
+                            if !source.fence.still_matches(
+                                &self.storage,
+                                owner,
+                                &source.original,
+                            )? {
+                                return Err(PrepareSendError::SourceChanged);
+                            }
+                        }
+                        save(None)
                     }
                     Some(SendPermit::Forward(permit)) => permit
                         .streams
