@@ -1695,15 +1695,26 @@ impl Sync {
         let mut blocks: Vec<String> = sources
             .iter()
             .zip(authors)
-            .map(|(source, author)| {
-                crate::messenger::quote::reference(
+            .enumerate()
+            .map(|(index, (source, author))| {
+                let mut block = crate::messenger::quote::reference(
                     source.original.id,
                     author,
                     source.fragment.as_deref(),
-                )
+                );
+                if let Some((_, replies)) = draft {
+                    let text = replies.tabs[index].answer.trim();
+                    if !text.is_empty() {
+                        block.push_str("\n\n");
+                        block.push_str(text);
+                    }
+                }
+                block
             })
             .collect();
-        blocks.push(answer.clone());
+        if draft.is_none() {
+            blocks.push(answer.clone());
+        }
         let markdown = blocks.join("\n\n");
         if target.literal_markers_allowed()
             || answer.trim().is_empty()
