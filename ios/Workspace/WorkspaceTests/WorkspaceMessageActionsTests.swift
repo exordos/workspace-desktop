@@ -6,6 +6,13 @@ import XCTest
 final class WorkspaceMessageActionsTests: XCTestCase {
     private let emoji = WorkspaceMessageReactionEmoji(id: "2764", glyph: "❤️", name: "Heart")
 
+    func testParticipantsRequireCompleteUniqueList() {
+        XCTAssertEqual(WorkspaceMessageReaction(emoji: emoji, count: 2, isOwn: false, users: ["a", "b"]).completeUsers, ["a", "b"])
+        XCTAssertNil(WorkspaceMessageReaction(emoji: emoji, count: 2, isOwn: false, users: ["a"]).completeUsers)
+        XCTAssertNil(WorkspaceMessageReaction(emoji: emoji, count: 2, isOwn: false, users: ["a", "a"]).completeUsers)
+        XCTAssertNil(WorkspaceMessageReaction(emoji: emoji, count: 2, isOwn: false).completeUsers)
+    }
+
     func testActionsAndLabelsFollowObservedOwnership() throws {
         let own = message(isOwn: true)
         let other = message(isOwn: false)

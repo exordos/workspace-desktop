@@ -48,6 +48,13 @@ struct WorkspaceMessageReaction: Identifiable, Equatable, Sendable {
 
     var id: String { emoji.id }
 
+    /// Возвращает полный список UUID, если данные согласованы со счётчиком.
+    var completeUsers: [String]? {
+        guard let users, !users.isEmpty, users.count == count,
+              Set(users).count == users.count else { return nil }
+        return users
+    }
+
     var accessibilityValue: String {
         if isOwn {
             String(localized: "Reactions: \(count). You reacted.")
