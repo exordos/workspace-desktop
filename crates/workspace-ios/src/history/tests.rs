@@ -1031,7 +1031,7 @@ async fn send_text_validates_target_and_merges_duplicate_confirmation() {
 ";
     let (changed, ()) = tokio::join!(
         history.send_text(markdown.into()),
-        api.allow_target(ALICE, FIRST, "zulip"),
+        api.allow_target(ALICE, FIRST, "native"),
     );
     assert_eq!(changed, Err(MobileHistoryError::ComposerUnavailable));
     assert!(
@@ -1043,7 +1043,7 @@ async fn send_text_validates_target_and_merges_duplicate_confirmation() {
     // То же содержимое отправляется после отдельного нажатия в уже подтверждённую тему.
     let (queued, ()) = tokio::join!(
         history.send_text(markdown.into()),
-        api.allow_target(ALICE, FIRST, "zulip"),
+        api.allow_target(ALICE, FIRST, "native"),
     );
     let id = queued.unwrap();
     let queue = sync
@@ -1408,9 +1408,9 @@ async fn received_quote_opens_original_in_actual_topic() {
     ));
 }
 
-/// Буквальный маркер проходит через подготовку Core только у подтверждённого внешнего провайдера.
+/// Старый внешний чат остаётся доступен для чтения, но отправка отключена.
 #[tokio::test]
-async fn send_text_accepts_literal_markers_for_external_markdown() {
+async fn send_text_rejects_retired_external_stream() {
     let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
     let alice = sign_in(&auth, ALICE);
     let current = generation(&auth, &alice);
@@ -1422,48 +1422,18 @@ async fn send_text_accepts_literal_markers_for_external_markdown() {
     Api::reply(latest, "200 OK", None, "[]").await;
     api.allow_target(ALICE, TOPIC, "zulip").await;
     composer_state(&history, |snapshot| {
-        snapshot.composer == MobileComposerAvailability::Ready
+        snapshot.composer == MobileComposerAvailability::Unavailable
     })
     .await;
-    let pasted = format!("[Файл](urn:file:{FIRST})\n\n[Цитата](urn:quote:{LAST})\n\n::: текст");
-    let version = history.save_text_draft(pasted.clone(), None).unwrap();
-    assert_eq!(history.read_text_draft().unwrap().unwrap().markdown, pasted);
-    let markdown = "Обычный текст ::: внешнего провайдера";
-    history
-        .save_text_draft(markdown.into(), Some(version))
-        .unwrap();
-    history.close();
-
-    let history = mobile
-        .open_direct_history(alice.clone().into(), current, CHAT.into())
-        .unwrap();
-    api.allow(ALICE).await;
-    let latest = api.request(ALICE, "/messages/", None).await;
-    Api::reply(latest, "200 OK", None, "[]").await;
-    api.allow_target(ALICE, TOPIC, "zulip").await;
-    composer_state(&history, |snapshot| {
-        snapshot.composer == MobileComposerAvailability::Ready
-    })
-    .await;
-    let draft = history.read_text_draft().unwrap().unwrap();
-    assert_eq!(draft.markdown, markdown);
-    let clear = history
-        .save_text_draft(String::new(), Some(draft.version))
-        .unwrap();
-    assert_eq!(history.read_text_draft().unwrap().unwrap().markdown, "");
-    let version = history
-        .save_text_draft(markdown.into(), Some(clear))
-        .unwrap();
-    let (queued, ()) = tokio::join!(
-        history.send_text_draft(markdown.into(), Some(version)),
-        api.allow_target(ALICE, TOPIC, "zulip"),
+    assert_eq!(
+        history.send_text("Обычный текст".into()).await,
+        Err(MobileHistoryError::ComposerUnavailable)
     );
-    let stored = sync
-        .outbox(&alice, SessionGeneration(current), history.address.scope)
-        .unwrap();
-    assert_eq!(stored.len(), 1);
-    assert_eq!(stored[0].snapshot.body.markdown(), Some(markdown));
-    assert_eq!(queued.unwrap(), stored[0].snapshot.public_id.to_string());
+    assert!(
+        sync.outbox(&alice, SessionGeneration(current), history.address.scope)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 /// Внешняя отметка первого непрочитанного снимает разрыв без повторного отчёта Swift.

@@ -141,6 +141,7 @@ pub fn fixture(mode: CalendarMode, language: Language) -> CalendarState {
                 ("Команда", "Team", 0x3b3466),
             ])
             .map(|(id, (ru, en, color))| CalendarSource {
+                writable: true, // Тестовый календарь доступен для записи.
                 id,
                 name: if language.code() == "en" { en } else { ru }.into(),
                 color,

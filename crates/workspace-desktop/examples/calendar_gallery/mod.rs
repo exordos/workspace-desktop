@@ -8,7 +8,8 @@ use fixture::fixture;
 use workspace_desktop::gpui_client::{
     Language,
     calendar::{
-        CalendarCreateIntent, CalendarEvent, CalendarIntent, CalendarMode, CalendarView, LoadState,
+        CalendarCreateIntent, CalendarEditIntent, CalendarEvent, CalendarIntent, CalendarMode,
+        CalendarSource, CalendarView, LoadState,
     },
     mail::MailPreview,
     ui::WorkspaceAssets,
@@ -111,6 +112,45 @@ pub fn run() {
                                         state.current_date = starts_at.date();
                                     }
                                     view.finish_create(cx);
+                                }
+                                CalendarIntent::Edit(CalendarEditIntent::Calendar(name)) => {
+                                    let id = uuid::Uuid::new_v4();
+                                    state.calendars.push(CalendarSource {
+                                        id,
+                                        name: name.clone(),
+                                        color: 0x5478ab,
+                                        visible: true,
+                                        writable: true,
+                                    });
+                                    view.finish_editor(true, cx);
+                                }
+                                CalendarIntent::Edit(CalendarEditIntent::Event {
+                                    id,
+                                    calendar_id,
+                                    title,
+                                    start,
+                                    end,
+                                }) => {
+                                    if let Some(event) =
+                                        state.events.iter_mut().find(|event| event.id == *id)
+                                    {
+                                        if let Some(calendar_id) = calendar_id {
+                                            event.calendar_id = *calendar_id;
+                                        }
+                                        if let Some(title) = title {
+                                            event.title = title.clone();
+                                        }
+                                        if let Some(start) = start {
+                                            event.starts_at = *start;
+                                        }
+                                        if let Some(end) = end {
+                                            event.ends_at = *end;
+                                        }
+                                        if state.selected_event == Some(*id) {
+                                            state.details = Some(event.clone());
+                                        }
+                                    }
+                                    view.finish_editor(true, cx);
                                 }
                                 CalendarIntent::Create(CalendarCreateIntent::Retry) => {}
                                 CalendarIntent::CloseDetails => {

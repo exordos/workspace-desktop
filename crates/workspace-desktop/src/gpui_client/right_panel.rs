@@ -219,23 +219,6 @@ impl RightPanel {
         self.entries.last().is_some_and(|entry| &entry.key == key)
     }
 
-    /// Находит экран заданного вида только у текущего входа, в том числе в скрытом стеке.
-    pub(super) fn view_for_account<T: 'static>(
-        &self,
-        session: &AccountSession,
-    ) -> Option<Entity<T>> {
-        if self.account.as_ref() != Some(session) {
-            return None;
-        }
-        let scope = Scope::Account(session.clone());
-        self.entries
-            .iter()
-            .rev()
-            .chain(self.hidden_account.iter().rev())
-            .filter(|entry| entry.key.scope == scope)
-            .find_map(|entry| entry.body.clone().downcast().ok())
-    }
-
     /// Возвращает номер показа, если виден именно этот экземпляр экрана.
     pub fn active_view_revision(&self, id: EntityId) -> Option<u64> {
         (!self.has_modal()
@@ -468,19 +451,6 @@ impl RightPanel {
     pub fn set_modal_dismiss(&mut self, allowed: impl Fn(&App) -> bool + 'static) {
         if let Some(modal) = &mut self.modal {
             modal.dismiss = Some(Rc::new(allowed));
-        }
-    }
-
-    /// Возвращает фокус в заголовок после закрытия диалога, если его кнопка исчезает.
-    pub(super) fn restore_modal_focus_to_header(
-        &mut self,
-        opener_removed: impl FnOnce(&FocusHandle) -> bool,
-    ) {
-        if let Some(entry) = self.entries.last()
-            && let Some(modal) = self.modal.as_mut()
-            && opener_removed(&modal.opener)
-        {
-            modal.opener = entry.close.clone();
         }
     }
 
@@ -920,12 +890,6 @@ impl RightPanel {
     #[cfg(all(test, feature = "gpui-test"))]
     pub fn tested_active_view<T: 'static>(&self) -> Option<Entity<T>> {
         self.entries.last()?.body.clone().downcast().ok()
-    }
-
-    /// Возвращает содержимое живого диалога, если он ещё открыт.
-    #[cfg(all(test, feature = "gpui-test"))]
-    pub fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
-        self.modal.as_ref()?.body.clone().downcast().ok()
     }
 
     /// Возвращает живой фокус кнопки закрытия для проверок окна.

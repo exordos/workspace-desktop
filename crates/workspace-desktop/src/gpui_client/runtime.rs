@@ -11,7 +11,6 @@ mod mail;
 mod new_chat_catalog;
 mod new_chat_creation;
 mod self_chat;
-mod zulip_connection;
 
 pub(super) use local_drafts::LocalDraftError;
 pub use login::{LoginAttempt, LoginError};

@@ -1,4 +1,4 @@
-//! Проверяет Calendar по локальному HTTPS: чтение, создание событий и подключения CalDAV.
+//! Проверяет Calendar по локальному HTTPS: чтение и создание событий.
 //! Использует общую тестовую авторизацию, чтобы проверить токен и поколение.
 
 use std::{collections::VecDeque, sync::Arc, time::Duration};
@@ -20,7 +20,7 @@ use tokio_rustls::TlsAcceptor;
 use uuid::Uuid;
 use workspace_core::{
     auth::AuthError,
-    calendar::{CalDavError, CalDavStatus, CalendarClient, CalendarError, CalendarRange},
+    calendar::{CalendarClient, CalendarError, CalendarRange},
 };
 
 use super::Fixture;
@@ -35,12 +35,13 @@ const SECOND: Uuid = Uuid::from_u128(102);
 
 /// Описывает один ожидаемый запрос и тело, которое вернёт локальный сервер.
 struct Step {
-    path: String,           // Точный путь с query параметрами.
-    request: Option<Value>, // Ожидаемое тело POST, None означает GET.
-    disconnect: bool,       // Оборвать ответ после получения запроса.
-    status: u16,            // HTTP статус ответа.
-    headers: String,        // Заголовки пагинации или ответа.
-    body: String,           // Тело JSON либо намеренно неверное тело.
+    path: String,                 // Точный путь с query параметрами.
+    method: Option<&'static str>, // Метод для записи, если отличается от POST.
+    request: Option<Value>,       // Ожидаемое тело POST, None означает GET.
+    disconnect: bool,             // Оборвать ответ после получения запроса.
+    status: u16,                  // HTTP статус ответа.
+    headers: String,              // Заголовки пагинации или ответа.
+    body: String,                 // Тело JSON либо намеренно неверное тело.
     pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>, // Сигналы для проверки запоздалого ответа.
 }
 
@@ -49,6 +50,7 @@ impl Step {
     fn ok(path: impl Into<String>, body: Value) -> Self {
         Self {
             path: path.into(),
+            method: None,
             request: None,
             disconnect: false,
             status: 200,
@@ -60,6 +62,13 @@ impl Step {
 
     /// Указывает ожидаемое тело запроса POST.
     fn post(mut self, body: Value) -> Self {
+        self.request = Some(body);
+        self
+    }
+
+    /// Указывает тело запроса PUT.
+    fn put(mut self, body: Value) -> Self {
+        self.method = Some("PUT");
         self.request = Some(body);
         self
     }
@@ -118,7 +127,7 @@ impl Server {
                         let mut stream = BufReader::new(tls.accept(socket).await.unwrap());
                         let mut line = String::new();
                         stream.read_line(&mut line).await.unwrap();
-                        let method = if step.request.is_some() { "POST" } else { "GET" };
+                        let method = step.method.unwrap_or(if step.request.is_some() { "POST" } else { "GET" });
                         assert_eq!(line, format!("{method} {API}/{} HTTP/1.1\r\n", step.path));
                         let mut auth = None;
                         let mut content_length = 0;
@@ -242,6 +251,61 @@ async fn calendars_reads_every_page_with_current_iam_token() {
     server.verify().await;
 }
 
+/// Проверяет, что старые внешние строки не попадают в каталог внутренних календарей.
+#[tokio::test]
+async fn calendars_hide_legacy_external_rows() {
+    let mut external = calendar(SECOND, "Imported");
+    external["external_account_uuid"] = json!(Uuid::from_u128(103));
+    let server = Server::start(vec![Step::ok(
+        "calendar/calendars/?page_limit=100",
+        json!([calendar(FIRST, "Internal"), external]),
+    )])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    let rows = server
+        .client(&fixture)
+        .calendars(&owner, generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![FIRST]
+    );
+    server.verify().await;
+}
+
+/// Проверяет, что старая ссылка не открывает событие внешнего календаря.
+#[tokio::test]
+async fn event_hides_legacy_external_calendar() {
+    let mut external = calendar(FIRST, "Imported");
+    external["external_account_uuid"] = json!(Uuid::from_u128(103));
+    let server = Server::start(vec![
+        Step::ok(
+            "calendar/events/00000000-0000-0000-0000-000000000065",
+            event(
+                FIRST,
+                "2026-01-01T10:00:00Z",
+                "2026-01-01T11:00:00Z",
+                "Imported",
+            ),
+        ),
+        Step::ok("calendar/calendars/?page_limit=100", json!([external])),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    assert_eq!(
+        server
+            .client(&fixture)
+            .event(&owner, generation, FIRST)
+            .await
+            .unwrap(),
+        None
+    );
+    server.verify().await;
+}
+
 /// Проверяет UTC overlap на half-open границах и точность микросекунд.
 #[tokio::test]
 async fn event_range_uses_ends_after_starts_before_and_filters_edges() {
@@ -335,6 +399,7 @@ async fn late_calendar_response_is_rejected_after_logout() {
     let (release, response) = oneshot::channel();
     let server = Server::start(vec![Step {
         path: "calendar/calendars/?page_limit=100".into(),
+        method: None,
         request: None,
         disconnect: false,
         status: 200,
@@ -366,223 +431,8 @@ async fn late_calendar_response_is_rejected_after_logout() {
     server.verify().await;
 }
 
-const CALDAV_PATH: &str = "external_accounts/";
-const CALDAV_URL: &str = "https://calendar.example.test/dav/";
-const CALDAV_USERNAME: &str = "test-caldav-user";
-const CALDAV_SECRET: &str = "synthetic-caldav-password";
-
-/// Собирает точное ожидаемое тело создания с фиктивным паролем.
-fn caldav_request(id: Uuid) -> Value {
-    json!({
-        "uuid": id,
-        "provider": "caldav",
-        "settings": {"url": CALDAV_URL, "username": CALDAV_USERNAME, "password": CALDAV_SECRET}
-    })
-}
-
-/// Возвращает запись с намеренно подставленным секретом в полях ответа.
-fn caldav_response(id: Uuid, status: &str) -> Value {
-    json!({
-        "uuid": id,
-        "project_id": "project",
-        "provider": "caldav",
-        "capabilities": ["calendar"],
-        "status": status,
-        "disabled": false,
-        "settings": {"url": CALDAV_URL, "username": CALDAV_USERNAME, "password": CALDAV_SECRET},
-        "error_description": CALDAV_SECRET
-    })
-}
-
-/// Читает фильтрованные страницы, включая новое состояние без секрета в публичной модели.
-#[tokio::test]
-async fn caldav_lists_pages_without_using_private_response_fields() {
-    let path = format!("{CALDAV_PATH}?provider=caldav&page_limit=100");
-    let server = Server::start(vec![
-        Step::ok(&path, json!([caldav_response(FIRST, "syncing")])).marker("next"),
-        Step::ok(
-            format!("{path}&page_marker=next"),
-            json!([caldav_response(SECOND, "future-state")]),
-        ),
-    ])
-    .await;
-    let fixture = Fixture::new(|_, _| unreachable!());
-    let (owner, generation) = server.login(&fixture);
-    let list = server
-        .client(&fixture)
-        .caldav_connections(&owner, generation)
-        .await
-        .unwrap();
-    assert_eq!(
-        list.iter()
-            .map(|row| (row.id, row.status))
-            .collect::<Vec<_>>(),
-        vec![
-            (FIRST, CalDavStatus::Syncing),
-            (SECOND, CalDavStatus::Unknown)
-        ]
-    );
-    assert!(!format!("{list:?}").contains(CALDAV_SECRET));
-    server.verify().await;
-}
-
-/// Сверяет UUID после потери ответа и сохраняет серверный статус первого импорта.
-#[tokio::test]
-async fn caldav_create_recovers_a_lost_response_without_another_post() {
-    let server = Server::start(vec![
-        Step::ok(CALDAV_PATH, json!(null))
-            .post(caldav_request(FIRST))
-            .disconnect(),
-        Step::ok(
-            format!("{CALDAV_PATH}{FIRST}"),
-            caldav_response(FIRST, "new"),
-        ),
-    ])
-    .await;
-    let fixture = Fixture::new(|_, _| unreachable!());
-    let (owner, generation) = server.login(&fixture);
-    let connection = server
-        .client(&fixture)
-        .create_caldav_connection(
-            &owner,
-            generation,
-            FIRST,
-            CALDAV_URL,
-            CALDAV_USERNAME,
-            CALDAV_SECRET.into(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(connection.id, FIRST);
-    assert_eq!(connection.status, CalDavStatus::New);
-    assert!(!format!("{connection:?}").contains(CALDAV_SECRET));
-    server.verify().await;
-}
-
-/// Сохраняет UUID при совмещении неоднозначного создания и невалидной записи сверки.
-#[tokio::test]
-async fn caldav_create_keeps_attempt_id_if_read_cannot_confirm_identity() {
-    let mut invalid = caldav_response(FIRST, "new");
-    invalid["project_id"] = json!("foreign-project");
-    let server = Server::start(vec![
-        Step::ok(CALDAV_PATH, json!(null))
-            .post(caldav_request(FIRST))
-            .status(500, CALDAV_SECRET),
-        Step::ok(format!("{CALDAV_PATH}{FIRST}"), invalid),
-    ])
-    .await;
-    let fixture = Fixture::new(|_, _| unreachable!());
-    let (owner, generation) = server.login(&fixture);
-    let result = server
-        .client(&fixture)
-        .create_caldav_connection(
-            &owner,
-            generation,
-            FIRST,
-            CALDAV_URL,
-            CALDAV_USERNAME,
-            CALDAV_SECRET.into(),
-        )
-        .await;
-    assert_eq!(result, Err(CalDavError::UnknownOutcome(FIRST)));
-    assert!(!format!("{result:?}").contains(CALDAV_SECRET));
-    server.verify().await;
-}
-
-/// Возвращает отказ и ошибку проверки без исходного текста ответа.
-#[tokio::test]
-async fn caldav_create_reports_denial_and_validation_without_exposing_response() {
-    let server = Server::start(vec![
-        Step::ok(CALDAV_PATH, json!(null))
-            .post(caldav_request(FIRST))
-            .status(403, CALDAV_SECRET),
-        Step::ok(CALDAV_PATH, json!(null))
-            .post(caldav_request(SECOND))
-            .status(400, CALDAV_SECRET),
-    ])
-    .await;
-    let fixture = Fixture::new(|_, _| unreachable!());
-    let (owner, generation) = server.login(&fixture);
-    let client = server.client(&fixture);
-    for (id, expected) in [
-        (FIRST, CalDavError::Forbidden),
-        (SECOND, CalDavError::Validation),
-    ] {
-        let error = client
-            .create_caldav_connection(
-                &owner,
-                generation,
-                id,
-                CALDAV_URL,
-                CALDAV_USERNAME,
-                CALDAV_SECRET.into(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error, expected);
-        assert!(!error.to_string().contains(CALDAV_SECRET));
-    }
-    for url in [
-        "http://calendar.example.test/",
-        "https://@calendar.example.test/",
-        "https://user@calendar.example.test/",
-        "https://calendar.example.test/?token=demo",
-        "https://calendar.example.test/#",
-    ] {
-        assert_eq!(
-            client
-                .create_caldav_connection(
-                    &owner,
-                    generation,
-                    FIRST,
-                    url,
-                    CALDAV_USERNAME,
-                    CALDAV_SECRET.into(),
-                )
-                .await,
-            Err(CalDavError::Validation)
-        );
-    }
-    server.verify().await;
-}
-
-/// Отбрасывает созданное подключение при выходе из сессии во время POST.
-#[tokio::test]
-async fn caldav_create_discards_a_response_from_the_previous_session_generation() {
-    let (ready, arrived) = oneshot::channel();
-    let (release, response) = oneshot::channel();
-    let mut step = Step::ok(CALDAV_PATH, caldav_response(FIRST, "new")).post(caldav_request(FIRST));
-    step.status = 201;
-    step.pause = Some((ready, response));
-    let server = Server::start(vec![step]).await;
-    let fixture = Fixture::new(|_, _| unreachable!());
-    let (owner, generation) = server.login(&fixture);
-    let client = server.client(&fixture);
-    let previous_owner = owner.clone();
-    let request = tokio::spawn(async move {
-        client
-            .create_caldav_connection(
-                &previous_owner,
-                generation,
-                FIRST,
-                CALDAV_URL,
-                CALDAV_USERNAME,
-                CALDAV_SECRET.into(),
-            )
-            .await
-    });
-    timeout(Duration::from_secs(10), arrived)
-        .await
-        .expect("Calendar did not send the CalDAV POST")
-        .unwrap();
-    fixture.auth.logout_generation(&owner, generation).unwrap();
-    release.send(()).unwrap();
-    assert_eq!(
-        request.await.unwrap(),
-        Err(CalDavError::Auth(AuthError::SessionUnavailable))
-    );
-    server.verify().await;
-}
-
 #[path = "calendar_create.rs"]
 mod create;
+
+#[path = "calendar_update.rs"]
+mod calendar_update;

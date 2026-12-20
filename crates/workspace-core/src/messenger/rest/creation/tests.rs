@@ -24,7 +24,7 @@ fn owner() -> OwnerContext {
 fn stream(peer: Option<Uuid>) -> WireStream {
     serde_json::from_value(json!({
         "uuid": STREAM, "project_id": "project", "user_uuid": "user",
-        "source_name": "native", "private": peer.is_some(), "direct_user_uuid": peer,
+        "private": peer.is_some(), "direct_user_uuid": peer,
         "is_archived": false, "default_topic_uuid": TOPIC, "notification_mode": "all_messages",
     }))
     .unwrap()

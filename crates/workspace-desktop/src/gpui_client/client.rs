@@ -161,7 +161,6 @@ pub(super) struct Client {
     section: TopBarSection, // Видимый раздел окна, сохраняющий маршрут чатов при переходе.
     shell: Shell,           // Выбор, адрес разговора и фильтр событий по входам.
     runtime: RuntimeClient, // Очередь команд рабочего потока этого профиля.
-    zulip_connect_pilot: bool, // Разрешает открыть форму в выделенном профиле.
     policy_was_blocked: bool, // Нужен перезапуск, если правило сняли после остановки рабочего потока.
     policy_current_blocked: bool, // Текущее решение политики для обработки завершения остановки.
     policy_shutdown_started: bool, // Не запускаем несколько процедур штатной остановки.
@@ -443,7 +442,6 @@ impl Client {
             section: TopBarSection::default(),
             shell: Shell::new(options.active),
             runtime,
-            zulip_connect_pilot: options.zulip_connect_pilot,
             policy_was_blocked: false,
             policy_current_blocked: false,
             policy_shutdown_started: false,
@@ -1441,7 +1439,6 @@ impl Client {
         {
             let opener = self.top_bar.read(cx).profile_focus();
             let services = ProfileServices {
-                zulip_connect_pilot: self.zulip_connect_pilot,
                 runtime: self.runtime.clone(),
                 sidebar: self.sidebar.downgrade(),
                 client: cx.weak_entity(),
@@ -1478,7 +1475,6 @@ impl Client {
             DetailsProfileAction::Favorites => self.open_favorites(session, window, cx),
             DetailsProfileAction::Edit => {
                 let services = ProfileServices {
-                    zulip_connect_pilot: self.zulip_connect_pilot,
                     runtime: self.runtime.clone(),
                     sidebar: self.sidebar.downgrade(),
                     client: cx.weak_entity(),

@@ -42,7 +42,7 @@ fn decodes_mail_events_as_shared_invalidations_without_incoming_notification() {
             "external_account",
             "updated",
             "external_account.updated",
-            json!({"uuid": ITEM, "project_id": "project"}),
+            json!({"uuid": ITEM, "project_id": "project", "provider": "imap_smtp"}),
         ),
         event(
             7,
@@ -197,9 +197,9 @@ fn routes_external_accounts_by_snapshot_provider() {
         ..after.clone()
     };
     let expected = [
-        Event::ExternalAccountsChanged(cursor(2)),
-        Event::ExternalAccountsChanged(cursor(3)),
-        Event::ExternalAccountsChanged(cursor(4)),
+        Event::Checkpoint(cursor(2)),
+        Event::Checkpoint(cursor(3)),
+        Event::Checkpoint(cursor(4)),
         Event::MailChanged {
             cursor: cursor(5),
             change: MailChange {
@@ -222,6 +222,21 @@ fn routes_external_accounts_by_snapshot_provider() {
         assert_eq!(actual, expected);
         assert!(notification.is_none());
     }
+}
+
+/// Не направляет событие без провайдера в почтовый раздел.
+#[test]
+fn unknown_external_account_provider_is_only_a_checkpoint() {
+    let row = event(
+        2,
+        "external_account",
+        "deleted",
+        "external_account.deleted",
+        json!({"uuid": ITEM, "project_id": "project"}),
+    );
+    let (decoded, notification) = wire_event(row, &owner(), "shared").unwrap();
+    assert!(matches!(decoded, Event::Checkpoint(_)));
+    assert!(notification.is_none());
 }
 
 /// Проверяет контекст и форму снимка Zulip до выдачи новой позиции источника.

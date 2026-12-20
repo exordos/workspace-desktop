@@ -16,9 +16,8 @@ use super::{RestClient, STREAMS_PATH, WireStream, check_explicit_owner, workspac
 /// Тело создания нативного стрима. Каждому сценарию соответствует свой ключ повтора.
 #[derive(Serialize)]
 struct NewStream<'a> {
-    name: &'a str,             // У канала пользовательское имя, у лички служебное.
-    description: &'a str,      // Описание канала или пустая строка.
-    source_name: &'static str, // Нативный стрим Workspace.
+    name: &'a str,        // У канала пользовательское имя, у лички служебное.
+    description: &'a str, // Описание канала или пустая строка.
     #[serde(skip_serializing_if = "Option::is_none")]
     uuid: Option<Uuid>, // UUID операции создания канала. Личке UUID назначает сервер.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -39,7 +38,7 @@ impl RestClient {
                 owner,
                 token,
                 &format!("{STREAMS_PATH}/"),
-                &[("direct_user_uuid", &peer_text), ("source_name", "native")],
+                &[("direct_user_uuid", &peer_text)],
             )
             .await?;
         let Some(stream) = streams.pop() else {
@@ -48,7 +47,7 @@ impl RestClient {
         if !streams.is_empty() {
             return Err(SourceError::InvalidResponse.into());
         }
-        direct_stream_id(&stream, owner, peer).map(Some)
+        visible_direct_stream_id(&stream, owner, peer).map(Some)
     }
 
     /// Отправляет пару пользователей и проверяет, что сервер вернул нужную личку.
@@ -65,7 +64,6 @@ impl RestClient {
                 &NewStream {
                     name: "Direct",
                     description: "",
-                    source_name: "native",
                     uuid: None,
                     direct_user_uuid: Some(peer),
                 },
@@ -90,7 +88,6 @@ impl RestClient {
                 &NewStream {
                     name: &attempt.name,
                     description: &attempt.description,
-                    source_name: "native",
                     uuid: Some(attempt.stream_id),
                     direct_user_uuid: None,
                 },
@@ -143,7 +140,11 @@ fn native_stream_id(stream: &WireStream, owner: &OwnerContext) -> Result<Uuid, S
         stream.project_id.as_deref(),
         stream.user_uuid.as_deref(),
     )?;
-    if stream.source_name.as_deref() != Some("native") {
+    if stream
+        .source_name
+        .as_deref()
+        .is_some_and(|source| source != "native")
+    {
         return Err(SourceError::InvalidResponse);
     }
     Uuid::parse_str(&stream.uuid)
@@ -158,7 +159,25 @@ fn direct_stream_id(
     owner: &OwnerContext,
     peer: Uuid,
 ) -> Result<Uuid, ConversationCreationError> {
-    let id = native_stream_id(stream, owner)?;
+    native_stream_id(stream, owner)?;
+    visible_direct_stream_id(stream, owner, peer)
+}
+
+/// Проверяет доступную пару для открытия истории, включая старые импортированные лички.
+fn visible_direct_stream_id(
+    stream: &WireStream,
+    owner: &OwnerContext,
+    peer: Uuid,
+) -> Result<Uuid, ConversationCreationError> {
+    check_explicit_owner(
+        owner,
+        stream.project_id.as_deref(),
+        stream.user_uuid.as_deref(),
+    )?;
+    let id = Uuid::parse_str(&stream.uuid)
+        .ok()
+        .filter(|id| !id.is_nil())
+        .ok_or(SourceError::InvalidResponse)?;
     if !stream.private
         || stream
             .direct_user_uuid

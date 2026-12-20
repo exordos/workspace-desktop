@@ -23,7 +23,6 @@ fn stream_response() -> (OwnerContext, Uuid, Value) {
             "direct_user_uuid": user,
             "private": true,
             "is_archived": false,
-            "source_name": "native",
             "default_topic_uuid": Uuid::from_u128(4),
             "notification_mode": "all_messages",
         }),

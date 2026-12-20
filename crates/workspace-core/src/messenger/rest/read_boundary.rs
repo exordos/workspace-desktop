@@ -179,7 +179,10 @@ impl RestClient {
             stream.user_uuid.as_deref(),
         )?;
         if stream.is_archived
-            || stream.source_name.as_deref() != Some("native")
+            || stream
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || stream.encryption.as_ref() != Some(&Value::Bool(false))
             || (scope.topic_id.is_none() && !stream.is_direct())
         {
@@ -255,7 +258,10 @@ fn read_anchor(
     let created_at = HistoryTime::parse(&row.created_at).ok_or(SourceError::InvalidResponse)?;
     Ok(UnreadAnchor {
         boundary: ReadBoundary { target, created_at },
-        eligible: row.source_name.as_deref() == Some("native")
+        eligible: row
+            .source_name
+            .as_deref()
+            .is_none_or(|source| source == "native")
             && row
                 .payload
                 .as_ref()

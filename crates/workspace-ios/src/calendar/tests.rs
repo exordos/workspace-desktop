@@ -224,6 +224,10 @@ async fn reads_short_day_and_validates_calendar_event_detail() {
         async {
             let stream = api.request(&format!("calendar/events/{EVENT}"), &[]).await;
             Api::respond(stream, "200 OK", &event_inside_day(EVENT, CALENDAR)).await;
+            let catalog = api
+                .request("calendar/calendars/", &["page_limit=100"])
+                .await;
+            Api::respond(catalog, "200 OK", CATALOG).await;
         },
     );
     let detail = detail.unwrap().unwrap();
@@ -242,6 +246,12 @@ async fn reads_short_day_and_validates_calendar_event_detail() {
             async {
                 let stream = api.request(&format!("calendar/events/{EVENT}"), &[]).await;
                 Api::respond(stream, "200 OK", &body).await;
+                if body.contains(OTHER) && !body.contains(&format!(r#""uuid":"{OTHER}""#)) {
+                    let catalog = api
+                        .request("calendar/calendars/", &["page_limit=100"])
+                        .await;
+                    Api::respond(catalog, "200 OK", CATALOG).await;
+                }
             },
         );
         assert_eq!(detail.err(), Some(MobileCalendarError::Unavailable));

@@ -131,11 +131,10 @@ impl MessengerSource {
         let (original, fence) = self
             .quote_original_with_fence(sync, owner, generation, Some(scope), message_id)
             .await?;
-        if original.metadata.native_source == Some(false)
-            || original
-                .body
-                .markdown()
-                .is_none_or(|text| text.trim().is_empty())
+        if original
+            .body
+            .markdown()
+            .is_none_or(|text| text.trim().is_empty())
         {
             return Err(SourceCheckError::Missing);
         }

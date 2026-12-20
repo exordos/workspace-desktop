@@ -19,7 +19,6 @@ use crate::gpui_client::{
 use super::Client;
 mod about;
 mod appearance;
-pub(super) mod external_accounts;
 mod general;
 mod personal;
 mod status;
@@ -27,30 +26,10 @@ mod status;
 use about::About;
 pub(super) use about::Licenses;
 use appearance::Appearance;
-use external_accounts::ExternalAccounts;
 pub(super) use general::Hotkeys;
 use general::{General, SettingsPage};
 use personal::Personal;
 use status::Status;
-
-/// Читает результат текущей страницы Zulip без устаревших координат предыдущих кадров.
-#[cfg(all(test, feature = "gpui-test"))]
-pub(super) fn tested_zulip_page(
-    host: &RightPanel,
-    app: &App,
-) -> Option<(Option<&'static str>, bool)> {
-    let page = host.tested_active_view::<ExternalAccounts>()?;
-    page.read(app).tested_notice_and_empty()
-}
-
-/// Читает доступность команды и текущее сообщение открытого диалога отвязки.
-#[cfg(all(test, feature = "gpui-test"))]
-pub(super) fn tested_zulip_unlink(
-    host: &RightPanel,
-    app: &App,
-) -> Option<(bool, Option<&'static str>)> {
-    external_accounts::tested_unlink_dialog(host, app)
-}
 
 /// Открывает тот же диалог горячих клавиш из сочетания помощи в рабочем окне.
 pub(super) fn open_hotkey_dialog(
@@ -87,7 +66,6 @@ enum Action {
     Status,                 // Диалог изменения статуса.
     Settings(SettingsPage), // Общие настройки или настройки диктовки.
     Appearance,             // Страница внешнего вида.
-    ExternalAccounts,       // Страница подключений Zulip.
     About,                  // Версия, проверка обновлений и лицензии.
     ClearCache,             // Подтверждение сброса кэша и настроек.
     Logout,                 // Подтверждение выхода из текущей организации.
@@ -101,13 +79,6 @@ const PERSONAL: Row = Row {
     subtitle: None,
     icon: Icon::Account,
     action: Action::Personal,
-};
-const EXTERNAL_ACCOUNTS: Row = Row {
-    id: "profile-external-accounts",
-    title: "desktop.profile.externalAccounts",
-    subtitle: Some("desktop.profile.externalAccountsSubtitle"),
-    icon: Icon::Account,
-    action: Action::ExternalAccounts,
 };
 const STATUS: Row = Row {
     id: "profile-status",
@@ -171,16 +142,14 @@ pub(super) struct Profile {
     client: WeakEntity<Client>,   // Рабочее окно для перехода к лицензиям.
     public_profile: Option<UserProfile>, // Статус и имя из подтверждённого ответа.
     action_error: Option<&'static str>, // Ключ безопасной подписи сбоя локальной команды.
-    zulip_connect_pilot: bool,    // Подключения разрешены в отдельном тестовом профиле.
 }
 
 /// Живые части окна, которые использует панель аккаунта.
 pub(super) struct ProfileServices {
-    pub zulip_connect_pilot: bool, // Разрешение на диалог добавления в данном тестовом профиле.
-    pub runtime: RuntimeClient,    // Операции над входом.
+    pub runtime: RuntimeClient,       // Операции над входом.
     pub sidebar: WeakEntity<Sidebar>, // Настройка папок по этому входу.
-    pub client: WeakEntity<Client>, // Переход на главную страницу лицензий.
-    pub account_label: String,     // Резервная подпись до чтения собственного профиля.
+    pub client: WeakEntity<Client>,   // Переход на главную страницу лицензий.
+    pub account_label: String,        // Резервная подпись до чтения собственного профиля.
     pub details: Option<UserProfile>, // Снимок, который уже показывает шапка.
 }
 
@@ -218,7 +187,6 @@ impl Profile {
                             client: services.client,
                             public_profile: services.details,
                             action_error: None,
-                            zulip_connect_pilot: services.zulip_connect_pilot,
                         };
                         profile.load(cx);
                         profile
@@ -343,7 +311,6 @@ impl Profile {
         let client = self.client.clone();
         let root = cx.weak_entity();
         let public_profile = self.public_profile.clone();
-        let zulip_connect_pilot = self.zulip_connect_pilot;
         let preferences = Preferences::read(cx);
         let away = preferences.manual_away;
         let title = preferences.language.tr(row.title);
@@ -367,28 +334,7 @@ impl Profile {
                     window,
                     cx,
                 ),
-                Action::ExternalAccounts => {
-                    if let Some(panel) = weak.upgrade() {
-                        host.open(
-                            key,
-                            title,
-                            opener,
-                            |cx| {
-                                cx.new(|cx| {
-                                    ExternalAccounts::new(
-                                        panel,
-                                        session,
-                                        runtime,
-                                        zulip_connect_pilot,
-                                        cx,
-                                    )
-                                })
-                            },
-                            window,
-                            cx,
-                        );
-                    }
-                }
+
                 Action::Personal => host.open(
                     key,
                     title,
@@ -689,8 +635,7 @@ impl Render for Profile {
                             .flex_col()
                             .child(self.server(palette, language))
                             .child(self.row(PERSONAL, 0, true, palette, cx))
-                            .child(self.row(STATUS, 1, true, palette, cx))
-                            .child(self.row(EXTERNAL_ACCOUNTS, 8, false, palette, cx)),
+                            .child(self.row(STATUS, 1, true, palette, cx)),
                     ))
                     .child(group(
                         language.tr("settings.settings"),

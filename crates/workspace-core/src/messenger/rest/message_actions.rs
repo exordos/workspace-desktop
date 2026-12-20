@@ -102,7 +102,10 @@ impl RestClient {
         )?;
         Ok(!stream.is_archived
             && stream.direct_user_uuid.is_none()
-            && stream.source_name.as_deref() == Some("native")
+            && stream
+                .source_name
+                .as_deref()
+                .is_none_or(|source| source == "native")
             && stream.encryption == Some(Value::Bool(false)))
     }
 
@@ -162,7 +165,10 @@ impl RestClient {
             || row.stream_uuid != target.scope.stream_id
             || row.topic_uuid != target.topic_id
             || row.author_uuid.is_nil()
-            || row.source_name.as_deref() != Some("native")
+            || row
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || row.payload.kind != "poll"
             || state.get("revision").and_then(Value::as_u64).is_none()
             || state.get("is_closed").and_then(Value::as_bool).is_none()
@@ -400,7 +406,10 @@ impl RestClient {
                 && stream.direct_user_uuid.is_none());
         if !valid_kind
             || stream.is_archived
-            || stream.source_name.as_deref() != Some("native")
+            || stream
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || stream.encryption != Some(Value::Bool(false))
         {
             return Err(DeleteError::Unsupported);
@@ -440,7 +449,10 @@ impl RestClient {
         if row.author_uuid != author {
             return Err(DeleteError::NotAuthor);
         }
-        if row.source_name.as_deref() != Some("native")
+        if row
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
             || row.payload.kind != "markdown"
             || !matches!(row.payload.content, Some(Value::String(_)))
         {
@@ -491,7 +503,10 @@ fn matches_native_edit_target(
     row.uuid == target.message_id
         && row.stream_uuid == target.scope.stream_id
         && row.topic_uuid == target.topic_id
-        && row.source_name.as_deref() == Some("native")
+        && row
+            .source_name
+            .as_deref()
+            .is_none_or(|source| source == "native")
         && row.payload.kind == kind
         && parse_uuid(&owner.user_id) == Some(row.author_uuid)
 }

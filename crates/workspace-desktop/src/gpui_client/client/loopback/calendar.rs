@@ -1,7 +1,6 @@
 //! Проверяет штатный Calendar раздел через GPUI, Core и локальный HTTPS.
 //! Управляемый сервер привязывает каталоги и ответы периода к текущему аккаунту.
 
-mod caldav;
 mod create;
 mod warm_restore;
 
@@ -58,22 +57,21 @@ impl Drop for DelayedRequest<'_> {
 /// Хранит счётчики запросов календаря и последнюю выдачу для карточки.
 #[derive(Default)]
 pub(super) struct Fixture {
-    catalog_a: AtomicUsize,    // Чтение списка календарей аккаунта A.
-    catalog_b: AtomicUsize,    // Чтение списка календарей аккаунта B.
-    ranges_a: AtomicUsize,     // Запросы периода аккаунта A.
-    ranges_b: AtomicUsize,     // Запросы периода аккаунта B.
-    completed_a: AtomicUsize,  // Полностью сформированные ответы периодов аккаунта A.
-    completed_b: AtomicUsize,  // Полностью сформированные ответы периодов аккаунта B.
-    return_empty: bool,        // Возвращает пустой ответ, чтобы проверить готовность без событий.
-    details_a: AtomicUsize,    // Запросы карточки события A.
-    details_b: AtomicUsize,    // Запросы карточки события B.
-    caldav_reads: AtomicUsize, // Чтения подключений CalDAV, отдельно от почтовых ящиков.
+    catalog_a: AtomicUsize,   // Чтение списка календарей аккаунта A.
+    catalog_b: AtomicUsize,   // Чтение списка календарей аккаунта B.
+    ranges_a: AtomicUsize,    // Запросы периода аккаунта A.
+    ranges_b: AtomicUsize,    // Запросы периода аккаунта B.
+    completed_a: AtomicUsize, // Полностью сформированные ответы периодов аккаунта A.
+    completed_b: AtomicUsize, // Полностью сформированные ответы периодов аккаунта B.
+    return_empty: bool,       // Возвращает пустой ответ, чтобы проверить готовность без событий.
+    details_a: AtomicUsize,   // Запросы карточки события A.
+    details_b: AtomicUsize,   // Запросы карточки события B.
     requests: Mutex<Vec<(String, String, String)>>, // Владелец и UTC границы каждого периода.
     last_event: Mutex<HashMap<(String, Uuid), Value>>, // События для чтения карточек по UUID.
-    delayed: Option<Delayed>,  // Необязательный ответ A, который ждёт управления теста.
+    delayed: Option<Delayed>, // Необязательный ответ A, который ждёт управления теста.
     warm: warm_restore::RangeResponse, // Управляемый ответ при возврате из другого раздела.
-    create: create::Fixture,   // Управляемая запись личного события.
-    caldav: Option<caldav::Fixture>, // Подключения и управляемый импорт для сценариев CalDAV.
+    legacy_external: bool,    // Старый внешний календарь в ответе сервера.
+    create: create::Fixture,  // Управляемая запись личного события.
 }
 
 impl Fixture {
@@ -139,18 +137,6 @@ impl Fixture {
         owner: &str,
     ) -> Response<Full<Bytes>> {
         let path = request.uri().path();
-        if path.starts_with(caldav::ACCOUNTS) {
-            if request.method() == Method::GET {
-                self.caldav_reads.fetch_add(1, Ordering::SeqCst);
-            }
-            if let Some(caldav) = &self.caldav {
-                return caldav.respond(request, owner).await;
-            }
-            assert_eq!(request.method(), Method::GET);
-            assert_eq!(path, caldav::ACCOUNTS);
-            assert_eq!(query_value(&request, "provider"), Some("caldav"));
-            return json_response(StatusCode::OK, json!([]));
-        }
         if request.method() == Method::POST && path == EVENTS {
             return self.create.post(request, owner).await;
         }
@@ -184,11 +170,11 @@ impl Fixture {
                     "primary": false, "read_only": true, "project_id": PROJECT,
                 }));
             }
-            if let Some(connection) = self.imported_connection(owner) {
+            if self.legacy_external {
                 rows.push(json!({
-                    "uuid": Uuid::from_u128(caldav::CALENDAR), "name": "Imported Calendar",
+                    "uuid": Uuid::from_u128(4300), "name": "Imported Calendar",
                     "primary": false, "read_only": true, "project_id": PROJECT,
-                    "external_account_uuid": connection,
+                    "external_account_uuid": Uuid::from_u128(4301),
                 }));
             }
             return json_response(StatusCode::OK, json!(rows));
@@ -352,10 +338,10 @@ impl Fixture {
             );
             rows.push(added);
         }
-        if self.imported_connection(owner).is_some() {
+        if self.legacy_external {
             rows.push(event_row(
-                caldav::CALENDAR,
-                caldav::EVENT + request_number as u128,
+                4300,
+                5300 + request_number as u128,
                 &(start + Duration::hours(2)),
                 &(end + Duration::hours(2)),
                 owner,
@@ -363,25 +349,12 @@ impl Fixture {
         }
         json_response(StatusCode::OK, json!(rows))
     }
-
-    /// Показывает импорт только после первого обновления внешнего подключения A.
-    fn imported_connection(&self, owner: &str) -> Option<Uuid> {
-        self.caldav
-            .as_ref()
-            .and_then(|fixture| fixture.imported(owner))
-    }
 }
 
-/// Направляет чтение календаря и операции CalDAV в одну локальную фикстуру.
+/// Направляет чтение календаря в локальную фикстуру.
 pub(super) fn handles(request: &Request<Incoming>) -> bool {
     let path = request.uri().path();
-    path.starts_with(CALENDARS)
-        || path.starts_with(EVENTS)
-        || (path.starts_with(caldav::ACCOUNTS)
-            // Без фильтра Mail читает список своих ящиков по тому же адресу.
-            && (path != caldav::ACCOUNTS
-                || request.method() != Method::GET
-                || query_value(request, "provider") == Some("caldav")))
+    path.starts_with(CALENDARS) || path.starts_with(EVENTS)
 }
 
 /// Создаёт DTO встречи с текущими границами синтетического периода.
@@ -432,7 +405,10 @@ fn calendar_reads_period_and_event_details_from_the_workspace_route(cx: &mut Tes
     cx.update(bind_keys);
     let clock = cx.background_executor.clone();
     let server = Server::serve(Received {
-        calendar: Some(Fixture::default()),
+        calendar: Some(Fixture {
+            legacy_external: true,
+            ..Fixture::default()
+        }),
         ..Received::default()
     });
     let fixture = server.state.calendar.as_ref().unwrap();

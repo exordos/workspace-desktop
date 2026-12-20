@@ -112,10 +112,13 @@ pub(super) async fn load_day(
     session: CalendarSession,
     range: CalendarRange,
 ) -> Result<Vec<MobileCalendarRow>, MobileCalendarError> {
-    let calendars: HashSet<_> = client
-        .calendars(&session.owner, session.generation)
-        .await?
-        .into_iter()
+    let catalog = client
+        .calendar_catalog(&session.owner, session.generation)
+        .await?;
+    let calendars: HashSet<_> = catalog.iter().map(|calendar| calendar.id).collect();
+    let internal: HashSet<_> = catalog
+        .iter()
+        .filter(|calendar| calendar.external_account_id.is_none())
         .map(|calendar| calendar.id)
         .collect();
     let events = client
@@ -132,6 +135,7 @@ pub(super) async fn load_day(
     }
     Ok(events
         .into_iter()
+        .filter(|event| internal.contains(&event.calendar_id))
         .map(|event| MobileCalendarRow {
             id: event.id.to_string(),
             calendar_id: event.calendar_id.to_string(),

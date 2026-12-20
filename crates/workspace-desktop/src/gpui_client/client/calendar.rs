@@ -1,8 +1,8 @@
 //! Привязывает GPUI календарь к выбранному входу и читает данные из Core.
 //! Здесь хранятся подтверждённые периоды, отсекаются запоздавшие ответы и переводятся ошибки.
 
-mod caldav;
 mod create;
+mod edit;
 mod snapshot;
 
 use std::{
@@ -10,8 +10,6 @@ use std::{
     time::{Duration as StdDuration, Instant},
 };
 
-use caldav::CaldavPage;
-use caldav::PendingCalDav;
 use chrono::{Duration, NaiveDate};
 pub(super) use create::CalendarAttempts;
 use create::CreatePage;
@@ -31,8 +29,8 @@ use crate::platform::message_time::{
 use crate::gpui_client::{
     Language,
     calendar::{
-        CalendarCaldavIntent, CalendarEvent, CalendarIntent, CalendarMode, CalendarSource,
-        CalendarState, CalendarView, LoadState, visible_range,
+        CalendarEvent, CalendarIntent, CalendarMode, CalendarSource, CalendarState, CalendarView,
+        LoadState, visible_range,
     },
     contracts::AccountSession,
     runtime::{RequestError, RuntimeClient},
@@ -92,11 +90,10 @@ pub(in crate::gpui_client) struct LiveCalendar {
     catalog_error: Option<String>,  // Ошибка каталога, если сервер не дал список календарей.
     catalog_unlisted: HashSet<Uuid>, // Календари событий, отсутствующие в последнем ответе каталога.
     revoked_calendars: HashSet<Uuid>, // Ранее подтверждённые календари до восстановления доступа.
+    edit_task: Option<Task<()>>,     // Запись календаря или события.
     create: CreatePage,              // Незавершённая запись личного события.
     created_events: HashMap<Uuid, CalendarEvent>, // Подтверждённые записи до ближайшей полной сверки.
-    caldav: CaldavPage, // Состояние подключений и задачи видимой страницы.
-    _view_subscription: Subscription, // Доставляет намерения экрана этому владельцу.
-    _caldav_subscription: Subscription, // Принимает действия формы с отдельным временем жизни секрета.
+    _view_subscription: Subscription,             // Доставляет намерения экрана этому владельцу.
 }
 
 impl LiveCalendar {
@@ -128,10 +125,6 @@ impl LiveCalendar {
         let subscription = cx.subscribe(&view, |page, _, intent: &CalendarIntent, cx| {
             page.handle_intent(intent.clone(), cx);
         });
-        let caldav_subscription =
-            cx.subscribe(&view, |page, _, intent: &CalendarCaldavIntent, cx| {
-                page.handle_caldav_intent(intent, cx);
-            });
         let mut page = Self {
             runtime,
             session,
@@ -150,11 +143,10 @@ impl LiveCalendar {
             catalog_error: None,
             catalog_unlisted: HashSet::new(),
             revoked_calendars: HashSet::new(),
+            edit_task: None,
             create: CreatePage::new(&attempts),
             created_events: HashMap::new(),
-            caldav: CaldavPage::new(attempts.caldav),
             _view_subscription: subscription,
-            _caldav_subscription: caldav_subscription,
         };
         if let Some(snapshot) = snapshot.filter(|snapshot| snapshot.session() == &page.session) {
             page.restore_snapshot(snapshot, cx);
@@ -189,13 +181,12 @@ impl LiveCalendar {
     }
 
     /// Отменяет работу страницы, если раздел скрыли или сменили аккаунт.
-    pub(super) fn close(&mut self, cx: &mut Context<Self>) {
-        self.caldav.cancel();
+    pub(super) fn close(&mut self, _cx: &mut Context<Self>) {
         self.create.task.take();
+        self.edit_task.take();
         self.catalog_task.take();
         self.range_tasks.clear();
         self.details_task.take();
-        self.view.update(cx, |view, cx| view.reset_caldav(cx));
     }
 
     /// Переводит новую загрузку по диапазону, не запрашивая повторно те же границы.
@@ -243,6 +234,7 @@ impl LiveCalendar {
             }
             CalendarIntent::RetrySchedule { .. } => {}
             CalendarIntent::RetryDetails(id) => self.load_details(id, cx),
+            CalendarIntent::Edit(intent) => self.handle_edit(intent, cx),
             CalendarIntent::Create(intent) => self.handle_create_intent(intent, cx),
         }
     }
@@ -274,7 +266,7 @@ impl LiveCalendar {
         self.catalog_task = Some(cx.spawn(async move |page, cx| {
             let reply = runtime
                 .request(move |services| async move {
-                    services.calendar.calendars(&owner, generation).await
+                    services.calendar.calendar_catalog(&owner, generation).await
                 })
                 .await;
             let _ = page.update(cx, |page, cx| {
@@ -282,6 +274,11 @@ impl LiveCalendar {
                 let denied = access_denied(&reply);
                 match calendar_result(reply, page.language) {
                     Ok(items) => {
+                        // Старые внешние UUID известны каталогу и не требуют повторной сверки.
+                        let (items, external): (Vec<_>, Vec<_>) = items
+                            .into_iter()
+                            .partition(|item| item.external_account_id.is_none());
+                        let external_ids = external.into_iter().map(|item| item.id).collect();
                         page.create.target = personal_calendar(&items);
                         let previous = std::mem::take(&mut page.state.calendars);
                         page.state.calendars = items
@@ -293,6 +290,7 @@ impl LiveCalendar {
                                     .is_none_or(|old| old.visible);
                                 CalendarSource {
                                     id: item.id,
+                                    writable: item.is_personal_writable(),
                                     name: item.name,
                                     color: calendar_color(item.id),
                                     visible,
@@ -300,7 +298,7 @@ impl LiveCalendar {
                             })
                             .collect();
                         page.catalog_fresh_until = Some(Instant::now() + CATALOG_TTL);
-                        page.update_revoked_calendars(&previous);
+                        page.update_revoked_calendars(&previous, external_ids);
                         page.created_events.retain(|_, event| {
                             !page.revoked_calendars.contains(&event.calendar_id)
                         });
@@ -331,18 +329,23 @@ impl LiveCalendar {
     }
 
     /// Убирает события отозванных календарей и ограничивает применимость поздних ответов.
-    fn update_revoked_calendars(&mut self, previous: &[CalendarSource]) {
+    fn update_revoked_calendars(
+        &mut self,
+        previous: &[CalendarSource],
+        mut removed: HashSet<Uuid>,
+    ) {
         let listed: HashSet<_> = self
             .state
             .calendars
             .iter()
             .map(|calendar| calendar.id)
             .collect();
-        let removed: HashSet<_> = previous
-            .iter()
-            .map(|calendar| calendar.id)
-            .filter(|id| !listed.contains(id))
-            .collect();
+        removed.extend(
+            previous
+                .iter()
+                .map(|calendar| calendar.id)
+                .filter(|id| !listed.contains(id)),
+        );
         let before = self.revoked_calendars.len();
         self.revoked_calendars.retain(|id| !listed.contains(id));
         let restored = self.revoked_calendars.len() != before;
@@ -402,17 +405,6 @@ impl LiveCalendar {
             .filter_map(|slot| slot.confirmed.as_ref())
             .flat_map(|range| &range.events)
             .map(|event| event.calendar_id)
-    }
-
-    /// Начинает свежую загрузку каталога и текущего окна после ручного обновления.
-    fn refresh_calendar(&mut self, cx: &mut Context<Self>) {
-        self.catalog_task.take();
-        self.range_tasks.clear();
-        self.ranges.clear();
-        self.catalog_fresh_until = None;
-        self.catalog_unlisted.clear();
-        self.load_calendar_directory(cx);
-        self.load_schedule(cx);
     }
 
     /// Читает видимый период и соседние недели, сохраняя общие запросы при свайпе.

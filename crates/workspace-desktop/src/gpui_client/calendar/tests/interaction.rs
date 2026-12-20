@@ -12,6 +12,7 @@ fn calendar_row_emits_visibility_change(cx: &mut TestAppContext) {
     let calendar_id = Uuid::from_u128(77);
     let mut snapshot = state(date);
     snapshot.calendars.push(super::super::CalendarSource {
+        writable: true, // Тестовый календарь доступен для записи.
         id: calendar_id,
         name: "Работа".into(),
         color: 0x4f7bd9,

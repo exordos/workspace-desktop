@@ -2,6 +2,10 @@
 
 [Каталог сценариев](../features/sections/calendar.md) · [План разделов](sections.md#календарь) · [Контракт разделов](../modules/sections.md) · [Workspace Calendar API](mail-calendar-api.md#календарь)
 
+## Текущая граница
+
+[Workspace UI 0.14.0](https://github.com/exordos/workspace_ui/releases/tag/0.14.0) служит референсом внутреннего календаря. Серверный контракт сверяется с [Workspace Backend 5.0.0](https://github.com/exordos/workspace_backend/releases/tag/5.0.0) и [Calendar API](https://github.com/exordos/workspace_backend/blob/5.0.0/docs/ru/calendar_api.md). Desktop показывает только календари Workspace. Старые внешние строки и их события скрываются по связи с внешним аккаунтом. iOS сохраняет чтение расписания через общий каталог. Подключения CalDAV удалены из календарного маршрута. Проверки текущей итерации подтвердили чтение смешанного каталога, скрытие старой внешней карточки и сохранение внутренних строк в Core. Мобильные тесты чтения прошли, экран iOS остаётся в режиме просмотра. Desktop создаёт внутренний календарь и событие, меняет событие и переносит его между доступными календарями. iOS сохраняет просмотр. Серверные изменения [0321](https://github.com/exordos/workspace_backend/blob/5.0.0/migrations/0321-Expose-only-internal-Workspace-calendars-085fd3.py) и [0322](https://github.com/exordos/workspace_backend/blob/5.0.0/migrations/0322-Remove-legacy-CalDAV-calendars-and-their-events-4e719a.py) задают границы внутренних календарей. Исторические результаты ниже описывают предыдущие итерации.
+
 ## Результат итерации
 
 Перенести чтение расписания из Workspace UI в GPUI Desktop. Первый пользовательский срез — открыть календарь текущего аккаунта, переключить день, неделю или месяц и открыть событие. Core и компоненты GPUI принимаются отдельно до проверки связанного рабочего маршрута. Следующим срезом идут доступные операции записи и обновления через общий журнал Workspace.

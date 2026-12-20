@@ -53,7 +53,6 @@ impl RestClient {
             .json(&json!({
                 "name": "Personal notes",
                 "description": "",
-                "source_name": "native",
                 "direct_user_uuid": user,
             }))
             .send()
@@ -120,7 +119,10 @@ fn self_chat_ids(
         .ok_or(SourceError::InvalidResponse)?;
     if !stream.private
         || stream.is_archived
-        || stream.source_name.as_deref() != Some("native")
+        || stream
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
         || stream.direct_user_uuid.as_deref().and_then(parse_uuid) != Some(user)
     {
         return Err(SourceError::InvalidResponse);

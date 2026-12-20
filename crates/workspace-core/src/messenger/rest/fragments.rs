@@ -113,7 +113,10 @@ impl RestClient {
         let row = self.stream_access(owner, token, id).await?;
         check_explicit_owner(owner, row.project_id.as_deref(), row.user_uuid.as_deref())?;
         if row.is_archived
-            || row.source_name.as_deref() != Some("native")
+            || row
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || !matches!(row.encryption, Some(Value::Bool(_)))
         {
             return Err(OpenHistoryError::AccessLost);

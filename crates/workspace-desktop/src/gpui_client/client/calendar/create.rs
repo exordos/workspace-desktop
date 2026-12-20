@@ -12,19 +12,18 @@ use crate::{
     platform::message_time::local_datetime_to_utc,
 };
 
-use super::{AccountSession, LiveCalendar, PendingCalDav, RequestError};
+use super::{AccountSession, LiveCalendar, RequestError};
 
 /// Попытки записи, которые оболочка хранит для одного поколения входа.
 #[derive(Clone, Default)]
 pub(in crate::gpui_client::client) struct CalendarAttempts {
-    pub(super) caldav: PendingCalDav, // UUID незавершённого подключения.
     create: Rc<RefCell<Option<CreateAttempt>>>, // UUID и неизменный ввод для сверки создания.
 }
 
 impl CalendarAttempts {
     /// Проверяет, могла ли запись завершиться после закрытия страницы.
     pub(in crate::gpui_client::client) fn needs_reconcile(&self) -> bool {
-        self.caldav.get().is_some() || self.create.borrow().is_some()
+        self.create.borrow().is_some()
     }
 }
 

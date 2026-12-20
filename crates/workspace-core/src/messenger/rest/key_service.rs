@@ -96,7 +96,10 @@ impl RestClient {
             stream.user_uuid.as_deref(),
         )?;
         if stream.is_archived
-            || stream.source_name.as_deref() != Some("native")
+            || stream
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || !matches!(stream.encryption, Some(Value::Bool(_)))
         {
             return Err(OpenHistoryError::AccessLost);
@@ -251,7 +254,10 @@ impl WireKeyServiceMessage {
         if self.uuid != public_id
             || self.stream_uuid != target.stream_id
             || self.topic_uuid != target.topic_id
-            || self.source_name.as_deref() != Some("native")
+            || self
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || self.payload.key_id() != target.key_id
         {
             return Err(SendError::Unknown);

@@ -125,7 +125,7 @@ impl Fixture {
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(user, USER);
             assert_eq!(body["direct_user_uuid"], PEER);
-            assert_eq!(body["source_name"], "native");
+            assert!(body.get("source_name").is_none());
             assert!(body.get("uuid").is_none());
             self.posts.fetch_add(1, Ordering::SeqCst);
             let gate = self.hold_create.lock().unwrap().take();
@@ -146,7 +146,7 @@ impl Fixture {
         let target = query_value(&request, "direct_user_uuid");
         if let Some(target) = target {
             assert_eq!((user, target), (USER, PEER));
-            assert_eq!(query_value(&request, "source_name"), Some("native"));
+            assert_eq!(query_value(&request, "source_name"), None);
             self.lookups.fetch_add(1, Ordering::SeqCst);
             let gate = self.hold_lookup.lock().unwrap().take();
             if let Some(gate) = gate {
@@ -415,7 +415,27 @@ fn opens_existing_without_post(cx: &mut TestAppContext, entry: Entry, imported: 
     click(ui, WRITE);
     let catalogue_hit = matches!(entry, Entry::Mention);
     let topic_scope = catalogue_hit.then(|| Uuid::parse_str(TOPIC).unwrap());
-    direct_ready_with_scope(&client, ui, topic_scope);
+    if imported {
+        until(
+            ui,
+            "открыта история импортированной лички",
+            |ui| {
+                ui.read(|app| {
+                    client
+                        .read(app)
+                        .shell
+                        .conversation()
+                        .is_some_and(|address| {
+                            address.route.scope.stream_id == Uuid::parse_str(STREAM).unwrap()
+                                && address.route.scope.topic_id == topic_scope
+                                && address.route.entry == ChatEntry::Latest
+                        })
+                })
+            },
+        );
+    } else {
+        direct_ready_with_scope(&client, ui, topic_scope);
+    }
     assert_eq!(
         fixture.lookups.load(Ordering::SeqCst),
         usize::from(!catalogue_hit)
