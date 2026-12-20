@@ -103,6 +103,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var messageMenu: WorkspaceMessageMenuSelection?
     @State private var fragmentRow: WorkspaceHistoryRow?
     @State private var forwardingFragment = false
+    @State private var pendingFragmentForward: (id: String, body: String, fragment: String)?
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
@@ -137,6 +138,8 @@ private struct WorkspaceHistoryContent: View {
             showingFiles = false
             showingProtectedKeys = false
             forwardRequest = nil
+            pendingFragmentForward = nil
+            fragmentRow = nil
             clearSelection()
             deleteConfirmation = nil
             messageMenu = nil
@@ -153,6 +156,9 @@ private struct WorkspaceHistoryContent: View {
             clipboardActive = active
             clipboardEpoch = UUID()
             if !active {
+                pendingFragmentForward = nil
+                fragmentRow = nil
+                forwardRequest = nil
                 model.closeQuoteSource()
                 model.composer.clearProtectedInput()
                 keyRequestID = nil
@@ -349,17 +355,12 @@ private struct WorkspaceHistoryContent: View {
                 WorkspaceHistoryFilesScreen(route: model.routeForFiles, source: source)
             }
         }
-        .sheet(item: $fragmentRow) { row in
+        .sheet(item: $fragmentRow, onDismiss: finishFragmentForward) { row in
             WorkspaceQuoteFragmentPicker(text: row.body, forwarding: forwardingFragment) { fragment in
                 guard appeared, activeTab, scenePhase == .active else { return }
                 if forwardingFragment {
-                    guard var request = model.forwardRequest(for: [row.id]), request.source.sendFragment != nil else { return }
-                    request.fragment = fragment
+                    pendingFragmentForward = (row.id, row.body, fragment)
                     fragmentRow = nil
-                    Task { @MainActor in
-                        await Task.yield()
-                        forwardRequest = request
-                    }
                 } else {
                     model.replyFragment(to: row, fragment: fragment)
                 }
@@ -451,6 +452,17 @@ private struct WorkspaceHistoryContent: View {
             if !available { forwardRequest = nil }
         }
         .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
+    }
+
+    /// Открывает адресата после закрытия выделения, если исходная строка ещё доступна.
+    private func finishFragmentForward() {
+        defer { pendingFragmentForward = nil }
+        guard let pending = pendingFragmentForward, appeared, activeTab, scenePhase == .active,
+              let row = model.rows.first(where: { $0.id == pending.id && $0.body == pending.body }),
+              !pending.fragment.isEmpty, row.body.contains(pending.fragment),
+              var request = model.forwardRequest(for: [row.id]), request.source.sendFragment != nil else { return }
+        request.fragment = pending.fragment
+        forwardRequest = request
     }
 
     /// Проверяет права для текущего набора сообщений на активном экране.

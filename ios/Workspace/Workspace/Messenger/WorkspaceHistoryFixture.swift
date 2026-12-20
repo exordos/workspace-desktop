@@ -115,7 +115,10 @@ extension WorkspaceHistorySource {
                     load: {
                         [MobileForwardChat(id: "fixture-destination", title: "Fixture recipient", direct: true, email: nil, topics: [])]
                     },
-                    send: { ids, chat, topic in try await fixture.forward(ids, chat: chat, topic: topic) }
+                    send: { ids, chat, topic in try await fixture.forward(ids, chat: chat, topic: topic) },
+                    sendFragment: { id, fragment, chat, topic in
+                        try await fixture.forwardFragment(id, fragment: fragment, chat: chat, topic: topic)
+                    }
                 )
                 subscription.openQuotePosition = { id, quoted in try await fixture.quotePosition(id, quoted: quoted) }
             }
@@ -363,6 +366,17 @@ private actor HistoryFixtureFeed {
         }
         outgoing.append(.init(id: UUID().uuidString, body: "Forwarded \(ids.count) messages: \(ids.joined(separator: ", "))",
                               sentAt: Date(), direction: .outgoing, delivery: .confirmed))
+        publish(status: status)
+    }
+
+    /// Показывает только выделенный текст разрешённой синтетической строки.
+    func forwardFragment(_ id: String, fragment: String, chat: String, topic: String?) throws {
+        guard bubbles, status == .ready, chat == "fixture-destination", topic == nil,
+              let row = visibleRows.first(where: { $0.id == id && $0.forwardable }),
+              !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              row.body.contains(fragment) else { throw WorkspaceMessageActionFailure.unavailable }
+        outgoing.append(.init(id: UUID().uuidString, body: fragment, sentAt: Date(),
+                              direction: .outgoing, delivery: .confirmed))
         publish(status: status)
     }
 
