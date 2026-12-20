@@ -1,5 +1,9 @@
-//! Читает, обновляет и отвязывает существующие подключения Zulip.
-//! Команды проверяют исходный вход, а отвязка сверяет спорный результат по публичному списку.
+//! Читает подключения Zulip и выполняет команды подключения, обновления и отвязки.
+//! Команды проверяют исходный вход, а спорные результаты сверяют чтением.
+
+mod commands;
+
+pub use commands::{ConnectZulip, ZulipConnectError, ZulipConnectReceipt, ZulipConnectState};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -7,13 +11,14 @@ use std::{
     future::Future,
     future::poll_fn,
     pin::pin,
-    sync::Mutex,
+    sync::{Arc, Mutex, Weak},
     task::Poll,
 };
 
 use reqwest::{StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -55,6 +60,7 @@ pub struct ExternalAccount {
     pub status: ExternalAccountStatus, // Состояние из публичного контракта.
     pub disabled: bool,                // Признак остановленного сервером подключения.
     pub origin: Option<String>,        // Только схема и host HTTPS-адреса провайдера.
+    pub label: Option<String>,         // Короткое безопасное имя из публичных настроек.
     server_url: Option<String>,        // Публичный HTTPS-адрес с путём для заполнения формы.
     email: Option<String>,             // Публичный email Zulip для заполнения формы.
     source: ZulipConnection,           // Исходный вход и UUID записи.
@@ -323,6 +329,7 @@ pub enum ExternalAccountsError {
 struct WireAccount {
     uuid: Uuid,                      // Идентификатор подключения.
     provider: String,                // Код провайдера для фильтра.
+    provider_uuid: Option<Uuid>,     // Идентификатор провайдера для ограниченной сверки.
     status: String,                  // Публичное состояние подключения.
     project_id: String,              // Проект-владелец записи.
     owner_user_uuid: Option<String>, // Если сервер прислал, дополнительная проверка пользователя.
@@ -334,6 +341,7 @@ struct WireAccount {
 #[derive(Deserialize)]
 struct WireSettings {
     server_url: Option<String>, // Адрес Zulip для показа origin и заполнения формы.
+    label: Option<serde_json::Value>, // Имя подключения, если сервер прислал строку.
     email: Option<String>,      // Публичный email, отфильтрованный для заполнения формы.
 }
 
@@ -349,6 +357,26 @@ struct WireCredentials<'a> {
     server_url: &'a str, // Адрес установки Zulip без суффикса API.
     email: &'a str,      // Email пользователя в Zulip.
     api_key: &'a str,    // Новый ключ авторизации Zulip.
+}
+
+/// Даёт одному владельцу один сетевой GET подключения, даже если экран сменился.
+#[derive(Default)]
+pub(super) struct ReadGates {
+    owners: Mutex<HashMap<OwnerContext, Weak<AsyncMutex<()>>>>, // Очереди только для живых чтений.
+}
+
+impl ReadGates {
+    /// Возвращает общую очередь чтений для владельца и убирает закончившиеся очереди.
+    fn for_owner(&self, owner: &OwnerContext) -> Arc<AsyncMutex<()>> {
+        let mut owners = self.owners.lock().unwrap();
+        owners.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = owners.get(owner).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(AsyncMutex::new(()));
+        owners.insert(owner.clone(), Arc::downgrade(&gate));
+        gate
+    }
 }
 
 impl MessengerSource {
@@ -373,6 +401,8 @@ impl MessengerSource {
         page_marker: Option<Uuid>,
         reconcile_id: Option<Uuid>,
     ) -> Result<ExternalAccountsPage, ExternalAccountsError> {
+        let gate = self.external_account_reads.for_owner(owner);
+        let _read = gate.lock().await;
         let token = auth
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
@@ -689,6 +719,18 @@ fn decode_page(
     page_marker: Option<Uuid>,
     raw_marker: Option<String>,
 ) -> Result<(Vec<ExternalAccount>, Option<Uuid>), SourceError> {
+    decode_provider_page(body, owner, generation, page_marker, raw_marker, None)
+}
+
+/// Дополнительно сверяет провайдера, если сервер получил его UUID в фильтре.
+fn decode_provider_page(
+    body: &[u8],
+    owner: &OwnerContext,
+    generation: SessionGeneration,
+    page_marker: Option<Uuid>,
+    raw_marker: Option<String>,
+    expected_provider: Option<Uuid>,
+) -> Result<(Vec<ExternalAccount>, Option<Uuid>), SourceError> {
     let rows: Vec<WireAccount> =
         serde_json::from_slice(body).map_err(|_| SourceError::InvalidResponse)?;
     if rows.len() > PAGE_LIMIT {
@@ -697,7 +739,9 @@ fn decode_page(
     let mut accounts = Vec::with_capacity(rows.len());
     let mut previous = page_marker;
     for item in rows {
-        if previous.is_some_and(|marker| item.uuid <= marker) {
+        if previous.is_some_and(|marker| item.uuid <= marker)
+            || expected_provider.is_some_and(|provider| item.provider_uuid != Some(provider))
+        {
             return Err(SourceError::InvalidResponse);
         }
         previous = Some(item.uuid);
@@ -712,6 +756,20 @@ fn decode_page(
         return Err(SourceError::InvalidResponse);
     }
     Ok((accounts, next_page_marker))
+}
+
+/// Разрешает короткую подпись без управляющих символов и разрыва строки.
+fn safe_label(label: &str) -> Option<String> {
+    let label = label.trim();
+    if label.is_empty()
+        || label.chars().count() > 120
+        || label.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return None;
+    }
+    Some(label.to_owned())
 }
 
 /// Разбирает ответ по одному UUID и проверяет, что сервер вернул нужное подключение.
@@ -760,6 +818,12 @@ impl WireAccount {
             status,
             disabled: self.disabled,
             origin: server_url.and_then(safe_origin),
+            label: self
+                .settings
+                .label
+                .as_ref()
+                .and_then(serde_json::Value::as_str)
+                .and_then(safe_label),
             server_url: server_url.and_then(edit_url).map(Into::into),
             email: self
                 .settings
@@ -833,6 +897,18 @@ fn safe_origin(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Использует короткую безопасную подпись и оставляет запасную подпись для другого формата.
+    #[test]
+    fn account_label_is_optional_and_safe_to_display() {
+        assert_eq!(safe_label("  Команда  ").as_deref(), Some("Команда"));
+        assert_eq!(safe_label("Команда\nдругая строка"), None);
+        assert_eq!(safe_label("Значение\u{202e}"), None);
+        assert_eq!(safe_label(&"а".repeat(121)), None);
+        let body = br#"[{"uuid":"00000000-0000-0000-0000-000000000001","provider":"zulip","status":"active","disabled":false,"project_id":"p","settings":{"label":{"value":"ignored"}}}]"#;
+        let (accounts, _) = decode_page(body, &owner(), SessionGeneration(1), None, None).unwrap();
+        assert_eq!(accounts[0].label, None);
+    }
 
     /// Проверяет нормализацию адреса и обязательность всех новых данных.
     #[test]

@@ -1103,6 +1103,19 @@ impl RestClient {
         read_bounded_response(request, max_bytes).await
     }
 
+    /// Готовит POST с токеном Workspace и без внутренних повторов транспорта.
+    pub(super) fn external_account_create_request(
+        &self,
+        owner: &OwnerContext,
+        access_token: &str,
+        path: &str,
+        body: &impl serde::Serialize,
+    ) -> Result<RequestBuilder, SourceError> {
+        Ok(self
+            .single_mutation_request(reqwest::Method::POST, owner, access_token, path)?
+            .json(body))
+    }
+
     /// Готовит PUT без повторов и перенаправлений, сетевой вызов выполняет владелец команды.
     pub(super) fn single_put_request(
         &self,
@@ -1965,7 +1978,19 @@ pub(super) fn wire_event(
         mail::decode_change(owner, &wire.object_type, &wire.action, &value["payload"])
             .map_err(|_| SourceError::InvalidResponse)?
     {
-        return Ok((Event::MailChanged { cursor, change }, None));
+        // Снимки подключений используют один формат для всех провайдеров. Проверяем его
+        // до выбора получателя и перечитываем только данные затронутого раздела.
+        let provider = value["payload"]["snapshot"].get("provider");
+        let event = match (wire.object_type.as_str(), provider) {
+            ("external_account", Some(provider)) if provider.as_str() == Some("zulip") => {
+                Event::ExternalAccountsChanged(cursor)
+            }
+            ("external_account", Some(provider)) if provider.as_str() != Some("imap_smtp") => {
+                Event::Checkpoint(cursor)
+            }
+            _ => Event::MailChanged { cursor, change },
+        };
+        return Ok((event, None));
     }
 
     let message_created = wire.object_type == "message" && wire.action == "created";

@@ -7,7 +7,7 @@ use workspace_core::{
     messenger::external_accounts::{ExternalAccount, ZulipCredentials, ZulipUpdateError},
 };
 
-use super::{ExternalAccounts, LoadState};
+use super::ExternalAccounts;
 use crate::gpui_client::{
     contracts::AccountSession,
     preferences::Preferences,
@@ -208,15 +208,16 @@ impl Edit {
                         page.saving = false;
                         page.notice = Some(notice);
                         if let Some(account) = refreshed
-                            && let LoadState::Ready(rows) = &mut page.state
-                            && let Some(row) =
-                                rows.iter_mut().find(|row| row.account.id == account.id)
+                            && let Some(snapshot) = &mut page.page
+                            && let Some(row) = snapshot
+                                .rows
+                                .iter_mut()
+                                .find(|row| row.account.id == account.id)
                         {
                             row.account = account;
                         }
                         if reload {
-                            page.state = LoadState::Loading;
-                            page.load(cx);
+                            page.reload_current(cx);
                         }
                         cx.notify();
                     });

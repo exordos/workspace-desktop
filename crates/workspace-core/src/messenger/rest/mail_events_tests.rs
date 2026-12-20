@@ -1,4 +1,4 @@
-//! Проверяет формат почтовых изменений в общем журнале REST и WebSocket.
+//! Проверяет маршрутизацию подключений и почтовых изменений в общем журнале REST и WebSocket.
 
 use serde_json::json;
 
@@ -163,4 +163,90 @@ fn rejects_foreign_and_malformed_mail_event_snapshots() {
         wire_event(wrong_action, &owner(), "shared"),
         Err(SourceError::InvalidResponse)
     ));
+}
+
+/// Направляет изменения Zulip, почты и остальных провайдеров разным получателям.
+#[test]
+fn routes_external_accounts_by_snapshot_provider() {
+    let rows = [
+        ("zulip", "created"),
+        ("zulip", "updated"),
+        ("zulip", "deleted"),
+        ("imap_smtp", "updated"),
+        ("caldav", "updated"),
+        ("example", "updated"),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (provider, action))| {
+        event(
+            index as u64 + 2,
+            "external_account",
+            action,
+            &format!("external_account.{action}"),
+            json!({"uuid": ITEM, "project_id": "project", "provider": provider}),
+        )
+    })
+    .collect::<Vec<_>>();
+    let after = Cursor {
+        epoch_generation: "shared".into(),
+        epoch_version: 1,
+    };
+    let cursor = |epoch_version| Cursor {
+        epoch_version,
+        ..after.clone()
+    };
+    let expected = [
+        Event::ExternalAccountsChanged(cursor(2)),
+        Event::ExternalAccountsChanged(cursor(3)),
+        Event::ExternalAccountsChanged(cursor(4)),
+        Event::MailChanged {
+            cursor: cursor(5),
+            change: MailChange {
+                resource: MailResource::Mailbox,
+                id: ITEM,
+                kind: MailChangeKind::Updated,
+                folder_id: None,
+                mailbox_id: Some(ITEM),
+            },
+        },
+        Event::Checkpoint(cursor(6)),
+        Event::Checkpoint(cursor(7)),
+    ];
+    assert_eq!(
+        decode_page(rows.clone(), &owner(), &after).unwrap(),
+        expected
+    );
+    for (row, expected) in rows.into_iter().zip(expected) {
+        let (actual, notification) = wire_event(row, &owner(), "shared").unwrap();
+        assert_eq!(actual, expected);
+        assert!(notification.is_none());
+    }
+}
+
+/// Проверяет контекст и форму снимка Zulip до выдачи новой позиции источника.
+#[test]
+fn rejects_external_account_snapshot_with_wrong_scope_or_shape() {
+    let row = event(
+        2,
+        "external_account",
+        "updated",
+        "external_account.updated",
+        json!({"uuid": ITEM, "project_id": "project", "provider": "zulip"}),
+    );
+    for (pointer, value) in [
+        ("/project_id", json!("other-project")),
+        ("/user_uuid", json!("other-user")),
+        ("/payload/kind", json!("external_account.deleted")),
+        ("/payload/snapshot/uuid", json!(FOLDER)),
+        ("/payload/snapshot/project_id", json!("other-project")),
+        ("/payload/snapshot", Value::Null),
+    ] {
+        let mut invalid = row.clone();
+        *invalid.pointer_mut(pointer).unwrap() = value;
+        assert!(matches!(
+            wire_event(invalid, &owner(), "shared"),
+            Err(SourceError::InvalidResponse)
+        ));
+    }
 }

@@ -24,6 +24,7 @@ mod read_boundary;
 mod shared_scenario;
 mod stand_scenario;
 mod stickers;
+mod zulip_pilot;
 
 use std::{
     convert::Infallible,
@@ -414,6 +415,7 @@ struct Received {
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
     folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
+    zulip_pilot: Option<zulip_pilot::Fixture>, // Страницы и события подключений Zulip.
     member_direct: Option<member_direct::Fixture>, // Ответы поиска и создания лички из карточки участника.
 }
 
@@ -573,6 +575,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.new_chats.is_some()
             || state.mail.is_some()
             || state.calendar.is_some()
+            || state.zulip_pilot.is_some()
             || state.external_accounts.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
@@ -631,6 +634,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         }
         if user == PEER
             && let Some(fixture) = &state.shared
+        {
+            live = Some((fixture.live.subscribe(), false));
+        }
+        if user == USER
+            && let Some(fixture) = &state.zulip_pilot
         {
             live = Some((fixture.live.subscribe(), false));
         }
@@ -695,12 +703,18 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.new_chats.is_some()
                 || state.calendar.is_some()
                 || state.mail.is_some()
+                || state.zulip_pilot.is_some()
                 || state.external_accounts.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
+    if let Some(fixture) = &state.zulip_pilot
+        && fixture.handles(path)
+    {
+        return fixture.respond(request, user).await;
+    }
     if let Some(fixture) = &state.notification_groups
         && let Some(response) = fixture.response(&request, user)
     {

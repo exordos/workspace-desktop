@@ -74,6 +74,7 @@ pub struct MessengerSource {
     reaction_requests: reactions::ReactionRequests, // Активные команды переключения реакций.
     star_requests: message_actions::StarRequests, // Активные команды личных отметок.
     read_requests: read::ReadRequests, // Заявки на чтение в исходных сессиях и темах.
+    external_account_reads: Arc<external_accounts::ReadGates>, // Один GET подключений для владельца.
     zulip_updates: external_accounts::ZulipUpdateRequests, // Текущие обновления данных Zulip по входам.
     history_deletions: message_actions::HistoryDeletions,  // Удаления до сверки истории.
 }
@@ -125,6 +126,7 @@ impl MessengerSource {
             reaction_requests: reactions::ReactionRequests::default(),
             star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
+            external_account_reads: Arc::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
             history_deletions: message_actions::HistoryDeletions::default(),
         })
@@ -152,6 +154,7 @@ impl MessengerSource {
             reaction_requests: reactions::ReactionRequests::default(),
             star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
+            external_account_reads: Arc::default(),
             zulip_updates: external_accounts::ZulipUpdateRequests::default(),
             history_deletions: message_actions::HistoryDeletions::default(),
         })
