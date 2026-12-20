@@ -36,7 +36,7 @@ struct WorkspaceMessageReactionChips: View {
                users.allSatisfy({ actions.participantNames[$0] != nil }) {
                 HStack(spacing: -3) {
                     ForEach(users, id: \.self) { id in
-                        WorkspaceCatalogAvatar(title: actions.participantNames[id] ?? "", userID: id)
+                        WorkspaceCatalogAvatar(title: actions.participantNames[id] ?? "", userID: id, initialsSize: 8)
                             .frame(width: 18, height: 18)
                     }
                 }
