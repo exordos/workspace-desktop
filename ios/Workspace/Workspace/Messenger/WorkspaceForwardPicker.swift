@@ -157,8 +157,17 @@ struct WorkspaceForwardPicker: View {
         } catch {
             guard !Task.isCancelled, isCurrent() else { return }
             submission = nil
-            // Ответ мог потеряться после записи очереди. Повтор из этого листа заблокирован.
-            submissionFailed = true
+            // Только подтверждённый отказ разрешает повтор из этого листа.
+            if let error = error as? MobileHistoryError {
+                switch error {
+                case .ActionFailed, .MessageUnavailable, .ConversationUnavailable, .InvalidChat, .ActionBusy:
+                    break
+                default:
+                    submissionFailed = true
+                }
+            } else {
+                submissionFailed = true
+            }
             sendFailed = true
         }
     }

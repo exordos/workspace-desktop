@@ -311,13 +311,13 @@ impl MobileHistorySubscription {
             .await
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
         result?;
-        // Подтверждение уже записано. Поздний результат не принадлежит сменившемуся экрану.
+        // После записи смена экрана или входа не отменяет отправленную команду.
         if *self.close.borrow() {
-            return Err(MobileHistoryError::Closed);
+            return Err(MobileHistoryError::ActionUnconfirmed);
         }
         self.address
             .confirmed(&self.auth, || ())
-            .ok_or(MobileHistoryError::SessionUnavailable)
+            .ok_or(MobileHistoryError::ActionUnconfirmed)
     }
 }
 
