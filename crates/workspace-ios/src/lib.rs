@@ -137,12 +137,21 @@ mod tests {
     }
 }
 
-
 /// Строит ссылку пользователя тем же кодом, который использует редактор Desktop.
 #[uniffi::export]
 pub fn mobile_user_mention(name: String, user_id: String) -> Option<String> {
-    use workspace_core::messenger::references::{WorkspaceReferenceTarget, build_workspace_reference_markdown};
+    use workspace_core::messenger::references::{
+        WorkspaceReferenceTarget, build_workspace_reference_markdown,
+    };
     let user_id = uuid::Uuid::parse_str(&user_id).ok()?;
-    if user_id.is_nil() { return None; }
-    build_workspace_reference_markdown(&name, &WorkspaceReferenceTarget::User { user_id, silent: false })
+    if user_id.is_nil() {
+        return None;
+    }
+    build_workspace_reference_markdown(
+        &name,
+        &WorkspaceReferenceTarget::User {
+            user_id,
+            silent: false,
+        },
+    )
 }
