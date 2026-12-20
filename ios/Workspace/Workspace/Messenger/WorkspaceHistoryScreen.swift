@@ -101,6 +101,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
     @State private var messageMenu: WorkspaceMessageMenuSelection?
+    @State private var fragmentRow: WorkspaceHistoryRow?
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
@@ -347,6 +348,12 @@ private struct WorkspaceHistoryContent: View {
                 WorkspaceHistoryFilesScreen(route: model.routeForFiles, source: source)
             }
         }
+        .sheet(item: $fragmentRow) { row in
+            WorkspaceQuoteFragmentPicker(text: row.body) { fragment in
+                guard appeared, activeTab, scenePhase == .active else { return }
+                model.replyFragment(to: row, fragment: fragment)
+            }
+        }
         .sheet(isPresented: $showingReactionPicker, onDismiss: { reactionPickerActions = nil }) {
             WorkspaceReactionPicker { emoji in
                 if let request = reactionPickerActions?.toggle(emoji) { perform(request) }
@@ -540,7 +547,8 @@ private struct WorkspaceHistoryContent: View {
                               model.actions(for: row) == actions else { return }
                         messageMenu = WorkspaceMessageMenuSelection(
                             row: row, actions: actions, bubbleFrame: frame, preview: preview,
-                            showsTail: showsTail, reply: reply, forward: forward
+                            showsTail: showsTail, reply: reply,
+                            fragment: reply == nil ? nil : { fragmentRow = row }, forward: forward
                         )
                     },
                     openQuote: openQuote,
@@ -1428,6 +1436,7 @@ private struct WorkspaceMessageMenuSelection: Identifiable {
     let preview: AnyView
     let showsTail: Bool
     let reply: (() -> Void)?
+    let fragment: (() -> Void)?
     let forward: (() -> Void)?
 }
 
@@ -1519,6 +1528,9 @@ private struct WorkspaceMessageActionsOverlay: View {
             if hasReactions { reactionRow }
             if let reply = selection.reply {
                 row("Reply with quote", icon: "arrowshape.turn.up.left", id: "workspace.history.reply", action: reply)
+            }
+            if let fragment = selection.fragment {
+                row("Quote selected text", icon: "text.quote", id: "workspace.history.quote-fragment", action: fragment)
             }
             if let request = selection.actions.editRequest {
                 row("Edit", icon: "pencil", id: "workspace.history.edit") { perform(request) }
@@ -1930,5 +1942,68 @@ private struct WorkspaceProtectedKeysScreen: View {
     private func run(_ action: WorkspaceProtectedChatAction) {
         confirmation = nil
         Task { await model.performProtected(action) }
+    }
+}
+
+
+/// Позволяет выделить точный фрагмент обычного сообщения.
+private struct WorkspaceQuoteFragmentPicker: View {
+    let text: String
+    let choose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = NSRange(location: 0, length: 0)
+
+    var body: some View {
+        NavigationStack {
+            WorkspaceQuoteSelectionText(text: text, selection: $selection)
+                .padding()
+                .navigationTitle("Quote selected text")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Quote") {
+                            let value = text as NSString
+                            guard NSMaxRange(selection) <= value.length else { return }
+                            choose(value.substring(with: selection))
+                            dismiss()
+                        }.disabled(selection.length == 0)
+                    }
+                }
+        }
+    }
+}
+
+/// Системное выделение текста без изменения оригинала.
+private struct WorkspaceQuoteSelectionText: UIViewRepresentable {
+    let text: String
+    @Binding var selection: NSRange
+
+    /// Создаёт доступное для выделения поле.
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = .preferredFont(forTextStyle: .body)
+        view.text = text
+        view.delegate = context.coordinator
+        return view
+    }
+
+    /// Обновляет привязку выделения.
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    /// Передаёт изменения выделения в экран.
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Получает изменения системного выделения.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: WorkspaceQuoteSelectionText
+        /// Связывает делегат с текущим экраном.
+        init(_ parent: WorkspaceQuoteSelectionText) { self.parent = parent }
+        /// Передаёт диапазон в экран.
+        func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
     }
 }

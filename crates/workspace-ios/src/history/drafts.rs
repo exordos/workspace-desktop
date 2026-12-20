@@ -348,14 +348,31 @@ impl MobileHistorySubscription {
                     .await
             }
             .map_err(|_| MobileHistoryError::MessageUnavailable)?;
-            authors.push(
+            let name = if let Some(id) = source.author_id() {
+                self.services
+                    .source
+                    .reference_user_profile(
+                        &self.services.sync,
+                        &self.address.owner,
+                        self.address.generation,
+                        id,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|profile| profile.display_name)
+                    .filter(|name| !name.trim().is_empty())
+            } else {
+                None
+            };
+            authors.push(name.unwrap_or_else(|| {
                 if source.is_own_message() {
                     "You"
                 } else {
                     "Participant"
                 }
-                .to_owned(),
-            );
+                .to_owned()
+            }));
             sources.push(source);
         }
         let composer = self.composer.lock().unwrap();

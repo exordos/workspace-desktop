@@ -713,7 +713,19 @@ final class WorkspaceHistoryModel {
     /// Повторно проверяет строку из меню после возможной смены окна истории.
     func reply(to row: WorkspaceHistoryRow) {
         guard let current = rows.first(where: { $0.id == row.id }), canReply(to: current) else { return }
-        composer.selectReply(current.id)
+        if composer.replySource != nil {
+            composer.addQuote(current.id)
+        } else {
+            composer.selectReply(current.id)
+        }
+    }
+
+    /// Добавляет выделение только из актуального обычного сообщения.
+    func replyFragment(to row: WorkspaceHistoryRow, fragment: String) {
+        guard let current = rows.first(where: { $0.id == row.id }), canReply(to: current),
+              !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              current.body.contains(fragment) else { return }
+        composer.addQuote(current.id, fragment: fragment)
     }
 
     /// Берёт предпросмотр из самого свежего видимого снимка.

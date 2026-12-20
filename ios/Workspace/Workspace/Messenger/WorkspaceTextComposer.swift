@@ -72,6 +72,19 @@ struct WorkspaceTextComposer: View {
             }
 
             if history?.editMode == nil, model.replySource != nil {
+                if model.quoteTabs.count > 1 {
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(model.quoteTabs, id: \.id) { tab in
+                                Button { model.selectQuote(tab.id) } label: {
+                                    Text(tab.creation + 1, format: .number)
+                                        .padding(8)
+                                        .background(model.activeQuote == tab.id ? WorkspaceColors.accent.opacity(0.25) : .clear, in: Capsule())
+                                }
+                            }
+                        }
+                    }
+                }
                 quotePreview
             }
             if let attachment {
@@ -134,7 +147,7 @@ struct WorkspaceTextComposer: View {
                     Text(row?.direction == .outgoing ? "Replying to yourself" : "Replying to a message")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(WorkspaceColors.accent)
-                    Text(verbatim: row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
+                    Text(verbatim: model.quoteTabs.first(where: { $0.id == model.activeQuote })?.fragment ?? row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
                         .font(.footnote)
                         .foregroundStyle(WorkspaceColors.secondaryText)
                         .lineLimit(1)

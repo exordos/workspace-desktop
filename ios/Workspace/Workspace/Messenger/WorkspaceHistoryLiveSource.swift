@@ -59,7 +59,10 @@ extension WorkspaceHistorySource {
                         } catch let error as MobileHistoryError {
                             throw WorkspaceTextComposerFailure(mobile: error)
                         }
-                    }
+                    },
+                    loadQuotes: { try await draftIO.loadQuotes() },
+                    saveQuotes: { draftIO.saveQuotes($0, $1) },
+                    sendQuotes: { try await draftIO.sendQuotes($0) }
                 ),
                 reportVisibleRows: { history.reportVisibleRows(messageIds: $0) },
                 openFirstUnread: { try await history.openFirstUnread() },

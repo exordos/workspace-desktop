@@ -107,6 +107,11 @@ pub struct PlainReplySource {
 }
 
 impl PlainReplySource {
+    /// Возвращает автора подтверждённого оригинала для справочника владельца.
+    pub fn author_id(&self) -> Option<Uuid> {
+        self.original.metadata.author_id
+    }
+
     /// Определяет, принадлежит ли подтверждённое сообщение текущему участнику.
     pub fn is_own_message(&self) -> bool {
         self.original.metadata.author_id.is_some()

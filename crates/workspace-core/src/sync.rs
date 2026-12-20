@@ -1488,6 +1488,13 @@ impl Sync {
             target.literal_markers_allowed()
                 || replies.tabs.is_empty()
                 || !replies.tabs.iter().any(|tab| tab.id == replies.active)
+                || replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != replies.tabs.len()
                 || replies.tabs.iter().any(|tab| {
                     tab.id.is_nil()
                         || tab.message_id.is_nil()
@@ -1663,7 +1670,22 @@ impl Sync {
             return Err(PrepareSendError::SourceChanged);
         }
         if let Some((_, replies)) = draft
-            && (replies.tabs.len() != sources.len()
+            && (answer
+                != replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.answer.as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+                || replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != replies.tabs.len()
+                || replies.tabs.len() != sources.len()
                 || replies.tabs.iter().zip(sources).any(|(tab, source)| {
                     tab.message_id != source.original.id || tab.fragment != source.fragment
                 }))
