@@ -570,6 +570,7 @@ enum Command {
     FirstUnread(oneshot::Sender<Result<Option<String>, MobileHistoryError>>), // Найти подтверждённую непрочитанную строку.
     OpenPosition(
         Option<Uuid>,
+        Option<String>, // Подтверждённое сообщение с цитатой при переходе к оригиналу.
         oneshot::Sender<Result<Option<String>, MobileHistoryError>>,
     ), // Открыть сообщение по UUID или первое непрочитанное.
     ConfirmFirstUnread(u64, bool, oneshot::Sender<()>), // Экран подтвердил позицию или отменил переход.
@@ -849,7 +850,7 @@ impl MobileHistorySubscription {
             }
             Command::Retry => snapshot.status == MobileHistoryStatus::Failed,
             Command::FirstUnread(_)
-            | Command::OpenPosition(_, _)
+            | Command::OpenPosition(_, _, _)
             | Command::ConfirmFirstUnread(_, _, _) => false,
         };
         if allowed {
@@ -962,7 +963,11 @@ impl MobileHistorySubscription {
     }
 
     /// Отправляет адрес цели действующей подписке и ждёт публикации позиции.
-    async fn open_position(&self, id: Option<Uuid>) -> Result<Option<String>, MobileHistoryError> {
+    async fn open_position(
+        &self,
+        id: Option<Uuid>,
+        quoted_id: Option<String>,
+    ) -> Result<Option<String>, MobileHistoryError> {
         if *self.close.borrow() {
             return Err(MobileHistoryError::Closed);
         }
@@ -977,7 +982,7 @@ impl MobileHistorySubscription {
             let commands = self.commands.lock().unwrap();
             let commands = commands.as_ref().ok_or(MobileHistoryError::Closed)?;
             commands
-                .try_send(Command::OpenPosition(id, reply))
+                .try_send(Command::OpenPosition(id, quoted_id, reply))
                 .map_err(|error| match error {
                     mpsc::error::TrySendError::Full(_) => MobileHistoryError::ActionBusy,
                     mpsc::error::TrySendError::Closed(_) => MobileHistoryError::WorkerUnavailable,
@@ -1225,7 +1230,7 @@ impl MobileHistorySubscription {
 
     /// Открывает проверенное окно и публикует цель прокрутки вместе со строками.
     pub async fn open_first_unread(&self) -> Result<Option<String>, MobileHistoryError> {
-        self.open_position(None).await
+        self.open_position(None, None).await
     }
 
     /// Открывает проверенное окно вокруг сообщения из списка упоминаний.
@@ -1235,7 +1240,17 @@ impl MobileHistorySubscription {
     ) -> Result<Option<String>, MobileHistoryError> {
         let id =
             Uuid::parse_str(&message_id).map_err(|_| MobileHistoryError::MessageUnavailable)?;
-        self.open_position(Some(id)).await
+        self.open_position(Some(id), None).await
+    }
+
+    /// Открывает окно только для оригинала подтверждённой цитаты текущего разговора.
+    pub async fn open_quote_position(
+        &self,
+        source_id: String,
+        quoted_id: String,
+    ) -> Result<Option<String>, MobileHistoryError> {
+        let id = Uuid::parse_str(&source_id).map_err(|_| MobileHistoryError::MessageUnavailable)?;
+        self.open_position(Some(id), Some(quoted_id)).await
     }
 
     /// Подтверждает установленную позицию; после этого экран должен передать новый видимый кадр.
@@ -1779,14 +1794,32 @@ impl Worker {
                             let result = self.first_unread_anchor().await.map(|result| result.map(|(id, _, _)| id));
                             let _ = reply.send(result);
                         }
-                        Some(Command::OpenPosition(id, reply)) => {
+                        Some(Command::OpenPosition(id, quoted_id, reply)) => {
                             let result = if self.first_unread_position.is_some() {
                                 Err(MobileHistoryError::ActionBusy)
                             } else if status == MobileHistoryStatus::Ready {
                                 if let Some(id) = id {
-                                    self.message_window(id).await.map(|result| {
-                                        result.map(|(window, media)| (id.to_string(), window, media))
-                                    })
+                                    let authorized = |worker: &Worker| {
+                                        quoted_id.as_deref().is_none_or(|quoted_id| {
+                                            worker.quote_scope(&id.to_string(), Some(quoted_id)).is_ok_and(|scope| {
+                                                scope.stream_id == worker.address.scope.stream_id
+                                                    && scope.topic_id == worker.address.scope.topic_id
+                                                        .or(worker.address.expected_direct_topic)
+                                            })
+                                        })
+                                    };
+                                    if !authorized(self) {
+                                        Err(MobileHistoryError::MessageUnavailable)
+                                    } else {
+                                        let window = self.message_window(id).await;
+                                        if !authorized(self) {
+                                            Err(MobileHistoryError::MessageUnavailable)
+                                        } else {
+                                            window.map(|result| {
+                                                result.map(|(window, media)| (id.to_string(), window, media))
+                                            })
+                                        }
+                                    }
                                 } else {
                                     self.first_unread_anchor().await
                                 }

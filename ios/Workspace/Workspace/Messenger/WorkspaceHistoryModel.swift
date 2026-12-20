@@ -163,6 +163,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var forward: WorkspaceForwardSource? = nil
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
+    var openQuotePosition: (@Sendable (String, String) async throws -> String?)? = nil
     var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
@@ -741,6 +742,14 @@ final class WorkspaceHistoryModel {
                original.replyTopic != nil, original.replyTopic == quoted.replyTopic {
                 quoteJump = WorkspaceQuoteJump(messageID: source)
                 return
+            }
+            if let quotedID, let position = subscription?.openQuotePosition,
+               firstUnreadPosition == nil {
+                if let _ = try? await position(source, quotedID) {
+                    guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
+                    return
+                }
+                guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
             }
             openedQuote = row
         } catch {
