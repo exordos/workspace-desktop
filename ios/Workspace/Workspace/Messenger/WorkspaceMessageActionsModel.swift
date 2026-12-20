@@ -74,6 +74,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
 
     let target: WorkspaceMessageActionTarget
     let reactions: [WorkspaceMessageReaction]
+    var participantNames: [String: String] = [:]
     var quickEmoji: [WorkspaceMessageReactionEmoji]
     let allowsReactions: Bool
     let editableText: String?

@@ -31,8 +31,19 @@ struct WorkspaceMessageReactionChips: View {
     private func chip(_ reaction: WorkspaceMessageReaction) -> some View {
         let label = HStack(spacing: 4) {
             Text(reaction.emoji.glyph)
-            Text(reaction.count, format: .number)
-                .monospacedDigit()
+            if let users = reaction.users, (1...5).contains(users.count),
+               users.count == reaction.count, Set(users).count == users.count,
+               users.allSatisfy({ actions.participantNames[$0] != nil }) {
+                HStack(spacing: -3) {
+                    ForEach(users, id: \.self) { id in
+                        WorkspaceCatalogAvatar(title: actions.participantNames[id] ?? "", userID: id)
+                            .frame(width: 18, height: 18)
+                    }
+                }
+            } else {
+                Text(reaction.count, format: .number)
+                    .monospacedDigit()
+            }
         }
         .font(.caption)
         .padding(.horizontal, 6)

@@ -163,6 +163,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var forward: WorkspaceForwardSource? = nil
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
+    var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -255,6 +256,8 @@ final class WorkspaceHistoryModel {
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
+    private var participantNames: [String: String] = [:]
+    private var requestedParticipants: Set<String> = []
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
@@ -480,6 +483,7 @@ final class WorkspaceHistoryModel {
     /// Использует текущий статус подписки, чтобы старые строки не давали доступ к командам.
     func actions(for row: WorkspaceHistoryRow) -> WorkspaceMessageActions? {
         guard var actions = row.actions(in: route, enabled: status == .ready) else { return nil }
+        actions.participantNames = participantNames
         if !quickReactions.isEmpty { actions.quickEmoji = Array(quickReactions.prefix(5)) }
         return actions
     }
@@ -860,6 +864,23 @@ final class WorkspaceHistoryModel {
             attachment?.updateAvailability(canAttach)
             rows = update.rows
             quickReactions = update.quickReactions
+            if let observation = currentObservation, let subscription {
+                let ids = Set(update.rows.flatMap { row in
+                    row.reactions.flatMap { reaction -> [String] in
+                        guard let users = reaction.users, (1...5).contains(users.count),
+                              users.count == reaction.count, Set(users).count == users.count else { return [] }
+                        return users
+                    }
+                })
+                for id in ids.subtracting(requestedParticipants) {
+                    requestedParticipants.insert(id)
+                    Task {
+                        let name = await subscription.reactionParticipantName(id)
+                        guard accepts(observation) else { return }
+                        if let name { participantNames[id] = name }
+                    }
+                }
+            }
             older = update.older
         }
     }

@@ -73,6 +73,7 @@ extension WorkspaceHistorySource {
                 openQuoteSource: { id, quotedID in
                     .init(mobile: try await history.openQuoteSource(sourceId: id, quotedId: quotedID))
                 },
+                reactionParticipantName: { await history.reactionParticipantName(userId: $0) },
                 toggleReaction: { id, emoji in
                     do {
                         _ = try await history.toggleReaction(messageId: id, emoji: emoji)
