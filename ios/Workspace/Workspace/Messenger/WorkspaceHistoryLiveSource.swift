@@ -171,9 +171,14 @@ extension WorkspaceHistorySource {
                     try await history.copyLink(messageId: id)
                 },
                 mentionPeople: {
-                    try await auth.loadDirectChatPeers(owner: owner, generation: route.scopeID.generation).map {
-                        WorkspaceMentionPerson(id: $0.id, name: $0.displayName, email: $0.email)
+                    let peers: [MobileDirectChatPeer]
+                    switch route.conversation {
+                    case let .topic(streamID, _):
+                        peers = try await auth.mobileMentionChannelPeople(owner: owner, generation: route.scopeID.generation, channelId: streamID.uuidString)
+                    case .direct, .directMention:
+                        peers = try await auth.loadDirectChatPeers(owner: owner, generation: route.scopeID.generation)
                     }
+                    return peers.map { WorkspaceMentionPerson(id: $0.id, name: $0.displayName, email: $0.email) }
                 },
                 deleteMessage: { id in
                     do {

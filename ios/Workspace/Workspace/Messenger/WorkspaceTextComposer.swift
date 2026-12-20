@@ -91,7 +91,16 @@ struct WorkspaceTextComposer: View {
         .onChange(of: model.replySelection) { _, _ in
             if model.availability == .ready { isEditing = true }
         }
+        .onChange(of: history?.routeForFiles) { _, _ in
+            people = []
+            loadedPeople = false
+            selection = NSRange(location: (text() as NSString).length, length: 0)
+        }
+        .onChange(of: model.replySelection) { _, _ in
+            selection = NSRange(location: (text() as NSString).length, length: 0)
+        }
         .onChange(of: history?.editMode?.target) { _, target in
+            selection = NSRange(location: (text() as NSString).length, length: 0)
             if target != nil { isEditing = true }
         }
     }
@@ -154,6 +163,7 @@ struct WorkspaceTextComposer: View {
                         .accessibilityIdentifier("workspace.composer.preview")
                 }
                 .buttonStyle(.borderless)
+                .disabled(isFieldDisabled || model.isSubmitting)
             }
             if showingPreview {
                 Text(previewText)
@@ -162,7 +172,7 @@ struct WorkspaceTextComposer: View {
                     .environment(\.openURL, OpenURLAction { _ in .discarded })
                     .accessibilityIdentifier("workspace.composer.markdown-preview")
             }
-            if let query = mentionQuery, isEditing {
+            if let query = mentionQuery, isEditing, !isFieldDisabled, !model.isSubmitting, model.availability == .ready {
                 ForEach(people.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) || ($0.email?.localizedCaseInsensitiveContains(query.text) ?? false) }.prefix(5)) { person in
                     Button {
                         guard let link = mobileUserMention(name: person.name, userId: person.id) else { return }
@@ -174,16 +184,26 @@ struct WorkspaceTextComposer: View {
                     .accessibilityIdentifier("workspace.composer.mention-" + person.id)
                 }
             }
-            WorkspaceComposerEditor(text: Binding(get: { text() }, set: { updateText($0) }),
+            ZStack(alignment: .topLeading) {
+                if text().isEmpty {
+                    Text(history?.editMode == nil ? "Message…" : "Edit message…")
+                        .font(.body)
+                        .foregroundStyle(WorkspaceColors.secondaryText)
+                        .padding(.top, 12)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                WorkspaceComposerEditor(text: Binding(get: { text() }, set: { updateText($0) }),
                                     selection: $selection,
                                     focused: Binding(get: { isEditing }, set: { isEditing = $0 }),
                                     disabled: isFieldDisabled,
                                     editing: history?.editMode != nil)
-                .frame(minHeight: Metrics.fieldMinHeight, maxHeight: 140)
-                .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
+            }
+            .frame(minHeight: Metrics.fieldMinHeight, maxHeight: 140)
+            .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
         }
         .task(id: mentionQuery?.text) {
-            guard mentionQuery != nil, isEditing, let history, !loadedPeople else { return }
+            guard mentionQuery != nil, isEditing, !isFieldDisabled, model.availability == .ready, let history, !loadedPeople else { return }
             let results = try? await history.mentionPeople()
             guard !Task.isCancelled else { return }
             if let results {
