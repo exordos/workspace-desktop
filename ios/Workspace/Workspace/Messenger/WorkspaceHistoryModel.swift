@@ -257,6 +257,9 @@ final class WorkspaceHistoryModel {
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
     private var participantNames: [String: String] = [:]
+
+    /// Возвращает имя автора из подтверждённого профиля текущего входа.
+    func authorName(_ id: String) -> String? { participantNames[id] }
     private var participantRevision = 0
     private var participantTask: Task<Void, Never>?
     private var participantVisible: Set<String> = []

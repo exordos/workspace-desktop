@@ -522,6 +522,12 @@ private struct WorkspaceHistoryContent: View {
                     canLoadOlder: model.status == .ready && command == nil,
                     loadOlder: model.loadOlder,
                     actions: model.actions(for:),
+                    authorName: { id in
+                        switch model.routeForFiles.conversation {
+                        case .direct, .directMention: return topicTitle
+                        case .topic: return model.authorName(id)
+                        }
+                    },
                     pendingActions: model.pendingActions,
                     perform: perform,
                     openMessageMenu: { row, actions, frame, showsTail, preview, reply, forward in
@@ -828,6 +834,7 @@ private struct WorkspaceHistoryTimeline: View {
     let canLoadOlder: Bool
     let loadOlder: () -> Void
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
+    let authorName: (String) -> String?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
@@ -865,13 +872,16 @@ private struct WorkspaceHistoryTimeline: View {
                     }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         let nextRow = rows.dropFirst(index + 1).first
+                        let showsTail = nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true
+                        let incoming = row.direction == .incoming
                         HStack(alignment: .center, spacing: 0) {
                             if let selectedMessages {
                                 selectionControl(row, selected: selectedMessages.contains(row.id))
                             }
                             WorkspaceHistoryBubble(
                             row: row,
-                            showsTail: nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true,
+                            authorName: row.authorID.flatMap(authorName),
+                            showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
                             pendingActions: pendingActions,
@@ -902,6 +912,7 @@ private struct WorkspaceHistoryTimeline: View {
                             openAttachment: openAttachment
                             )
                             .allowsHitTesting(selectedMessages == nil)
+                            .padding(.leading, incoming ? 36 : 0)
                         }
                             .background {
                                 GeometryReader { rowGeometry in
@@ -935,7 +946,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if framesFirstID == rows.first?.id { frames = latest }
                 let relevant = latest.filter { id, _ in
                     guard let row = byID[id] else { return false }
-                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty
+                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
                 }
                 reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
             }
@@ -1033,6 +1044,7 @@ private struct WorkspaceHistoryScrollEdges: ViewModifier {
 /// Пузырь сообщения использует общую типографику и цвета, которые учитывают тему.
 private struct WorkspaceHistoryBubble: View {
     let row: WorkspaceHistoryRow
+    let authorName: String?
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
@@ -1148,6 +1160,14 @@ private struct WorkspaceHistoryBubble: View {
         }
         .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .overlay(alignment: .bottomLeading) {
+            if !preview, !outgoing, showsTail, let id = row.authorID {
+                WorkspaceCatalogAvatar(title: authorName ?? "?", userID: id, initialsSize: 11)
+                    .frame(width: 30, height: 30)
+                    .offset(x: -36)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
