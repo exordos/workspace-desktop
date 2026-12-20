@@ -257,7 +257,8 @@ final class WorkspaceHistoryModel {
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
     private var participantNames: [String: String] = [:]
-    private var requestedParticipants: Set<String> = []
+    private var participantTask: Task<Void, Never>?
+    private var participantVisible: Set<String> = []
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
@@ -324,6 +325,10 @@ final class WorkspaceHistoryModel {
     func observe(attempt expectedAttempt: UUID) async {
         guard expectedAttempt == attempt, !Task.isCancelled, status != .accessLost else { return }
         let observation = UUID()
+        participantTask?.cancel()
+        participantTask = nil
+        participantVisible = []
+        participantNames = [:]
         currentObservation = observation
         closeQuoteSource()
         receivedAttachmentPreview?.setAccess(false)
@@ -403,6 +408,12 @@ final class WorkspaceHistoryModel {
     /// Передаёт только непрочитанные строки актуального снимка или отзывает отчёт.
     func reportVisibleRows(_ visible: Set<String>?) {
         guard let subscription, let observation = currentObservation, accepts(observation) else { return }
+        if participantVisible != (visible ?? []) {
+            participantVisible = visible ?? []
+            participantTask?.cancel()
+            participantTask = nil
+            loadVisibleParticipants()
+        }
         guard let visible, status == .ready else {
             subscription.reportVisibleRows(nil)
             return
@@ -411,6 +422,29 @@ final class WorkspaceHistoryModel {
             row.delivery == .confirmed && row.unread && visible.contains(row.id) ? row.id : nil
         }
         subscription.reportVisibleRows(ids)
+    }
+
+    /// Загружает имена только для видимых полных групп, по одному запросу.
+    private func loadVisibleParticipants() {
+        guard status == .ready, participantTask == nil,
+              let observation = currentObservation, let subscription else { return }
+        let ids = Set(rows.filter { participantVisible.contains($0.id) }.flatMap { row in
+            row.reactions.flatMap { reaction -> [String] in
+                guard let users = reaction.users, (1...5).contains(users.count),
+                      users.count == reaction.count, Set(users).count == users.count else { return [] }
+                return users
+            }
+        }).filter { participantNames[$0] == nil }
+        guard !ids.isEmpty else { return }
+        participantTask = Task {
+            for id in ids {
+                guard !Task.isCancelled, accepts(observation) else { return }
+                let name = await subscription.reactionParticipantName(id)
+                guard !Task.isCancelled, accepts(observation) else { return }
+                if let name { participantNames[id] = name }
+            }
+            participantTask = nil
+        }
     }
 
     /// Открывает проверенное ядром окно и сообщает, если непрочитанных нет.
@@ -864,23 +898,7 @@ final class WorkspaceHistoryModel {
             attachment?.updateAvailability(canAttach)
             rows = update.rows
             quickReactions = update.quickReactions
-            if let observation = currentObservation, let subscription {
-                let ids = Set(update.rows.flatMap { row in
-                    row.reactions.flatMap { reaction -> [String] in
-                        guard let users = reaction.users, (1...5).contains(users.count),
-                              users.count == reaction.count, Set(users).count == users.count else { return [] }
-                        return users
-                    }
-                })
-                for id in ids.subtracting(requestedParticipants) {
-                    requestedParticipants.insert(id)
-                    Task {
-                        let name = await subscription.reactionParticipantName(id)
-                        guard accepts(observation) else { return }
-                        if let name { participantNames[id] = name }
-                    }
-                }
-            }
+            loadVisibleParticipants()
             older = update.older
         }
     }
