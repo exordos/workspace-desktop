@@ -18,7 +18,7 @@ struct WorkspaceTextComposer: View {
     var history: WorkspaceHistoryModel? = nil
     var openQuote: ((String) -> Void)? = nil
 
-    @FocusState private var isEditing: Bool
+    @State private var isEditing = false
     @State private var showingEmoji = false
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var people: [WorkspaceMentionPerson] = []
@@ -501,7 +501,10 @@ private struct WorkspaceComposerEditor: UIViewRepresentable {
         /// Сохраняет текущую привязку редактора.
         init(_ parent: WorkspaceComposerEditor) { self.parent = parent }
         /// Обновляет черновик после ввода.
-        func textViewDidChange(_ textView: UITextView) { parent.text = textView.text }
+        func textViewDidChange(_ textView: UITextView) {
+            parent.text = textView.text
+            parent.selection = textView.selectedRange
+        }
         /// Передаёт диапазон в единицах UTF-16.
         func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
         /// Сообщает о появлении клавиатуры.
