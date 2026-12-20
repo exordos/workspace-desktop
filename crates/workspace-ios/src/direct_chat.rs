@@ -16,7 +16,7 @@ use workspace_core::{
     runtime::SourceError,
 };
 
-use crate::{history::HistoryServices, mobile_auth::on_worker, MobileAuth, OwnerContext};
+use crate::{MobileAuth, OwnerContext, history::HistoryServices, mobile_auth::on_worker};
 
 /// Строка выбора сотрудника в текущем проекте.
 #[derive(uniffi::Record)]
@@ -487,8 +487,8 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
         operation: impl FnOnce(HistoryServices, CoreOwnerContext, SessionGeneration) -> F
-            + Send
-            + 'static,
+        + Send
+        + 'static,
     ) -> Result<T, MobileDirectChatError>
     where
         T: Send + 'static,
