@@ -34,7 +34,7 @@ struct WorkspaceAttachmentUpload: Sendable {
     var mobile: MobileAttachmentUpload? = nil
     var sendGroup: (@Sendable ([MobileAttachmentUpload], String, MobileTextDraftVersion?, String?) async throws -> String)? = nil
     #if DEBUG
-    var sendFixtureGroup: (@Sendable ([String], String) async throws -> String)? = nil
+    var sendFixtureGroup: (@Sendable ([WorkspaceStagedAttachment], String) async throws -> String)? = nil
     #endif
 }
 
@@ -414,7 +414,9 @@ final class WorkspaceAttachmentDraftModel {
             let others = primary === self ? additional : Array(additional.dropFirst())
             #if DEBUG
             if !others.isEmpty, let sendFixtureGroup = upload.sendFixtureGroup {
-                id = try await sendFixtureGroup([draft.filename] + others.compactMap { $0.draft?.filename }, markdown)
+                let drafts = [draft] + others.compactMap(\.draft)
+                guard drafts.count == others.count + 1 else { throw WorkspaceTextComposerFailure.unavailable }
+                id = try await sendFixtureGroup(drafts, markdown)
             } else {
                 id = try await sendProductionOrSingle(upload, others: others, markdown: markdown, version: version, replySource: replySource)
             }

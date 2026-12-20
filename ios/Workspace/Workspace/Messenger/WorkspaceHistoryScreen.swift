@@ -1158,8 +1158,8 @@ private struct WorkspaceHistoryBubble: View {
                 attachment: attachment,
                 target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
                 source: preview ? nil : attachmentSource,
-                enabled: canOpenAttachment,
-                thumbnailEnabled: !preview && thumbnailEnabled
+                enabled: canOpenAttachment && row.delivery == .confirmed,
+                thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed
             ) {
                 openAttachment(attachment, row)
             }

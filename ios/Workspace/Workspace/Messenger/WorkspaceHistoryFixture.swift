@@ -1,5 +1,6 @@
 #if DEBUG
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Начинает проверку в каталоге, не открывая рабочий профиль.
 struct WorkspaceHistoryFixture: View {
@@ -85,7 +86,6 @@ extension WorkspaceHistorySource {
 /// Имитирует загрузку обычного вложения.
 private enum HistoryFixtureUpload {
     static func start(_ staged: WorkspaceStagedAttachment, destination: HistoryFixtureFeed) -> WorkspaceAttachmentUpload {
-        let filename = staged.filename
         let byteCount = staged.byteCount
         let stream = AsyncStream<WorkspaceAttachmentUploadUpdate>.makeStream()
         let worker = Task {
@@ -106,16 +106,14 @@ private enum HistoryFixtureUpload {
                 stream.continuation.finish()
             },
             send: { markdown in
-                let body = markdown.isEmpty ? filename : "\(markdown)\n\(filename)"
-                return try await destination.sendText(body)
+                try await destination.sendAttachments([staged], markdown: markdown)
             }
         )
         upload.sendDraft = { markdown, _, _ in
-            try await destination.sendText(markdown.isEmpty ? filename : "\(markdown)\n\(filename)")
+            try await destination.sendAttachments([staged], markdown: markdown)
         }
-        upload.sendFixtureGroup = { filenames, markdown in
-            let files = filenames.joined(separator: "\n")
-            return try await destination.sendText(markdown.isEmpty ? files : "\(markdown)\n\(files)")
+        upload.sendFixtureGroup = { drafts, markdown in
+            try await destination.sendAttachments(drafts, markdown: markdown)
         }
         return upload
     }
@@ -125,6 +123,12 @@ private enum HistoryFixtureUpload {
 private actor HistoryFixtureFeed {
     let feed = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
     private static let video = WorkspaceReceivedAttachment(id: "fixture-received-video", displayName: "fixture-video.mov", kind: .video, contentType: "video/quicktime")
+    private let filesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var sentFiles: [String: URL] = [:]
+    private var storedBytes: UInt64 = 0
+
+    deinit { try? FileManager.default.removeItem(at: filesDirectory) }
+
     private static let attachment = WorkspaceReceivedAttachment(id: "fixture-received-file", displayName: "Project brief.txt")
     private let route: WorkspaceHistoryRoute
     private let receivedAttachments: Bool
@@ -155,7 +159,9 @@ private actor HistoryFixtureFeed {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         do {
             let bytes: Data
-            if attachment.kind == .image {
+            if let stored = sentFiles[attachment.id] {
+                bytes = try Data(contentsOf: stored)
+            } else if attachment.kind == .image {
                 // Цветной кадр создаётся локально и живёт только до освобождения lease.
                 let renderer = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160))
                 bytes = renderer.image { context in
@@ -189,6 +195,51 @@ private actor HistoryFixtureFeed {
     func loadOlder() {
         hasOlderPage = false
         publish(status: .ready)
+    }
+
+    /// Сохраняет выбранные файлы до удаления черновика и публикует карточки сообщения.
+    func sendAttachments(_ drafts: [WorkspaceStagedAttachment], markdown: String) throws -> String {
+        guard status == .ready, !drafts.isEmpty, drafts.count <= 20 else {
+            throw WorkspaceTextComposerFailure.unavailable
+        }
+        let limit: UInt64 = 100 * 1024 * 1024
+        var total = storedBytes
+        for draft in drafts {
+            guard draft.byteCount <= limit - total else { throw WorkspaceTextComposerFailure.unavailable }
+            total += draft.byteCount
+        }
+        try FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
+        var copies: [String: URL] = [:]
+        var cards: [WorkspaceReceivedAttachment] = []
+        do {
+            for draft in drafts {
+                let id = UUID().uuidString
+                let url = filesDirectory.appendingPathComponent(id)
+                try FileManager.default.copyItem(at: draft.fileURL, to: url)
+                copies[id] = url
+                let type = UTType(mimeType: draft.contentType)
+                let kind: MobileReceivedAttachmentKind = type?.conforms(to: .image) == true ? .image :
+                    type?.conforms(to: .movie) == true ? .video : type?.conforms(to: .audio) == true ? .audio : .file
+                cards.append(.init(id: id, displayName: draft.filename, kind: kind,
+                                   contentType: draft.contentType, declaredSizeBytes: draft.byteCount))
+            }
+        } catch {
+            for url in copies.values { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        sentFiles.merge(copies) { _, new in new }
+        storedBytes = total
+        let id = UUID().uuidString
+        outgoing.append(.init(id: id, body: markdown, sentAt: nil, direction: .outgoing,
+                              delivery: .waiting, receivedAttachments: cards))
+        publish(status: .ready)
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .sending)
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .confirmed)
+        }
+        return id
     }
 
     /// Имитирует приём в очередь и доставку под тем же UUID внутри локальной фикстуры.

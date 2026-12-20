@@ -2273,6 +2273,23 @@ impl Worker {
             if !ids.insert(id.clone()) {
                 return None;
             }
+            // Только открытый текст очереди даёт метаданные карточек. Допуск к файлам
+            // выдаётся отдельно после подтверждения строки в окне истории.
+            let attachments = if protection == MobileMessageProtection::Plain {
+                received_attachments::markdown_references(body)
+            } else {
+                Vec::new()
+            };
+            let render_body = (protection == MobileMessageProtection::Plain).then(|| {
+                let quote = MobileQuoteHeader::from_markdown(body);
+                attachment_presentation(
+                    quote.as_ref().map_or(body, |quote| quote.answer.as_str()),
+                    &attachments,
+                )
+            });
+            let quote_blocks = (protection == MobileMessageProtection::Plain)
+                .then(|| multiple_quote_blocks(body, &attachments))
+                .flatten();
             Some(MobileHistoryRow {
                 id,
                 protection,
@@ -2280,12 +2297,12 @@ impl Worker {
                 key_request_id: None,
                 protection_topic_id,
                 body: body.to_owned(),
-                render_body: None,
+                render_body,
                 sent_at: String::new(),
                 direction: MobileHistoryDirection::Outgoing,
                 delivery: entry.status.into(),
                 reactions: Vec::new(),
-                received_attachments: Vec::new(),
+                received_attachments: attachments,
                 unread: false,
                 editable: false,
                 deletable: false,
@@ -2299,7 +2316,7 @@ impl Worker {
                 quote: (supports_quote && protection == MobileMessageProtection::Plain)
                     .then(|| MobileQuoteHeader::from_markdown(body))
                     .flatten(),
-                quote_blocks: None,
+                quote_blocks,
                 updated_at: None,
             })
         }));
