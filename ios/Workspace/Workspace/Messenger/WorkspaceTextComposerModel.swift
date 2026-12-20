@@ -273,6 +273,8 @@ final class WorkspaceTextComposerModel {
             activeQuote = id
         }
         guard !quoteTabs.contains(where: { $0.messageId == source && $0.fragment == fragment }) else { return }
+        // Перед переключением сохраняем ввод текущей вкладки.
+        updateActiveQuote()
         let creation: UInt64
         if let latest = quoteTabs.map(\.creation).max() {
             let next = latest.addingReportingOverflow(1)
