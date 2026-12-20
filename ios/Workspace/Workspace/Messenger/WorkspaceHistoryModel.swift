@@ -257,6 +257,7 @@ final class WorkspaceHistoryModel {
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
     private var participantNames: [String: String] = [:]
+    private var participantRevision = 0
     private var participantTask: Task<Void, Never>?
     private var participantVisible: Set<String> = []
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
@@ -436,6 +437,7 @@ final class WorkspaceHistoryModel {
             }
         }).filter { participantNames[$0] == nil }
         guard !ids.isEmpty else { return }
+        let revision = participantRevision
         participantTask = Task {
             for id in ids {
                 guard !Task.isCancelled, accepts(observation) else { return }
@@ -444,6 +446,7 @@ final class WorkspaceHistoryModel {
                 if let name { participantNames[id] = name }
             }
             participantTask = nil
+            if participantRevision != revision { loadVisibleParticipants() }
         }
     }
 
@@ -898,6 +901,7 @@ final class WorkspaceHistoryModel {
             attachment?.updateAvailability(canAttach)
             rows = update.rows
             quickReactions = update.quickReactions
+            participantRevision += 1
             loadVisibleParticipants()
             older = update.older
         }
