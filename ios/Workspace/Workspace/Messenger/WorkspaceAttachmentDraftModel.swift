@@ -222,7 +222,7 @@ final class WorkspaceAttachmentDraftModel {
     private var failedSource: URL?
     var canRetryPreparation: Bool { failedSource != nil }
     @ObservationIgnored private var worker: Task<WorkspaceStagedAttachment, Error>?
-    private let policy: WorkspaceAttachmentPolicy
+    let policy: WorkspaceAttachmentPolicy
     private let stage: Stage
 
     init(
