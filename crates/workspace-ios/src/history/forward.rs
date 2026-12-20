@@ -178,6 +178,17 @@ impl MobileHistorySubscription {
         chat_id: String,
         topic_id: Option<String>,
     ) -> Result<(), MobileHistoryError> {
+        self.forward_messages(vec![message_id], chat_id, topic_id)
+            .await
+    }
+
+    /// Проверяет все выбранные строки и ставит их в одну запись очереди.
+    pub async fn forward_messages(
+        &self,
+        message_ids: Vec<String>,
+        chat_id: String,
+        topic_id: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
         let permit = self
             .forwarding
             .clone()
@@ -196,43 +207,62 @@ impl MobileHistorySubscription {
                 .map_err(|_| MobileHistoryError::InvalidChat)?,
             topic_id,
         };
-        let message_uuid: Uuid = message_id
-            .parse()
-            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
-        let (topic, author_id) = self
-            .snapshots
-            .borrow()
-            .rows
-            .iter()
-            .find(|row| row.id == message_id && row.delivery == MobileHistoryDelivery::Confirmed)
-            .and_then(|row| {
-                Some((
-                    row.forward_topic.as_deref()?.parse().ok()?,
-                    row.forward_author
-                        .as_deref()
-                        .and_then(|id| id.parse::<Uuid>().ok()),
-                ))
-            })
-            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        if message_ids.is_empty() {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
         let address = self.address.clone();
         let original_chat = chats.iter().find(|chat| chat.id == address.scope.stream_id);
-        let peer_label = author_id.and_then(|author| {
-            chats
-                .iter()
-                .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(author))
-                .map(|chat| chat.name.clone())
-        });
-        let mut origin = ForwardOrigin {
-            scope: HistoryScope {
-                stream_id: address.scope.stream_id,
-                topic_id: Some(topic),
-            },
-            message_id: message_uuid,
-            author: peer_label.unwrap_or_default(),
-            chat: original_chat
-                .map(|chat| chat.name.clone())
-                .unwrap_or_default(),
-        };
+        let mut origins = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let snapshot = self.snapshots.borrow();
+            for message_id in message_ids {
+                let message_uuid: Uuid = message_id
+                    .parse()
+                    .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                if !seen.insert(message_uuid) {
+                    return Err(MobileHistoryError::MessageUnavailable);
+                }
+                let row = snapshot
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        row.id == message_id && row.delivery == MobileHistoryDelivery::Confirmed
+                    })
+                    .ok_or(MobileHistoryError::MessageUnavailable)?;
+                let topic = row
+                    .forward_topic
+                    .as_deref()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(MobileHistoryError::MessageUnavailable)?;
+                let author_id = row
+                    .forward_author
+                    .as_deref()
+                    .and_then(|id| id.parse::<Uuid>().ok());
+                let author = author_id
+                    .and_then(|id| {
+                        chats
+                            .iter()
+                            .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(id))
+                            .map(|chat| chat.name.clone())
+                    })
+                    .unwrap_or_default();
+                origins.push((
+                    ForwardOrigin {
+                        scope: HistoryScope {
+                            stream_id: address.scope.stream_id,
+                            topic_id: Some(topic),
+                        },
+                        message_id: message_uuid,
+                        author,
+                        chat: original_chat
+                            .map(|chat| chat.name.clone())
+                            .unwrap_or_default(),
+                    },
+                    author_id,
+                ));
+            }
+        }
         self.check_forward_access()?;
         let services = self.services.clone();
         let worker = services
@@ -244,24 +274,31 @@ impl MobileHistorySubscription {
                 // Допуск живёт вместе с задачей Rust, даже если Swift отменил ожидание результата.
                 let _permit = permit;
                 // После явного подтверждения команда принадлежит исходному входу, а не листу.
-                if origin.author.is_empty()
-                    && let Some(author_id) = author_id
-                    && let Ok(directory) = services
-                        .source
-                        .sidebar_directory(&services.sync, &address.owner, address.generation)
-                        .await
-                    && let Some((_, author)) =
-                        directory.into_iter().find(|(id, _)| *id == author_id)
-                {
-                    origin.author = author.display_name;
-                }
+                let directory = services
+                    .source
+                    .sidebar_directory(&services.sync, &address.owner, address.generation)
+                    .await
+                    .unwrap_or_default();
+                let origins: Vec<_> = origins
+                    .into_iter()
+                    .map(|(mut origin, author_id)| {
+                        if origin.author.is_empty() {
+                            if let Some((_, author)) =
+                                directory.iter().find(|(id, _)| Some(*id) == author_id)
+                            {
+                                origin.author = author.display_name.clone();
+                            }
+                        }
+                        origin
+                    })
+                    .collect();
                 services
                     .source
                     .prepare_messages_forward(
                         &services.sync,
                         &address.owner,
                         address.generation,
-                        &[origin],
+                        &origins,
                         target,
                     )
                     .await

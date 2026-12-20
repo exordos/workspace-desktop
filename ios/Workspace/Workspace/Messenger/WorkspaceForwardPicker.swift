@@ -3,7 +3,7 @@ import SwiftUI
 /// Команды одного открытого экрана. Обе используют его подписку и поколение входа.
 struct WorkspaceForwardSource: Sendable {
     let load: @Sendable () throws -> [MobileForwardChat]
-    let send: @Sendable (String, String, String?) async throws -> Void
+    let send: @Sendable ([String], String, String?) async throws -> Void
 }
 
 /// Исходная строка и операции текущего открытия листа.
@@ -32,8 +32,7 @@ struct WorkspaceForwardPicker: View {
     @State private var loading = true
     @State private var loadFailed = false
     @State private var sendFailed = false
-    @State private var blockedDestination: Destination?
-    @State private var sentCount = 0
+    @State private var submissionFailed = false
 
     var body: some View {
         NavigationStack {
@@ -119,7 +118,7 @@ struct WorkspaceForwardPicker: View {
                 }
             }
         }
-        .disabled(submission != nil || blockedDestination != nil)
+        .disabled(submission != nil)
         .accessibilityAddTraits(selected == destination ? .isSelected : [])
     }
 
@@ -129,8 +128,8 @@ struct WorkspaceForwardPicker: View {
             if submission != nil {
                 ProgressView()
             } else {
-                Button("Forward") { submission = blockedDestination ?? selected }
-                    .disabled(selected == nil && blockedDestination == nil)
+                Button("Forward") { submission = selected }
+                    .disabled(selected == nil || submissionFailed)
                     .accessibilityIdentifier("workspace.history.forward.confirm")
             }
         }
@@ -151,18 +150,15 @@ struct WorkspaceForwardPicker: View {
     private func send(_ destination: Destination) async {
         guard !Task.isCancelled, isCurrent() else { return }
         do {
-            for id in request.messageIDs.dropFirst(sentCount) {
-                guard !Task.isCancelled, isCurrent() else { return }
-                try await request.source.send(id, destination.chatID, destination.topicID)
-                sentCount += 1
-            }
+            try await request.source.send(request.messageIDs, destination.chatID, destination.topicID)
             guard !Task.isCancelled, isCurrent() else { return }
             onSent()
             dismiss()
         } catch {
             guard !Task.isCancelled, isCurrent() else { return }
-            if sentCount > 0 { blockedDestination = destination }
             submission = nil
+            // Ответ мог потеряться после записи очереди. Повтор из этого листа заблокирован.
+            submissionFailed = true
             sendFailed = true
         }
     }
