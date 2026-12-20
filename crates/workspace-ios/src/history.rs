@@ -992,14 +992,35 @@ impl MobileHistorySubscription {
     /// Читает публичное имя участника реакции только для открытой истории.
     pub async fn reaction_participant_name(&self, user_id: String) -> Option<String> {
         let id = user_id.parse::<Uuid>().ok()?;
-        if *self.close.borrow() || !self.snapshots.borrow().rows.iter().any(|row|
-            row.reactions.iter().any(|reaction| reaction.users.as_ref().is_some_and(|users| users.contains(&user_id)))
-        ) { return None; }
-        let profile = self.services.source.reference_user_profile(
-            &self.services.sync, &self.address.owner, self.address.generation, id
-        ).await.ok().flatten()?;
-        if *self.close.borrow() { return None; }
-        self.address.confirmed(&self.auth, || profile.display_name)
+        if *self.close.borrow()
+            || !self.snapshots.borrow().rows.iter().any(|row| {
+                row.reactions.iter().any(|reaction| {
+                    reaction
+                        .users
+                        .as_ref()
+                        .is_some_and(|users| users.contains(&user_id))
+                })
+            })
+        {
+            return None;
+        }
+        let profile = self
+            .services
+            .source
+            .reference_user_profile(
+                &self.services.sync,
+                &self.address.owner,
+                self.address.generation,
+                id,
+            )
+            .await
+            .ok()
+            .flatten()?;
+        if *self.close.borrow() {
+            return None;
+        }
+        self.address
+            .confirmed(&self.auth, || profile.display_name)
             .filter(|name| !name.trim().is_empty())
     }
 
@@ -2507,9 +2528,12 @@ impl Worker {
 
     /// Публикует снимок под проверкой поколения, чтобы запоздавший запрос не открыл старые строки.
     fn publish(&self, mut snapshot: MobileHistorySnapshot) {
-        snapshot.quick_reactions = self.services.sync
+        snapshot.quick_reactions = self
+            .services
+            .sync
             .quick_reaction_usage(&self.address.owner, self.address.generation)
-            .map(|usage| usage.ranked()).unwrap_or_default();
+            .map(|usage| usage.ranked())
+            .unwrap_or_default();
         self.address.confirmed(&self.auth, || {
             self.updates.send_if_modified(|previous| {
                 if *previous == snapshot {
