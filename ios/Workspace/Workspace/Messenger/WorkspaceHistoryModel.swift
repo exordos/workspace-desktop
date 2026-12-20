@@ -176,6 +176,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var copyLink: @Sendable (String) async throws -> String = { _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
+    var mentionPeople: (@Sendable () async throws -> [WorkspaceMentionPerson])? = nil
     var deleteMessage: @Sendable (String) async throws -> Void = { _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -219,6 +220,13 @@ enum WorkspaceProtectedChatAction: Equatable {
     case rotate(String)
     case remove(String)
     case requestCurrent
+}
+
+/// Пользователь текущего проекта для подсказки редактора.
+struct WorkspaceMentionPerson: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let email: String?
 }
 
 /// Источник привязывается к маршруту при создании экрана.
@@ -268,6 +276,16 @@ final class WorkspaceHistoryModel {
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
     private(set) var firstUnreadMessage: String?
+    /// Читает каталог только для доступного открытого разговора.
+    func mentionPeople() async throws -> [WorkspaceMentionPerson] {
+        guard status == .ready, !protectedAvailable, let load = subscription?.mentionPeople else {
+            throw WorkspaceTextComposerFailure.unavailable
+        }
+        let people = try await load()
+        guard status == .ready, !protectedAvailable else { throw WorkspaceTextComposerFailure.unavailable }
+        return people
+    }
+
     var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
     private var replyTopic: String?
     private(set) var quoteJump: WorkspaceQuoteJump?

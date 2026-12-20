@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Многострочное поле с системной клавиатурой для отправки текста.
 struct WorkspaceTextComposer: View {
@@ -19,6 +20,8 @@ struct WorkspaceTextComposer: View {
 
     @FocusState private var isEditing: Bool
     @State private var showingEmoji = false
+    @State private var selection = NSRange(location: 0, length: 0)
+    @State private var people: [WorkspaceMentionPerson] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.verticalInset) {
@@ -136,22 +139,35 @@ struct WorkspaceTextComposer: View {
                 .padding(.bottom, 2)
                 .disabled(model.isSubmitting)
         }
-        TextField(
-            history?.editMode == nil ? LocalizedStringKey("Message") : LocalizedStringKey("Edit message"),
-            text: Binding(get: { text() }, set: { updateText($0) }),
-            prompt: history?.editMode == nil ? Text("Message…") : Text("Edit message…"),
-            axis: .vertical
-        )
-        .font(.body)
-        .foregroundStyle(WorkspaceColors.primaryText)
-        .lineLimit(1...5)
-        .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
-        .padding(.trailing, 0)
-        .padding(.vertical, 12)
-        .frame(minHeight: Metrics.fieldMinHeight)
-        .focused($isEditing)
-        .disabled(isFieldDisabled)
-        .accessibilityIdentifier(history?.editMode == nil ? "workspace.composer.message" : "workspace.composer.edit")
+        VStack(alignment: .leading, spacing: 4) {
+            if let query = mentionQuery, isEditing {
+                ForEach(people.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) || ($0.email?.localizedCaseInsensitiveContains(query.text) ?? false) }.prefix(5)) { person in
+                    Button {
+                        guard let link = mobileUserMention(name: person.name, userId: person.id) else { return }
+                        replace(query.range, with: link + " ")
+                        people = []
+                    } label: {
+                        Text(verbatim: person.name).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("workspace.composer.mention-" + person.id)
+                }
+            }
+            WorkspaceComposerEditor(text: Binding(get: { text() }, set: { updateText($0) }),
+                                    selection: $selection,
+                                    focused: Binding(get: { isEditing }, set: { isEditing = $0 }),
+                                    disabled: isFieldDisabled,
+                                    editing: history?.editMode != nil)
+                .frame(minHeight: Metrics.fieldMinHeight, maxHeight: 140)
+                .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
+        }
+        .task(id: mentionQuery?.text) {
+            people = []
+            guard mentionQuery != nil, isEditing, let history else { return }
+            let results = try? await history.mentionPeople()
+            guard !Task.isCancelled else { return }
+            people = results ?? []
+        }
 
         Button { showingEmoji = true } label: {
             Image(systemName: "face.smiling")
@@ -195,6 +211,24 @@ struct WorkspaceTextComposer: View {
         } else {
             model.edit(text)
         }
+    }
+
+    /// Находит запрос перед курсором в координатах UTF-16 системного редактора.
+    private var mentionQuery: (text: String, range: NSRange)? {
+        let value = text() as NSString
+        guard selection.length == 0, selection.location <= value.length else { return nil }
+        let prefix = value.substring(to: selection.location)
+        guard let range = prefix.range(of: #"(?<!\S)@[\p{L}\p{N}_.-]*$"#, options: .regularExpression) else { return nil }
+        let ns = NSRange(range, in: prefix)
+        return (String(prefix[range].dropFirst()), ns)
+    }
+
+    /// Заменяет выделение без пересчёта индексов Unicode в байты.
+    private func replace(_ range: NSRange, with replacement: String) {
+        let value = text() as NSString
+        guard NSMaxRange(range) <= value.length else { return }
+        updateText(value.replacingCharacters(in: range, with: replacement))
+        selection = NSRange(location: range.location + (replacement as NSString).length, length: 0)
     }
 
     private var actionButton: some View {
@@ -299,5 +333,65 @@ private struct WorkspaceTextComposerPreview: View {
         Color.clear.safeAreaInset(edge: .bottom, spacing: 0) {
             WorkspaceTextComposer(model: model, sendText: { _ in UUID().uuidString })
         }
+    }
+}
+
+/// Системный редактор передаёт выделение в UTF-16 и сохраняет фокус клавиатуры.
+private struct WorkspaceComposerEditor: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var selection: NSRange
+    @Binding var focused: Bool
+    var disabled: Bool
+    var editing: Bool
+
+    /// Создаёт многострочное поле с системной клавиатурой.
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        view.textContainer.lineFragmentPadding = 0
+        view.accessibilityIdentifier = editing ? "workspace.composer.edit" : "workspace.composer.message"
+        view.accessibilityLabel = String(localized: editing ? "Edit message" : "Message")
+        return view
+    }
+
+    /// Синхронизирует внешние изменения черновика и курсора.
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if view.text != text { view.text = text }
+        if view.selectedRange != selection, NSMaxRange(selection) <= (view.text as NSString).length {
+            view.selectedRange = selection
+        }
+        view.isEditable = !disabled
+        if focused && !view.isFirstResponder && !disabled { view.becomeFirstResponder() }
+        if !focused && view.isFirstResponder { view.resignFirstResponder() }
+    }
+
+    /// Ограничивает высоту поля, оставляя длинный текст прокручиваемым.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: min(140, max(48, size.height)))
+    }
+
+    /// Связывает события UIKit с черновиком SwiftUI.
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Передаёт изменения текста, выделения и фокуса.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: WorkspaceComposerEditor
+        /// Сохраняет текущую привязку редактора.
+        init(_ parent: WorkspaceComposerEditor) { self.parent = parent }
+        /// Обновляет черновик после ввода.
+        func textViewDidChange(_ textView: UITextView) { parent.text = textView.text }
+        /// Передаёт диапазон в единицах UTF-16.
+        func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
+        /// Сообщает о появлении клавиатуры.
+        func textViewDidBeginEditing(_ textView: UITextView) { parent.focused = true }
+        /// Сообщает о закрытии клавиатуры.
+        func textViewDidEndEditing(_ textView: UITextView) { parent.focused = false }
     }
 }

@@ -169,6 +169,11 @@ extension WorkspaceHistorySource {
                 copyLink: { id in
                     try await history.copyLink(messageId: id)
                 },
+                mentionPeople: {
+                    try await auth.loadDirectChatPeers(owner: owner, generation: route.scopeID.generation).map {
+                        WorkspaceMentionPerson(id: $0.id, name: $0.displayName, email: $0.email)
+                    }
+                },
                 deleteMessage: { id in
                     do {
                         try await history.deleteMessage(messageId: id)
