@@ -178,7 +178,6 @@ struct WorkspaceSignedInContent: View {
 /// Держит подписку на папки над стеком, пока открыт текущий вход.
 private struct WorkspaceSignedInCatalog: View {
     let content: WorkspaceSignedInContent
-    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.locale) private var systemLocale
     @State private var folders: WorkspaceFolderChannelModel?
     @State private var profile: WorkspaceProfileModel
@@ -208,9 +207,6 @@ private struct WorkspaceSignedInCatalog: View {
         .tint(preferences.accent)
         .task { await profile.load() }
         .task { await profile.loadAvatar() }
-        .onChange(of: scenePhase, initial: true) { _, phase in
-            preferences.checkInactivity(phase, signOut: content.onSignOut)
-        }
     }
 
     private var shell: some View {

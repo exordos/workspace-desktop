@@ -6,6 +6,29 @@ import XCTest
 final class WorkspaceSignedInNavigationTests: XCTestCase {
     private let sections: [WorkspaceSignedInSection] = [.messenger, .calendar, .mail, .profile]
 
+    /// Фон учитывается для всех входов, а срок каждого зависит от его настроек.
+    func testInactivityTracksUnselectedAccountsAndPreservesExpiredDeadline() {
+        let suite = "inactivity-test-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(6, forKey: "workspace.user.a.idleHours")
+        defaults.set(12, forKey: "workspace.user.b.idleHours")
+        defaults.set(0, forKey: "workspace.user.c.idleHours")
+        let tracker = WorkspaceAccountInactivity(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 1_000)
+        tracker.enterBackground(accounts: ["a", "b", "c"], now: start)
+        let resumed = start.addingTimeInterval(6 * 3_600)
+        tracker.enterForeground(accounts: ["a", "b", "c"], now: resumed)
+        XCTAssertTrue(tracker.isExpired("a", now: resumed))
+        XCTAssertFalse(tracker.isExpired("b", now: resumed.addingTimeInterval(24 * 3_600)))
+        XCTAssertFalse(tracker.isExpired("c", now: resumed))
+        tracker.enterBackground(accounts: ["a", "b"], now: resumed)
+        XCTAssertTrue(tracker.isExpired("a", now: resumed))
+        XCTAssertFalse(tracker.isExpired("b", now: resumed))
+        tracker.remove("a")
+        XCTAssertFalse(tracker.isExpired("a", now: resumed))
+    }
+
     /// После перехода в календарь мессенджер открывает тот же маршрут.
     func testReturningToMessengerPreservesItsPath() {
         var navigation = WorkspaceSignedInNavigation(scopeID: scopeID(), sections: sections)

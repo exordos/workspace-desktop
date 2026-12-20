@@ -17,6 +17,8 @@ struct WorkspaceSessionRoot: View {
                 status(.loading(title: String(localized: "Signing out")))
             } else if let context = session.signedIn {
                 signedIn(context.scope, auth: context.auth, owner: context.owner)
+            } else if session.needsBackgroundLogoutRetry {
+                status(error("Couldn’t finish signing out", retry: session.retryBackgroundLogout))
             } else if session.hasPendingLogout {
                 status(error("Couldn’t finish signing out", retry: session.retryLogout))
             } else if session.addition != nil {
@@ -36,6 +38,7 @@ struct WorkspaceSessionRoot: View {
             accounts(sheetID: sheet.id)
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
+            session.updateInactivity(phase)
             foreground.update(phase, wake: session.wakeRealtime)
         }
         .alert("Couldn’t save your account selection", isPresented: Binding(
@@ -85,7 +88,9 @@ struct WorkspaceSessionRoot: View {
         .environment(\.workspaceAvatarSource, .live(auth: auth, owner: owner, scopeID: scope.id))
         .id(presentationID)
         .safeAreaInset(edge: .top, spacing: 0) {
-            if session.hasPendingLogout {
+            if session.needsBackgroundLogoutRetry {
+                recoveryBanner("Couldn’t finish signing out", retrying: false, retry: session.retryBackgroundLogout)
+            } else if session.hasPendingLogout {
                 recoveryBanner("Couldn’t finish signing out", retrying: false, retry: session.retryLogout)
             } else if session.needsVisibleSessionRetry {
                 recoveryBanner("Workspace connection interrupted", retrying: session.isRestoring) {
@@ -227,6 +232,76 @@ private final class WorkspaceSessionCoordinator {
     private var restoreCommandFailed = false
     private(set) var cacheClearFailed = false
     private var clearingCache = false
+    private let inactivity = WorkspaceAccountInactivity()
+    private var scenePhase: ScenePhase = .active
+    private var backgroundLogoutOwner: String?
+    private var failedBackgroundLogouts: Set<String> = []
+
+    var needsBackgroundLogoutRetry: Bool { !failedBackgroundLogouts.isEmpty }
+
+    /// Повторяет выход фонового аккаунта по актуальному снимку.
+    func retryBackgroundLogout() {
+        guard let auth, backgroundLogoutOwner == nil else { return }
+        failedBackgroundLogouts.removeAll()
+        refresh(using: auth)
+    }
+
+    /// Временно недоступный вход сохраняет срок наравне с активным.
+    private var inactivityAccounts: [String] {
+        snapshots.filter { $0.status == .active || $0.status == .temporarilyUnavailable }
+            .map { $0.owner.accountId }
+    }
+
+    /// Учитывает фон для всех активных входов, включая невыбранные.
+    func updateInactivity(_ phase: ScenePhase) {
+        scenePhase = phase
+        let accounts = inactivityAccounts
+        if phase == .background {
+            inactivity.enterBackground(accounts: accounts, now: Date())
+        } else if phase == .active {
+            failedBackgroundLogouts.removeAll()
+            inactivity.enterForeground(accounts: accounts, now: Date())
+            enforceInactivity()
+        }
+    }
+
+    /// Запускает обычный выход до открытия просроченного входа.
+    private func enforceInactivity() {
+        guard scenePhase == .active, !isLoggingOut, logoutTarget == nil, backgroundLogoutOwner == nil,
+              let auth else { return }
+        if snapshots.contains(where: {
+            $0.status == .signingOut && !inactivity.isExpired($0.owner.accountId, now: Date())
+        }) { return }
+        if let target = selection.visible, inactivity.isExpired(target.owner.accountId, now: Date()) {
+            startLogout(target, using: auth)
+            return
+        }
+        let retry = snapshots.first {
+            $0.status == .signingOut && inactivity.isExpired($0.owner.accountId, now: Date())
+                && !failedBackgroundLogouts.contains($0.owner.accountId)
+        }
+        let candidates = snapshots.filter { !failedBackgroundLogouts.contains($0.owner.accountId) }
+        guard let target = retry ?? inactivity.expiredSession(in: candidates, now: Date()) else { return }
+        backgroundLogoutOwner = target.owner.accountId
+        Task {
+            do {
+                try await auth.logout(owner: target.owner, generation: target.generation)
+                guard self.auth === auth else { return }
+                inactivity.remove(target.owner.accountId)
+                backgroundLogoutOwner = nil
+                if preferredAccountID == target.owner.accountId {
+                    preferredAccountID = try? auth.preferredAccount()
+                }
+            } catch {
+                guard self.auth === auth else { return }
+                failedBackgroundLogouts.insert(target.owner.accountId)
+                backgroundLogoutOwner = nil
+                Self.log.error("Could not sign out inactive account")
+            }
+            guard self.auth === auth else { return }
+            refresh(using: auth)
+        }
+    }
 
     /// Закрывает сообщение об ошибке очистки.
     func clearCacheError() { cacheClearFailed = false }
@@ -351,6 +426,7 @@ private final class WorkspaceSessionCoordinator {
               let target = selection.switchTarget(from: id) else { return }
         if savePreferred(target, using: auth) {
             selection.select(target.owner)
+            enforceInactivity()
             updatePresentation()
         }
         dismissAccounts()
@@ -397,12 +473,16 @@ private final class WorkspaceSessionCoordinator {
     }
 
     var hasPendingLogout: Bool {
-        logoutTarget != nil || snapshots.contains { $0.status == .signingOut }
+        logoutTarget != nil || snapshots.contains {
+            $0.status == .signingOut && $0.owner.accountId != backgroundLogoutOwner
+                && !failedBackgroundLogouts.contains($0.owner.accountId)
+        }
     }
 
     /// Возвращает данные для разделов и их подписок из одного подтверждённого снимка.
     var signedIn: (scope: WorkspaceSignedInScope, auth: MobileAuth, owner: OwnerContext)? {
-        guard let auth, let visible = selection.visible, logoutTarget == nil else { return nil }
+        guard let auth, let visible = selection.visible, logoutTarget == nil,
+              !inactivity.isExpired(visible.owner.accountId, now: Date()) else { return nil }
         return (scope(for: visible), auth, visible.owner)
     }
 
@@ -452,6 +532,8 @@ private final class WorkspaceSessionCoordinator {
             guard auth === profile else { return }
             dismissAccounts()
             auth = nil
+            backgroundLogoutOwner = nil
+            failedBackgroundLogouts.removeAll()
             authFlow?.dismiss()
             authFlow = nil
             snapshots = []
@@ -615,6 +697,7 @@ private final class WorkspaceSessionCoordinator {
             try await auth.logout(owner: target.owner, generation: target.generation)
             guard self.auth === auth else { return }
             logoutTarget = nil
+            inactivity.remove(target.owner.accountId)
             signedOut = true
             Self.log.info("Confirmed sign out")
         } catch {
@@ -643,6 +726,7 @@ private final class WorkspaceSessionCoordinator {
             }
         }
         isLoggingOut = false
+        enforceInactivity()
         updatePresentation()
     }
 
@@ -651,6 +735,12 @@ private final class WorkspaceSessionCoordinator {
         guard let latest = try? auth.sessionSnapshot() else { return }
         snapshots = latest
         selection.update(latest, preferredAccountID: preferredAccountID)
+        let accounts = inactivityAccounts
+        if scenePhase == .active {
+            inactivity.enterForeground(accounts: accounts, now: Date())
+        } else if scenePhase == .background {
+            inactivity.enterBackground(accounts: accounts, now: Date())
+        }
         let currentIDs = Set(latest.map { scope(for: $0).id })
         labels = labels.filter { currentIDs.contains($0.key) }
         if let logoutTarget, !snapshots.contains(where: {
@@ -681,6 +771,7 @@ private final class WorkspaceSessionCoordinator {
             resetAuthFlow(using: auth)
         }
 
+        enforceInactivity()
         updatePresentation()
         if signedIn == nil, accountsPresented, addition == nil {
             dismissAccounts()

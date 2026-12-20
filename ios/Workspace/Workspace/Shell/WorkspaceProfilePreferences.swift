@@ -46,23 +46,52 @@ final class WorkspaceProfilePreferences {
         }
     }
 
-    /// Проверяет время в фоне, включая восстановление приложения после завершения системой.
-    func checkInactivity(_ phase: ScenePhase, signOut: (() -> Void)?) {
-        guard let signOut else { return }
-        let key = prefix + "backgroundSince"
-        switch phase {
-        case .background:
-            defaults.set(Date(), forKey: key)
-        case .active:
-            let since = defaults.object(forKey: key) as? Date
-            defaults.removeObject(forKey: key)
-            if let since, idleHours > 0, Date().timeIntervalSince(since) >= Double(idleHours) * 3_600 {
-                signOut()
+
+}
+
+/// Учитывает время вне приложения отдельно для каждого сохранённого аккаунта.
+struct WorkspaceAccountInactivity {
+    var defaults: UserDefaults = .standard
+
+    /// Запоминает начало фона, сохраняя уже истёкший срок.
+    func enterBackground(accounts: [String], now: Date) {
+        for account in accounts {
+            let key = prefix(account) + "backgroundSince"
+            if defaults.object(forKey: key) == nil {
+                defaults.set(now, forKey: key)
             }
-        default:
-            break
         }
     }
+
+    /// Проверяет срок аккаунта по его собственной настройке.
+    func isExpired(_ account: String, now: Date) -> Bool {
+        let key = prefix(account)
+        guard let since = defaults.object(forKey: key + "backgroundSince") as? Date else { return false }
+        let hours = defaults.integer(forKey: key + "idleHours")
+        return hours > 0 && now.timeIntervalSince(since) >= Double(hours) * 3_600
+    }
+
+    /// Выбирает первый просроченный активный вход для выхода.
+    func expiredSession(in sessions: [SessionSnapshot], now: Date) -> SessionSnapshot? {
+        sessions.first {
+            ($0.status == .active || $0.status == .temporarilyUnavailable) && isExpired($0.owner.accountId, now: now)
+        }
+    }
+
+    /// Завершает отсчёт для вернувшихся вовремя аккаунтов.
+    func enterForeground(accounts: [String], now: Date) {
+        for account in accounts where !isExpired(account, now: now) {
+            defaults.removeObject(forKey: prefix(account) + "backgroundSince")
+        }
+    }
+
+    /// Удаляет отметку после выхода из аккаунта.
+    func remove(_ account: String) {
+        defaults.removeObject(forKey: prefix(account) + "backgroundSince")
+    }
+
+    /// Возвращает общий префикс настроек аккаунта.
+    private func prefix(_ account: String) -> String { "workspace.user.\(account)." }
 }
 
 extension EnvironmentValues {

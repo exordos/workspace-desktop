@@ -227,6 +227,28 @@ final class WorkspaceAccountSelectionTests: XCTestCase {
         XCTAssertNotEqual(presentation.id, currentA)
     }
 
+    /// Просроченный невыбранный вход выходит, сохраняя выбор другого аккаунта.
+    func testInactivitySelectsUnselectedExpiredSession() {
+        let suite = "inactivity-selection-\(UUID())"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(6, forKey: "workspace.user.a.idleHours")
+        defaults.set(12, forKey: "workspace.user.b.idleHours")
+        let a = snapshot(account: "a")
+        let b = snapshot(account: "b")
+        var selection = WorkspaceAccountSelection()
+        selection.update([a, b], preferredAccountID: "b")
+        let tracker = WorkspaceAccountInactivity(defaults: defaults)
+        let start = Date(timeIntervalSince1970: 1_000)
+        tracker.enterBackground(accounts: ["a", "b"], now: start)
+        let now = start.addingTimeInterval(6 * 3_600)
+        tracker.enterForeground(accounts: ["a", "b"], now: now)
+        XCTAssertEqual(tracker.expiredSession(in: selection.activeSessions, now: now), a)
+        XCTAssertEqual(selection.visible, b)
+        let offline = snapshot(account: "a", status: .temporarilyUnavailable)
+        XCTAssertEqual(tracker.expiredSession(in: [b, offline], now: now), offline)
+    }
+
     /// Создаёт снимок той же формы, которую возвращает подписка профиля.
     private func snapshot(
         account: String = "account",
