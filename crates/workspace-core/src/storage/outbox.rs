@@ -201,6 +201,7 @@ pub(super) fn confirm(
     };
     let (key_id, ciphertext) = match body {
         MessageBody::Markdown(_) => (None, None),
+        MessageBody::Poll(_) => return Ok(false),
         MessageBody::KeyService { .. } => return Ok(false),
         MessageBody::Encrypted { key_id, ciphertext } => {
             (Some(key_id.as_bytes()), Some(ciphertext))
@@ -455,8 +456,28 @@ impl Storage {
         message: &PreparedSend,
         draft: Option<(&DraftAccess, DraftVersion)>,
     ) -> Result<bool, StorageError> {
+        self.save_prepared_send_with_access(owner, message, draft, None)
+    }
+
+    /// Сверяет отзыв темы и записывает снимок в одной транзакции очереди.
+    pub(crate) fn save_prepared_send_with_access(
+        &self,
+        owner: &OwnerContext,
+        message: &PreparedSend,
+        draft: Option<(&DraftAccess, DraftVersion)>,
+        plain: Option<(&DraftAccess, drafts::ComposerDraftMatch<'_>)>,
+    ) -> Result<bool, StorageError> {
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some((access, _)) = plain {
+            if !access.belongs_to(owner)
+                || access.scope().stream_id != message.stream_id
+                || access.scope().topic_id != message.topic_id
+            {
+                return Err(StorageError::StaleDraftAccess);
+            }
+            access.verify(&transaction)?;
+        }
         let (markdown, ciphertext, key_id, device_id) = match &message.body {
             PreparedSendBody::Markdown(markdown) => (markdown.as_str(), None, None, None),
             PreparedSendBody::Encrypted {
@@ -510,7 +531,11 @@ impl Storage {
             {
                 return Err(StorageError::StaleDraftAccess);
             }
-            drafts::consume(&transaction, access, version)?;
+            if let Some((_, text)) = plain {
+                drafts::consume_composer(&transaction, access, version, text)?;
+            } else {
+                drafts::consume(&transaction, access, version)?;
+            }
         }
         transaction.commit()?;
         Ok(inserted == 1)

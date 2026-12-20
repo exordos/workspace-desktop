@@ -25,6 +25,7 @@ pub mod reactions;
 pub mod read;
 pub mod references;
 mod rest;
+pub mod search;
 pub mod send;
 pub mod sidebar_actions;
 mod socket;
@@ -54,18 +55,28 @@ use socket::SocketFrame;
 pub const SOURCE_ID: &str = "messenger";
 const NOTIFICATION_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Публичные сведения об организации для показа перед входом.
+#[derive(Debug, Eq, PartialEq)]
+pub struct OrganizationSettings {
+    pub name: String, // Название организации, объявленное сервером.
+}
+
 /// Источник событий мессенджера. При первом подключении берёт текущую позицию журнала.
 /// При следующих подключениях читает события после последней сохранённой позиции.
 pub struct MessengerSource {
     rest: Arc<RestClient>,        // Общий HTTP-клиент для чтения страниц журнала.
     connector: Option<Connector>, // Настройки TLS для сервера с частным центром сертификации.
     route: WorkspaceRoute,        // Маршрут HTTPS и WebSocket для этого запуска.
+    folder_refresh: Arc<folder_sync::RefreshState>, // Сбои сверки и ручной повтор по владельцу.
     catalog_refresh: Arc<catalog::RefreshGates>, // Общие запросы каталога одного владельца.
     chat_encryption: Option<encrypted_send::ChatEncryption>, // Локальные ключи этого профиля.
     self_chat_requests: activity::SelfChatRequests, // Общий запрос «Избранного» одного входа.
     reaction_requests: reactions::ReactionRequests, // Активные команды переключения реакций.
+    star_requests: message_actions::StarRequests, // Активные команды личных отметок.
     read_requests: read::ReadRequests, // Заявки на чтение в исходных сессиях и темах.
     external_account_reads: Arc<external_accounts::ReadGates>, // Один GET подключений для владельца.
+    zulip_updates: external_accounts::ZulipUpdateRequests, // Текущие обновления данных Zulip по входам.
+    history_deletions: message_actions::HistoryDeletions,  // Удаления до сверки истории.
 }
 
 impl MessengerSource {
@@ -81,12 +92,20 @@ impl MessengerSource {
 
     /// Даёт доступ к снимкам и командам папок через общий клиент Messenger.
     pub fn folders(&self, storage: Arc<crate::storage::Storage>) -> folders::Folders {
-        folders::Folders::new(self.rest.clone(), storage)
+        folders::Folders::new(self.rest.clone(), storage, self.folder_refresh.clone())
     }
 
     /// Получает объявленную сервером HTTPS-ссылку регистрации, доступную до входа.
     pub async fn registration_url(&self, server: &str) -> Result<Option<String>, SourceError> {
         self.rest.registration_url(server).await
+    }
+
+    /// Проверяет, что публичные настройки Workspace содержат название организации.
+    pub async fn organization_settings(
+        &self,
+        server: &str,
+    ) -> Result<OrganizationSettings, SourceError> {
+        self.rest.organization_settings(server).await
     }
 
     /// Создаёт источник и подготавливает HTTP-клиент.
@@ -100,12 +119,16 @@ impl MessengerSource {
             rest: Arc::new(RestClient::with_route(None, &route)?),
             connector: None,
             route,
+            folder_refresh: Arc::default(),
             catalog_refresh: Arc::default(),
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
+            star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             external_account_reads: Arc::default(),
+            zulip_updates: external_accounts::ZulipUpdateRequests::default(),
+            history_deletions: message_actions::HistoryDeletions::default(),
         })
     }
 
@@ -124,12 +147,16 @@ impl MessengerSource {
             rest: Arc::new(RestClient::new(Some(certificate_der))?),
             connector: Some(Connector::Rustls(Arc::new(tls))),
             route: WorkspaceRoute::default(),
+            folder_refresh: Arc::default(),
             catalog_refresh: Arc::default(),
             chat_encryption: None,
             self_chat_requests: activity::SelfChatRequests::default(),
             reaction_requests: reactions::ReactionRequests::default(),
+            star_requests: message_actions::StarRequests::default(),
             read_requests: read::ReadRequests::default(),
             external_account_reads: Arc::default(),
+            zulip_updates: external_accounts::ZulipUpdateRequests::default(),
+            history_deletions: message_actions::HistoryDeletions::default(),
         })
     }
 }
@@ -160,7 +187,7 @@ impl EventSource for MessengerSource {
         })
     }
 
-    /// Обрабатывает очередь, папки и удаление черновиков рядом с потоком событий.
+    /// Обрабатывает очередь, сверки и удаление черновиков рядом с потоком событий.
     fn run_session(
         &self,
         sync: Arc<Sync>,
@@ -171,6 +198,7 @@ impl EventSource for MessengerSource {
             tokio::join!(
                 outbox::run(self, sync.clone(), session.clone(), ready.clone()),
                 folder_sync::run(self, sync.clone(), session.clone(), ready.clone()),
+                message_actions::run_star_checks(self, &sync, &session, ready.clone()),
                 encryption::fragments::run_protected_draft_purges(self, &sync, &session, ready),
                 sync.run_media_cleanup(),
             );
@@ -253,25 +281,26 @@ impl Connection {
                         {
                             match timeout(
                                 NOTIFICATION_LOOKUP_TIMEOUT,
-                                self.rest.can_notify(
+                                self.rest.notification_scope(
                                     &self.session.context,
                                     &self.session.access_token,
                                     &incoming,
+                                    message.body.markdown(),
                                 ),
                             )
                             .await
                             {
-                                Ok(Ok(true)) => {
-                                    return Ok(Some(Event::IncomingDirectMessage {
+                                Ok(Ok(Some(scope))) => {
+                                    return Ok(Some(Event::IncomingMessage {
                                         cursor: cursor.clone(),
                                         message: message.clone(),
-                                        conversation_id: incoming.stream.to_string(),
+                                        scope,
                                         placement: placement.clone(),
                                         metadata: metadata.clone(),
                                         read: *read,
                                     }));
                                 }
-                                Ok(Ok(false)) => {}
+                                Ok(Ok(None)) => {}
                                 Ok(Err(error)) => log::debug!(
                                     "Messenger notification metadata unavailable: {error}"
                                 ),

@@ -134,6 +134,22 @@ pub(super) struct ReactionControls {
 }
 
 impl ReactionControls {
+    /// Показывает серверные группы без быстрых действий и без подключения к Core.
+    pub(super) fn visual_fixture(messages: &[HistoryMessage]) -> Self {
+        Self {
+            read_only: true,
+            choices: Rc::from([]),
+            rows: Rc::new(
+                messages
+                    .iter()
+                    .filter(|message| !message.reactions.is_empty())
+                    .map(|message| (message.id, ReactionRow::new(&message.reactions, None, None)))
+                    .collect(),
+            ),
+            conversation: WeakEntity::new_invalid(),
+        }
+    }
+
     /// Возвращает быстрые реакции, учитывая общие настройки и собственные отметки строки.
     pub(super) fn quick(&self, id: Uuid) -> Vec<QuickReaction> {
         if self.read_only {
@@ -291,7 +307,7 @@ impl Conversation {
                     .is_some_and(|presentation| {
                         matches!(presentation, EncryptedPresentation::Ready(access) if access.with_current(|| ()).is_some())
                     }),
-                MessageBody::KeyService { .. } => false,
+                MessageBody::KeyService { .. } | MessageBody::Poll(_) => false,
             }
     }
 

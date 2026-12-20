@@ -33,6 +33,25 @@ use general::{General, SettingsPage};
 use personal::Personal;
 use status::Status;
 
+/// Читает результат текущей страницы Zulip без устаревших координат предыдущих кадров.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_zulip_page(
+    host: &RightPanel,
+    app: &App,
+) -> Option<(Option<&'static str>, bool)> {
+    let page = host.tested_active_view::<ExternalAccounts>()?;
+    page.read(app).tested_notice_and_empty()
+}
+
+/// Читает доступность команды и текущее сообщение открытого диалога отвязки.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_zulip_unlink(
+    host: &RightPanel,
+    app: &App,
+) -> Option<(bool, Option<&'static str>)> {
+    external_accounts::tested_unlink_dialog(host, app)
+}
+
 /// Открывает тот же диалог горячих клавиш из сочетания помощи в рабочем окне.
 pub(super) fn open_hotkey_dialog(
     host: &Entity<RightPanel>,
@@ -83,19 +102,19 @@ const PERSONAL: Row = Row {
     icon: Icon::Account,
     action: Action::Personal,
 };
+const EXTERNAL_ACCOUNTS: Row = Row {
+    id: "profile-external-accounts",
+    title: "desktop.profile.externalAccounts",
+    subtitle: Some("desktop.profile.externalAccountsSubtitle"),
+    icon: Icon::Account,
+    action: Action::ExternalAccounts,
+};
 const STATUS: Row = Row {
     id: "profile-status",
     title: "settings.status",
     subtitle: Some("settings.statusPlaceholder"),
     icon: Icon::StatusSmile,
     action: Action::Status,
-};
-const EXTERNAL_ACCOUNTS: Row = Row {
-    id: "profile-external-accounts",
-    title: "desktop.externalAccounts.title",
-    subtitle: None,
-    icon: Icon::Links,
-    action: Action::ExternalAccounts,
 };
 const GENERAL: Row = Row {
     id: "profile-settings",
@@ -349,7 +368,6 @@ impl Profile {
                     cx,
                 ),
                 Action::ExternalAccounts => {
-                    let page_key = key.clone();
                     if let Some(panel) = weak.upgrade() {
                         host.open(
                             key,
@@ -359,7 +377,6 @@ impl Profile {
                                 cx.new(|cx| {
                                     ExternalAccounts::new(
                                         panel,
-                                        page_key,
                                         session,
                                         runtime,
                                         zulip_connect_pilot,
@@ -673,7 +690,7 @@ impl Render for Profile {
                             .child(self.server(palette, language))
                             .child(self.row(PERSONAL, 0, true, palette, cx))
                             .child(self.row(STATUS, 1, true, palette, cx))
-                            .child(self.row(EXTERNAL_ACCOUNTS, 8, true, palette, cx)),
+                            .child(self.row(EXTERNAL_ACCOUNTS, 8, false, palette, cx)),
                     ))
                     .child(group(
                         language.tr("settings.settings"),

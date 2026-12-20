@@ -33,7 +33,7 @@ async fn background_messenger_baseline() {
     let mut latencies = Vec::new();
     for version in 1..=EVENTS {
         for owner in &owners {
-            let event = Event::IncomingDirectMessage {
+            let event = Event::IncomingMessage {
                 read: None,
                 cursor: Cursor {
                     epoch_generation: "test-epoch".into(),
@@ -43,7 +43,10 @@ async fn background_messenger_baseline() {
                     id: uuid::Uuid::from_u128(version as u128).to_string(),
                     body: MessageBody::Markdown("Тестовое сообщение".into()),
                 },
-                conversation_id: uuid::Uuid::from_u128(10001).to_string(),
+                scope: workspace_core::storage::HistoryScope {
+                    stream_id: uuid::Uuid::from_u128(10001),
+                    topic_id: None,
+                },
                 placement: Some(MessagePlacement {
                     stream_id: uuid::Uuid::from_u128(10001).to_string(),
                     topic_id: uuid::Uuid::from_u128(10002).to_string(),

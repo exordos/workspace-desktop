@@ -241,6 +241,86 @@ impl LatestHistoryOpening<'_> {
 }
 
 impl MessengerSource {
+    /// Сверяет новый край окна и читает хвост заново, если опорные строки исчезли.
+    pub async fn refresh_history_newer(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        window_id: i64,
+    ) -> Result<HistoryWindow, OpenHistoryError> {
+        self.verify_conversation_access(sync, owner, generation, scope)
+            .await?;
+        let read_window = || {
+            sync.refresh_history_window(owner, generation, scope, window_id)?
+                .ok_or(OpenHistoryError::StaleWindow)
+        };
+        let guard = sync.prepare_history_page(
+            owner,
+            generation,
+            scope,
+            HistoryPageTarget::RecheckNewer { window_id },
+        )?;
+        let current = sync.refresh_history_window(owner, generation, scope, window_id)?;
+        let (Some(mut guard), Some(current)) = (guard, current) else {
+            // Подтверждённый разговор мог потерять окно после удаления или переноса строк.
+            return self
+                .load_latest_history(sync, owner, generation, scope)
+                .await;
+        };
+        if current.messages.is_empty() {
+            return self
+                .load_latest_history(sync, owner, generation, scope)
+                .await;
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        // Если маркер страницы удалён, пробуем ближайшую живую строку из этого окна.
+        let markers = guard.marker().map(str::to_owned).into_iter().chain(
+            current
+                .messages
+                .iter()
+                .rev()
+                .take(2)
+                .map(|message| message.id.to_string()),
+        );
+        let mut tried = HashSet::new();
+        for marker in markers.filter(|marker| tried.insert(marker.clone())) {
+            let response = self
+                .rest
+                .ascending_page(owner, &token, scope, &marker)
+                .await;
+            auth.with_active_generation(owner, generation, || ())?;
+            let page = match response {
+                Err(OpenHistoryError::MessageMissing) => continue,
+                other => other?,
+            };
+            self.verify_legacy_encrypted_messages(
+                sync,
+                owner,
+                generation,
+                &token,
+                &mut guard,
+                &page.messages,
+            )
+            .await?;
+            let outcome =
+                sync.save_history_page(guard, &page.messages, HistoryPageEdges::Extend(page.edge))?;
+            if outcome != HistoryPageOutcome::Saved(window_id) {
+                return Err(OpenHistoryError::StaleWindow);
+            }
+            return read_window();
+        }
+        // Все опорные строки исчезли. Повторно проверяем область перед чтением хвоста.
+        self.verify_conversation_access(sync, owner, generation, scope)
+            .await?;
+        self.load_latest_history(sync, owner, generation, scope)
+            .await
+    }
+
     /// Сверяет флаги в открытом окне после события с неточной областью прочитанного.
     pub async fn refresh_history_read(
         &self,
@@ -505,15 +585,50 @@ impl MessengerSource {
         scope: HistoryScope,
         window_id: i64,
     ) -> Result<HistoryWindow, OpenHistoryError> {
-        self.extend_history(
-            sync,
-            owner,
-            generation,
-            scope,
-            window_id,
-            HistoryDirection::Older,
-        )
-        .await
+        match self
+            .extend_history(
+                sync,
+                owner,
+                generation,
+                scope,
+                window_id,
+                HistoryDirection::Older,
+            )
+            .await
+        {
+            Err(OpenHistoryError::MessageMissing) => Err(OpenHistoryError::AccessLost),
+            result => result,
+        }
+    }
+
+    /// Догружает старый край. При 404 проверяет, доступен ли сам разговор.
+    /// При сохранённом доступе возвращает StaleWindow, чтобы клиент перечитал хвост.
+    pub async fn load_older_history_rechecking_marker(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        window_id: i64,
+    ) -> Result<HistoryWindow, OpenHistoryError> {
+        match self
+            .extend_history(
+                sync,
+                owner,
+                generation,
+                scope,
+                window_id,
+                HistoryDirection::Older,
+            )
+            .await
+        {
+            Err(OpenHistoryError::MessageMissing) => {
+                self.verify_conversation_access(sync, owner, generation, scope)
+                    .await?;
+                Err(OpenHistoryError::StaleWindow)
+            }
+            result => result,
+        }
     }
 
     /// Догружает новый край окна после подтверждения доступа к области.
@@ -621,21 +736,84 @@ impl MessengerSource {
         target: &NotificationTarget,
         generation: SessionGeneration,
     ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
-        let owner = &target.context;
-        let stream_id = target
-            .conversation_id
-            .parse()
-            .map_err(|_| OpenHistoryError::InvalidTarget)?;
-        let anchor_id: Uuid = target
+        if target.scope.topic_id.is_some() {
+            return Err(OpenHistoryError::InvalidTarget);
+        }
+        let anchor_id = target
             .message_id
             .parse()
             .map_err(|_| OpenHistoryError::InvalidTarget)?;
-        let scope = HistoryScope {
-            stream_id,
-            topic_id: None,
-        };
-        self.open_anchor_history(sync, owner, generation, scope, anchor_id)
-            .await
+        self.open_anchor_history(
+            sync,
+            &target.context,
+            generation,
+            target.scope,
+            anchor_id,
+            false,
+        )
+        .await
+    }
+
+    /// Сверяет флаги точных сообщений баннера, когда событие чтения само их не содержало.
+    pub async fn reconcile_notification_read(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, OpenHistoryError> {
+        if sync.notification_messages_read(owner, generation, scope, message_ids)? {
+            return Ok(true);
+        }
+        if message_ids.is_empty() {
+            return Ok(false);
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let before = auth
+            .with_active_generation(owner, generation, || {
+                sync.storage().history_read_revision(owner)
+            })?
+            .map_err(SyncError::from)?;
+        let result = self
+            .rest
+            .notification_read_rows(owner, &token, scope, message_ids)
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        sync.save_notification_read(owner, generation, scope, before, &result?)?;
+        Ok(sync.notification_messages_read(owner, generation, scope, message_ids)?)
+    }
+
+    /// Открывает подтверждённую цель уведомления с повторной проверкой доступа и размещения.
+    pub async fn open_notification_history_with_media(
+        &self,
+        sync: &Sync,
+        target: &NotificationTarget,
+        generation: SessionGeneration,
+    ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
+        use crate::notification_target::NotificationTargetError;
+        sync.resolve_notification_target(target.clone(), generation)
+            .map_err(|error| match error {
+                NotificationTargetError::Auth(error) => OpenHistoryError::Auth(error),
+                NotificationTargetError::Storage(error) => OpenHistoryError::Sync(error.into()),
+                NotificationTargetError::UnknownTarget => OpenHistoryError::MessageMissing,
+            })?;
+        let anchor_id = target
+            .message_id
+            .parse()
+            .map_err(|_| OpenHistoryError::InvalidTarget)?;
+        self.open_anchor_history(
+            sync,
+            &target.context,
+            generation,
+            target.scope,
+            anchor_id,
+            true,
+        )
+        .await
     }
 
     /// Открывает окно известной темы вокруг сообщения после проверки доступа.
@@ -668,7 +846,7 @@ impl MessengerSource {
             stream_id,
             topic_id: Some(topic_id),
         };
-        self.open_anchor_history(sync, owner, generation, scope, anchor_id)
+        self.open_anchor_history(sync, owner, generation, scope, anchor_id, false)
             .await
     }
 
@@ -680,6 +858,7 @@ impl MessengerSource {
         generation: SessionGeneration,
         scope: HistoryScope,
         anchor_id: Uuid,
+        from_notification: bool,
     ) -> Result<AnchorHistoryOpening, OpenHistoryError> {
         let media_access = MediaAccess::capture(sync, owner, generation, scope);
         let auth = sync.auth();
@@ -690,17 +869,12 @@ impl MessengerSource {
             .prepare_history_page(owner, generation, scope, HistoryPageTarget::New)?
             .ok_or(OpenHistoryError::StaleWindow)?;
         let verified = async {
-            match scope.topic_id {
-                Some(topic) => {
-                    self.rest
-                        .check_topic_access(owner, &token, scope.stream_id, topic)
-                        .await?
-                }
-                None => {
-                    self.rest
-                        .check_direct_access(owner, &token, scope.stream_id)
-                        .await?
-                }
+            if from_notification {
+                self.rest
+                    .check_notification_access(owner, &token, scope)
+                    .await?;
+            } else {
+                self.rest.check_history_scope(owner, &token, scope).await?;
             }
             self.rest
                 .history_anchor(owner, &token, scope, anchor_id)
@@ -720,6 +894,9 @@ impl MessengerSource {
                             && message.stream_id == anchor.stream_id
                             && message.topic_id == anchor.topic_id
                             && message.body == anchor.body
+                            && anchor
+                                .starred
+                                .is_none_or(|starred| message.starred == Some(starred))
                     })
             })
         {

@@ -210,7 +210,7 @@
 
 | Функция | Связанные кейсы |
 | --- | --- |
-| [MSG-POLL-001](../features/messenger/polls.md#msg-poll-001) — Создать опрос | Кейсы не связаны |
+| [MSG-POLL-001](../features/messenger/polls.md#msg-poll-001) — Создать опрос | [Простой опрос](../features/messenger/polls.md#простой-опрос), частичный сценарий |
 | [MSG-POLL-002](../features/messenger/polls.md#msg-poll-002) — Выбрать правила опроса | Кейсы не связаны |
 | [MSG-POLL-003](../features/messenger/polls.md#msg-poll-003) — Создать викторину | Кейсы не связаны |
 | [MSG-POLL-004](../features/messenger/polls.md#msg-poll-004) — Проголосовать или изменить выбор | Кейсы не связаны |
@@ -278,7 +278,7 @@
 | --- | --- |
 | [DIR-001](../features/foundation/directory.md#dir-001) — Каталог пользователей | Кейсы не связаны |
 | [DIR-002](../features/foundation/directory.md#dir-002) — Поиск людей | Кейсы не связаны |
-| [DIR-003](../features/foundation/directory.md#dir-003) — Карточка профиля | Кейсы не связаны |
+| [DIR-003](../features/foundation/directory.md#dir-003) — Карточка профиля | Частично · [«Написать» из состава канала](../roadmap/ui-parity/ui-13.md#dir-003-написать-участнику-канала) и [из @упоминания](../roadmap/ui-parity/ui-13.md#dir-003-написать-из-упоминания) |
 | [DIR-004](../features/foundation/directory.md#dir-004) — Свой профиль | Кейсы не связаны |
 | [DIR-005](../features/foundation/directory.md#dir-005) — Аватар | Кейсы не связаны |
 | [DIR-006](../features/foundation/directory.md#dir-006) — Статус присутствия | Кейсы не связаны |

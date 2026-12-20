@@ -16,6 +16,8 @@ mod quick_reactions;
 
 pub(crate) use avatars::{AvatarEvent, AvatarFence, AvatarSnapshot};
 pub(crate) use catalog_messages::{CatalogMessage, CatalogSnapshot};
+pub use drafts::single_whole_reply;
+pub(crate) use drafts::{ComposerDraftMatch, is_mobile_draft};
 pub use drafts::{
     DraftAccess, DraftListEntry, DraftOpening, DraftReplies, DraftReply, DraftScope, DraftVersion,
     DraftWriteOutcome, PlaintextDraft,
@@ -23,8 +25,9 @@ pub use drafts::{
 pub(crate) use external_accounts::{ZulipAttempt, ZulipAttemptStage};
 pub use folders::FolderChange;
 pub(crate) use history::{
-    ConfirmedEdit, EncryptedEditVersion, HistoryPageGuard, HistoryReadFence, HistoryReadGuard,
-    HistoryReadRow,
+    ConfirmedEdit, HistoryPageGuard, HistoryReadFence, HistoryReadGuard, HistoryReadRow,
+    HistoryStarFence, MessageEditVersion, PollCreationChange, PollPlacementFence, StarCheck,
+    StarConfirmation, StarEvent,
 };
 pub use history::{
     HistoryDirection, HistoryEdge, HistoryMessage, HistoryMetadata, HistoryPageEdges,
@@ -62,7 +65,8 @@ pub struct Cursor {
 /// Содержимое одного сообщения в журнале и локальной истории.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MessageBody {
-    Markdown(String), // Открытый текст обычного сообщения.
+    Markdown(String),        // Открытый текст обычного сообщения.
+    Poll(serde_json::Value), // Исходный payload опроса, включая устойчивые UUID вопросов и ответов.
     Encrypted {
         key_id: Uuid,       // Поколение ключа, которым зашифровали сообщение.
         ciphertext: String, // Непрозрачный зашифрованный конверт из API.
@@ -78,7 +82,7 @@ impl MessageBody {
     pub fn markdown(&self) -> Option<&str> {
         match self {
             Self::Markdown(text) => Some(text),
-            Self::Encrypted { .. } | Self::KeyService { .. } => None,
+            Self::Encrypted { .. } | Self::KeyService { .. } | Self::Poll(_) => None,
         }
     }
 
@@ -88,20 +92,28 @@ impl MessageBody {
             Self::Markdown(text) => (text, None),
             Self::Encrypted { key_id, ciphertext } => (ciphertext, Some(key_id.to_string())),
             Self::KeyService { .. } => ("", None),
+            Self::Poll(_) => ("", None),
         }
     }
 
     /// Хранит служебное тело и канонический UUID отдельно от Markdown и шифротекста.
     fn key_service_parts(&self) -> Result<(Option<String>, Option<String>), StorageError> {
-        let Self::KeyService {
-            payload,
-            canonical_id,
-        } = self
-        else {
-            return Ok((None, None));
-        };
-        let data = serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
-        Ok((Some(data), canonical_id.map(|uuid| uuid.to_string())))
+        match self {
+            Self::KeyService {
+                payload,
+                canonical_id,
+            } => {
+                let data =
+                    serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
+                Ok((Some(data), canonical_id.map(|uuid| uuid.to_string())))
+            }
+            Self::Poll(payload) => {
+                let data =
+                    serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
+                Ok((Some(data), None))
+            }
+            _ => Ok((None, None)),
+        }
     }
 
     /// Восстанавливает тело из соседних колонок, включая текст из старого кэша.
@@ -113,7 +125,7 @@ impl MessageBody {
         canonical: usize,
     ) -> rusqlite::Result<Self> {
         if let Some(data) = row.get::<_, Option<String>>(service)? {
-            let payload = serde_json::from_str(&data).map_err(|error| {
+            let value: serde_json::Value = serde_json::from_str(&data).map_err(|error| {
                 rusqlite::Error::FromSqlConversionFailure(
                     service,
                     rusqlite::types::Type::Text,
@@ -131,6 +143,16 @@ impl MessageBody {
                         Box::new(error),
                     )
                 })?;
+            if value.get("kind").and_then(serde_json::Value::as_str) == Some("poll") {
+                return Ok(Self::Poll(value));
+            }
+            let payload = serde_json::from_value(value).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    service,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
             return Ok(Self::KeyService {
                 payload,
                 canonical_id,
@@ -175,6 +197,7 @@ pub enum HistoryChange {
         message: Message,                        // Новое содержимое существующего сообщения.
         placement: Option<MessagePlacement>,     // Адрес из снимка, если сервер его передал.
         reactions: Option<Vec<MessageReaction>>, // Полный снимок реакций, если присутствует.
+        starred: Option<bool>,                   // Личная отметка владельца события.
     },
     RemoveMessage(String), // UUID удалённого или больше не поддерживаемого сообщения.
     RemoveStream(String),  // UUID стрима, доступ к которому потерян.
@@ -194,7 +217,7 @@ pub(crate) struct EventWrite<'a> {
     pub metadata: Option<&'a HistoryMetadata>,       // Автор и серверное время нового сообщения.
     pub placement: Option<&'a MessagePlacement>,     // Стрим и тема нового сообщения.
     pub unread: Option<u32>,                         // Подтверждённый счётчик.
-    pub notification_conversation: Option<&'a str>,  // Разговор для цели баннера.
+    pub notification_scope: Option<HistoryScope>,    // Область уведомления.
     pub history: Option<&'a HistoryChange>,          // Правка или удаление.
     pub created_read: Option<bool>,                  // Флаг в снимке нового сообщения.
     pub read_marks: Option<EventReadMarks<'a>>,      // Точные флаги и область события.
@@ -222,12 +245,14 @@ pub enum ApplyOutcome {
 
 /// Результаты одной транзакции. Помогают опубликовать только записанные изменения.
 pub(crate) struct AppliedEvent {
-    pub outcome: ApplyOutcome,          // Была ли сохранена позиция источника.
-    pub message_inserted: bool,         // Появилась ли новая строка с сообщением.
-    pub unread_changed: bool,           // Изменилось ли число непрочитанных.
-    pub send_confirmed: bool,           // Закрыта ли строка очереди отправки.
-    pub avatar_changed: Vec<Uuid>,      // Пользователи, чьи фото или состояния сверки изменились.
-    pub history_changed: bool,          // Лента должна применить событие или сверить спорное тело.
+    pub outcome: ApplyOutcome,      // Была ли сохранена позиция источника.
+    pub message_inserted: bool,     // Появилась ли новая строка с сообщением.
+    pub created_poll_updated: bool, // Снимок создания обновил уже известный опрос.
+    pub unread_changed: bool,       // Изменилось ли число непрочитанных.
+    pub send_confirmed: bool,       // Закрыта ли строка очереди отправки.
+    pub avatar_changed: Vec<Uuid>,  // Пользователи, чьи фото или состояния сверки изменились.
+    pub history_changed: bool,      // Лента должна применить событие или сверить спорное тело.
+    pub star_update: Option<(Uuid, bool, StarEvent)>, // Публичный UUID, флаг снимка и итог записи.
     pub reaction_message: Option<Uuid>, // Строка с обновлёнными группами реакций.
     pub read_scopes: Vec<HistoryScope>, // Темы, в которых обновились флаги известных строк.
     pub count_read_scope: Option<HistoryScope>, // Снижение счётчика требует сверить флаги области.
@@ -423,6 +448,7 @@ impl Storage {
                 user_id TEXT NOT NULL,
                 message_id TEXT NOT NULL,
                 conversation_id TEXT NOT NULL,
+                topic_id TEXT,
                 PRIMARY KEY (account_id, server, organization_id, project_id, user_id, message_id)
             );
             CREATE TABLE IF NOT EXISTS messenger_catalog (
@@ -465,6 +491,16 @@ impl Storage {
         }
         transaction.execute_batch("CREATE INDEX IF NOT EXISTS sync_messages_by_placement
             ON sync_messages (account_id, server, organization_id, project_id, user_id, stream_id, topic_id)")?;
+        // Старые цели относятся к целому стриму личного разговора.
+        let has_notification_topic: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('messenger_notification_targets') WHERE name = 'topic_id')",
+            [], |row| row.get(0),
+        )?;
+        if !has_notification_topic {
+            transaction.execute_batch(
+                "ALTER TABLE messenger_notification_targets ADD COLUMN topic_id TEXT",
+            )?;
+        }
         history::initialize(&transaction)?;
         key_messages::initialize(&transaction)?;
         key_lifecycle::initialize(&transaction)?;
@@ -497,7 +533,9 @@ impl Storage {
                  JOIN sync_messages USING (account_id, server, organization_id, project_id, user_id, message_id)
                  WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
                    AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
-                   AND target.conversation_id = ?7
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND sync_messages.stream_id = ?7
+                   AND (?8 IS NULL OR sync_messages.topic_id = ?8)
              )",
             params![
                 owner.account_id.0,
@@ -506,10 +544,54 @@ impl Storage {
                 owner.project_id,
                 owner.user_id,
                 target.message_id,
-                target.conversation_id,
+                target.scope.stream_id.to_string(),
+                target.scope.topic_id.map(|id| id.to_string()),
             ],
             |row| row.get(0),
         )?)
+    }
+
+    /// Сверяет флаги и принадлежность точных сообщений группе под одной блокировкой.
+    pub(crate) fn notification_messages_read(
+        &self,
+        owner: &OwnerContext,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let mut query = connection.prepare_cached(
+            "SELECT EXISTS (
+                 SELECT 1 FROM messenger_notification_targets AS target
+                 JOIN sync_messages AS message USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
+                   AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND message.stream_id = ?7 AND (?8 IS NULL OR message.topic_id = ?8)
+                   AND flags.is_read = 1
+             )",
+        )?;
+        let stream = scope.stream_id.to_string();
+        let topic = scope.topic_id.map(|id| id.to_string());
+        for id in message_ids {
+            let read = query.query_row(
+                params![
+                    owner.account_id.0,
+                    owner.server,
+                    owner.organization_id,
+                    owner.project_id,
+                    owner.user_id,
+                    id.to_string(),
+                    stream,
+                    topic
+                ],
+                |row| row.get::<_, bool>(0),
+            )?;
+            if !read {
+                return Ok(false);
+            }
+        }
+        Ok(!message_ids.is_empty())
     }
 
     /// Читает позицию указанного источника для аккаунта и проекта. `None`, если её ещё нет.
@@ -571,6 +653,7 @@ impl Storage {
             "DELETE FROM history_windows;
              DELETE FROM history_changes;
              DELETE FROM history_read_flags;
+             DELETE FROM history_star_flags;
              DELETE FROM sync_messages;
              DELETE FROM messenger_notification_targets;
              DELETE FROM messenger_unread;
@@ -701,11 +784,13 @@ impl Storage {
                 return Ok(AppliedEvent {
                     outcome: ApplyOutcome::Duplicate,
                     message_inserted: false,
+                    created_poll_updated: false,
                     unread_changed: false,
                     send_confirmed: false,
                     avatar_changed: Vec::new(),
                     history_changed: false,
                     reaction_message: None,
+                    star_update: None,
                     read_scopes: Vec::new(),
                     count_read_scope: None,
                 });
@@ -722,17 +807,50 @@ impl Storage {
             match history::before_change(&transaction, owner, history)? {
                 history::HistoryEventEffect::Write => {
                     history::forget_read(&transaction, owner, history)?;
+                    history::forget_star(&transaction, owner, history)?;
                     apply_history(&transaction, owner, history)?;
                     if source == crate::messenger::SOURCE_ID {
                         apply_media_history(&transaction, owner, history)?;
                     }
                     true
                 }
-                history::HistoryEventEffect::Reconcile => true,
+                history::HistoryEventEffect::Reconcile
+                | history::HistoryEventEffect::PollUpdated => true,
                 history::HistoryEventEffect::Known => false,
             }
         } else {
             false
+        };
+        let star_update = if source == crate::messenger::SOURCE_ID
+            && let Some(HistoryChange::Edit {
+                message,
+                placement: Some(placement),
+                starred: Some(starred),
+                ..
+            }) = change.history
+            && let (Ok(message_id), Ok(stream_id), Ok(topic_id)) = (
+                message.id.parse::<Uuid>(),
+                placement.stream_id.parse::<Uuid>(),
+                placement.topic_id.parse::<Uuid>(),
+            )
+            && ![message_id, stream_id, topic_id].iter().any(Uuid::is_nil)
+        {
+            let outcome = history::apply_star_event(
+                &transaction,
+                owner,
+                crate::messenger::message_actions::MessageTarget {
+                    scope: HistoryScope {
+                        stream_id,
+                        topic_id: Some(topic_id),
+                    },
+                    topic_id,
+                    message_id,
+                },
+                *starred,
+            )?;
+            Some((message_id, *starred, outcome))
+        } else {
+            None
         };
         let mut reaction_message = None;
         if source == crate::messenger::SOURCE_ID {
@@ -825,6 +943,7 @@ impl Storage {
         } else {
             (false, None)
         };
+        let mut created_poll_updated = false;
         let message_inserted = if let Some(message) = change.message
             && history::before_creation(&transaction, owner, &message.id)?
         {
@@ -844,8 +963,8 @@ impl Storage {
                     owner.user_id,
                     message.id,
                     body,
-                    change.placement.map(|address| address.stream_id.as_str()).or(change.notification_conversation),
-                    change.placement.map(|address| &address.topic_id),
+                    change.placement.map(|address| address.stream_id.clone()).or_else(|| change.notification_scope.map(|scope| scope.stream_id.to_string())),
+                    change.placement.map(|address| address.topic_id.clone()).or_else(|| change.notification_scope.and_then(|scope| scope.topic_id).map(|id| id.to_string())),
                     change.metadata.and_then(|metadata| metadata.author_id).map(|id| id.to_string()),
                     change.metadata.map(|metadata| metadata.created_at.as_str()),
                     change.metadata.and_then(|metadata| metadata.updated_at.as_ref()).map(HistoryTime::as_str),
@@ -872,6 +991,11 @@ impl Storage {
                 if source == crate::messenger::SOURCE_ID {
                     history::project_media_message(&transaction, owner, &message.id)?;
                 }
+            } else if source == crate::messenger::SOURCE_ID {
+                created_poll_updated = matches!(
+                    history::polls::apply_event(&transaction, owner, message, change.placement)?,
+                    Some(history::HistoryEventEffect::PollUpdated)
+                );
             }
             inserted
         } else {
@@ -903,14 +1027,13 @@ impl Storage {
         };
         // Цель уведомления доступна вместе с новым сообщением и его курсором.
         if message_inserted
-            && let (Some(message), Some(conversation_id)) =
-                (change.message, change.notification_conversation)
+            && let (Some(message), Some(scope)) = (change.message, change.notification_scope)
             && message.body.markdown().is_some()
         {
             transaction.execute(
                 "INSERT INTO messenger_notification_targets
-                 (account_id, server, organization_id, project_id, user_id, message_id, conversation_id)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                 (account_id, server, organization_id, project_id, user_id, message_id, conversation_id, topic_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     owner.account_id.0,
                     owner.server,
@@ -918,7 +1041,8 @@ impl Storage {
                     owner.project_id,
                     owner.user_id,
                     message.id,
-                    conversation_id,
+                    scope.stream_id.to_string(),
+                    scope.topic_id.map(|id| id.to_string()),
                 ],
             )?;
         }
@@ -967,7 +1091,9 @@ impl Storage {
         if catalog_changed || counts_changed {
             self.notify_catalog_change();
         } else {
-            if source == crate::messenger::SOURCE_ID && (message_inserted || history_changed) {
+            if source == crate::messenger::SOURCE_ID
+                && (message_inserted || history_changed || created_poll_updated)
+            {
                 self.notify_catalog_rows();
             }
             if folder_changed || unread_changed {
@@ -977,10 +1103,12 @@ impl Storage {
         Ok(AppliedEvent {
             outcome: ApplyOutcome::Applied,
             message_inserted,
+            created_poll_updated,
             unread_changed,
             send_confirmed,
             avatar_changed,
             history_changed,
+            star_update,
             reaction_message,
             read_scopes,
             count_read_scope,
@@ -1247,9 +1375,9 @@ fn apply_history(
                 connection.execute(
                     "DELETE FROM messenger_notification_targets WHERE account_id = ?1 AND server = ?2
                      AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5
-                     AND message_id = ?6 AND conversation_id <> ?7",
+                     AND message_id = ?6 AND (conversation_id <> ?7 OR (topic_id IS NOT NULL AND topic_id <> ?8))",
                     params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id,
-                        owner.user_id, message.id, address.stream_id],
+                        owner.user_id, message.id, address.stream_id, address.topic_id],
                 )?;
             }
             return Ok(());
@@ -1685,6 +1813,7 @@ mod tests {
             body: PreparedSendBody::Markdown("sent".into()),
         };
         let response = HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: entry.public_id,
@@ -1794,6 +1923,7 @@ mod tests {
         create(2).unwrap();
         assert!(storage.claimed_sends(&owner).unwrap().is_empty());
         let edited = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: message(&sent.id, "edited"),
             placement: Some(address.clone()),
@@ -1851,6 +1981,7 @@ mod tests {
             body: PreparedSendBody::Markdown("sent".into()),
         };
         let response = HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: entry.public_id,
@@ -1928,6 +2059,7 @@ mod tests {
         );
 
         let edit = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: message(&sent.id, "edited"),
             placement: Some(address),

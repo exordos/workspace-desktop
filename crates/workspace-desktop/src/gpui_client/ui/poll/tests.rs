@@ -35,6 +35,7 @@ impl Render for Preview {
             id: "poll-preview".into(),
             closed: self.closed,
             read_only: self.read_only,
+            can_vote: true,
             anonymous: self.anonymous,
             multiple_answers: false,
             status_date: None,
@@ -60,6 +61,7 @@ impl Render for Preview {
                         votes: 6,
                         percent: self.result_percent.unwrap_or(50),
                     }),
+                    view_voters: false,
                     voters: ["А", "Б", "В", "Г", "Д"]
                         .into_iter()
                         .map(Avatar::from_initials)

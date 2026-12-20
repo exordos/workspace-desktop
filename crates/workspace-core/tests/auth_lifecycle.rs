@@ -15,22 +15,29 @@ use futures::{StreamExt, executor::block_on, task::noop_waker_ref};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 use workspace_core::auth::{
     AccountRecord, AccountStore, Auth, AuthError, Clock, IamClient, IamError, IamProject, IamToken,
-    SecretStore, Service, SessionStatus, StoreError,
+    JsonAccountStore, SecretStore, Service, SessionStatus, StoreError,
 };
-use workspace_core::context::{AccountId, OwnerContext};
+use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
 use workspace_core::notification_target::{NotificationTarget, NotificationTargetError};
 use workspace_core::runtime::{EventSource, EventStream, Runtime, SourceError, SourceSession};
-use workspace_core::storage::{Cursor, Message, MessageBody, Storage};
+use workspace_core::storage::{
+    Cursor, HistoryMetadata, HistoryScope, HistoryTime, Message, MessageBody, MessagePlacement,
+    Storage,
+};
 use workspace_core::sync::{
     ApplyOutcome, AvatarUpdate, Event, Sync as EventSync, SyncChange, SyncUpdate,
 };
 
 #[path = "support/background_baseline.rs"]
 mod background_baseline;
+#[path = "support/calendar.rs"]
+mod calendar;
 #[path = "support/catalog_revocation.rs"]
 mod catalog_revocation;
 #[path = "support/direct_history.rs"]
 mod direct_history;
+#[path = "support/external_accounts.rs"]
+mod external_accounts;
 #[path = "support/mail.rs"]
 mod mail;
 #[path = "support/message_actions.rs"]
@@ -146,6 +153,7 @@ fn key_service_sync_emits_scoped_durable_placement_without_notification() {
         updated_at: None,
     };
     let row = HistoryMessage {
+        starred: None,
         read: None,
         reactions: Vec::new(),
         id: next_public,
@@ -582,6 +590,15 @@ impl Fixture {
         )
     }
 
+    /// Открывает тот же профиль с настоящими файлами и прежним тестовым секретным хранилищем.
+    fn open_json_auth(&self, directory: &std::path::Path) -> Auth {
+        Auth::new(
+            self.iam.clone(),
+            Arc::new(JsonAccountStore::open(directory).unwrap()),
+            self.stores.clone(),
+        )
+    }
+
     /// Проходит оба шага входа и возвращает контекст тестового пользователя.
     fn login(&self, user: &str) -> OwnerContext {
         self.login_at(SERVER, user)
@@ -595,6 +612,218 @@ impl Fixture {
             .unwrap();
         self.auth.complete_login(attempt.id, "project").unwrap()
     }
+}
+
+/// Восстанавливает выбранный аккаунт из профиля и отклоняет запись со старым контекстом.
+#[test]
+fn preferred_account_survives_restart_and_requires_active_generation() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|user, _| Ok(project_token(user, "restored", None)));
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation_a) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, generation_b) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation_a).unwrap();
+    auth.save_preferred_account(&b, generation_b).unwrap();
+
+    let mut wrong_owner = a.clone();
+    wrong_owner.project_id = "another-project".to_owned();
+    assert_eq!(
+        auth.save_preferred_account(&wrong_owner, generation_a),
+        Err(AuthError::SessionUnavailable)
+    );
+    let next_a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    auth.complete_login(next_a.id, "project").unwrap();
+    assert_eq!(
+        auth.save_preferred_account(&a, generation_a),
+        Err(AuthError::SessionUnavailable)
+    );
+    drop(auth);
+
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(
+        auth.preferred_account().unwrap(),
+        Some(b.account_id.clone())
+    );
+    block_on(auth.restore()).unwrap();
+    let restored = auth
+        .snapshot()
+        .into_iter()
+        .find(|session| session.context == b)
+        .unwrap();
+    assert_eq!(restored.status, SessionStatus::Active);
+    auth.logout_generation(&b, restored.generation).unwrap();
+    assert_eq!(
+        auth.save_preferred_account(&b, restored.generation),
+        Err(AuthError::SessionUnavailable)
+    );
+    let remaining = auth.snapshot().pop().unwrap();
+    assert_eq!(remaining.context, a);
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    assert_eq!(
+        auth.save_fallback_account(&remaining.context, remaining.generation),
+        Ok(a.account_id.clone())
+    );
+    drop(auth);
+    assert_eq!(
+        fixture
+            .open_json_auth(directory.path())
+            .preferred_account()
+            .unwrap(),
+        Some(a.account_id)
+    );
+}
+
+/// После выхода из последнего аккаунта выбор удаляется без участия оболочки.
+#[test]
+fn preferred_account_clears_on_logout_without_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    auth.logout_generation(&a, generation).unwrap();
+    drop(auth);
+
+    assert!(!directory.path().join("preferred-account.json").exists());
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    block_on(auth.restore()).unwrap();
+    assert!(auth.snapshot().is_empty());
+}
+
+/// После прерывания между выходом и переключением сохраняет пустой выбор, пока запасной вход офлайн.
+#[test]
+fn preferred_account_reopens_with_offline_fallback() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|user, _| {
+        if user == "b" {
+            Err(IamError::Temporary)
+        } else {
+            Ok(project_token(user, "restored", None))
+        }
+    });
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation_a) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, _) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation_a).unwrap();
+    auth.logout_generation(&a, generation_a).unwrap();
+    drop(auth); // Приложение завершилось до сохранения запасного входа.
+
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    block_on(auth.restore()).unwrap();
+    let offline = auth.snapshot().pop().unwrap();
+    assert_eq!(offline.context, b);
+    assert_eq!(offline.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(
+        auth.save_fallback_account(&b, offline.generation),
+        Err(AuthError::SessionUnavailable)
+    );
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    let b = auth.begin_login(SERVER, "b", "password", None).unwrap();
+    let (b, generation_b) = auth
+        .complete_login_with_generation(b.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&b, generation_b).unwrap();
+    drop(auth);
+
+    let auth = fixture.open_json_auth(directory.path());
+    block_on(auth.restore()).unwrap();
+    assert_eq!(
+        auth.snapshot()[0].status,
+        SessionStatus::TemporarilyUnavailable
+    );
+    let c = auth.begin_login(SERVER, "c", "password", None).unwrap();
+    let (c, generation_c) = auth
+        .complete_login_with_generation(c.id, "project")
+        .unwrap();
+    assert_eq!(
+        auth.save_fallback_account(&c, generation_c),
+        Ok(b.account_id.clone())
+    );
+    assert_eq!(auth.preferred_account().unwrap(), Some(b.account_id));
+}
+
+/// При восстановлении чистит сохранённую отметку о выходе и устаревший выбор.
+#[test]
+fn preferred_account_clears_when_restore_finishes_tombstone() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let a = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(a.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        auth.logout_generation(&a, generation),
+        Err(AuthError::LogoutPending)
+    );
+    drop(auth); // Приложение завершилось после записи отметки, до удаления секрета.
+
+    let preference = directory.path().join("preferred-account.json");
+    assert!(preference.exists());
+    let auth = fixture.open_json_auth(directory.path());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+    assert!(!preference.exists());
+    block_on(auth.restore()).unwrap();
+    assert!(auth.snapshot().is_empty());
+    assert_eq!(auth.preferred_account().unwrap(), None);
+}
+
+/// Проверяет, что повторный вход после незавершённого выхода не возвращает старый выбор.
+#[test]
+fn preferred_account_stays_cleared_on_login_over_tombstone() {
+    let directory = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let auth = fixture.open_json_auth(directory.path());
+    let attempt = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (a, generation) = auth
+        .complete_login_with_generation(attempt.id, "project")
+        .unwrap();
+    auth.save_preferred_account(&a, generation).unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        auth.logout_generation(&a, generation),
+        Err(AuthError::LogoutPending)
+    );
+
+    let attempt = auth.begin_login(SERVER, "a", "password", None).unwrap();
+    let (signed_in, new_generation) = auth
+        .complete_login_with_generation(attempt.id, "project")
+        .unwrap();
+    assert_eq!(signed_in.account_id, a.account_id);
+    assert_ne!(new_generation, generation);
+    assert_eq!(auth.preferred_account().unwrap(), None);
+
+    auth.save_preferred_account(&signed_in, new_generation)
+        .unwrap();
+    assert_eq!(
+        auth.preferred_account().unwrap(),
+        Some(signed_in.account_id)
+    );
 }
 
 /// Проверяет отказ при неизвестном проекте, отмене и истечении попытки.
@@ -659,6 +888,84 @@ fn restore_is_independent_and_detects_rejected_credentials() {
         block_on(restarted.access_token(&wrong_context, Service::Messenger)),
         Err(AuthError::SessionUnavailable)
     );
+}
+
+/// Проверяет, что повтор обновляет только выбранное поколение без фоновой очистки других аккаунтов.
+#[test]
+fn retry_session_only_refreshes_the_requested_generation() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let fixture = Fixture::new(move |user, attempt| {
+        recorded.lock().unwrap().push(user.to_owned());
+        if attempt <= 2 {
+            Err(IamError::Temporary)
+        } else {
+            Ok(project_token(user, "restored", None))
+        }
+    });
+    let a = fixture.login("a");
+    let b = fixture.login("b");
+    let restarted = fixture.restart();
+    block_on(restarted.restore()).unwrap();
+
+    let leaving = restarted
+        .begin_login(SERVER, "leaving", "password", None)
+        .unwrap();
+    let leaving = restarted.complete_login(leaving.id, "project").unwrap();
+    fixture
+        .stores
+        .fail_secret_remove
+        .store(true, Ordering::SeqCst);
+    assert_eq!(
+        restarted.logout(&leaving.account_id),
+        Err(AuthError::LogoutPending)
+    );
+    let snapshot = || restarted.snapshot();
+    let before = snapshot();
+    let session_for = |owner: &OwnerContext| {
+        before
+            .iter()
+            .find(|session| &session.context == owner)
+            .unwrap()
+    };
+    let a_before = session_for(&a);
+    let b_before = session_for(&b);
+    let leaving_before = session_for(&leaving);
+    assert_eq!(a_before.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(b_before.status, SessionStatus::TemporarilyUnavailable);
+    assert_eq!(leaving_before.status, SessionStatus::SigningOut);
+
+    let mut wrong_owner = b.clone();
+    wrong_owner.project_id = "other-project".into();
+    for (owner, generation) in [
+        (&b, SessionGeneration(b_before.generation.0 + 1)),
+        (&wrong_owner, b_before.generation),
+        (&leaving, leaving_before.generation),
+    ] {
+        assert_eq!(
+            block_on(restarted.retry_session(owner, generation)),
+            Err(AuthError::SessionUnavailable)
+        );
+    }
+    assert_eq!(snapshot(), before);
+    assert_eq!(requests.lock().unwrap().len(), 2);
+
+    fixture.clock.advance(2);
+    block_on(restarted.retry_session(&b, b_before.generation)).unwrap();
+    let after = snapshot();
+    assert!(after.contains(a_before));
+    assert!(after.contains(leaving_before));
+    assert!(after.iter().any(|session| {
+        session.context == b
+            && session.generation == b_before.generation
+            && session.status == SessionStatus::Active
+    }));
+    assert_eq!(requests.lock().unwrap()[2..], ["b"]);
+    assert_eq!(
+        block_on(restarted.retry_session(&b, b_before.generation)),
+        Err(AuthError::SessionUnavailable)
+    );
+    assert_eq!(requests.lock().unwrap().len(), 3);
 }
 
 /// Проверяет, что параллельные запросы делят обновление и сохраняют замену токена один раз даже при отмене ожидания.
@@ -1195,14 +1502,17 @@ fn messenger_updates_are_committed_deduplicated_and_scoped_to_the_session() {
     assert_eq!(sync.unread(&second).unwrap(), Some(29));
     assert!(updates.try_recv().is_err());
 
-    let live = |version| Event::IncomingDirectMessage {
+    let live = |version| Event::IncomingMessage {
         read: None,
         cursor: cursor(version),
         message: Message {
             id: "direct-message".into(),
             body: MessageBody::Markdown("hello".into()),
         },
-        conversation_id: "conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(100),
+            topic_id: None,
+        },
         placement: None,
         metadata: None,
     };
@@ -1213,9 +1523,13 @@ fn messenger_updates_are_committed_deduplicated_and_scoped_to_the_session() {
         SyncUpdate {
             context: second.clone(),
             generation: second_generation,
-            change: SyncChange::IncomingDirectMessage {
-                conversation_id: "conversation".into(),
-                message_id: "direct-message".into()
+            change: SyncChange::IncomingMessage {
+                scope: workspace_core::storage::HistoryScope {
+                    stream_id: uuid::Uuid::from_u128(100),
+                    topic_id: None
+                },
+                message_id: "direct-message".into(),
+                created_at: None,
             },
         }
     );
@@ -1317,11 +1631,14 @@ fn notification_target_requires_matching_session_conversation_and_message() {
         &second,
         second_generation,
         "messenger",
-        Event::IncomingDirectMessage {
+        Event::IncomingMessage {
             read: None,
             cursor,
             message,
-            conversation_id: "direct-conversation".into(),
+            scope: workspace_core::storage::HistoryScope {
+                stream_id: uuid::Uuid::from_u128(101),
+                topic_id: None,
+            },
             placement: None,
             metadata: None,
         },
@@ -1330,7 +1647,10 @@ fn notification_target_requires_matching_session_conversation_and_message() {
 
     let target = NotificationTarget {
         context: second.clone(),
-        conversation_id: "direct-conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(101),
+            topic_id: None,
+        },
         message_id: "direct-message".into(),
     };
     assert_eq!(
@@ -1359,7 +1679,10 @@ fn notification_target_requires_matching_session_conversation_and_message() {
     ));
     for wrong_target in [
         NotificationTarget {
-            conversation_id: "other-conversation".into(),
+            scope: workspace_core::storage::HistoryScope {
+                stream_id: uuid::Uuid::from_u128(102),
+                topic_id: None,
+            },
             ..target.clone()
         },
         NotificationTarget {
@@ -1379,6 +1702,162 @@ fn notification_target_requires_matching_session_conversation_and_message() {
     assert!(matches!(
         sync.resolve_notification_target(target, second_generation),
         Err(NotificationTargetError::Auth(AuthError::SessionUnavailable))
+    ));
+}
+
+/// Подтверждённое сетевое чтение закрывает только группу с точно прочитанными UUID.
+#[test]
+fn notification_flags_require_every_delivery_in_the_exact_topic_and_owner() {
+    use uuid::Uuid;
+
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let owner = fixture.login("a");
+    let other = fixture.login("b");
+    let generation = |owner: &OwnerContext| {
+        fixture
+            .auth
+            .snapshot()
+            .iter()
+            .find(|session| session.context == *owner)
+            .unwrap()
+            .generation
+    };
+    let active = generation(&owner);
+    let sync = EventSync::new(
+        fixture.auth.clone(),
+        Arc::new(Storage::in_memory().unwrap()),
+    );
+    let stream = Uuid::from_u128(10);
+    let topic = Uuid::from_u128(11);
+    let first = Uuid::from_u128(12);
+    let second = Uuid::from_u128(13);
+    let scope = HistoryScope {
+        stream_id: stream,
+        topic_id: Some(topic),
+    };
+    let other_scope = HistoryScope {
+        stream_id: stream,
+        topic_id: Some(Uuid::from_u128(14)),
+    };
+    let cursor = |epoch_version| Cursor {
+        epoch_generation: "epoch".into(),
+        epoch_version,
+    };
+    for (number, id) in [(1, first), (2, second)] {
+        sync.apply(
+            &owner,
+            active,
+            "messenger",
+            Event::IncomingMessage {
+                cursor: cursor(number),
+                message: Message {
+                    id: id.to_string(),
+                    body: MessageBody::Markdown("text".into()),
+                },
+                scope,
+                placement: Some(MessagePlacement {
+                    stream_id: stream.to_string(),
+                    topic_id: topic.to_string(),
+                }),
+                metadata: (id == second).then(|| HistoryMetadata {
+                    author_id: Some(Uuid::from_u128(21)),
+                    created_at: HistoryTime::parse("2026-01-01T10:00:00Z").unwrap(),
+                    updated_at: None,
+                    native_source: Some(true),
+                }),
+                read: Some(false),
+            },
+        )
+        .unwrap();
+    }
+    let ids = [first, second];
+    assert!(
+        !sync
+            .notification_messages_read(&owner, active, scope, &ids)
+            .unwrap()
+    );
+    let mut updates = sync.subscribe();
+    for (version, id) in [(3, first), (4, second)] {
+        sync.apply(
+            &owner,
+            active,
+            "messenger",
+            Event::HistoryRead {
+                cursor: cursor(version),
+                flags: vec![(id, true)],
+                scope: (id == second).then_some(scope),
+                revalidate: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            updates.try_recv().unwrap().change,
+            SyncChange::ActivityChanged
+        );
+        assert_eq!(
+            updates.try_recv().unwrap(),
+            SyncUpdate {
+                context: owner.clone(),
+                generation: active,
+                change: SyncChange::HistoryReadChanged { scope },
+            },
+        );
+        assert!(updates.try_recv().is_err());
+        assert_eq!(
+            sync.notification_messages_read(&owner, active, scope, &ids)
+                .unwrap(),
+            id == second
+        );
+    }
+    sync.apply(
+        &owner,
+        active,
+        "messenger",
+        Event::HistoryRead {
+            cursor: cursor(5),
+            flags: vec![(first, false)],
+            scope: Some(other_scope),
+            revalidate: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        updates.try_recv().unwrap().change,
+        SyncChange::ActivityChanged
+    );
+    assert!(updates.try_recv().is_err());
+    assert!(
+        sync.notification_messages_read(&owner, active, scope, &[first])
+            .unwrap()
+    );
+
+    assert!(
+        !sync
+            .notification_messages_read(&owner, active, other_scope, &ids)
+            .unwrap()
+    );
+    assert!(
+        !sync
+            .notification_messages_read(&other, generation(&other), scope, &ids)
+            .unwrap()
+    );
+    let target = NotificationTarget {
+        context: owner,
+        scope,
+        message_id: first.to_string(),
+    };
+    assert_eq!(
+        sync.resolve_notification_target(target.clone(), active)
+            .unwrap(),
+        target
+    );
+    let forged = NotificationTarget {
+        scope: other_scope,
+        ..target
+    };
+    assert!(matches!(
+        sync.resolve_notification_target(forged, active),
+        Err(NotificationTargetError::UnknownTarget)
     ));
 }
 
@@ -1442,14 +1921,17 @@ async fn runtime_replays_event_after_cursor_write_failure() {
     let send_b = connected.remove(&b.account_id).unwrap();
     let fault = rusqlite::Connection::open(&path).unwrap();
     fault.execute_batch("CREATE TRIGGER fail_cursor_replay BEFORE UPDATE ON sync_cursors WHEN NEW.epoch_version = 8 BEGIN SELECT RAISE(ABORT, 'test cursor write failure'); END;").unwrap();
-    let event = Event::IncomingDirectMessage {
+    let event = Event::IncomingMessage {
         read: None,
         cursor: cursor(8),
         message: Message {
             id: "replayed".into(),
             body: MessageBody::Markdown("for B".into()),
         },
-        conversation_id: "conversation".into(),
+        scope: workspace_core::storage::HistoryScope {
+            stream_id: uuid::Uuid::from_u128(100),
+            topic_id: None,
+        },
         placement: None,
         metadata: None,
     };
@@ -1488,9 +1970,13 @@ async fn runtime_replays_event_after_cursor_write_failure() {
         SyncUpdate {
             context: b.clone(),
             generation: generations[&b.account_id],
-            change: SyncChange::IncomingDirectMessage {
-                conversation_id: "conversation".into(),
-                message_id: "replayed".into()
+            change: SyncChange::IncomingMessage {
+                scope: workspace_core::storage::HistoryScope {
+                    stream_id: uuid::Uuid::from_u128(100),
+                    topic_id: None
+                },
+                message_id: "replayed".into(),
+                created_at: None,
             }
         }
     );

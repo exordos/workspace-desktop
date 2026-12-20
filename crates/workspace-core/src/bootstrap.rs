@@ -33,10 +33,19 @@ pub enum ChatListStatus {
 /// Списки чатов, которые оболочка получает одним снимком.
 pub type ChatLists = HashMap<OwnerContext, ChatList>;
 
+/// Команда повтора для одного входа с необязательным подтверждением публикации.
+struct CatalogRetry {
+    owner: OwnerContext,           // Аккаунт и проект, для которых открыт каталог.
+    generation: SessionGeneration, // Вход, который запросил повтор.
+    refresh_ready: bool,           // При возврате приложения обновляем и успешный каталог.
+    published: Option<oneshot::Sender<bool>>, // true после публикации состояния нового запроса.
+}
+
 /// Даёт окну подписку на каталоги и отправляет команды повтора.
+#[derive(Clone)]
 pub struct ChatCatalog {
     lists: watch::Receiver<ChatLists>, // Текущие состояния каталогов доступных аккаунтов.
-    retry: mpsc::Sender<(OwnerContext, SessionGeneration)>, // Очередь повторов для Bootstrap.
+    retry: mpsc::Sender<CatalogRetry>, // Очередь повторов для Bootstrap.
 }
 
 impl ChatCatalog {
@@ -47,15 +56,53 @@ impl ChatCatalog {
 
     /// Ставит повтор для указанного входа в очередь и сообщает, если очередь недоступна.
     pub fn retry(&self, owner: OwnerContext, generation: SessionGeneration) -> bool {
-        self.retry.try_send((owner, generation)).is_ok()
+        self.retry
+            .try_send(CatalogRetry {
+                owner,
+                generation,
+                refresh_ready: false,
+                published: None,
+            })
+            .is_ok()
+    }
+
+    /// Ставит сверку каталога действующего входа в очередь после возврата приложения.
+    pub fn refresh(&self, owner: OwnerContext, generation: SessionGeneration) -> bool {
+        self.retry
+            .try_send(CatalogRetry {
+                owner,
+                generation,
+                refresh_ready: true,
+                published: None,
+            })
+            .is_ok()
+    }
+
+    /// Подтверждает повтор после публикации нового состояния для указанного входа.
+    /// Новая подписка может сразу увидеть итог повтора, если запрос уже успел завершиться.
+    pub async fn retry_and_wait(&self, owner: OwnerContext, generation: SessionGeneration) -> bool {
+        let (published, result) = oneshot::channel();
+        if self
+            .retry
+            .try_send(CatalogRetry {
+                owner,
+                generation,
+                refresh_ready: false,
+                published: Some(published),
+            })
+            .is_err()
+        {
+            return false;
+        }
+        result.await.unwrap_or(false)
     }
 }
 
 /// Даёт Bootstrap каталог Messenger и каналы для связи с окном.
 pub struct CatalogStartup {
-    catalog: Catalog,                // Модуль, который читает и сохраняет списки.
-    lists: watch::Sender<ChatLists>, // Канал снимков для окна.
-    retry: mpsc::Receiver<(OwnerContext, SessionGeneration)>, // Команды повтора от окна.
+    catalog: Catalog,                    // Модуль, который читает и сохраняет списки.
+    lists: watch::Sender<ChatLists>,     // Канал снимков для окна.
+    retry: mpsc::Receiver<CatalogRetry>, // Команды повтора от окна.
 }
 
 /// Подключает каталог к запуску приложения и возвращает интерфейс для окна.
@@ -73,8 +120,9 @@ pub fn chat_catalog(catalog: Catalog) -> (ChatCatalog, CatalogStartup) {
 }
 
 impl CatalogStartup {
-    /// Начинает загрузку для каждого активного входа и принимает запросы на повтор.
-    async fn run(self, auth: &Auth) {
+    /// Загружает каталоги активных входов и принимает запросы на повтор.
+    /// Вызывайте внутри Tokio. Отмена будущего останавливает загрузки и закрывает каналы.
+    pub async fn run(self, auth: &Auth) {
         let Self {
             catalog,
             lists,
@@ -89,6 +137,7 @@ impl CatalogStartup {
         let mut catalog_checkpoints = catalog.checkpoints();
 
         loop {
+            let mut retry_ack = None;
             tokio::select! {
                 snapshot = sessions.next() => {
                     let Some(snapshot) = snapshot else { return; };
@@ -123,16 +172,24 @@ impl CatalogStartup {
                     }
                 }
                 request = retry.recv() => {
-                    let Some((owner, generation)) = request else { return; };
+                    let Some(CatalogRetry { owner, generation, refresh_ready, published }) = request else { return; };
+                    let mut accepted = false;
                     if let Some(list) = current.get_mut(&owner)
-                        && list.generation == generation && list.status == ChatListStatus::Failed
+                        && list.generation == generation
                         && let Some(session) = auth.snapshot().into_iter().find(|session|
                             session.context == owner && session.generation == generation
                             && session.status == SessionStatus::Active)
                     {
-                        list.status = ChatListStatus::Loading;
-                        pending.push(load(&catalog, auth, session));
+                        if list.status == ChatListStatus::Failed
+                            || (refresh_ready && list.status == ChatListStatus::Ready)
+                        {
+                            list.status = ChatListStatus::Loading;
+                            pending.push(load(&catalog, auth, session));
+                        }
+                        // Автоматическое обновление могло уже заменить ошибку.
+                        accepted = true;
                     }
+                    retry_ack = published.map(|reply| (reply, accepted));
                 }
                 changed = catalog_changes.changed() => {
                     if changed.is_err() { return; }
@@ -190,8 +247,11 @@ impl CatalogStartup {
                     }
                 }
             }
-            if let Err(error) = publish_catalog(&catalog, &mut current, &previews, &lists) {
-                log::warn!("Не удалось опубликовать список чатов: {error}");
+            let published = publish_catalog(&catalog, &mut current, &previews, &lists)
+                .inspect_err(|error| log::warn!("Не удалось опубликовать список чатов: {error}"));
+            // До подтверждения новая подписка ещё может увидеть ошибку предыдущей попытки.
+            if let Some((reply, accepted)) = retry_ack {
+                let _ = reply.send(accepted && published.is_ok());
             }
         }
     }
@@ -265,6 +325,11 @@ async fn load_previews(
     (session, previews)
 }
 
+/// Восстанавливает входы на этапе запуска, также доступном оболочкам без фоновой синхронизации.
+pub async fn restore_auth(auth: &Auth) -> Result<(), AuthError> {
+    auth.restore().await
+}
+
 /// Запускает фоновую работу и восстановление сохранённых сессий до сигнала остановки.
 /// Если окно подключило каталог, загружает список чатов после активации каждой сессии.
 /// `after_restore` получает итог восстановления. Если он вернёт ошибку, сначала останавливаем фоновые задачи.
@@ -300,7 +365,7 @@ pub async fn run_with_wake<E: From<RuntimeError>>(
         tokio::select! {
             biased;
             _ = &mut shutdown => Ok(()),
-            restored = auth.restore() => {
+            restored = restore_auth(&auth) => {
                 after_restore(restored)?;
                 shutdown.await;
                 Ok(())

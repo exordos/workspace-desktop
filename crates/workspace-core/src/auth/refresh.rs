@@ -99,6 +99,28 @@ impl AccountState {
 }
 
 impl Auth {
+    /// Повторяет обновление только для указанной сессии, если она временно недоступна.
+    pub async fn retry_session(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), AuthError> {
+        let slot = self.account_slot(&context.account_id)?;
+        let flight = {
+            let mut state = slot.lock().unwrap();
+            Self::check_generation(&state, generation)?;
+            if state.status != SessionStatus::TemporarilyUnavailable
+                || state.record.as_ref().map(|record| &record.context) != Some(context)
+            {
+                return Err(AuthError::SessionUnavailable);
+            }
+            self.refresh_flight(&slot, &mut state)?
+        };
+        let result = flight.await;
+        Self::check_generation(&slot.lock().unwrap(), generation)?;
+        result
+    }
+
     /// Сбрасывает отклонённый токен, если сессия и версия токена ещё те же.
     pub(crate) fn reject_access_token(
         &self,

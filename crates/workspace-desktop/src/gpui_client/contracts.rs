@@ -9,7 +9,6 @@ use workspace_core::{
     bootstrap::{ChatList, ChatLists},
     context::{OwnerContext, SessionGeneration},
     messenger::{FolderSnapshot, catalog::Chat},
-    notification_target::NotificationTargetError,
     storage::HistoryScope,
     sync::SyncUpdate,
 };
@@ -88,6 +87,15 @@ pub struct ChatRoute {
     pub owner: OwnerContext, // Аккаунт и проект, которому принадлежит разговор.
     pub scope: HistoryScope, // UUID разговора и, для темы канала, UUID темы.
     pub entry: ChatEntry,    // Начальная позиция в истории.
+}
+
+/// Указывает доступный канал или тему из системной ссылки.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeepLinkTarget {
+    pub organization_id: String, // Организация из адреса, без неявного выбора.
+    pub project_id: String,      // Проект из адреса, без поиска по другим проектам.
+    pub stream_id: Uuid,         // UUID канала или личной переписки.
+    pub topic_id: Option<Uuid>,  // UUID темы либо None для последних сообщений канала.
 }
 
 /// Цель перехода к последним сообщениям без указания конкретного сообщения.
@@ -179,6 +187,7 @@ pub enum ShellAction {
     SelectAccount(AccountSession), // Сделать вход активным в этом окне.
     Sidebar(SidebarAction),        // Открыть строку каталога или повторить запрос.
     NotificationClicked(NotificationClick), // Проверить цель полученного баннера.
+    OpenDeepLink(DeepLinkTarget),  // Открыть проверенную ссылку в единственном доступном контексте.
 }
 
 /// Запрос проверки цели до того, как оболочка откроет маршрут.
@@ -200,17 +209,6 @@ pub enum NotificationRouteError {
     InactiveSession,   // Исходный вход более не доступен.
     TargetUnavailable, // Сообщение исчезло или идентификатор цели непригоден.
     LookupFailed,      // Локальная проверка цели не завершилась.
-}
-
-impl From<NotificationTargetError> for NotificationRouteError {
-    /// Сводит ошибку core к пользовательскому состоянию без деталей из сетевой среды.
-    fn from(error: NotificationTargetError) -> Self {
-        match error {
-            NotificationTargetError::Auth(_) => Self::InactiveSession,
-            NotificationTargetError::UnknownTarget => Self::TargetUnavailable,
-            NotificationTargetError::Storage(_) => Self::LookupFailed,
-        }
-    }
 }
 
 /// Действие над папками для одного входа, переданное фоновому исполнителю.

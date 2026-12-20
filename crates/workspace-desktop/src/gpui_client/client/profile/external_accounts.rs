@@ -4,8 +4,8 @@
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Context, Div, Entity, FocusHandle, ScrollHandle, Stateful, Subscription, Task, WeakEntity,
-    Window, div, point, prelude::*, px,
+    Context, Div, Entity, FocusHandle, ScrollHandle, SharedString, Stateful, Subscription, Task,
+    WeakEntity, Window, div, point, prelude::*, px,
 };
 use uuid::Uuid;
 use workspace_core::{
@@ -19,14 +19,18 @@ use workspace_core::{
 use crate::gpui_client::{
     contracts::AccountSession,
     preferences::{Language, Preferences},
-    right_panel::{PanelKey, RightPanel},
+    right_panel::RightPanel,
     runtime::{RequestError, RuntimeClient},
     ui::{Button, Palette, TextRole, label},
 };
 
 mod connect;
+mod edit;
+mod unlink;
 
 use connect::ConnectDialog;
+use edit::Edit;
+use unlink::Unlink;
 
 const UPDATE_DELAY: Duration = Duration::from_millis(250);
 const SUBSCRIPTION_RETRY_DELAYS: [Duration; 2] =
@@ -36,8 +40,16 @@ type PageResponse = Result<(Option<Uuid>, ExternalAccountsPage), ExternalAccount
 
 /// Подтверждённая страница и маркер, по которому её можно перечитать.
 struct Page {
-    marker: Option<Uuid>, // Маркер запроса. Для первой страницы он отсутствует.
-    snapshot: ExternalAccountsPage, // Проверенные записи и маркер следующей страницы.
+    marker: Option<Uuid>,  // Маркер запроса. Для первой страницы он отсутствует.
+    rows: Vec<AccountRow>, // Проверенные подключения и фокус кнопок.
+    next: Option<Uuid>,    // Маркер продолжения списка.
+}
+
+/// Публичное состояние подключения и фокус его действия.
+struct AccountRow {
+    account: ExternalAccount,  // Снимок, из которого берётся фактический UUID.
+    focus: FocusHandle,        // Возвращает фокус к кнопке редактирования.
+    unlink_focus: FocusHandle, // Возвращает фокус к кнопке отвязки.
 }
 
 /// Безопасные подписи ошибки чтения, которые можно показать пользователю.
@@ -87,6 +99,16 @@ impl Problem {
     }
 }
 
+/// Проверяет состояние живого подтверждения, даже когда GPUI хранит старые селекторы.
+#[cfg(all(test, feature = "gpui-test"))]
+pub(super) fn tested_unlink_dialog(
+    host: &RightPanel,
+    app: &gpui::App,
+) -> Option<(bool, Option<&'static str>)> {
+    let dialog = host.tested_modal_view::<Unlink>()?;
+    Some(dialog.read(app).tested_state())
+}
+
 /// Страница профиля. Запрос и подписка живут, пока правая панель показывает этот экран.
 pub(in crate::gpui_client::client) struct ExternalAccounts {
     session: AccountSession,      // Вход и поколение, для которых открыт профиль.
@@ -94,6 +116,8 @@ pub(in crate::gpui_client::client) struct ExternalAccounts {
     host: WeakEntity<RightPanel>, // Слой диалога исходной страницы.
     pilot: bool,                  // Показывает добавление в отдельном тестовом профиле.
     connect: FocusHandle,         // Кнопка открытия формы и фокус возврата.
+    saving: bool,                 // Операция изменения или отвязки ожидает результата.
+    notice: Option<(&'static str, &'static str)>, // Подпись результата записи и её метка в тестах.
     saved_connection: bool,       // Последнюю команду записи принял Workspace.
     page: Option<Page>,           // Последняя подтверждённая страница этого входа.
     failure: Option<(Problem, Option<Uuid>)>, // Причина и маркер запроса, который можно повторить.
@@ -116,15 +140,14 @@ impl ExternalAccounts {
     /// Создаёт содержимое панели. Загрузку начнёт уведомление о её показе.
     pub(super) fn new(
         host: Entity<RightPanel>,
-        key: PanelKey,
         session: AccountSession,
         runtime: RuntimeClient,
         pilot: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let visibility = cx.observe(&host, move |page, host, cx| {
-            let host = host.read(cx);
-            page.set_visible(host.is_active(&key) && !host.has_modal(), cx);
+        let visibility = cx.observe(&host, |page, host, cx| {
+            let visible = host.read(cx).active_view_revision(cx.entity_id()).is_some();
+            page.set_visible(visible, cx);
         });
         Self {
             session,
@@ -132,6 +155,8 @@ impl ExternalAccounts {
             host: host.downgrade(),
             pilot,
             connect: cx.focus_handle(),
+            saving: false,
+            notice: None,
             saved_connection: false,
             page: None,
             failure: None,
@@ -153,7 +178,7 @@ impl ExternalAccounts {
 
     /// Разрешает запись после подтверждённого чтения для текущего входа.
     fn can_connect(&self) -> bool {
-        self.pilot && self.visible && self.page.is_some() && self.failure.is_none()
+        self.pilot && self.visible && !self.saving && self.page.is_some() && self.failure.is_none()
     }
 
     /// Открывает добавление над этой панелью и привязывает его к исходному входу.
@@ -167,6 +192,7 @@ impl ExternalAccounts {
         let panel = self.host.clone();
         let page = cx.weak_entity();
         self.saved_connection = false;
+        self.notice = None;
         let _ = self.host.update(cx, |host, cx| {
             host.open_modal(&scope, self.connect.clone(), window, cx, |region, cx| {
                 cx.new(|cx| ConnectDialog::new(panel, page, session, runtime, region, cx))
@@ -222,7 +248,7 @@ impl ExternalAccounts {
         (!self.subscribing && self.request.is_none()).then(|| {
             self.page
                 .iter()
-                .flat_map(|page| page.snapshot.accounts.iter().map(|account| account.id))
+                .flat_map(|page| page.rows.iter().map(|row| row.account.id))
                 .collect()
         })
     }
@@ -349,9 +375,16 @@ impl ExternalAccounts {
         }
     }
 
-    /// Запрашивает одну страницу. Ошибка закреплённого маркера допускает один запрос первой.
+    /// Читает страницу по действию пользователя или сигналу, пока список виден.
     fn load(&mut self, marker: Option<Uuid>, automatic: bool, cx: &mut Context<Self>) {
-        if !self.visible || self.subscribing || self.request.is_some() {
+        if self.visible {
+            self.load_page(marker, automatic, cx);
+        }
+    }
+
+    /// Запрашивает одну страницу. Ошибка закреплённого маркера допускает один запрос первой.
+    fn load_page(&mut self, marker: Option<Uuid>, automatic: bool, cx: &mut Context<Self>) {
+        if self.subscribing || self.request.is_some() {
             return;
         }
         self.failure = None;
@@ -435,7 +468,34 @@ impl ExternalAccounts {
                     snapshot.accounts.len(),
                 );
                 self.anchor_reset = requested.is_some() && marker.is_none();
-                self.page = Some(Page { marker, snapshot });
+                let rows = snapshot
+                    .accounts
+                    .into_iter()
+                    .map(|account| {
+                        let previous = self.page.as_ref().and_then(|page| {
+                            page.rows.iter().find(|row| row.account.id == account.id)
+                        });
+                        let (focus, unlink_focus) = previous.map_or_else(
+                            || {
+                                (
+                                    cx.focus_handle().tab_stop(true),
+                                    cx.focus_handle().tab_stop(true),
+                                )
+                            },
+                            |row| (row.focus.clone(), row.unlink_focus.clone()),
+                        );
+                        AccountRow {
+                            account,
+                            focus,
+                            unlink_focus,
+                        }
+                    })
+                    .collect();
+                self.page = Some(Page {
+                    marker,
+                    rows,
+                    next: snapshot.next_page_marker,
+                });
             }
             result => {
                 let problem = match result {
@@ -478,6 +538,212 @@ impl ExternalAccounts {
             })
             .debug_selector(move || id.into())
     }
+
+    /// Возвращает уведомление страницы и признак пустого загруженного списка.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_notice_and_empty(&self) -> Option<(Option<&'static str>, bool)> {
+        let page = self.page.as_ref()?;
+        Some((
+            self.notice.map(|(_, selector)| selector),
+            page.rows.is_empty(),
+        ))
+    }
+
+    /// Отбрасывает снимок, когда подтверждённая запись могла его изменить.
+    fn reload_current(&mut self, cx: &mut Context<Self>) {
+        let marker = self.marker();
+        self.page = None;
+        self.request = None;
+        // Поздний результат обновляет список, даже если его уже прикрыл новый диалог.
+        self.load_page(marker, false, cx);
+    }
+
+    /// Открывает форму только из строки существующего подключения текущего профиля.
+    fn open_editor(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.failure.is_some() {
+            return;
+        }
+        let Some(Page { rows, .. }) = &self.page else {
+            return;
+        };
+        let Some(row) = rows.iter().find(|row| row.account.id == id) else {
+            return;
+        };
+        let account = row.account.clone();
+        let opener = row.focus.clone();
+        let page = cx.weak_entity();
+        let host_handle = self.host.clone();
+        let runtime = self.runtime.clone();
+        let session = self.session.clone();
+        let _ = self.host.update(cx, |host, cx| {
+            let mut editor = None;
+            host.open_modal(&self.session, opener, window, cx, |_, cx| {
+                let entity =
+                    cx.new(|cx| Edit::new(page, host_handle, runtime, session, account, cx));
+                editor = Some(entity.downgrade());
+                entity
+            });
+            if let Some(editor) = editor {
+                host.set_modal_dismiss(move |app| {
+                    editor
+                        .upgrade()
+                        .is_none_or(|entity| !entity.read(app).saving())
+                });
+            }
+        });
+        self.notice = None;
+        self.saved_connection = false;
+        cx.notify();
+    }
+
+    /// Открывает подтверждение для существующей строки Zulip текущего профиля.
+    fn open_unlink(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || self.failure.is_some() {
+            return;
+        }
+        let Some(Page { rows, .. }) = &self.page else {
+            return;
+        };
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.account.id == id && row.account.provider == "zulip")
+        else {
+            return;
+        };
+        let account = row.account.clone();
+        let opener = row.unlink_focus.clone();
+        let page = cx.weak_entity();
+        let host_handle = self.host.clone();
+        let runtime = self.runtime.clone();
+        let session = self.session.clone();
+        let _ = self.host.update(cx, |host, cx| {
+            let mut dialog = None;
+            host.open_modal(&self.session, opener, window, cx, |_, cx| {
+                let entity =
+                    cx.new(|cx| Unlink::new(page, host_handle, runtime, session, account, cx));
+                dialog = Some(entity.downgrade());
+                entity
+            });
+            if let Some(dialog) = dialog {
+                host.set_modal_dismiss(move |app| {
+                    dialog
+                        .upgrade()
+                        .is_none_or(|entity| !entity.read(app).working())
+                });
+            }
+        });
+        self.notice = None;
+        self.saved_connection = false;
+        cx.notify();
+    }
+
+    /// Проверяет, принадлежит ли кнопка открытия диалога строке обновляемого списка.
+    fn owns_row_focus(&self, opener: &FocusHandle) -> bool {
+        let Some(Page { rows, .. }) = &self.page else {
+            return false;
+        };
+        rows.iter()
+            .any(|row| row.focus == *opener || row.unlink_focus == *opener)
+    }
+
+    /// Обновляет список после отвязки и убирает кнопки старого снимка на время чтения.
+    fn reload_after_unlink(&mut self, cx: &mut Context<Self>) {
+        self.notice = Some(("desktop.profile.zulipUnlinked", "profile-zulip-unlinked"));
+        self.reload_current(cx);
+        cx.notify();
+    }
+
+    /// Показывает состояние и действия для фактической строки подключения.
+    fn account_row(
+        &self,
+        row: &AccountRow,
+        palette: Palette,
+        language: Language,
+        cx: &Context<Self>,
+    ) -> Div {
+        let account = &row.account;
+        let selector: SharedString = format!("profile-zulip-edit-{}", account.id).into();
+        let mut edit = Button::new(selector.clone(), language.tr("desktop.profile.zulipEdit"));
+        edit.disabled = self.saving || self.failure.is_some();
+        let page = cx.weak_entity();
+        let id = account.id;
+        let edit = edit
+            .render(palette, Some(&row.focus), move |window, app| {
+                let _ = page.update(app, |view, cx| {
+                    view.open_editor(id, window, cx);
+                });
+            })
+            .debug_selector(move || selector.to_string());
+        let page = cx.weak_entity();
+        let unlink_selector: SharedString = format!("profile-zulip-unlink-{id}").into();
+        let mut unlink = Button::new(
+            unlink_selector.clone(),
+            language.tr("desktop.profile.zulipUnlink"),
+        );
+        unlink.disabled = self.saving || self.failure.is_some();
+        let unlink = unlink
+            .render(palette, Some(&row.unlink_focus), move |window, app| {
+                let _ = page.update(app, |view, cx| view.open_unlink(id, window, cx));
+            })
+            .debug_selector(move || unlink_selector.to_string());
+        let (status, status_selector) = match account.status {
+            ExternalAccountStatus::New => {
+                ("desktop.profile.zulipStatusNew", "profile-zulip-status-new")
+            }
+            ExternalAccountStatus::Syncing => (
+                "desktop.profile.zulipStatusSyncing",
+                "profile-zulip-status-syncing",
+            ),
+            ExternalAccountStatus::Active => (
+                "desktop.profile.zulipStatusActive",
+                "profile-zulip-status-active",
+            ),
+            ExternalAccountStatus::Error => (
+                "desktop.profile.zulipStatusError",
+                "profile-zulip-status-error",
+            ),
+        };
+        let id = format!("profile-external-account-{}", account.id);
+        div()
+            .debug_selector(move || id)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_3()
+            .child(label(palette, TextRole::Label, "Zulip"))
+            .when_some(account.origin.clone(), |row, origin| {
+                row.child(label(palette, TextRole::Body, origin).text_color(palette.text_secondary))
+            })
+            .child(
+                label(palette, TextRole::Body, language.tr(status))
+                    .text_color(palette.text_muted)
+                    .debug_selector(move || status_selector.into()),
+            )
+            .when(account.disabled, |row| {
+                row.child(
+                    label(
+                        palette,
+                        TextRole::Caption,
+                        language.tr("desktop.profile.zulipDisabled"),
+                    )
+                    .text_color(palette.text_muted)
+                    .debug_selector(|| "profile-zulip-disabled".into()),
+                )
+            })
+            .child(
+                label(palette, TextRole::Caption, account.id.to_string())
+                    .text_color(palette.text_muted),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(edit)
+                    .when(account.provider == "zulip", |actions| actions.child(unlink)),
+            )
+    }
 }
 
 impl Render for ExternalAccounts {
@@ -488,12 +754,9 @@ impl Render for ExternalAccounts {
         let accounts = self
             .page
             .as_ref()
-            .map(|page| page.snapshot.accounts.as_slice())
+            .map(|page| page.rows.as_slice())
             .unwrap_or_default();
-        let next = self
-            .page
-            .as_ref()
-            .and_then(|page| page.snapshot.next_page_marker);
+        let next = self.page.as_ref().and_then(|page| page.next);
 
         div()
             .id("profile-external-accounts-page")
@@ -532,6 +795,10 @@ impl Render for ExternalAccounts {
                         )
                     }),
             )
+            .children(self.notice.map(|(key, selector)| {
+                label(palette, TextRole::Body, language.tr(key))
+                    .debug_selector(move || selector.into())
+            }))
             .when(self.saved_connection, |body| {
                 body.child(
                     label(
@@ -586,7 +853,7 @@ impl Render for ExternalAccounts {
                     .children(
                         accounts
                             .iter()
-                            .map(|account| account_row(account, palette, language)),
+                            .map(|row| self.account_row(row, palette, language, cx)),
                     ),
             )
             .child(
@@ -615,43 +882,4 @@ impl Render for ExternalAccounts {
                     })),
             )
     }
-}
-
-/// Показывает только проверенный адрес сайта и состояние подключения из Core.
-fn account_row(account: &ExternalAccount, palette: Palette, language: Language) -> Div {
-    let status = if account.disabled {
-        "desktop.externalAccounts.disabled"
-    } else {
-        match account.status {
-            ExternalAccountStatus::New => "desktop.externalAccounts.new",
-            ExternalAccountStatus::Syncing => "desktop.externalAccounts.syncing",
-            ExternalAccountStatus::Active => "desktop.externalAccounts.active",
-            ExternalAccountStatus::Error => "desktop.externalAccounts.error",
-        }
-    };
-    let id = format!("profile-external-account-{}", account.id);
-    div()
-        .debug_selector(move || id)
-        .flex()
-        .flex_col()
-        .gap_1()
-        .px_3()
-        .py_2()
-        .border_b_1()
-        .border_color(palette.border)
-        .child(label(
-            palette,
-            TextRole::Body,
-            language.tr("desktop.externalAccounts.provider"),
-        ))
-        .children(account.origin.as_ref().map(|origin| {
-            label(palette, TextRole::Caption, origin.as_str().to_owned())
-                .text_color(palette.text_secondary)
-                .truncate()
-        }))
-        .child(
-            label(palette, TextRole::Caption, language.tr(status))
-                .text_color(palette.text_secondary)
-                .debug_selector(move || status.into()),
-        )
 }

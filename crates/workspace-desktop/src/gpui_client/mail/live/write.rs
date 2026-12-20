@@ -2,7 +2,6 @@
 //! Здесь находятся состояния отдельных писем, форма папки и перечитывание списка и счётчиков.
 
 use gpui::{Entity, Window};
-use tokio::sync::broadcast::error::RecvError;
 use workspace_core::mail::{CreateFolder, can_move_message};
 
 use crate::gpui_client::{
@@ -49,18 +48,14 @@ impl FolderForm {
 
 /// Настройки команд одной страницы и ограниченные текущим экраном сверки.
 pub(super) struct Changes {
-    instance: Uuid,                      // Различает старую и новую страницы одного входа.
+    pub(super) instance: Uuid, // Различает старую и новую страницы одного входа.
     messages: HashMap<Uuid, WriteState>, // Ожидание и ошибки у конкретных писем.
-    pub form: Option<FolderForm>,        // None, если пользователь не создаёт папку.
-    pub save_focus: FocusHandle,         // Фокус отправки текущей формы.
-    pub cancel_focus: FocusHandle,       // Фокус закрытия текущей формы.
-    pub refresh_focus: FocusHandle,      // Фокус повторного чтения счётчиков.
+    pub form: Option<FolderForm>, // None, если пользователь не создаёт папку.
+    pub save_focus: FocusHandle, // Фокус отправки текущей формы.
+    pub cancel_focus: FocusHandle, // Фокус закрытия текущей формы.
+    pub refresh_focus: FocusHandle, // Фокус повторного чтения счётчиков.
     pub folder_problem: Option<Problem>, // Ошибка серверной сверки без потери папок.
-    folder_task: Option<Task<()>>,       // Чтение новых счётчиков.
-    folder_revision: u64,                // Отличает последовательные сверки.
-    folder_full: bool,                   // В следующей сверке нужны и ящики, и папки.
-    reader_task: Option<Task<()>>,       // Проверка флагов карточки, изменённой с прошлой страницы.
-    changes_task: Option<Task<()>>,      // Подписка на итог уже начатой команды.
+    reader_task: Option<Task<()>>, // Проверка флагов карточки, изменённой с прошлой страницы.
 }
 
 impl Changes {
@@ -74,12 +69,16 @@ impl Changes {
             cancel_focus: cx.focus_handle().tab_stop(true),
             refresh_focus: cx.focus_handle().tab_stop(true),
             folder_problem: None,
-            folder_task: None,
-            folder_revision: 0,
-            folder_full: false,
             reader_task: None,
-            changes_task: None,
         }
+    }
+
+    /// Снимает форму и сведения о командах после отказа в доступе к почте.
+    pub(super) fn revoke_access(&mut self) {
+        self.form = None;
+        self.messages.clear();
+        self.reader_task = None;
+        self.folder_problem = None;
     }
 
     /// Указывает, есть ли уже команда для этого письма.
@@ -128,43 +127,6 @@ impl Group {
 }
 
 impl LiveMail {
-    /// Принимает завершение команды, начатой с прежней страницы того же активного входа.
-    pub(super) fn watch_changes(&mut self, cx: &mut Context<Self>) {
-        let mut changes = self.runtime.mail_changes();
-        self.changes.changes_task = Some(cx.spawn(async move |view, cx| {
-            loop {
-                let change = match changes.recv().await {
-                    Ok(change) => Some(change),
-                    Err(RecvError::Lagged(_)) => None,
-                    Err(RecvError::Closed) => break,
-                };
-                if view
-                    .update(cx, |page, cx| {
-                        let message = if let Some(change) = change {
-                            if change.session != page.session
-                                || change.page == page.changes.instance
-                            {
-                                return;
-                            }
-                            change.message
-                        } else {
-                            page.reading.as_ref().map(|reading| reading.id)
-                        };
-                        if let Some(id) = message {
-                            page.refresh_open_message(id, true, cx);
-                        }
-                        page.refresh_folders(cx);
-                        page.load_list(ListRequest::Refresh, cx);
-                        page.refresh_drafts(cx);
-                    })
-                    .is_err()
-                {
-                    break;
-                }
-            }
-        }));
-    }
-
     /// Передаёт читателю только доступные команды и подтверждённые флаги.
     pub(super) fn update_reader_controls(&self, cx: &mut Context<Self>) {
         let Some(summary) = self
@@ -289,12 +251,10 @@ impl LiveMail {
                 )
                 .await;
             let _ = view.update(cx, |page, cx| {
-                if page
-                    .record_message_result(id, attempt, action, Problem::result(result), cx)
-                    .is_ok()
-                {
-                    page.refresh_folders(cx);
-                    page.load_list(ListRequest::Refresh, cx);
+                let result =
+                    page.record_message_result(id, attempt, action, Problem::result(result), cx);
+                if matches!(result, Ok(()) | Err(Problem::Unknown)) {
+                    page.refresh_after_write(false, cx);
                 }
             });
         })
@@ -448,55 +408,6 @@ impl LiveMail {
         }));
     }
 
-    /// Перечитывает счётчики и папки после записи, сохраняя прежние при сетевой ошибке.
-    pub(super) fn refresh_folders(&mut self, cx: &mut Context<Self>) {
-        self.refresh_folder_snapshot(false, cx);
-    }
-
-    /// Сверяет каталог и счётчики в одном порядке после записи или восстановления журнала.
-    pub(super) fn refresh_folder_snapshot(&mut self, full: bool, cx: &mut Context<Self>) {
-        if !matches!(self.directory, Load::Ready) {
-            self.directory_task = None;
-            self.load_directory(cx);
-            return;
-        }
-        self.changes.folder_full |= full;
-        let full = self.changes.folder_full;
-        self.changes.folder_problem = None;
-        self.changes.folder_revision = self.changes.folder_revision.wrapping_add(1);
-        let revision = self.changes.folder_revision;
-        let runtime = self.runtime.clone();
-        let session = self.session.clone();
-        self.changes.folder_task = Some(cx.spawn(async move |view, cx| {
-            let mut result = read_folder_snapshot(&runtime, session.clone(), full).await;
-            if full && matches!(result, Err(Problem::Temporary)) {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(350))
-                    .await;
-                result = read_folder_snapshot(&runtime, session, full).await;
-            }
-            let _ = view.update(cx, |page, cx| {
-                if page.changes.folder_revision != revision {
-                    return;
-                }
-                page.changes.folder_task = None;
-                match result {
-                    Ok((mailboxes, folders)) => {
-                        page.changes.folder_full = false;
-                        if let Some(mailboxes) = mailboxes {
-                            page.show_directory(mailboxes, folders, cx);
-                        } else {
-                            page.update_folders(folders, cx);
-                        }
-                    }
-                    Err(problem) => page.changes.folder_problem = Some(problem),
-                }
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
     /// Открывает форму создания для ящика с доступной записью.
     pub(super) fn open_folder_form(
         &mut self,
@@ -601,6 +512,9 @@ impl LiveMail {
                     Err(problem) => {
                         form.pending = false;
                         form.problem = Some(problem);
+                        if problem == Problem::Unknown {
+                            page.refresh_after_write(false, cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -636,35 +550,8 @@ impl LiveMail {
         MailChange {
             session: self.session.clone(),
             page: self.changes.instance,
+            mailboxes: false,
             message,
         }
     }
-}
-
-/// Читает счётчики и при полной сверке состояние внешних подключений.
-async fn read_folder_snapshot(
-    runtime: &RuntimeClient,
-    session: AccountSession,
-    full: bool,
-) -> Result<(Option<Vec<Mailbox>>, Vec<Folder>), Problem> {
-    let reply = runtime
-        .request(move |services| async move {
-            let mailboxes = if full {
-                Some(
-                    services
-                        .mail
-                        .list_mailboxes(&session.owner, session.generation)
-                        .await?,
-                )
-            } else {
-                None
-            };
-            let folders = services
-                .mail
-                .list_folders(&session.owner, session.generation)
-                .await?;
-            Ok((mailboxes, folders))
-        })
-        .await;
-    Problem::result(reply)
 }

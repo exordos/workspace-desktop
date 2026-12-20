@@ -571,8 +571,7 @@ impl LiveMail {
                 active.phase = Phase::Sent(status);
                 active.status = Some(delivery_key(status));
                 self.refresh_drafts(cx);
-                self.refresh_folders(cx);
-                self.load_list(ListRequest::Refresh, cx);
+                self.refresh_after_write(false, cx);
             }
             Reply::StillDraft => {
                 active.phase = Phase::Editing;
@@ -652,6 +651,14 @@ impl LiveMail {
             more: false,
         });
         self.load_drafts(false, cx);
+    }
+
+    /// Снимает черновики и их редактор после потери доступа к почте.
+    pub(super) fn revoke_drafts(&mut self, cx: &mut Context<Self>) {
+        self.leave_drafts();
+        self.drafts.open_task = None;
+        self.drafts.problem = None;
+        self.hide_editor(cx);
     }
 
     /// Возвращает физическую папку и отменяет запросы списка черновиков.

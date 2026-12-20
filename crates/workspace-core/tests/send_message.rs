@@ -245,7 +245,8 @@ async fn lookup_confirms_only_matching_delivery() {
             if mode == 8 {
                 continue;
             }
-            let mut body = json!({"uuid": public, "stream_uuid": stream, "topic_uuid": topic, "project_id":"project", "user_uuid":author, "author_uuid":author, "created_at":"2026-01-01T12:00:00Z", "payload":{"kind":"markdown", "content":"hello"}});
+            // Выпущенный API возвращает null для обычного сообщения, включая внешние источники.
+            let mut body = json!({"uuid": public, "stream_uuid": stream, "topic_uuid": topic, "project_id":"project", "user_uuid":author, "author_uuid":author, "source_name":"zulip", "poll_state":null, "created_at":"2026-01-01T12:00:00Z", "payload":{"kind":"markdown", "content":"hello"}});
             match mode {
                 2 => body["stream_uuid"] = json!(Uuid::from_u128(99)),
                 3 => body["topic_uuid"] = json!(Uuid::from_u128(99)),

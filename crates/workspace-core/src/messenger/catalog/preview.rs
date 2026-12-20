@@ -213,6 +213,9 @@ fn make_preview(
             }
             SidebarPreviewBody::Summary(summary)
         }
+        MessageBody::Poll(_) => {
+            SidebarPreviewBody::Summary(MessagePreview::short("Опрос", TEXT_LIMIT))
+        }
         MessageBody::Encrypted { key_id, ciphertext } => SidebarPreviewBody::Encrypted {
             key_id: *key_id,
             ciphertext: ciphertext.clone(),

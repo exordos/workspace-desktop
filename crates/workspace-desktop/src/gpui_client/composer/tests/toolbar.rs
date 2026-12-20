@@ -158,6 +158,7 @@ fn narrow_toolbar_scrolls_focused_actions_and_keeps_reading_anchor(cx: &mut Test
     let stream_id = ui.read(|app| view.read(app).address().route.scope.stream_id);
     let messages = (1..=60)
         .map(|index| HistoryMessage {
+            starred: None,
             read: None,
             id: Uuid::from_u128(index),
             stream_id,

@@ -17,9 +17,14 @@ use crate::{
     },
 };
 
+pub(super) mod polls;
 mod read;
+mod stars;
+pub(crate) use polls::{PollCreationChange, PollPlacementFence};
 pub(crate) use read::{HistoryReadFence, HistoryReadGuard, HistoryReadRow};
 pub(super) use read::{apply_read_event, forget_read, reset_read, write_read};
+pub(crate) use stars::{HistoryStarFence, StarCheck, StarConfirmation, StarEvent};
+pub(super) use stars::{apply_star_event, forget_star};
 
 const MEDIA_PROJECTION_CONFLICT: i64 = 1;
 const MEDIA_PROJECTION_CURRENT: i64 = 4;
@@ -114,6 +119,7 @@ pub struct HistoryMessage {
     pub metadata: HistoryMetadata,       // Автор и серверное время.
     pub reactions: Vec<MessageReaction>, // Счётчики и выбранные реакции владельца.
     pub read: Option<bool>, // Флаг текущего пользователя. None, если сервер его ещё не передал.
+    pub starred: Option<bool>, // Личная отметка владельца. None в старом или неполном снимке.
 }
 
 impl HistoryMessage {
@@ -136,7 +142,7 @@ impl HistoryMessage {
 
 /// Локальные версии канонической строки, полученные перед подтверждённой серверной правкой.
 #[derive(Clone, Copy, Eq, PartialEq)]
-pub(crate) struct EncryptedEditVersion {
+pub(crate) struct MessageEditVersion {
     generation: i64, // Версия сброса журнала или отзыва доступа.
     revision: i64,   // Последнее изменение именно этой строки.
 }
@@ -174,6 +180,9 @@ pub enum HistoryPageEdges {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HistoryPageTarget {
     New, // Создание отдельного окна. Пропуски между окнами сохраняются.
+    RecheckNewer {
+        window_id: i64, // ID окна, чей новый край надо сверить даже после конца истории.
+    },
     Extend {
         window_id: i64,              // ID окна, которому принадлежит маркер.
         direction: HistoryDirection, // Какой край обновляем.
@@ -325,6 +334,7 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), StorageError> {
         )?;
     }
     read::init(connection)?;
+    stars::init(connection)?;
     connection.execute_batch(
         "CREATE INDEX IF NOT EXISTS history_messages_stream_order
             ON sync_messages(account_id, server, organization_id, project_id, user_id, stream_id, created_at, message_id);
@@ -605,33 +615,30 @@ impl Storage {
     }
 
     /// Закрепляет действующую строку редактора непосредственно перед отправкой PUT.
-    pub(crate) fn prepare_encrypted_edit(
+    pub(crate) fn prepare_message_edit(
         &self,
         owner: &OwnerContext,
         expected: &HistoryMessage,
-    ) -> Result<Option<EncryptedEditVersion>, StorageError> {
+    ) -> Result<Option<MessageEditVersion>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        encrypted_edit_version(&connection, owner, expected)
+        message_edit_version(&connection, owner, expected)
     }
 
     /// Применяет подтверждённое тело, пока строка и её доступ совпадают с началом операции.
-    pub(crate) fn confirm_encrypted_edit(
+    pub(crate) fn confirm_message_edit(
         &self,
         owner: &OwnerContext,
         expected: &HistoryMessage,
-        version: EncryptedEditVersion,
+        version: MessageEditVersion,
         confirmed: &HistoryMessage,
     ) -> Result<ConfirmedEdit, StorageError> {
-        let (
-            MessageBody::Encrypted {
-                key_id: old_key, ..
-            },
-            MessageBody::Encrypted {
-                key_id: new_key, ..
-            },
-        ) = (&expected.body, &confirmed.body)
-        else {
-            return Ok(ConfirmedEdit::Stale);
+        let same_format = match (&expected.body, &confirmed.body) {
+            (MessageBody::Markdown(_), MessageBody::Markdown(_)) => true,
+            (
+                MessageBody::Encrypted { key_id: old, .. },
+                MessageBody::Encrypted { key_id: new, .. },
+            ) => old == new,
+            _ => false,
         };
         if expected.id != confirmed.id
             || expected.stream_id != confirmed.stream_id
@@ -640,18 +647,18 @@ impl Storage {
             || expected.metadata.created_at != confirmed.metadata.created_at
             || confirmed.metadata.updated_at.is_none()
             || confirmed.metadata.updated_at < expected.metadata.updated_at
-            || old_key != new_key
+            || !same_format
         {
             return Ok(ConfirmedEdit::Stale);
         }
         let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if encrypted_edit_version(&transaction, owner, confirmed)?
+        if message_edit_version(&transaction, owner, confirmed)?
             .is_some_and(|present| present.generation == version.generation)
         {
             return Ok(ConfirmedEdit::Present);
         }
-        if encrypted_edit_version(&transaction, owner, expected)? != Some(version) {
+        if message_edit_version(&transaction, owner, expected)? != Some(version) {
             return Ok(ConfirmedEdit::Stale);
         }
         let revision = advance(&transaction, owner, false)?;
@@ -792,8 +799,26 @@ impl Storage {
         target: HistoryPageTarget,
     ) -> Result<Option<HistoryPageGuard>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        let (marker, edge_revision) = match target {
-            HistoryPageTarget::New => (None, 0),
+        let (target, marker, edge_revision) = match target {
+            HistoryPageTarget::New => (target, None, 0),
+            HistoryPageTarget::RecheckNewer { window_id } => {
+                let Some(window) = read_window(&connection, owner, scope, window_id)? else {
+                    return Ok(None);
+                };
+                if window.needs_refresh {
+                    return Ok(None);
+                }
+                let direction = HistoryDirection::Newer;
+                let (edge, revision) = window.edge(direction);
+                (
+                    HistoryPageTarget::Extend {
+                        window_id,
+                        direction,
+                    },
+                    edge.marker.clone(),
+                    revision,
+                )
+            }
             HistoryPageTarget::Extend {
                 window_id,
                 direction,
@@ -805,7 +830,7 @@ impl Storage {
                 if window.needs_refresh || edge.kind != 1 {
                     return Ok(None);
                 }
-                (edge.marker.clone(), revision)
+                (target, edge.marker.clone(), revision)
             }
         };
         let state = read_state(&connection, owner)?;
@@ -946,9 +971,16 @@ impl Storage {
             if (stored.deleted && !verified) || stored.revision > guard.revision {
                 return Ok(HistoryPageOutcome::Stale);
             }
-            if matches!(message.body, MessageBody::Encrypted { .. })
-                && let Some(current) = history_message(&transaction, owner, message.id)?
-                && current.metadata.updated_at > message.metadata.updated_at
+            if matches!(
+                message.body,
+                MessageBody::Markdown(_) | MessageBody::Encrypted { .. }
+            ) && let Some(current) = history_message(&transaction, owner, message.id)?
+                && (current.metadata.updated_at > message.metadata.updated_at
+                    || (current.metadata.updated_at.is_some()
+                        && current.metadata.updated_at == message.metadata.updated_at
+                        && matches!((&current.body, &message.body),
+                            (MessageBody::Markdown(kept), MessageBody::Markdown(incoming))
+                            if kept != incoming)))
             {
                 // После подтверждённого PUT реплика чтения ещё может вернуть прежнюю правку.
                 return Ok(HistoryPageOutcome::Stale);
@@ -1028,17 +1060,23 @@ impl Storage {
                 {
                     return Err(StorageError::InvalidHistoryPage);
                 }
-                let boundary = match direction {
-                    HistoryDirection::Older => (&window.first, keys.last()),
-                    HistoryDirection::Newer => (&window.last, keys.first()),
-                };
-                if let (Some(previous), Some(nearest)) = boundary
-                    && match direction {
-                        HistoryDirection::Older => nearest >= previous,
-                        HistoryDirection::Newer => nearest <= previous,
+                let extends = |key: &OrderKey| match direction {
+                    HistoryDirection::Older => {
+                        window.first.as_ref().is_none_or(|first| key < first)
                     }
-                {
-                    return Err(StorageError::InvalidHistoryPage);
+                    HistoryDirection::Newer => window.last.as_ref().is_none_or(|last| key > last),
+                };
+                // Сервер может повторить уже видимые строки на стыке страниц. Внутренние
+                // пропуски нельзя заполнить ответом, который подтверждает только внешний край.
+                for (_, id) in keys.iter().filter(|key| !extends(key)) {
+                    let already_in_window = transaction.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM history_members WHERE window_id = ?1 AND message_id = ?2)",
+                        params![window_id, id],
+                        |row| row.get::<_, bool>(0),
+                    )?;
+                    if !already_in_window {
+                        return Err(StorageError::InvalidHistoryPage);
+                    }
                 }
                 let edge = EdgeRecord::from(&edge);
                 let (columns, key) = match direction {
@@ -1053,6 +1091,7 @@ impl Storage {
                         keys.last(),
                     ),
                 };
+                let key = key.filter(|key| extends(key));
                 transaction.execute(
                     &format!("UPDATE history_windows SET {columns} WHERE id = ?6"),
                     params![
@@ -1287,8 +1326,11 @@ fn save_snapshot(
     reaction_guard: Option<i64>,
 ) -> Result<(), StorageError> {
     let id = message.id.to_string();
-    let (body, key_id) = message.body.storage_parts();
-    let (service, canonical) = message.body.key_service_parts()?;
+    // У снимков страницы свой порядок для флагов и реакций. Версия опроса защищает только тело.
+    let merged = polls::merge_page_body(connection, owner, message)?;
+    let body = merged.as_ref().unwrap_or(&message.body);
+    let (body_text, key_id) = body.storage_parts();
+    let (service, canonical) = body.key_service_parts()?;
     connection.execute(
         "INSERT INTO sync_messages (account_id, server, organization_id, project_id, user_id,
             message_id, text, stream_id, topic_id, author_id, created_at, updated_at, encryption_key_id,
@@ -1303,7 +1345,7 @@ fn save_snapshot(
             key_service_canonical_id = CASE WHEN excluded.key_service_payload IS NULL THEN NULL
                 ELSE COALESCE(excluded.key_service_canonical_id, sync_messages.key_service_canonical_id) END",
         params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id, owner.user_id,
-            id, body, stream, message.topic_id.to_string(), message.metadata.author_id.map(|id| id.to_string()),
+            id, body_text, stream, message.topic_id.to_string(), message.metadata.author_id.map(|id| id.to_string()),
             message.metadata.created_at.0, message.metadata.updated_at.as_ref().map(|time| &time.0), key_id,
             service, canonical, message.metadata.native_source],
     )?;
@@ -1311,6 +1353,23 @@ fn save_snapshot(
         write_reactions(connection, owner, &id, &message.reactions, revision, guard)?;
         if let Some(read) = message.read {
             write_read(connection, owner, message.id, read, revision, Some(guard))?;
+        }
+        if let Some(starred) = message.starred {
+            stars::write_star(
+                connection,
+                owner,
+                crate::messenger::message_actions::MessageTarget {
+                    scope: HistoryScope {
+                        stream_id: message.stream_id,
+                        topic_id: Some(message.topic_id),
+                    },
+                    topic_id: message.topic_id,
+                    message_id: message.id,
+                },
+                starred,
+                revision,
+                Some(guard),
+            )?;
         }
     }
     record_revision(connection, owner, &id, revision, false, Some(cursor))?;
@@ -1325,9 +1384,11 @@ fn read_members(
 ) -> Result<Vec<HistoryMessage>, StorageError> {
     let mut query = connection.prepare(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM history_members JOIN sync_messages USING (account_id, server, organization_id, project_id, user_id, message_id)
          LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5
            AND window_id = ?6 ORDER BY created_at, message_id",
     )?;
@@ -1357,6 +1418,7 @@ struct HistoryRecord {
     reactions: Vec<MessageReaction>, // Сохранённые группы реакций.
     native_source: Option<bool>,     // Подтверждённый тип источника.
     read: Option<bool>,              // Последний известный флаг чтения.
+    starred: Option<bool>,           // Последняя известная личная отметка.
 }
 
 impl TryFrom<HistoryRecord> for HistoryMessage {
@@ -1379,6 +1441,7 @@ impl TryFrom<HistoryRecord> for HistoryMessage {
             },
             reactions: record.reactions,
             read: record.read,
+            starred: record.starred,
         })
     }
 }
@@ -1396,6 +1459,7 @@ fn history_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryRecord> {
         reactions: read_reactions_column(row, 10)?,
         native_source: row.get(11)?,
         read: row.get(12)?,
+        starred: row.get(13)?,
     })
 }
 
@@ -1599,8 +1663,10 @@ fn history_message(
 ) -> Result<Option<HistoryMessage>, StorageError> {
     let current = connection.query_row(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM sync_messages LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3
            AND project_id = ?4 AND user_id = ?5 AND message_id = ?6
            AND stream_id IS NOT NULL AND topic_id IS NOT NULL AND created_at IS NOT NULL",
@@ -1623,8 +1689,10 @@ pub(super) fn latest_catalog_message(
     };
     let mut query = connection.prepare_cached(&format!(
         "SELECT message_id, stream_id, topic_id, text, author_id, created_at, updated_at, encryption_key_id,
-                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read
+                key_service_payload, key_service_canonical_id, reactions_json, native_source, is_read,
+                CASE WHEN star_stream = stream_id AND star_topic = topic_id THEN is_starred END
          FROM sync_messages LEFT JOIN history_read_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         LEFT JOIN history_star_flags USING (account_id, server, organization_id, project_id, user_id, message_id)
          WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3 AND project_id = ?4
            AND user_id = ?5 AND stream_id = ?6 AND created_at IS NOT NULL AND {topic_filter}
          ORDER BY created_at DESC, message_id DESC"
@@ -1683,24 +1751,24 @@ pub(super) fn catalog_hint_allowed(
     )?)
 }
 
-/// Сверяет точный зашифрованный снимок и возвращает его версии под блокировкой базы.
-fn encrypted_edit_version(
+/// Сверяет точный снимок сообщения и возвращает его версии под блокировкой базы.
+fn message_edit_version(
     connection: &Connection,
     owner: &OwnerContext,
     expected: &HistoryMessage,
-) -> Result<Option<EncryptedEditVersion>, StorageError> {
-    if !matches!(expected.body, MessageBody::Encrypted { .. }) {
-        return Ok(None);
-    }
+) -> Result<Option<MessageEditVersion>, StorageError> {
     let revision = message_revision(connection, owner, &expected.id.to_string())?;
     if revision.deleted
         || revision.media_projection == MEDIA_PROJECTION_CONFLICT
-        || history_message(connection, owner, expected.id)?
-            .is_none_or(|current| !current.same_content(expected))
+        || history_message(connection, owner, expected.id)?.is_none_or(|current| {
+            !current.same_content(expected)
+                || (expected.body.markdown().is_some()
+                    && current.metadata.native_source != expected.metadata.native_source)
+        })
     {
         return Ok(None);
     }
-    Ok(Some(EncryptedEditVersion {
+    Ok(Some(MessageEditVersion {
         generation: read_state(connection, owner)?.generation,
         revision: revision.revision,
     }))
@@ -1710,6 +1778,7 @@ fn encrypted_edit_version(
 pub(super) fn reset(connection: &Connection, owner: &OwnerContext) -> Result<(), StorageError> {
     advance(connection, owner, true)?;
     reset_read(connection, owner)?;
+    stars::reset_star(connection, owner)?;
     for table in ["history_windows", "history_changes"] {
         connection.execute(
             &format!(
@@ -1758,9 +1827,10 @@ pub(super) fn record_creation(
 
 /// Как сохранённое событие должно повлиять на тело и наблюдателей строки.
 pub(super) enum HistoryEventEffect {
-    Write,     // Заменяем или удаляем общую строку и публикуем изменение.
-    Reconcile, // Тело остаётся до сверки, экран должен перечитать окно.
-    Known,     // Уже записали тот же конверт, курсор продвигается без обновления строки.
+    Write,       // Заменяем или удаляем общую строку и публикуем изменение.
+    PollUpdated, // Опрос уже записан. Остальные части события применяем независимо.
+    Reconcile,   // Тело остаётся до сверки, экран должен перечитать окно.
+    Known,       // Уже записали тот же конверт, курсор продвигается без обновления строки.
 }
 
 /// Проверяет эффект события в общей строке. Готовит окна к удалению или сверке.
@@ -1791,6 +1861,7 @@ pub(super) fn before_change(
             message,
             placement,
             reactions,
+            starred,
         } => {
             let stored = message_revision(connection, owner, &message.id)?;
             if stored.deleted {
@@ -1800,7 +1871,17 @@ pub(super) fn before_change(
                 }
                 return Ok(HistoryEventEffect::Reconcile);
             }
-            let same_body = if stored.snapshot || reactions.is_some() {
+            let poll_reconcile =
+                match polls::apply_event(connection, owner, message, placement.as_ref())? {
+                    Some(HistoryEventEffect::Reconcile) => true,
+                    Some(effect) => return Ok(effect),
+                    None => false,
+                };
+            let same_body = if stored.snapshot
+                || poll_reconcile
+                || reactions.is_some()
+                || starred.is_some()
+            {
                 let (body, key_id) = message.body.storage_parts();
                 let (service, canonical) = message.body.key_service_parts()?;
                 let same_body: bool = connection.query_row(
@@ -1819,12 +1900,15 @@ pub(super) fn before_change(
                 false
             };
             if same_body
-                && (reactions.is_some() || matches!(message.body, MessageBody::Encrypted { .. }))
+                && !poll_reconcile
+                && (reactions.is_some()
+                    || starred.is_some()
+                    || matches!(message.body, MessageBody::Encrypted { .. }))
             {
                 // Событие со счётчиками может повторить прежнее тело. Цитаты и вложения остаются доступны.
                 return Ok(HistoryEventEffect::Known);
             }
-            if stored.snapshot {
+            if stored.snapshot || poll_reconcile {
                 // REST-снимок мог уже учесть более позднюю правку. Сохраняем его до сверки,
                 // но новая локальная версия блокирует страницы, которые начали читать раньше.
                 let revision = advance(connection, owner, false)?;
@@ -2029,6 +2113,183 @@ mod tests {
         }
     }
 
+    /// Старые записи остаются целями личного разговора после добавления колонки темы.
+    #[test]
+    fn notification_migration_preserves_direct_scope_only() {
+        let directory = tempfile::tempdir().unwrap();
+        let db = directory.path().join("notifications.sqlite3");
+        let (direct, topic) = scopes();
+        let owner = owner("account");
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let target = crate::notification_target::NotificationTarget {
+            context: owner.clone(),
+            scope: direct,
+            message_id: row.id.to_string(),
+        };
+        let storage = Storage::open(&db).unwrap();
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&Message {
+                    id: row.id.to_string(),
+                    body: row.body,
+                }),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                metadata: Some(&row.metadata),
+                notification_scope: Some(direct),
+                ..Default::default()
+            },
+        );
+        drop(storage);
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch("ALTER TABLE messenger_notification_targets DROP COLUMN topic_id")
+            .unwrap();
+        drop(connection);
+        let reopened = Storage::open(&db).unwrap();
+        assert!(reopened.contains_notification_target(&target).unwrap());
+        let forged = crate::notification_target::NotificationTarget {
+            scope: topic,
+            ..target
+        };
+        assert!(!reopened.contains_notification_target(&forged).unwrap());
+    }
+
+    /// Поздний ответ по UUID не отменяет более свежий флаг из журнала.
+    #[test]
+    fn notification_read_snapshot_cannot_override_newer_unread_event() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("account");
+        let (_, topic) = scopes();
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let message = Message {
+            id: row.id.to_string(),
+            body: row.body.clone(),
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&message),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                metadata: Some(&row.metadata),
+                notification_scope: Some(topic),
+                created_read: Some(false),
+                ..Default::default()
+            },
+        );
+        let older = storage.history_read_revision(&owner).unwrap();
+        event(
+            &storage,
+            &owner,
+            2,
+            EventWrite {
+                read_marks: Some(EventReadMarks {
+                    flags: &[(row.id, false)],
+                    scope: Some(topic),
+                }),
+                ..Default::default()
+            },
+        );
+        let server = [HistoryReadRow {
+            id: row.id,
+            scope: topic,
+            created_at: row.metadata.created_at,
+            read: Some(true),
+        }];
+        assert!(
+            !storage
+                .save_notification_read(&owner, topic, older, &server)
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .notification_messages_read(&owner, topic, &[row.id])
+                .unwrap()
+        );
+        let current = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            storage
+                .save_notification_read(&owner, topic, current, &server)
+                .unwrap()
+        );
+        assert!(
+            storage
+                .notification_messages_read(&owner, topic, &[row.id])
+                .unwrap()
+        );
+    }
+
+    /// Ответ можно применить к событию без времени только в его сохранённом размещении.
+    #[test]
+    fn notification_read_snapshot_accepts_exact_placement_without_timestamp() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("account");
+        let (direct, topic) = scopes();
+        let row = message(topic, 10, "2026-01-01T10:00:00Z");
+        let message = Message {
+            id: row.id.to_string(),
+            body: row.body,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                message: Some(&message),
+                placement: Some(&MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                notification_scope: Some(direct),
+                created_read: Some(false),
+                ..Default::default()
+            },
+        );
+        let mut server = HistoryReadRow {
+            id: row.id,
+            scope: HistoryScope {
+                topic_id: Some(Uuid::from_u128(3)),
+                ..topic
+            },
+            created_at: row.metadata.created_at,
+            read: Some(true),
+        };
+        let before = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            !storage
+                .save_notification_read(&owner, direct, before, std::slice::from_ref(&server))
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .notification_messages_read(&owner, direct, &[row.id])
+                .unwrap()
+        );
+
+        server.scope = topic;
+        let before = storage.history_read_revision(&owner).unwrap();
+        assert!(
+            storage
+                .save_notification_read(&owner, direct, before, &[server])
+                .unwrap()
+        );
+        assert!(
+            storage
+                .notification_messages_read(&owner, direct, &[row.id])
+                .unwrap()
+        );
+    }
+
     /// Возвращает тестовый стрим и его отдельную тему.
     fn scopes() -> (HistoryScope, HistoryScope) {
         let stream = HistoryScope {
@@ -2047,6 +2308,7 @@ mod tests {
     /// Создаёт сообщение с заданным серверным временем.
     fn message(scope: HistoryScope, id: u128, timestamp: &str) -> HistoryMessage {
         HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id: Uuid::from_u128(id),
@@ -2088,6 +2350,243 @@ mod tests {
             panic!("новое окно должно сохраниться")
         };
         id
+    }
+
+    /// Запоздавшая страница сохраняет свежий опрос из журнала и применяет независимые поля.
+    #[test]
+    fn late_poll_page_keeps_newer_body_but_applies_other_fields() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("a");
+        let (_, topic) = scopes();
+        let mut row = message(topic, 10, "2026-01-01T10:00:00Z");
+        row.body = MessageBody::Poll(serde_json::json!({
+            "kind": "poll",
+            "questions": [{"text": "Старый вопрос"}],
+            "_poll_state": {"revision": 7, "is_closed": false, "my_votes": []},
+        }));
+        row.read = Some(false);
+        row.starred = Some(false);
+        let window = new_window(&storage, &owner, topic, std::slice::from_ref(&row));
+        let late_page = storage
+            .prepare_history_page(&owner, topic, HistoryPageTarget::New)
+            .unwrap()
+            .unwrap();
+
+        let newer = MessageBody::Poll(serde_json::json!({
+            "kind": "poll",
+            "questions": [{"text": "Новая формулировка"}],
+            "_poll_state": {
+                "revision": 8, "is_closed": false,
+                "my_votes": [{"question_uuid": Uuid::from_u128(11), "option_uuids": [Uuid::from_u128(12)]}],
+            },
+        }));
+        let edit = HistoryChange::Edit {
+            message: Message {
+                id: row.id.to_string(),
+                body: newer.clone(),
+            },
+            placement: Some(MessagePlacement {
+                stream_id: row.stream_id.to_string(),
+                topic_id: row.topic_id.to_string(),
+            }),
+            reactions: None,
+            starred: None,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                history: Some(&edit),
+                ..Default::default()
+            },
+        );
+        row.read = Some(true);
+        row.starred = Some(true);
+        row.reactions = vec![MessageReaction {
+            emoji: "heart".into(),
+            count: 2,
+            users: None,
+            is_own: false,
+        }];
+        assert!(matches!(
+            storage
+                .save_history_page(
+                    &owner,
+                    late_page,
+                    std::slice::from_ref(&row),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End
+                    },
+                )
+                .unwrap(),
+            HistoryPageOutcome::Saved(_)
+        ));
+        let current = storage
+            .history_window(&owner, topic, window)
+            .unwrap()
+            .unwrap()
+            .messages
+            .remove(0);
+        assert_eq!(current.body, newer);
+        assert_eq!(current.read, row.read);
+        assert_eq!(current.starred, row.starred);
+        assert_eq!(current.reactions, row.reactions);
+    }
+
+    /// Флаг защищён от поздней страницы, а конфликтующая квитанция требует сверки.
+    #[test]
+    fn history_stars_preserve_later_confirmations_and_isolate_owners() {
+        use crate::messenger::message_actions::MessageTarget;
+
+        let storage = Storage::in_memory().unwrap();
+        let first = owner("a");
+        let second = owner("b");
+        let (_, topic) = scopes();
+        let mut row = message(topic, 10, "2026-01-01T10:00:00Z");
+        row.starred = Some(false);
+        let target = MessageTarget {
+            scope: topic,
+            topic_id: row.topic_id,
+            message_id: row.id,
+        };
+        let window = new_window(&storage, &first, topic, std::slice::from_ref(&row));
+        let other_window = new_window(&storage, &second, topic, std::slice::from_ref(&row));
+        let page_before_action = storage
+            .prepare_history_page(&first, topic, HistoryPageTarget::New)
+            .unwrap()
+            .unwrap();
+        let before = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, before)
+                .unwrap(),
+            StarConfirmation::Applied
+        ));
+        assert!(matches!(
+            storage
+                .save_history_page(
+                    &first,
+                    page_before_action,
+                    std::slice::from_ref(&row),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End
+                    },
+                )
+                .unwrap(),
+            HistoryPageOutcome::Saved(_)
+        ));
+
+        let read = |owner: &OwnerContext, id| {
+            storage
+                .history_window(owner, topic, id)
+                .unwrap()
+                .unwrap()
+                .messages
+                .remove(0)
+        };
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert_eq!(read(&first, window).body, row.body);
+        assert_eq!(read(&second, other_window).starred, Some(false));
+
+        let before = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        let journal = |version, starred| {
+            let edit = HistoryChange::Edit {
+                message: Message {
+                    id: row.id.to_string(),
+                    body: row.body.clone(),
+                },
+                placement: Some(MessagePlacement {
+                    stream_id: row.stream_id.to_string(),
+                    topic_id: row.topic_id.to_string(),
+                }),
+                reactions: None,
+                starred: Some(starred),
+            };
+            storage
+                .apply(
+                    &first,
+                    SOURCE_ID,
+                    &Cursor {
+                        epoch_generation: "epoch".into(),
+                        epoch_version: version,
+                    },
+                    EventWrite {
+                        history: Some(&edit),
+                        ..Default::default()
+                    },
+                )
+                .unwrap()
+        };
+        let saved = journal(1, false);
+        assert!(matches!(
+            saved.star_update,
+            Some((_, false, StarEvent::Check { refresh: false }))
+        ));
+        assert!(!saved.history_changed);
+        assert_eq!(
+            storage
+                .cursor(&first, SOURCE_ID)
+                .unwrap()
+                .unwrap()
+                .epoch_version,
+            1
+        );
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert!(storage.pending_star_checks(&second).unwrap().is_empty());
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, before)
+                .unwrap(),
+            StarConfirmation::Reconcile
+        ));
+        let late = storage.pending_star_checks(&first).unwrap().remove(0);
+        let equal = journal(2, true);
+        assert!(matches!(
+            equal.star_update,
+            Some((_, true, StarEvent::Check { refresh: true }))
+        ));
+        assert_eq!(
+            storage
+                .finish_star_check(&first, &late, Some(false))
+                .unwrap(),
+            None
+        );
+        assert_eq!(read(&first, window).starred, Some(true));
+
+        assert!(matches!(
+            journal(3, false).star_update,
+            Some((_, false, StarEvent::Check { refresh: false }))
+        ));
+        let current = storage.pending_star_checks(&first).unwrap().remove(0);
+        assert_eq!(
+            storage
+                .finish_star_check(&first, &current, Some(false))
+                .unwrap(),
+            Some(false)
+        );
+        assert!(storage.pending_star_checks(&first).unwrap().is_empty());
+        assert_eq!(read(&first, window).starred, Some(false));
+        let after = storage
+            .prepare_message_star(&first, target)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            storage
+                .confirm_message_star(&first, target, true, after)
+                .unwrap(),
+            StarConfirmation::Applied
+        ));
+        assert_eq!(read(&first, window).starred, Some(true));
+        assert_eq!(read(&second, other_window).starred, Some(false));
     }
 
     /// Запоздалая страница и сверка не отменяют точный флаг из более свежего события.
@@ -2371,6 +2870,7 @@ mod tests {
                 stream_id: original.stream_id.to_string(),
                 topic_id: topic.to_string(),
             }),
+            starred: None,
             reactions: Some(vec![MessageReaction {
                 emoji: "heart".into(),
                 count: 10,
@@ -2463,6 +2963,7 @@ mod tests {
         assert!(storage.matches_markdown_edit(&a, &original).unwrap());
         assert!(!storage.matches_markdown_edit(&b, &original).unwrap());
         let change = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: original.id.to_string(),
@@ -2499,7 +3000,7 @@ mod tests {
         };
         let id = new_window(&storage, &owner, topic, std::slice::from_ref(&original));
         let start = storage
-            .prepare_encrypted_edit(&owner, &original)
+            .prepare_message_edit(&owner, &original)
             .unwrap()
             .unwrap();
         let quote = storage.quote_source_revision(&owner, original.id).unwrap();
@@ -2527,7 +3028,7 @@ mod tests {
         confirmed.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:06Z");
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &original, start, &confirmed)
+                .confirm_message_edit(&owner, &original, start, &confirmed)
                 .unwrap(),
             ConfirmedEdit::Applied
         ));
@@ -2555,7 +3056,7 @@ mod tests {
         };
         new_window(&storage, &owner, topic, std::slice::from_ref(&original));
         let start = storage
-            .prepare_encrypted_edit(&owner, &original)
+            .prepare_message_edit(&owner, &original)
             .unwrap()
             .unwrap();
         let mut confirmed = original.clone();
@@ -2571,6 +3072,7 @@ mod tests {
         };
         newer.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:07Z");
         let change = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: original.id.to_string(),
@@ -2590,7 +3092,7 @@ mod tests {
         new_window(&storage, &owner, topic, std::slice::from_ref(&newer));
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &original, start, &confirmed)
+                .confirm_message_edit(&owner, &original, start, &confirmed)
                 .unwrap(),
             ConfirmedEdit::Stale
         ));
@@ -2603,7 +3105,7 @@ mod tests {
             newer.body
         );
         let post = storage
-            .prepare_encrypted_edit(&owner, &newer)
+            .prepare_message_edit(&owner, &newer)
             .unwrap()
             .unwrap();
         event(
@@ -2617,7 +3119,7 @@ mod tests {
         );
         assert!(matches!(
             storage
-                .confirm_encrypted_edit(&owner, &newer, post, &newer)
+                .confirm_message_edit(&owner, &newer, post, &newer)
                 .unwrap(),
             ConfirmedEdit::Stale
         ));
@@ -2673,6 +3175,7 @@ mod tests {
             2,
             EventWrite {
                 history: Some(&HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: created.clone(),
                     placement: Some(address),
@@ -2825,7 +3328,10 @@ mod tests {
                 }),
                 placement: Some(&placement),
                 metadata: Some(&service.metadata),
-                notification_conversation: Some(&placement.stream_id),
+                notification_scope: Some(HistoryScope {
+                    stream_id: placement.stream_id.parse().unwrap(),
+                    topic_id: None,
+                }),
                 ..Default::default()
             },
         );
@@ -3025,6 +3531,7 @@ mod tests {
             4,
             EventWrite {
                 history: Some(&HistoryChange::Edit {
+                    starred: None,
                     reactions: None,
                     message: creation.clone(),
                     placement: None,
@@ -3106,18 +3613,39 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
+        // Посторонняя строка внутри окна и повтор того же маркера не подтверждают страницу.
+        for (page, edge) in [
+            (vec![older.clone(), newer.clone()], HistoryEdge::End),
+            (vec![base.clone()], HistoryEdge::More("older".into())),
+        ] {
+            assert!(matches!(
+                storage.save_history_page(
+                    &owner_a,
+                    prepare(HistoryDirection::Older),
+                    &page,
+                    HistoryPageEdges::Extend(edge)
+                ),
+                Err(StorageError::InvalidHistoryPage)
+            ));
+        }
         let older_guard = prepare(HistoryDirection::Older);
         let same_edge = prepare(HistoryDirection::Older);
         let newer_guard = prepare(HistoryDirection::Newer);
         assert_eq!(older_guard.marker(), Some("older"));
         assert_eq!(newer_guard.marker(), Some("newer"));
-        for (guard, item) in [(older_guard, older.clone()), (newer_guard, newer.clone())] {
+        for (guard, page) in [
+            (
+                older_guard,
+                vec![older.clone(), changed.clone(), tie.clone()],
+            ),
+            (newer_guard, vec![newer.clone()]),
+        ] {
             assert_eq!(
                 storage
                     .save_history_page(
                         &owner_a,
                         guard,
-                        &[item],
+                        &page,
                         HistoryPageEdges::Extend(HistoryEdge::End)
                     )
                     .unwrap(),
@@ -3154,6 +3682,94 @@ mod tests {
         assert_eq!(
             storage.history_windows(&owner_b, stream).unwrap()[0].messages,
             [base]
+        );
+    }
+
+    /// Страница отклоняет прежнее тело даже с меткой подтверждённого PUT и принимает правку из журнала.
+    #[test]
+    fn history_page_keeps_confirmed_markdown_until_newer_revision() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("A");
+        let (_, scope) = scopes();
+        let mut original = message(scope, 18, "2026-01-02T03:04:05Z");
+        original.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:07Z");
+        let window_id = new_window(&storage, &owner, scope, std::slice::from_ref(&original));
+        let version = storage
+            .prepare_message_edit(&owner, &original)
+            .unwrap()
+            .unwrap();
+        let mut confirmed = original.clone();
+        confirmed.body = MessageBody::Markdown("текст из PUT".into());
+        assert!(matches!(
+            storage
+                .confirm_message_edit(&owner, &original, version, &confirmed)
+                .unwrap(),
+            ConfirmedEdit::Applied
+        ));
+
+        let save_page = |message: &HistoryMessage| {
+            let guard = storage
+                .prepare_history_page(&owner, scope, HistoryPageTarget::New)
+                .unwrap()
+                .unwrap();
+            storage
+                .save_history_page(
+                    &owner,
+                    guard,
+                    std::slice::from_ref(message),
+                    HistoryPageEdges::New {
+                        older: HistoryEdge::End,
+                        newer: HistoryEdge::End,
+                    },
+                )
+                .unwrap()
+        };
+        assert_eq!(save_page(&original), HistoryPageOutcome::Stale);
+        assert_eq!(
+            storage
+                .history_window(&owner, scope, window_id)
+                .unwrap()
+                .unwrap()
+                .messages,
+            [confirmed.clone()]
+        );
+        let mut older = original;
+        older.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:06Z");
+        assert_eq!(save_page(&older), HistoryPageOutcome::Stale);
+        assert!(matches!(
+            save_page(&confirmed),
+            HistoryPageOutcome::Saved(_)
+        ));
+
+        let mut newer = confirmed;
+        newer.body = MessageBody::Markdown("новая правка из журнала".into());
+        newer.metadata.updated_at = HistoryTime::parse("2026-01-02T03:04:08Z");
+        let change = HistoryChange::Edit {
+            message: Message {
+                id: newer.id.to_string(),
+                body: newer.body.clone(),
+            },
+            placement: None,
+            reactions: None,
+            starred: None,
+        };
+        event(
+            &storage,
+            &owner,
+            1,
+            EventWrite {
+                history: Some(&change),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(save_page(&newer), HistoryPageOutcome::Saved(_)));
+        assert_eq!(
+            storage
+                .history_window(&owner, scope, window_id)
+                .unwrap()
+                .unwrap()
+                .messages,
+            [newer]
         );
     }
 
@@ -3200,6 +3816,7 @@ mod tests {
         };
 
         let stale_edit = HistoryChange::Edit {
+            starred: None,
             reactions: None,
             message: Message {
                 id: base.id.to_string(),

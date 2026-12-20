@@ -1,197 +1,231 @@
-//! Проверяет страницу внешних аккаунтов из профиля через рабочий HTTPS и WebSocket.
-//! Сначала описан сервер подключений, затем проверки очереди запросов и смены входа.
+//! Проверяет обновление и отвязку подключения Zulip из профиля через локальный HTTPS.
 
-mod connect;
-
-use super::super::profile::external_accounts::ExternalAccounts;
 use super::*;
 
-pub(super) const PATH: &str = "/api/workspace/v1/messenger/external_accounts/";
-const MENU: &str = "profile-external-accounts";
-const REFRESH: &str = "profile-external-accounts-refresh";
-const NEXT: &str = "profile-external-accounts-next";
-const FIRST: &str = "00000000-0000-0000-0000-000000000001";
-const SECOND: &str = "00000000-0000-0000-0000-000000000002";
-const OTHER: &str = "00000000-0000-0000-0000-000000000003";
-const FIRST_ROW: &str = "profile-external-account-00000000-0000-0000-0000-000000000001";
-const SECOND_ROW: &str = "profile-external-account-00000000-0000-0000-0000-000000000002";
-const OTHER_ROW: &str = "profile-external-account-00000000-0000-0000-0000-000000000003";
+mod unlink;
 
-/// Управляет снимком и фиксирует точный порядок запросов, дошедших до HTTPS.
+const COLLECTION: &str = "/api/workspace/v1/messenger/external_accounts/";
+const ZULIP_A: &str = "10000000-0000-4000-8000-000000000101";
+const ZULIP_B: &str = "10000000-0000-4000-8000-000000000102";
+const EDIT_A: &str = "profile-zulip-edit-10000000-0000-4000-8000-000000000101";
+const EDIT_B: &str = "profile-zulip-edit-10000000-0000-4000-8000-000000000102";
+const SAVE: &str = "profile-zulip-save";
+const CANCEL: &str = "profile-zulip-cancel";
+const KEY: &str = "profile-zulip-api-key";
+const URL: &str = "https://updated.fixture.test";
+const EMAIL: &str = "zulip@fixture.test";
+const TEST_KEY: &str = "synthetic-zulip-test-key";
+const CLIPBOARD: &str = "контрольный текст буфера";
+
+/// Отдаёт разные подключения A и B и меняет публичный статус после подтверждённого PUT.
 pub(super) struct Fixture {
-    pub(super) live: broadcast::Sender<RecoverySignal>, // Журнал входа A.
-    requests: Mutex<Vec<(&'static str, Option<Uuid>)>>, // Владелец и маркер каждого GET.
-    release: Mutex<Option<oneshot::Receiver<()>>>,      // Незаконченный следующий ответ.
-    response: Mutex<StatusCode>,                        // HTTP-статус следующего GET.
-    second: Mutex<(&'static str, bool)>, // Серверное состояние и отключение второй строки A.
-    empty: AtomicBool,                   // Сервер больше не возвращает подтверждённые записи.
-    rejected_marker: AtomicBool,         // Сервер отклоняет следующую страницу со старым маркером.
-    connect: Option<connect::Fixture>,   // Сервер создания и сверки в тестах записи.
+    release: Mutex<Option<oneshot::Receiver<()>>>, // Удерживает первый PUT для второго клика.
+    updates: AtomicUsize,   // Число запросов PUT по исходному UUID владельца.
+    updated: AtomicBool,    // Первый PUT обновил публичные сведения.
+    refreshed: AtomicUsize, // Чтения публичного статуса после изменения.
+    unlink: Option<unlink::Fixture>, // Ответы сервера в сценарии отвязки.
+}
+
+/// Выбирает коллекцию и адресные операции с подключением Zulip.
+pub(super) fn handles(path: &str) -> bool {
+    path.starts_with(COLLECTION)
 }
 
 impl Fixture {
-    /// Готовит по одному подключению на страницу для A и отдельное подключение B.
-    fn new() -> Self {
-        Self {
-            live: broadcast::channel(32).0,
-            requests: Mutex::default(),
-            release: Mutex::default(),
-            response: Mutex::new(StatusCode::OK),
-            second: Mutex::new(("active", false)),
-            empty: AtomicBool::new(false),
-            rejected_marker: AtomicBool::new(false),
-            connect: None,
-        }
-    }
-
-    /// Обрабатывает старый маршрут списка и дополнительные маршруты при проверке POST.
-    pub(super) fn handles(&self, path: &str) -> bool {
-        path == PATH
-            || self
-                .connect
-                .as_ref()
-                .is_some_and(|fixture| fixture.handles(path))
-    }
-
-    /// Проверяет форму запроса и отдаёт снимок той версии, с которой началось чтение.
+    /// Возвращает безопасный снимок или управляемый ответ на запись.
     pub(super) async fn respond(
         &self,
         request: Request<Incoming>,
-        user: &'static str,
+        owner: &str,
     ) -> Response<Full<Bytes>> {
-        if let Some(fixture) = &self.connect {
-            return fixture.respond(request, user).await;
-        }
-        let request = &request;
-        assert_eq!(*request.method(), Method::GET);
-        assert_eq!(query_value(request, "provider"), Some("zulip"));
-        assert_eq!(query_value(request, "page_limit"), Some("50"));
-        assert_eq!(query_value(request, "sort_key"), Some("uuid"));
-        assert_eq!(query_value(request, "sort_dir"), Some("asc"));
-        let marker =
-            query_value(request, "page_marker").map(|value| value.parse::<Uuid>().unwrap());
-        let release = self.release.lock().unwrap().take();
-        let response = self.snapshot(user, marker);
-        self.requests.lock().unwrap().push((user, marker));
-        if let Some(release) = release {
-            let _ = release.await;
-        }
-        response
-    }
-
-    /// Возвращает данные по владельцу, текущей странице и состоянию сервера.
-    fn snapshot(&self, user: &str, marker: Option<Uuid>) -> Response<Full<Bytes>> {
-        let status = *self.response.lock().unwrap();
-        if status != StatusCode::OK {
-            return json_response(status, json!({}));
-        }
-        if self.empty.load(Ordering::SeqCst) {
-            return json_response(status, json!([]));
-        }
-        if user == PEER {
-            assert!(marker.is_none());
-            return json_response(status, json!([row(OTHER, "active", false)]));
-        }
-        if let Some(marker) = marker {
-            assert_eq!(marker, FIRST.parse::<Uuid>().unwrap());
-            if self.rejected_marker.load(Ordering::SeqCst) {
-                return json_response(StatusCode::BAD_REQUEST, json!({}));
+        let id = if owner == USER { ZULIP_A } else { ZULIP_B };
+        let path = request.uri().path();
+        if path == COLLECTION {
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(query_value(&request, "provider"), Some("zulip"));
+            if let Some(unlink) = &self.unlink {
+                return unlink.read(owner, self.row(id, owner));
             }
-            let (state, disabled) = *self.second.lock().unwrap();
-            return json_response(status, json!([row(SECOND, state, disabled)]));
-        }
-        let mut response = json_response(status, json!([row(FIRST, "active", false)]));
-        response
-            .headers_mut()
-            .insert("X-Pagination-Marker", FIRST.parse().unwrap());
-        response
-    }
-
-    /// Держит один ответ, пока тест проверяет действия на открытой странице.
-    fn hold_next(&self) -> oneshot::Sender<()> {
-        let (send, receive) = oneshot::channel();
-        assert!(self.release.lock().unwrap().replace(receive).is_none());
-        send
-    }
-
-    /// Считает запросы вместе с теми, которые ещё ждут выдачи ответа.
-    fn count(&self) -> usize {
-        self.requests.lock().unwrap().len()
-    }
-
-    /// Отправляет подтверждаемый журналом сигнал перечитать внешний аккаунт.
-    fn emit(&self, version: u64) {
-        self.emit_account(version, SECOND);
-    }
-
-    /// Отправляет изменение указанного подключения для того же владельца.
-    fn emit_account(&self, version: u64, account: &str) {
-        let sent = self.live.send(RecoverySignal::Event(json!({
-            "schema_version": 1, "uuid": Uuid::new_v4(),
-            "epoch_generation": "local", "epoch_version": version,
-            "object_type": "external_account", "action": "updated",
-            "project_id": PROJECT, "user_uuid": USER,
-            "payload": {
-                "kind": "external_account.updated", "uuid": account,
-                "snapshot": {
-                    "uuid": account, "project_id": PROJECT, "provider": "zulip"
-                }
+            self.observe_read(owner);
+            if owner == USER && self.updates.load(Ordering::SeqCst) >= 4 {
+                return json_response(StatusCode::OK, json!([]));
             }
-        })));
-        assert!(sent.is_ok(), "WSS должен слушать журнал входа A");
+            return json_response(StatusCode::OK, json!([self.row(id, owner)]));
+        }
+        assert_eq!(
+            path.strip_prefix(COLLECTION),
+            Some(id),
+            "адресный запрос должен использовать UUID существующей связи владельца",
+        );
+        if request.method() == Method::DELETE {
+            return self.unlink.as_ref().unwrap().delete(request, owner).await;
+        }
+        if request.method() == Method::GET {
+            self.observe_read(owner);
+            return json_response(StatusCode::OK, self.row(id, owner));
+        }
+        assert_eq!(request.method(), Method::PUT);
+        assert_eq!(owner, USER, "форма A может отправить данные только от A");
+        let body = request.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            body == json!({"settings":{"server_url":URL,"email":EMAIL,"api_key":TEST_KEY}}),
+            "PUT должен содержать полный набор настроек Zulip",
+        );
+        match self.updates.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                let release = self.release.lock().unwrap().take().unwrap();
+                release.await.unwrap();
+                let receipt = self.row(id, owner);
+                self.updated.store(true, Ordering::SeqCst);
+                json_response(StatusCode::OK, receipt)
+            }
+            1 => json_response(StatusCode::FORBIDDEN, Value::Null),
+            2 => json_response(StatusCode::SERVICE_UNAVAILABLE, Value::Null),
+            3 => json_response(StatusCode::NOT_FOUND, Value::Null),
+            _ => panic!("повторный или неожиданный PUT"),
+        }
+    }
+
+    /// Возвращает публичные поля текущего соединения без ключа.
+    fn row(&self, id: &str, owner: &str) -> Value {
+        let updated = owner == USER && self.updated.load(Ordering::SeqCst);
+        json!({
+            "uuid": id,
+            "provider": "zulip",
+            "status": if updated { "syncing" } else { "active" },
+            "project_id": PROJECT,
+            "owner_user_uuid": owner,
+            "disabled": false,
+            "settings": {
+                "server_url": if updated { URL } else { "https://old.fixture.test" },
+                "email": EMAIL,
+            },
+        })
+    }
+
+    /// Считает отдельные чтения обновлённого публичного статуса.
+    fn observe_read(&self, owner: &str) {
+        if owner == USER && self.updated.load(Ordering::SeqCst) {
+            self.refreshed.fetch_add(1, Ordering::SeqCst);
+        }
     }
 }
 
-/// Формирует снимок списка такого же вида, как публичный Workspace API.
-fn row(uuid: &str, status: &str, disabled: bool) -> Value {
-    json!({
-        "uuid": uuid, "project_id": PROJECT, "provider": "zulip",
-        "status": status, "disabled": disabled,
-        "settings": {"server_url": "https://zulip.example"}
-    })
+/// Открывает форму из строки внешнего подключения текущего профиля.
+fn open_editor(ui: &mut VisualTestContext, client: &Entity<Client>, edit: &'static str) {
+    until(
+        ui,
+        "доступна правка существующей связи",
+        |ui| {
+            page_state(ui, client).is_some_and(|(_, empty)| !empty)
+                && ui.debug_bounds(edit).is_some()
+        },
+    );
+    click(ui, edit);
+    until(
+        ui,
+        "доступен ввод нового ключа",
+        |ui| has_modal(ui, client) && ui.debug_bounds(KEY).is_some(),
+    );
 }
 
-/// Проверяет, что настоящий WSS-кадр уже зафиксирован в SQLite.
-fn committed(runtime: &RuntimeClient, owner: &OwnerContext, version: u64) -> bool {
-    let owner = owner.clone();
-    futures::executor::block_on(runtime.request(move |services| async move {
-        services
-            .sync
-            .cursor(&owner, workspace_core::messenger::SOURCE_ID)
-            .unwrap()
-            .is_some_and(|cursor| cursor.epoch_version >= version)
-    }))
-    .unwrap()
+/// Вводит полный синтетический набор данных с клавиатуры.
+fn fill_credentials(ui: &mut VisualTestContext, with_key: bool) {
+    for (selector, value) in [
+        ("profile-zulip-server-url", URL),
+        ("profile-zulip-email", EMAIL),
+    ] {
+        click(ui, selector);
+        ui.simulate_keystrokes("secondary-a");
+        ui.simulate_input(value);
+    }
+    if with_key {
+        click(ui, KEY);
+        ui.simulate_input(TEST_KEY);
+    }
 }
 
-/// Поднимает рабочее окно с тестовым HTTPS, готовым каталогом и двумя сохранёнными входами.
-fn open_window<'a>(
+/// Проверяет, что после закрытия или смены входа прежний ключ не позволяет отправить форму.
+fn expect_new_key(
+    ui: &mut VisualTestContext,
+    client: &Entity<Client>,
+    fixture: &Fixture,
+    step: &str,
+) {
+    let attempts = fixture.updates.load(Ordering::SeqCst);
+    fill_credentials(ui, false);
+    ui.update(|window, app| window.draw(app).clear());
+    click(ui, SAVE);
+    assert!(
+        has_modal(ui, client),
+        "{step}: недоступная кнопка не закрывает форму"
+    );
+    click(ui, KEY);
+    press_enter(ui);
+    assert!(
+        has_modal(ui, client),
+        "{step}: Enter в пустом поле не закрывает форму"
+    );
+    assert_eq!(
+        fixture.updates.load(Ordering::SeqCst),
+        attempts,
+        "{step}: сервер не должен получить PUT без нового ключа",
+    );
+}
+
+/// Проверяет живой модальный слой вместо координат прошлых кадров GPUI.
+fn has_modal(ui: &mut VisualTestContext, client: &Entity<Client>) -> bool {
+    ui.read(|app| client.read(app).right_panel.read(app).has_modal())
+}
+
+/// Читает текущее уведомление и состояние списка из видимой страницы Zulip.
+fn page_state(
+    ui: &mut VisualTestContext,
+    client: &Entity<Client>,
+) -> Option<(Option<&'static str>, bool)> {
+    ui.read(|app| profile::tested_zulip_page(client.read(app).right_panel.read(app), app))
+}
+
+/// Готовит сервер с удержанием первого PUT для проверки параллельной отправки.
+fn held_update_server() -> (Server, oneshot::Sender<()>) {
+    let (release, wait) = oneshot::channel();
+    let server = Server::serve(Received {
+        external_accounts: Some(Fixture {
+            release: Mutex::new(Some(wait)),
+            updates: AtomicUsize::new(0),
+            updated: AtomicBool::new(false),
+            refreshed: AtomicUsize::new(0),
+            unlink: None,
+        }),
+        ..Received::default()
+    });
+    (server, release)
+}
+
+/// Восстанавливает оба синтетических входа и открывает рабочее окно на A.
+fn open_workspace<'a>(
     cx: &'a mut TestAppContext,
-    profile: &std::path::Path,
     server: &Server,
-    zulip_connect_pilot: bool,
+    profile: &std::path::Path,
 ) -> (
+    RuntimeClient,
     Entity<Client>,
     &'a mut VisualTestContext,
-    RuntimeClient,
-    OwnerContext,
+    AccountId,
     AccountId,
 ) {
     cx.update(bind_keys);
-    let primary = saved_account(server, USER, Uuid::nil());
-    let other = saved_account(server, PEER, PEER.parse().unwrap());
-    let owner = primary.context.clone();
-    let other_id = other.context.account_id.clone();
-    JsonAccountStore::open(profile)
-        .unwrap()
-        .save(&other)
-        .unwrap();
-    let (runtime, events) = start_runtime(profile, primary);
+    let a = saved_account(server, USER, Uuid::nil());
+    let owner_a = a.context.account_id.clone();
+    let b = saved_account(server, PEER, PEER.parse().unwrap());
+    let owner_b = b.context.account_id.clone();
+    JsonAccountStore::open(profile).unwrap().save(&b).unwrap();
+    let (runtime, events) = start_runtime(profile, a);
     let (client, ui) = cx.add_window_view(|_, cx| {
         Client::new(
             Options {
-                active: Some(owner.account_id.clone()),
-                zulip_connect_pilot,
+                active: Some(owner_a.clone()),
                 ..Options::default()
             },
             runtime.clone(),
@@ -205,270 +239,189 @@ fn open_window<'a>(
     ui.simulate_resize(size(px(1440.), px(900.)));
     until(
         ui,
-        "каталог и WSS обоих аккаунтов готовы",
-        |ui| server.state.ready.load(Ordering::SeqCst) >= 2 && ui.debug_bounds(CHAT_ROW).is_some(),
-    );
-    // Готовность приходит через WSS. Курсор второго кадра подтверждает обработку начала потока.
-    server.state.external_accounts.as_ref().unwrap().emit(2);
-    until(
-        ui,
-        "стартовый WSS-кадр на диске",
-        |_| committed(&runtime, &owner, 2),
-    );
-    (client, ui, runtime, owner, other_id)
-}
-
-/// Открывает список через штатную кнопку аккаунта в рабочем окне.
-fn open_accounts(ui: &mut VisualTestContext) {
-    click(ui, "workspace-profile-trigger");
-    ui.run_until_parked();
-    click(ui, MENU);
-}
-
-/// Проверяет верхнюю страницу по живому стеку, где скрытый слой недоступен.
-fn displayed_page(
-    ui: &VisualTestContext,
-    client: &Entity<Client>,
-) -> Option<Entity<ExternalAccounts>> {
-    ui.read(|app| {
-        client
-            .read(app)
-            .right_panel
-            .read(app)
-            .tested_active_view::<ExternalAccounts>()
-    })
-}
-
-/// Сверяет IDs открытого снимка после завершённого запроса.
-fn page_has_rows(ui: &VisualTestContext, client: &Entity<Client>, expected: &[&str]) -> bool {
-    let ids = displayed_page(ui, client)
-        .and_then(|view| ui.read(|app| view.read(app).tested_idle_rows()));
-    ids.is_some_and(|ids| {
-        ids.len() == expected.len()
-            && ids
-                .iter()
-                .zip(expected)
-                .all(|(id, expected)| *id == expected.parse::<Uuid>().unwrap())
-    })
-}
-
-/// Проверяет предел одного GET, одну отложенную сверку и отсутствие загрузок скрытой страницы.
-#[gpui::test]
-fn external_accounts_realtime_coalesces_reads_and_preserves_page(cx: &mut TestAppContext) {
-    let clock = cx.background_executor.clone();
-    let server = Server::serve(Received {
-        external_accounts: Some(Fixture::new()),
-        ..Received::default()
-    });
-    let fixture = server.state.external_accounts.as_ref().unwrap();
-    let profile = tempfile::tempdir().unwrap();
-    let (client, ui, runtime, owner, _) = open_window(cx, profile.path(), &server, false);
-
-    open_accounts(ui);
-    until(ui, "первая страница открыта", |ui| {
-        ui.debug_bounds(FIRST_ROW).is_some()
-    });
-    click(ui, NEXT);
-    until(ui, "вторая страница открыта", |ui| {
-        ui.debug_bounds(SECOND_ROW).is_some()
-    });
-    assert_eq!(fixture.count(), 2);
-
-    let held = fixture.hold_next();
-    *fixture.second.lock().unwrap() = ("syncing", false);
-    fixture.emit(3);
-    until(
-        ui,
-        "WSS запустил сверку текущей страницы",
-        |_| {
-            clock.advance_clock(Duration::from_millis(300));
-            fixture.count() == 3
+        "оба входа доступны в рабочем окне",
+        |ui| {
+            server.state.ready.load(Ordering::SeqCst) >= 2
+                && ui.debug_bounds("workspace-profile-trigger").is_some()
         },
     );
+    (runtime, client, ui, owner_a, owner_b)
+}
 
-    *fixture.second.lock().unwrap() = ("active", true);
-    for version in 4..=19 {
-        fixture.emit(version);
+/// Открывает текущую страницу подключений обычным маршрутом профиля.
+fn open_connections(ui: &mut VisualTestContext) {
+    click(ui, "workspace-profile-trigger");
+    click(ui, "profile-external-accounts");
+}
+
+/// Передаёт штатное действие смены входа, когда модальный слой перехватил мышь.
+fn switch_with_open_editor(ui: &mut VisualTestContext, client: &Entity<Client>, owner: &AccountId) {
+    // Модальный слой перехватывает мышь. Доставляем событие смены входа через Shell.
+    ui.update(|_, app| {
+        client.update(app, |view, cx| {
+            let session = view
+                .shell
+                .accounts()
+                .iter()
+                .find(|row| row.session.owner.account_id == *owner)
+                .unwrap()
+                .session
+                .clone();
+            view.handle_action(ShellAction::SelectAccount(session), cx);
+        });
+    });
+    until(
+        ui,
+        "смена входа закрыла форму A",
+        |ui| !has_modal(ui, client),
+    );
+}
+
+/// Проводит обычный профиль через сохранение, сверку статуса и ошибки.
+#[gpui::test]
+fn profile_updates_existing_zulip_and_clears_credentials(cx: &mut TestAppContext) {
+    let (server, release) = held_update_server();
+    let fixture = server.state.external_accounts.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, client, ui, owner_a, owner_b) = open_workspace(cx, &server, profile.path());
+    open_connections(ui);
+    open_editor(ui, &client, EDIT_A);
+    expect_new_key(ui, &client, fixture, "первое открытие");
+    fill_credentials(ui, true);
+    ui.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string(CLIPBOARD.into())));
+    ui.simulate_keystrokes("secondary-a secondary-c");
+    assert!(
+        ui.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref()
+            == Some(CLIPBOARD),
+        "маскированное поле не должно копировать ключ",
+    );
+    click(ui, CANCEL);
+    open_editor(ui, &client, EDIT_A);
+    expect_new_key(ui, &client, fixture, "открытие после отмены");
+    fill_credentials(ui, true);
+    click(ui, SAVE);
+    until(
+        ui,
+        "сервер удерживает первый PUT",
+        |ui| {
+            fixture.updates.load(Ordering::SeqCst) == 1
+                && ui.debug_bounds("profile-zulip-saving").is_some()
+        },
+    );
+    click(ui, SAVE);
+    release.send(()).unwrap();
+    until(
+        ui,
+        "сохранение и новое чтение статуса подтверждены",
+        |ui| {
+            page_state(ui, &client) == Some((Some("profile-zulip-saved"), false))
+                && ui.debug_bounds("profile-zulip-status-syncing").is_some()
+                && fixture.refreshed.load(Ordering::SeqCst) > 0
+        },
+    );
+    assert_eq!(fixture.updates.load(Ordering::SeqCst), 1);
+
+    open_editor(ui, &client, EDIT_A);
+    expect_new_key(ui, &client, fixture, "открытие после успешного сохранения");
+    fill_credentials(ui, true);
+    switch_with_open_editor(ui, &client, &owner_b);
+    open_connections(ui);
+    open_editor(ui, &client, EDIT_B);
+    expect_new_key(ui, &client, fixture, "открытие для другого владельца");
+    click(ui, CANCEL);
+    click_account(&client, ui, &owner_a);
+    open_connections(ui);
+
+    for (count, result) in [
+        (2, "profile-zulip-forbidden"),
+        (3, "profile-zulip-outcome-unknown"),
+        (4, "profile-zulip-not-found"),
+    ] {
+        open_editor(ui, &client, EDIT_A);
+        let prior_reads = fixture.refreshed.load(Ordering::SeqCst);
+        fill_credentials(ui, true);
+        click(ui, SAVE);
+        until(
+            ui,
+            "ошибка показана без подтверждения сохранения",
+            |ui| {
+                if count == 2 {
+                    has_modal(ui, &client) && ui.debug_bounds(result).is_some()
+                } else {
+                    !has_modal(ui, &client)
+                        && page_state(ui, &client).is_some_and(|(notice, _)| notice == Some(result))
+                }
+            },
+        );
+        assert_ne!(
+            page_state(ui, &client).and_then(|(notice, _)| notice),
+            Some("profile-zulip-saved")
+        );
+        assert_eq!(fixture.updates.load(Ordering::SeqCst), count);
+        if has_modal(ui, &client) {
+            click(ui, CANCEL);
+        }
+        if count >= 3 {
+            until(
+                ui,
+                "после ошибки перечитан статус",
+                |_| fixture.refreshed.load(Ordering::SeqCst) > prior_reads,
+            );
+        }
     }
     until(
         ui,
-        "пачка событий уже зафиксирована",
-        |_| committed(&runtime, &owner, 19),
+        "после 404 список больше не предлагает правку исчезнувшей связи",
+        |ui| page_state(ui, &client) == Some((Some("profile-zulip-not-found"), true)),
     );
-    click(ui, REFRESH);
-    clock.advance_clock(Duration::from_millis(600));
-    ui.run_until_parked();
-    assert_eq!(
-        fixture.count(),
-        3,
-        "пока GET не закончен, новая сверка не начинается"
-    );
-    held.send(()).unwrap();
-    until(
-        ui,
-        "последняя сверка показала отключение",
-        |ui| {
-            clock.advance_clock(Duration::from_millis(300));
-            ui.debug_bounds("desktop.externalAccounts.disabled")
-                .is_some()
-        },
-    );
-    assert!(ui.debug_bounds(SECOND_ROW).is_some());
-    let marker = Some(FIRST.parse().unwrap());
-    assert_eq!(
-        *fixture.requests.lock().unwrap(),
-        [(USER, None), (USER, marker), (USER, marker), (USER, marker)]
-    );
-
-    click(ui, "workspace-profile-trigger");
-    ui.run_until_parked();
-    assert!(displayed_page(ui, &client).is_none());
-    fixture.emit(20);
-    until(
-        ui,
-        "кадр прошёл во время скрытия",
-        |_| committed(&runtime, &owner, 20),
-    );
-    clock.advance_clock(Duration::from_millis(600));
-    ui.run_until_parked();
-    assert_eq!(fixture.count(), 4);
-
-    click(ui, "workspace-profile-trigger");
-    until(
-        ui,
-        "возврат сверил ту же страницу",
-        |ui| fixture.count() == 5 && page_has_rows(ui, &client, &[SECOND]),
-    );
-    assert_eq!(
-        fixture.requests.lock().unwrap().last(),
-        Some(&(USER, marker))
-    );
-
-    click(ui, REFRESH);
-    until(
-        ui,
-        "ручное обновление сохранило страницу",
-        |ui| fixture.count() == 6 && page_has_rows(ui, &client, &[SECOND]),
-    );
-    assert_eq!(
-        fixture.requests.lock().unwrap().last(),
-        Some(&(USER, marker))
-    );
-
-    fixture.rejected_marker.store(true, Ordering::SeqCst);
-    fixture.emit(21);
-    until(
-        ui,
-        "отклонённый маркер заменён первой страницей",
-        |ui| {
-            clock.advance_clock(Duration::from_millis(300));
-            page_has_rows(ui, &client, &[FIRST])
-        },
-    );
-    assert_eq!(
-        &fixture.requests.lock().unwrap()[6..],
-        &[(USER, marker), (USER, None)]
-    );
-    click(ui, "profile-back");
-    ui.run_until_parked();
-    assert!(displayed_page(ui, &client).is_none());
-    fixture.emit(22);
-    until(
-        ui,
-        "кадр прошёл после возврата в профиль",
-        |_| committed(&runtime, &owner, 22),
-    );
-    clock.advance_clock(Duration::from_millis(600));
-    ui.run_until_parked();
-    assert_eq!(fixture.count(), 8);
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean
     );
 }
 
-/// Проверяет изоляцию позднего ответа, потерю прав и пустой список после ручного повтора.
+/// Удерживает PUT при смене входа и проверяет повторную отправку из нового окна профиля A.
 #[gpui::test]
-fn external_accounts_drops_old_owner_and_handles_access_errors(cx: &mut TestAppContext) {
-    let server = Server::serve(Received {
-        external_accounts: Some(Fixture::new()),
-        ..Received::default()
-    });
+fn profile_does_not_repeat_zulip_update_after_switching_accounts(cx: &mut TestAppContext) {
+    let (server, release) = held_update_server();
     let fixture = server.state.external_accounts.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
-    let (client, ui, runtime, _, other) = open_window(cx, profile.path(), &server, false);
-
-    let held = fixture.hold_next();
-    open_accounts(ui);
+    let (runtime, client, ui, owner_a, owner_b) = open_workspace(cx, &server, profile.path());
+    open_connections(ui);
+    open_editor(ui, &client, EDIT_A);
+    fill_credentials(ui, true);
+    click(ui, SAVE);
     until(
         ui,
-        "ответ A ожидает закрытия страницы",
-        |_| fixture.count() == 1,
-    );
-    click_account(&client, ui, &other);
-    assert!(displayed_page(ui, &client).is_none());
-    open_accounts(ui);
-    until(
-        ui,
-        "видно только подключение B",
-        |ui| ui.debug_bounds(OTHER_ROW).is_some(),
-    );
-    let _ = held.send(());
-    ui.run_until_parked();
-    assert!(page_has_rows(ui, &client, &[OTHER]));
-
-    *fixture.response.lock().unwrap() = StatusCode::SERVICE_UNAVAILABLE;
-    click(ui, REFRESH);
-    until(
-        ui,
-        "временный сбой оставил последнюю страницу",
-        |ui| {
-            ui.debug_bounds("desktop.externalAccounts.unavailable")
-                .is_some()
-        },
-    );
-    assert!(page_has_rows(ui, &client, &[OTHER]));
-
-    *fixture.response.lock().unwrap() = StatusCode::FORBIDDEN;
-    click(ui, "profile-external-accounts-retry");
-    until(
-        ui,
-        "отказ в доступе убрал прошлый снимок",
-        |ui| {
-            ui.debug_bounds("desktop.externalAccounts.forbidden")
-                .is_some()
-        },
-    );
-    assert!(page_has_rows(ui, &client, &[]));
-
-    *fixture.response.lock().unwrap() = StatusCode::NOT_IMPLEMENTED;
-    click(ui, "profile-external-accounts-retry");
-    until(
-        ui,
-        "несовместимость выделена отдельно от отказа в доступе",
-        |ui| {
-            ui.debug_bounds("desktop.externalAccounts.unsupported")
-                .is_some()
-        },
+        "сервер удерживает PUT исходной формы A",
+        |_| fixture.updates.load(Ordering::SeqCst) == 1,
     );
 
-    *fixture.response.lock().unwrap() = StatusCode::OK;
-    fixture.empty.store(true, Ordering::SeqCst);
-    click(ui, "profile-external-accounts-retry");
+    switch_with_open_editor(ui, &client, &owner_b);
+    click_account(&client, ui, &owner_a);
+    open_connections(ui);
+    open_editor(ui, &client, EDIT_A);
+    fill_credentials(ui, true);
+    click(ui, SAVE);
     until(
         ui,
-        "доступный пустой список показан после повтора",
-        |ui| ui.debug_bounds("profile-external-accounts-empty").is_some(),
+        "в новой форме видна уже выполняемая запись",
+        |ui| ui.debug_bounds("profile-zulip-already-updating").is_some(),
     );
-    click(ui, "profile-back");
-    ui.run_until_parked();
-    assert!(ui.debug_bounds("profile-root-page").is_some());
-    press_enter(ui);
+    assert_eq!(
+        fixture.updates.load(Ordering::SeqCst),
+        1,
+        "другая форма не может повторить старый PUT по тому же UUID",
+    );
+
+    release.send(()).unwrap();
     until(
         ui,
-        "фокус вернулся к строке и открыл её клавиатурой",
-        |ui| displayed_page(ui, &client).is_some(),
+        "первый PUT завершил сверку статуса",
+        |_| fixture.refreshed.load(Ordering::SeqCst) == 1,
     );
+    assert_eq!(fixture.updates.load(Ordering::SeqCst), 1);
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean

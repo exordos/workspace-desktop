@@ -208,6 +208,39 @@ impl ActivityMessages {
                 self.invalidate_count();
                 cx.notify();
             }
+            SyncChange::HistoryMessageStarChanged {
+                message_id,
+                starred,
+            } => {
+                if self.address.as_ref().is_some_and(|address| {
+                    address.page == ActivityPage::Marked
+                        && address.session.owner == update.context
+                        && address.session.generation == update.generation
+                }) {
+                    // Ответ, запущенный до события, может содержать уже снятую отметку.
+                    self.invalidate_loading();
+                    if !starred {
+                        self.collection
+                            .messages
+                            .retain(|message| message.id != message_id);
+                    }
+                    self.page_dirty = true;
+                    self.schedule_revalidation(cx);
+                    cx.notify();
+                }
+                return;
+            }
+            SyncChange::StarredActivityChanged => {
+                if self
+                    .address
+                    .as_ref()
+                    .is_some_and(|address| address.page == ActivityPage::Marked)
+                {
+                    self.page_dirty = true;
+                    self.schedule_revalidation(cx);
+                }
+                return;
+            }
             SyncChange::HistoryMessageCreated { .. }
             | SyncChange::HistoryMessageChanged { .. }
             | SyncChange::ActivityChanged
@@ -225,7 +258,22 @@ impl ActivityMessages {
         self.schedule_revalidation(cx);
     }
 
-    /// Прерывает приём ответа, начатого до отзыва доступа.
+    /// Проверяет наличие строки после завершения чтения списка отметок в тестовом окне.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(in crate::gpui_client) fn tested_marked_contains(&self, id: Uuid) -> Option<bool> {
+        (self.address.as_ref()?.page == ActivityPage::Marked
+            && self.loading.is_none()
+            && self.failed.is_none()
+            && !self.page_dirty)
+            .then(|| {
+                self.collection
+                    .messages
+                    .iter()
+                    .any(|message| message.id == id)
+            })
+    }
+
+    /// Прерывает приём ответа, начатого до изменения доступа или отметки.
     fn invalidate_loading(&mut self) {
         self.request = self.request.wrapping_add(1);
         self.loading = None;

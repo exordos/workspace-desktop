@@ -40,7 +40,10 @@
               <File Id="DesktopExe" Source="$(var.Executable)" Name="workspace-desktop.exe">
                 <!-- Ярлык в меню «Пуск» берёт значок из DesktopExe. -->
                 <Shortcut Id="StartMenuShortcut" Directory="ProgramMenuFolder"
-                          Name="Workspace Desktop" Advertise="no" WorkingDirectory="INSTALLFOLDER" />
+                          Name="Workspace Desktop" Advertise="no" WorkingDirectory="INSTALLFOLDER">
+                  <!-- Этот же идентификатор использует Windows-адаптер уведомлений. -->
+                  <ShortcutProperty Key="System.AppUserModel.ID" Value="Exordos.WorkspaceDesktop" />
+                </Shortcut>
               </File>
               <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
               <RemoveFolder Id="RemoveLocalPrograms" Directory="LocalPrograms" On="uninstall" />

@@ -1,7 +1,7 @@
 //! Хранит серверные признаки чтения отдельно от тел и краёв истории.
 //! Сначала описана запись событий, затем сверка окна и подтверждённой границы.
 
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{
@@ -107,22 +107,67 @@ pub(in crate::storage) fn apply_read_event(
         return Ok(Vec::new());
     }
     let revision = advance(connection, owner, false)?;
+    // Для сигнала чтения достаточно размещения. История может ещё не иметь времени и тела.
+    let mut placement = connection.prepare_cached(
+        "SELECT message.stream_id, message.topic_id, flags.is_read
+         FROM sync_messages AS message
+         LEFT JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+         WHERE message.account_id = ?1 AND message.server = ?2 AND message.organization_id = ?3
+           AND message.project_id = ?4 AND message.user_id = ?5 AND message.message_id = ?6
+           AND message.stream_id IS NOT NULL AND message.topic_id IS NOT NULL",
+    )?;
     let mut scopes = std::collections::HashSet::new();
     for &(id, read) in flags {
-        if message_revision(connection, owner, &id.to_string())?.deleted {
+        let message_id = id.to_string();
+        if message_revision(connection, owner, &message_id)?.deleted {
             continue;
         }
-        let current = history_message(connection, owner, id)?;
-        if let Some(message) = &current
-            && scope.is_some_and(|scope| !contains(scope, message))
+        let current = placement
+            .query_row(
+                params![
+                    owner.account_id.0,
+                    owner.server,
+                    owner.organization_id,
+                    owner.project_id,
+                    owner.user_id,
+                    message_id
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<bool>>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+            .map(|(stream, topic, previous)| {
+                let stream_id =
+                    Uuid::parse_str(&stream).map_err(|_| StorageError::InvalidHistoryPage)?;
+                let topic_id =
+                    Uuid::parse_str(&topic).map_err(|_| StorageError::InvalidHistoryPage)?;
+                Ok::<_, StorageError>((
+                    HistoryScope {
+                        stream_id,
+                        topic_id: Some(topic_id),
+                    },
+                    previous,
+                ))
+            })
+            .transpose()?;
+        if let Some((address, _)) = current
+            && scope.is_some_and(|scope| {
+                scope.stream_id != address.stream_id
+                    || scope.topic_id.is_some() && scope.topic_id != address.topic_id
+            })
         {
             continue;
         }
         write_read(connection, owner, id, read, revision, None)?;
-        if let Some(message) = current
-            && message.read != Some(read)
+        if let Some((address, previous)) = current
+            && previous != Some(read)
         {
-            scopes.insert(message_scope(&message));
+            scopes.insert(address);
         }
     }
     let mut scopes: Vec<_> = scopes.into_iter().collect();
@@ -272,6 +317,81 @@ impl Storage {
         )?;
         transaction.commit()?;
         Ok(changed != 0)
+    }
+
+    /// Сверяет точные размещения из баннера без открытого окна истории.
+    pub(crate) fn save_notification_read(
+        &self,
+        owner: &OwnerContext,
+        scope: HistoryScope,
+        before: HistoryReadFence,
+        messages: &[HistoryReadRow],
+    ) -> Result<bool, StorageError> {
+        let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if read_state(&transaction, owner)?.generation != before.generation {
+            return Ok(false);
+        }
+        let revision = advance(&transaction, owner, false)?;
+        let mut changed = false;
+        {
+            // Для старого события достаточно точного размещения и сохранённой цели уведомления.
+            // Когда время известно, сверяем и его, чтобы не принять ответ для другой записи.
+            let mut matching = transaction.prepare_cached(
+                "SELECT flags.is_read
+                 FROM messenger_notification_targets AS target
+                 JOIN sync_messages AS message USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 LEFT JOIN history_read_flags AS flags USING (account_id, server, organization_id, project_id, user_id, message_id)
+                 WHERE target.account_id = ?1 AND target.server = ?2 AND target.organization_id = ?3
+                   AND target.project_id = ?4 AND target.user_id = ?5 AND target.message_id = ?6
+                   AND target.conversation_id = ?7 AND target.topic_id IS ?8
+                   AND message.stream_id = ?9 AND message.topic_id = ?10
+                   AND (message.created_at IS NULL OR message.created_at = ?11)",
+            )?;
+            let stream = scope.stream_id.to_string();
+            let topic = scope.topic_id.map(|id| id.to_string());
+            for row in messages {
+                let (Some(read), Some(row_topic)) = (row.read, row.scope.topic_id) else {
+                    continue;
+                };
+                if row.scope.stream_id != scope.stream_id
+                    || scope.topic_id.is_some_and(|topic| topic != row_topic)
+                {
+                    continue;
+                }
+                let current = matching
+                    .query_row(
+                        params![
+                            owner.account_id.0,
+                            owner.server,
+                            owner.organization_id,
+                            owner.project_id,
+                            owner.user_id,
+                            row.id.to_string(),
+                            stream,
+                            topic,
+                            row.scope.stream_id.to_string(),
+                            row_topic.to_string(),
+                            row.created_at.as_str(),
+                        ],
+                        |row| row.get::<_, Option<bool>>(0),
+                    )
+                    .optional()?;
+                if let Some(current) = current {
+                    let accepted = write_read(
+                        &transaction,
+                        owner,
+                        row.id,
+                        read,
+                        revision,
+                        Some(before.revision),
+                    )?;
+                    changed |= accepted && current != row.read;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(changed)
     }
 
     /// Снимает список строк для сверки вместе с версией открытого окна перед сетью.

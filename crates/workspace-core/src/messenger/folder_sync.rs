@@ -1,7 +1,11 @@
 //! Собирает представление папок из одного снимка SQLite.
 //! После догонки журнала сверяет помеченные папки и каталог активного аккаунта.
 
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use tokio::{sync::watch, time::sleep};
 use uuid::Uuid;
@@ -22,6 +26,25 @@ use super::{
 const BATCH_DELAY: Duration = Duration::from_millis(150);
 const INITIAL_RETRY: Duration = Duration::from_secs(1);
 const MAX_RETRY: Duration = Duration::from_secs(30);
+
+/// Хранит сбой текущего входа и будит его сверку по ручному запросу.
+#[derive(Default)]
+pub(super) struct RefreshState {
+    failed: Mutex<HashMap<OwnerContext, SessionGeneration>>, // Последний сбой сверки каждого профиля.
+    retries: Mutex<HashMap<OwnerContext, watch::Sender<()>>>, // Ручные повторы активных профилей.
+}
+
+impl RefreshState {
+    /// Возвращает канал ручного повтора исходного профиля.
+    fn retry_signal(&self, owner: &OwnerContext) -> watch::Sender<()> {
+        self.retries
+            .lock()
+            .unwrap()
+            .entry(owner.clone())
+            .or_default()
+            .clone()
+    }
+}
 
 /// Данные папок и доступных чатов одного входа, прочитанные вместе.
 #[derive(Debug)]
@@ -131,7 +154,32 @@ impl Folders {
         self.storage.folder_changes()
     }
 
-    /// Запрашивает полную серверную сверку после подключения или ошибки.
+    /// Проверяет, завершился ли последний запрос сверки ошибкой в этом входе.
+    pub fn refresh_failed(&self, owner: &OwnerContext, generation: SessionGeneration) -> bool {
+        self.refresh.failed.lock().unwrap().get(owner) == Some(&generation)
+    }
+
+    /// Обновляет ошибку в том же входе и уведомляет читателей сохранённого снимка.
+    fn update_refresh_failure(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        failed: bool,
+    ) {
+        let changed = {
+            let mut failures = self.refresh.failed.lock().unwrap();
+            if failed {
+                failures.insert(owner.clone(), generation) != Some(generation)
+            } else {
+                failures.remove(owner).is_some()
+            }
+        };
+        if changed {
+            self.storage.notify_folder_change();
+        }
+    }
+
+    /// Запрашивает полную серверную сверку из интерфейса или после сомнительной команды.
     pub fn retry(
         &self,
         auth: &Auth,
@@ -139,7 +187,10 @@ impl Folders {
         generation: SessionGeneration,
     ) -> Result<(), FolderError> {
         auth.with_active_generation(owner, generation, || {
-            self.storage.request_folder_refresh(owner, None)
+            self.storage.request_folder_refresh(owner, None)?;
+            self.update_refresh_failure(owner, generation, false);
+            self.refresh.retry_signal(owner).send_replace(());
+            Ok::<_, StorageError>(())
         })??;
         Ok(())
     }
@@ -156,6 +207,7 @@ pub(super) async fn run(
     let catalog = source.catalog(sync.storage().clone());
     let auth = sync.auth();
     let mut changes = folders.subscribe();
+    let mut retries = folders.refresh.retry_signal(&session.context).subscribe();
     let mut refresh_on_start = true;
     let mut retry_delay = INITIAL_RETRY;
     loop {
@@ -168,6 +220,7 @@ pub(super) async fn run(
             continue;
         }
         changes.borrow_and_update();
+        retries.borrow_and_update();
         let (folders_result, catalog_result) = tokio::select! {
             biased;
             result = ready.changed() => {
@@ -182,6 +235,13 @@ pub(super) async fn run(
             } => result,
         };
 
+        let _ = auth.with_active_generation(&session.context, session.generation, || {
+            folders.update_refresh_failure(
+                &session.context,
+                session.generation,
+                folders_result.is_err(),
+            );
+        });
         let folders_result =
             folders_result.inspect_err(|error| log::warn!("Не удалось сверить папки: {error}"));
         let catalog_result = catalog_result
@@ -200,6 +260,7 @@ pub(super) async fn run(
         };
         tokio::select! {
             result = ready.changed() => if result.is_err() { return; },
+            result = retries.changed() => if result.is_err() { return; },
             result = changes.changed(), if pause.is_none() => if result.is_err() { return; },
             () = sleep(pause.unwrap_or_default()), if pause.is_some() => {}
         }
@@ -215,7 +276,9 @@ async fn refresh_folders(
 ) -> Result<bool, FolderError> {
     let owner = &session.context;
     if *refresh_on_start {
-        folders.retry(auth, owner, session.generation)?;
+        auth.with_active_generation(owner, session.generation, || {
+            folders.storage.request_folder_refresh(owner, None)
+        })??;
         *refresh_on_start = false;
     }
     let Some(plan) = folders.storage.folder_refresh_plan(owner)? else {

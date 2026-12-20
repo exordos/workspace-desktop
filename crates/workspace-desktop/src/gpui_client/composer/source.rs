@@ -10,10 +10,10 @@ use workspace_core::{
         encryption::{EncryptionActivation, EncryptionError, fragments::FragmentMessageError},
         message_actions::MessageTarget,
         quote::SourceCheckError,
-        send::{DirectSendError, PlainSendTarget, SendError},
+        send::{DirectSendError, PlainSendTarget, PreparedPoll, SendError},
     },
     runtime::SourceError,
-    storage::{DraftAccess, DraftScope, PlaintextDraft},
+    storage::{DraftAccess, DraftScope, HistoryMessage, PlaintextDraft},
 };
 
 use super::Submission;
@@ -95,11 +95,19 @@ pub(in crate::gpui_client) enum QueueWriteOutcome {
 
 /// Возвращает результат записи с адресом разговора, для которого её запустили.
 type Save = Arc<dyn Fn(Submission) -> BoxFuture<'static, ConversationReply<QueueWriteOutcome>>>;
+/// Отправляет неизменный снимок опроса под адресом и поколением исходной темы.
+type PollSend = Arc<
+    dyn Fn(
+        ConversationAddress,
+        PreparedPoll,
+    ) -> BoxFuture<'static, ConversationReply<Result<HistoryMessage, SendError>>>,
+>;
 
 /// Запускает операции отправки; в рабочем окне обе выполняет RuntimeClient.
 pub(in crate::gpui_client) struct SendSource {
     pub resolve: Resolve, // Проверяет, куда можно отправить обычный текст.
     pub save: Save,       // Сохраняет конкретный снимок отправки в очередь.
+    pub poll: PollSend,   // Отправляет только подтверждённый простой опрос.
 }
 
 impl SendSource {
@@ -110,6 +118,7 @@ impl SendSource {
         activation: Option<EncryptionActivation>,
     ) -> Self {
         let worker = runtime.clone();
+        let poll_worker = runtime.clone();
         let resolve_activation = activation.clone();
         Self {
             resolve: Arc::new(move |address, op_id| {
@@ -343,6 +352,36 @@ impl SendSource {
                     ConversationReply {
                         address: reply.address,
                         value: outcome,
+                    }
+                })
+            }),
+            poll: Arc::new(move |address, snapshot| {
+                let worker = poll_worker.clone();
+                Box::pin(async move {
+                    let reply = worker
+                        .conversation(address, move |services, address| async move {
+                            if snapshot.stream_id() != address.route.scope.stream_id
+                                || address.route.scope.topic_id != Some(snapshot.topic_id())
+                            {
+                                return Err(SendError::InvalidInput);
+                            }
+                            services
+                                .messenger
+                                .post_prepared_poll(
+                                    &services.sync,
+                                    &address.route.owner,
+                                    address.generation,
+                                    &snapshot,
+                                )
+                                .await
+                        })
+                        .await;
+                    ConversationReply {
+                        address: reply.address,
+                        value: reply
+                            .value
+                            .map_err(|_| SendError::Unknown)
+                            .and_then(|value| value),
                     }
                 })
             }),

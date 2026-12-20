@@ -464,6 +464,9 @@ fn render_reference_line(
                     let language = controls.language;
                     let item = item
                         .id(("history-protected-inline", range.start))
+                        .debug_selector(|| {
+                            format!("history-protected-inline-{row}-{}", range.start)
+                        })
                         .when(!is_time, |item| item.text_color(palette.accent))
                         .when(is_time, |item| {
                             let source = source.clone();

@@ -187,10 +187,10 @@ fn can_check_result(ui: &VisualTestContext, client: &Entity<Client>) -> bool {
 fn connects_zulip_once_from_profile_and_updates_status(cx: &mut TestAppContext) {
     let clock = cx.background_executor.clone();
     let server = Server::serve(Received {
-        external_accounts: Some(Fixture::scenario(StatusCode::CREATED)),
+        zulip_pilot: Some(Fixture::scenario(StatusCode::CREATED)),
         ..Received::default()
     });
-    let wire = server.state.external_accounts.as_ref().unwrap();
+    let wire = server.state.zulip_pilot.as_ref().unwrap();
     let fixture = wire.connect.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let (client, ui, runtime, _, _) = open_window(cx, profile.path(), &server, true);
@@ -240,7 +240,7 @@ fn connects_zulip_once_from_profile_and_updates_status(cx: &mut TestAppContext) 
         "список перечитал статус new",
         |ui| {
             clock.advance_clock(Duration::from_millis(300));
-            ui.debug_bounds("desktop.externalAccounts.new").is_some()
+            ui.debug_bounds("profile-zulip-status-new").is_some()
         },
     );
 
@@ -252,7 +252,7 @@ fn connects_zulip_once_from_profile_and_updates_status(cx: &mut TestAppContext) 
         "событие перечитало строку как active",
         |ui| {
             clock.advance_clock(Duration::from_millis(300));
-            ui.debug_bounds("desktop.externalAccounts.active").is_some()
+            ui.debug_bounds("profile-zulip-status-active").is_some()
         },
     );
     assert!(page_has_rows(ui, &client, &[&id]));
@@ -280,12 +280,12 @@ fn wait_for_empty_list(ui: &mut VisualTestContext, client: &Entity<Client>) {
 #[gpui::test]
 fn zulip_connect_forbidden_keeps_form_and_returns_focus(cx: &mut TestAppContext) {
     let server = Server::serve(Received {
-        external_accounts: Some(Fixture::scenario(StatusCode::FORBIDDEN)),
+        zulip_pilot: Some(Fixture::scenario(StatusCode::FORBIDDEN)),
         ..Received::default()
     });
     let fixture = server
         .state
-        .external_accounts
+        .zulip_pilot
         .as_ref()
         .unwrap()
         .connect
@@ -332,12 +332,12 @@ fn zulip_connect_forbidden_keeps_form_and_returns_focus(cx: &mut TestAppContext)
 #[gpui::test]
 fn zulip_unknown_result_survives_switch_and_reconciles_from_profile(cx: &mut TestAppContext) {
     let server = Server::serve(Received {
-        external_accounts: Some(Fixture::scenario(StatusCode::SERVICE_UNAVAILABLE)),
+        zulip_pilot: Some(Fixture::scenario(StatusCode::SERVICE_UNAVAILABLE)),
         ..Received::default()
     });
     let fixture = server
         .state
-        .external_accounts
+        .zulip_pilot
         .as_ref()
         .unwrap()
         .connect
@@ -421,12 +421,12 @@ fn zulip_unknown_result_survives_switch_and_reconciles_from_profile(cx: &mut Tes
 #[gpui::test]
 fn zulip_connect_requires_confirmed_list_access(cx: &mut TestAppContext) {
     let server = Server::serve(Received {
-        external_accounts: Some(Fixture::scenario(StatusCode::CREATED)),
+        zulip_pilot: Some(Fixture::scenario(StatusCode::CREATED)),
         ..Received::default()
     });
     let fixture = server
         .state
-        .external_accounts
+        .zulip_pilot
         .as_ref()
         .unwrap()
         .connect

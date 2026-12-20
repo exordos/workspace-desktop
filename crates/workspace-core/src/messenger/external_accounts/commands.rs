@@ -17,10 +17,7 @@ use crate::{
     sync::Sync,
 };
 
-use super::{
-    MAX_BYTES, PAGE_LIMIT, ReadGates, WireAccount, decode_page, decode_provider_page,
-    public_account,
-};
+use super::{MAX_BYTES, PAGE_LIMIT, ReadGates, WireAccount, decode_page, decode_provider_page};
 use crate::messenger::{
     MessengerSource,
     rest::{RestClient, read_bounded_body},
@@ -350,7 +347,8 @@ impl Command {
             }
             if response.status() == StatusCode::CREATED
                 && let Ok(Some(body)) = read_bounded_body(response, MAX_BYTES).await
-                && let Ok(provider_id) = confirmed_provider(&body, &self.owner, submitted_id)
+                && let Ok(provider_id) =
+                    confirmed_provider(&body, &self.owner, self.generation, submitted_id)
             {
                 return self.accept(attempt, provider_id).await;
             }
@@ -390,8 +388,14 @@ impl Command {
             return Err(ZulipConnectError::Unsupported);
         }
         let body = response.body.ok_or(ZulipConnectError::Temporary)?;
-        let (accounts, _) = decode_page(&body, &self.owner, None, response.pagination_marker)
-            .map_err(|_| ZulipConnectError::Temporary)?;
+        let (accounts, _) = decode_page(
+            &body,
+            &self.owner,
+            self.generation,
+            None,
+            response.pagination_marker,
+        )
+        .map_err(|_| ZulipConnectError::Temporary)?;
         if accounts.len() > 1 {
             return Err(ZulipConnectError::Temporary);
         }
@@ -460,7 +464,7 @@ impl Command {
             }
             if let Some(body) = response.body
                 && let Ok(provider_id) =
-                    confirmed_provider(&body, &self.owner, attempt.submitted_id)
+                    confirmed_provider(&body, &self.owner, self.generation, attempt.submitted_id)
             {
                 return self.accept(attempt, provider_id).await;
             }
@@ -502,6 +506,7 @@ impl Command {
             && decode_provider_page(
                 &body,
                 &self.owner,
+                self.generation,
                 None,
                 response.pagination_marker,
                 Some(provider_id),
@@ -559,12 +564,13 @@ fn read_rejection(status: StatusCode) -> Option<ZulipConnectError> {
 fn confirmed_provider(
     body: &[u8],
     owner: &OwnerContext,
+    generation: SessionGeneration,
     submitted_id: Uuid,
 ) -> Result<Option<Uuid>, SourceError> {
     let row: WireAccount =
         serde_json::from_slice(body).map_err(|_| SourceError::InvalidResponse)?;
     let provider_id = row.provider_uuid.filter(|id| !id.is_nil());
-    if public_account(row, owner)?.id != submitted_id {
+    if row.into_public(owner, generation)?.id != submitted_id {
         return Err(SourceError::InvalidResponse);
     }
     Ok(provider_id)

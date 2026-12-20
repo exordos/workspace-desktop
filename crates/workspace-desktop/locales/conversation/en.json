@@ -48,6 +48,7 @@
   "desktop.conversation.details.couldNotUpdateNotifications": "Could not update notifications",
   "desktop.conversation.details.couldNotUpdateTheTopic": "Could not update the topic",
   "desktop.conversation.details.loading": "Loading info…",
+  "desktop.conversation.details.memberDirectFailed": "Could not open the chat. Try again.",
   "desktop.conversation.details.profileUnavailable": "Profile unavailable",
   "desktop.conversation.details.unsupported": "Info for this conversation is unavailable",
   "desktop.conversation.encryptedChannel.couldNotConfirmChannelCreation": "Could not confirm channel creation",

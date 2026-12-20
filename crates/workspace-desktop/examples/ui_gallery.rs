@@ -1,5 +1,7 @@
 //! Запускает галерею компонентов, иконок, почты или выбора эмодзи.
 
+#[path = "calendar_gallery/mod.rs"]
+mod calendar_gallery;
 mod emoji_gallery;
 #[cfg(target_os = "macos")]
 mod gallery;
@@ -19,6 +21,10 @@ fn main() {
     }
     if std::env::args().any(|argument| argument == "--mail") {
         mail_gallery::run();
+        return;
+    }
+    if std::env::args().any(|argument| argument == "--calendar") {
+        calendar_gallery::run();
         return;
     }
     #[cfg(target_os = "macos")]

@@ -25,16 +25,22 @@ pub(super) mod stickers;
 mod summary_settings;
 mod upload;
 
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    future::{Future, poll_fn},
+    pin::pin,
+    task::Poll,
+};
 
 use futures::StreamExt;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    context::OwnerContext,
+    auth::Auth,
+    context::{OwnerContext, SessionGeneration},
     directory::normalize_avatar_reference,
     mail,
     runtime::SourceError,
@@ -47,6 +53,7 @@ use crate::{
     workspace_direct::{WorkspaceRoute, https_origin},
 };
 
+use super::OrganizationSettings;
 use super::catalog::CatalogCounts;
 use super::details::{DetailsError, SidebarChange, StreamNotificationMode, TopicNotificationMode};
 use super::history::OpenHistoryError;
@@ -76,6 +83,7 @@ pub(super) struct RestClient {
 pub(super) struct BoundedPageResponse {
     pub(super) status: StatusCode,                // HTTP-статус ответа.
     pub(super) pagination_marker: Option<String>, // Маркер следующей страницы, если сервер его прислал.
+    pub(super) pagination_limit: Option<String>,  // Фактический лимит страницы из заголовка.
     pub(super) body: Option<Vec<u8>>, // None означает не-200 ответ или превышение лимита.
 }
 
@@ -92,6 +100,10 @@ async fn read_bounded_response(
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| SourceError::InvalidResponse)?;
+    let pagination_limit = response
+        .headers()
+        .get("X-Pagination-Limit")
+        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let body = if status == StatusCode::OK {
         read_bounded_body(response, max_bytes).await?
     } else {
@@ -100,6 +112,7 @@ async fn read_bounded_response(
     Ok(BoundedPageResponse {
         status,
         pagination_marker,
+        pagination_limit,
         body,
     })
 }
@@ -266,6 +279,63 @@ impl RestClient {
             .ok_or(SendError::Unknown)
     }
 
+    /// Выполняет один POST исходного снимка опроса и сверяет автора и точную тему.
+    pub(super) async fn post_poll(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        token: &str,
+        snapshot: &super::send::PreparedPoll,
+    ) -> Result<HistoryMessage, SendError> {
+        let mut url = workspace_origin(owner).map_err(|_| SendError::InvalidInput)?;
+        if snapshot.public_id
+            != Uuid::new_v5(
+                &snapshot.topic_id,
+                snapshot.canonical_id.to_string().as_bytes(),
+            )
+            || snapshot.payload.get("kind").and_then(Value::as_str) != Some("poll")
+        {
+            return Err(SendError::InvalidInput);
+        }
+        url.set_path(MESSAGES_PATH);
+        let request = self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "uuid": snapshot.canonical_id,
+                "stream_uuid": snapshot.stream_id,
+                "topic_uuid": snapshot.topic_id,
+                "payload": snapshot.payload,
+            }))
+            .send();
+        let mut request = pin!(request);
+        let response = poll_fn(|context| {
+            match auth.with_active_generation(owner, generation, || request.as_mut().poll(context))
+            {
+                Ok(Poll::Ready(Ok(response))) => Poll::Ready(Ok(response)),
+                Ok(Poll::Ready(Err(_))) => Poll::Ready(Err(SendError::Unknown)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(_) => Poll::Ready(Err(SendError::InvalidInput)),
+            }
+        })
+        .await?;
+        let status = response.status();
+        if status.is_client_error()
+            && status != StatusCode::REQUEST_TIMEOUT
+            && status != StatusCode::TOO_MANY_REQUESTS
+        {
+            return Err(SendError::Rejected(status.as_u16()));
+        }
+        if status != StatusCode::CREATED {
+            return Err(SendError::Unknown);
+        }
+        let row: WireHistoryMessage = response.json().await.map_err(|_| SendError::Unknown)?;
+        row.into_poll_receipt(owner, snapshot)
+    }
+
     /// Создаёт HTTPS-клиент с тайм-аутами и запретом перенаправлений.
     pub(super) fn new(private_ca: Option<&[u8]>) -> Result<Self, SourceError> {
         Self::with_route(private_ca, &WorkspaceRoute::default())
@@ -309,6 +379,26 @@ impl RestClient {
             .get("registration_url")
             .and_then(Value::as_str)
             .and_then(registration_target))
+    }
+
+    /// Принимает только успешный ответ Workspace с непустым названием организации.
+    pub(super) async fn organization_settings(
+        &self,
+        server: &str,
+    ) -> Result<OrganizationSettings, SourceError> {
+        let settings = self.public_settings(server).await?;
+        if settings.get("result").and_then(Value::as_str) != Some("success") {
+            return Err(SourceError::InvalidResponse);
+        }
+        let name = settings
+            .get("realm_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .ok_or(SourceError::InvalidResponse)?;
+        Ok(OrganizationSettings {
+            name: name.to_owned(),
+        })
     }
 
     /// Читает публичную конфигурацию организации без передачи токена.
@@ -402,30 +492,55 @@ impl RestClient {
         get_json(self.request(owner, token, MESSAGES_PATH)?.query(&query)).await
     }
 
-    /// Проверяет принадлежность к личному разговору и применяет настройки его уведомлений.
-    pub(super) async fn can_notify(
+    /// Проверяет разговор и тему, затем возвращает область разрешённого уведомления.
+    pub(super) async fn notification_scope(
         &self,
         owner: &OwnerContext,
         access_token: &str,
         incoming: &IncomingMessage,
-    ) -> Result<bool, SourceError> {
+        markdown: Option<&str>,
+    ) -> Result<Option<HistoryScope>, SourceError> {
+        let Some(markdown) = markdown else {
+            return Ok(None);
+        };
         let stream_path = format!("{STREAMS_PATH}/{}", incoming.stream);
         let stream: WireStream = get_json(self.request(owner, access_token, &stream_path)?).await?;
         if !stream.matches(owner, incoming) {
             return Err(SourceError::InvalidResponse);
         }
-        if !stream.private
-            || stream.is_archived
-            || stream.direct_user_uuid.as_deref().and_then(parse_uuid) != Some(incoming.author)
+        if stream.is_archived
+            || (stream.private
+                && stream.direct_user_uuid.as_deref().and_then(parse_uuid) != Some(incoming.author))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let topic_path = format!("{TOPICS_PATH}/{}", incoming.topic);
         let topic: WireTopic = get_json(self.request(owner, access_token, &topic_path)?).await?;
         if !topic.matches(owner, incoming.stream, incoming.topic) {
             return Err(SourceError::InvalidResponse);
         }
-        Ok(topic.notification_mode.allows(stream.notification_mode))
+        Ok(notification_scope_for(&stream, &topic, incoming, markdown))
+    }
+
+    /// Повторно проверяет тип и доступность разговора при открытии уведомления.
+    pub(super) async fn check_notification_access(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: HistoryScope,
+    ) -> Result<(), OpenHistoryError> {
+        let stream = self.stream_access(owner, token, scope.stream_id).await?;
+        if stream.is_archived
+            || stream.private != scope.topic_id.is_none()
+            || (stream.private && !stream.is_direct())
+        {
+            return Err(OpenHistoryError::AccessLost);
+        }
+        if let Some(topic_id) = scope.topic_id {
+            self.check_topic_access(owner, token, scope.stream_id, topic_id)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Подтверждает, что личный разговор виден владельцу токена.
@@ -523,7 +638,7 @@ impl RestClient {
         stream: Uuid,
         topic: Uuid,
         queued: bool,
-    ) -> Result<MarkdownOrigin, DirectSendError> {
+    ) -> Result<(MarkdownOrigin, bool), DirectSendError> {
         if topic.is_nil() {
             return Err(DirectSendError::TopicUnavailable);
         }
@@ -544,10 +659,15 @@ impl RestClient {
             )?;
         }
         row.check_plain_send()?;
+        let origin = row.markdown_origin(owner);
+        let poll_allowed = !direct
+            && row.source_name.as_deref() == Some("native")
+            && !row.is_archived
+            && row.encryption == Some(Value::Bool(false));
         match topic.is_done {
-            Some(false) => Ok(row.markdown_origin(owner)),
+            Some(false) => Ok((origin, poll_allowed)),
             Some(true) => Err(DirectSendError::TopicClosed),
-            None if direct => Ok(row.markdown_origin(owner)),
+            None if direct => Ok((origin, false)),
             None => Err(SourceError::InvalidResponse.into()),
         }
     }
@@ -834,13 +954,14 @@ impl RestClient {
             None => request,
         };
         let response = request.send().await.map_err(request_error)?;
-        if matches!(
-            response.status(),
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ) {
-            return Err(OpenHistoryError::AccessLost);
+        match response.status() {
+            StatusCode::FORBIDDEN => return Err(OpenHistoryError::AccessLost),
+            StatusCode::NOT_FOUND if marker.is_some() => {
+                return Err(OpenHistoryError::MessageMissing);
+            }
+            StatusCode::NOT_FOUND => return Err(OpenHistoryError::AccessLost),
+            status => check_status(status)?,
         }
-        check_status(response.status())?;
         Ok(self
             .decode_history_page(response, owner, token, scope)
             .await?)
@@ -860,13 +981,11 @@ impl RestClient {
             .send()
             .await
             .map_err(request_error)?;
-        if matches!(
-            response.status(),
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-        ) {
-            return Err(OpenHistoryError::AccessLost);
+        match response.status() {
+            StatusCode::FORBIDDEN => return Err(OpenHistoryError::AccessLost),
+            StatusCode::NOT_FOUND => return Err(OpenHistoryError::MessageMissing),
+            status => check_status(status)?,
         }
-        check_status(response.status())?;
         Ok(self
             .decode_history_page(response, owner, token, scope)
             .await?)
@@ -992,14 +1111,49 @@ impl RestClient {
         path: &str,
         body: &impl serde::Serialize,
     ) -> Result<RequestBuilder, SourceError> {
+        Ok(self
+            .single_mutation_request(reqwest::Method::POST, owner, access_token, path)?
+            .json(body))
+    }
+
+    /// Готовит PUT без повторов и перенаправлений, сетевой вызов выполняет владелец команды.
+    pub(super) fn single_put_request(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+        payload: impl Serialize,
+    ) -> Result<RequestBuilder, SourceError> {
+        Ok(self
+            .single_mutation_request(reqwest::Method::PUT, owner, token, path)?
+            .json(&payload))
+    }
+
+    /// Готовит DELETE без тела, повторов и перенаправлений.
+    pub(super) fn single_delete_request(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+    ) -> Result<RequestBuilder, SourceError> {
+        self.single_mutation_request(reqwest::Method::DELETE, owner, token, path)
+    }
+
+    /// Настраивает общий клиент для разовой записи по адресу Workspace.
+    fn single_mutation_request(
+        &self,
+        method: reqwest::Method,
+        owner: &OwnerContext,
+        token: &str,
+        path: &str,
+    ) -> Result<RequestBuilder, SourceError> {
         let mut url = workspace_origin(owner)?;
         url.set_path(path);
         Ok(self
             .send
-            .post(url)
+            .request(method, url)
             .header(ACCEPT, "application/json")
-            .bearer_auth(access_token)
-            .json(body))
+            .bearer_auth(token))
     }
 
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.
@@ -1046,6 +1200,55 @@ impl RestClient {
             .header(ACCEPT, "application/json")
             .bearer_auth(access_token))
     }
+}
+
+/// Принимает изменяемое состояние повторённого опроса, сохраняя исходные вопросы и варианты.
+fn poll_receipt_matches(original: &Value, received: &Value) -> bool {
+    for key in [
+        "multiple_answers",
+        "is_anonymous",
+        "allow_revote",
+        "results_visibility",
+    ] {
+        if original.get(key) != received.get(key) {
+            return false;
+        }
+    }
+    let Some(original_questions) = original.get("questions").and_then(Value::as_array) else {
+        return false;
+    };
+    let Some(received_questions) = received.get("questions").and_then(Value::as_array) else {
+        return false;
+    };
+    original_questions.iter().all(|question| {
+        let Some(id) = question.get("uuid") else {
+            return false;
+        };
+        let Some(received_question) = received_questions
+            .iter()
+            .find(|received| received.get("uuid") == Some(id))
+        else {
+            return false;
+        };
+        if question.get("text") != received_question.get("text") {
+            return false;
+        }
+        let Some(original_options) = question.get("options").and_then(Value::as_array) else {
+            return false;
+        };
+        let Some(received_options) = received_question.get("options").and_then(Value::as_array)
+        else {
+            return false;
+        };
+        original_options.iter().all(|option| {
+            let Some(id) = option.get("uuid") else {
+                return false;
+            };
+            received_options.iter().any(|received| {
+                received.get("uuid") == Some(id) && received.get("text") == option.get("text")
+            })
+        })
+    })
 }
 
 /// Преобразует отказ в чтении стрима или темы в причину закрытия панели.
@@ -1199,11 +1402,14 @@ struct WirePayload {
     source_name: Option<String>, // Источник сообщения. Первый срез показывает баннеры Workspace.
     is_own: Option<bool>,   // Признак, что владелец сам отправил сообщение.
     read: Option<bool>,     // Признак, что владелец уже прочитал сообщение.
+    starred: Option<bool>,  // Личная отметка владельца, если журнал передал её.
+    mentioned: Option<bool>, // Сервер подтвердил прямое упоминание владельца.
     author_uuid: Option<String>, // Идентификатор автора сообщения.
     stream_uuid: Option<String>, // Идентификатор разговора.
     topic_uuid: Option<String>, // Идентификатор темы внутри разговора.
     created_at: Option<String>, // Серверное время создания сообщения.
     updated_at: Option<String>, // Серверное время последней правки.
+    poll_state: Option<Value>, // Персональное состояние poll в событии создания или обновления.
 }
 
 /// Записи поддерживаемого формата и серверная граница одной страницы.
@@ -1226,12 +1432,44 @@ pub(super) struct WireHistoryMessage {
     updated_at: Option<String>,             // Серверное время последней правки.
     source_name: Option<String>,            // Серверный носитель сообщения, если он известен.
     pub(super) read: Option<bool>, // Флаг чтения владельца. Старый снимок может его опускать.
+    starred: Option<bool>,         // Личная отметка владельца, если сервер передал её.
     payload: WireMessageBody,      // Формат и содержимое сообщения.
     reactions: Option<Value>,      // Число участников по ключу эмодзи.
     reaction_users: Option<Value>, // Полные списки участников небольших групп.
+    poll_state: Option<Value>, // Персональные результаты, которые сервер возвращает вместе с опросом.
 }
 
 impl WireHistoryMessage {
+    /// Принимает подтверждение только для исходного нативного опроса с серверным состоянием.
+    fn into_poll_receipt(
+        self,
+        owner: &OwnerContext,
+        snapshot: &super::send::PreparedPoll,
+    ) -> Result<HistoryMessage, SendError> {
+        let author = Uuid::parse_str(&owner.user_id).map_err(|_| SendError::InvalidInput)?;
+        if self.uuid != snapshot.public_id
+            || self.stream_uuid != snapshot.stream_id
+            || self.topic_uuid != snapshot.topic_id
+            || self.author_uuid != author
+            || self.source_name.as_deref() != Some("native")
+            || !self.poll_state.as_ref().is_some_and(Value::is_object)
+            || check_explicit_owner(owner, self.project_id.as_deref(), self.user_uuid.as_deref())
+                .is_err()
+        {
+            return Err(SendError::Unknown);
+        }
+        let message = self
+            .into_history(owner, snapshot.stream_id)
+            .map_err(|_| SendError::Unknown)?
+            .ok_or(SendError::Unknown)?;
+        match &message.body {
+            MessageBody::Poll(received) if poll_receipt_matches(&snapshot.payload, received) => {
+                Ok(message)
+            }
+            _ => Err(SendError::Unknown),
+        }
+    }
+
     /// Строит исходную строку для превью или цитаты только из подтверждённой проекции.
     pub(super) fn into_presentation(
         self,
@@ -1277,9 +1515,14 @@ impl WireHistoryMessage {
         } else {
             None
         };
-        let Some(body) = self.payload.into_message_body(canonical)? else {
+        let Some(mut body) = self.payload.into_message_body(canonical)? else {
             return Ok(None);
         };
+        if let (MessageBody::Poll(payload), Some(state)) = (&mut body, self.poll_state) {
+            if let Some(fields) = payload.as_object_mut() {
+                fields.insert("_poll_state".to_owned(), state);
+            }
+        }
         let created_at =
             HistoryTime::parse(&self.created_at).ok_or(SourceError::InvalidResponse)?;
         let updated_at = self
@@ -1306,6 +1549,7 @@ impl WireHistoryMessage {
                 })
                 .unwrap_or_default(),
             read: self.read,
+            starred: self.starred,
         }))
     }
 }
@@ -1350,6 +1594,15 @@ impl WireMessageBody {
                 canonical_id,
             }));
         }
+        if self.kind == "poll" {
+            let mut fields = self.fields;
+            fields.insert("kind".to_owned(), Value::String(self.kind));
+            fields.remove("_poll_state");
+            if let Some(content) = self.content {
+                fields.insert("content".to_owned(), content);
+            }
+            return Ok(Some(MessageBody::Poll(Value::Object(fields))));
+        }
         match (self.kind.as_str(), self.content) {
             ("markdown", Some(Value::String(text))) => Ok(Some(MessageBody::Markdown(text))),
             ("e2ee", Some(Value::String(ciphertext))) => {
@@ -1392,6 +1645,7 @@ pub(super) struct IncomingMessage {
     pub(super) stream: Uuid, // Идентификатор разговора из события.
     topic: Uuid,             // Идентификатор темы, чьи настройки могут переопределить разговор.
     author: Uuid,            // Идентификатор автора. Для личного разговора это собеседник.
+    mentioned: bool,         // Сервер подтвердил прямое упоминание владельца.
 }
 
 impl IncomingMessage {
@@ -1411,6 +1665,7 @@ impl IncomingMessage {
             stream: parse_uuid(payload.stream_uuid.as_deref()?)?,
             topic: parse_uuid(payload.topic_uuid.as_deref()?)?,
             author,
+            mentioned: payload.mentioned == Some(true),
         })
     }
 }
@@ -1558,15 +1813,48 @@ impl WireTopic {
     }
 }
 
-impl TopicNotificationMode {
-    /// Решает, разрешают ли настройки уведомление о входящем личном сообщении.
-    fn allows(self, stream: StreamNotificationMode) -> bool {
-        match self {
-            Self::Mute => false,
-            Self::Default => !matches!(stream, StreamNotificationMode::Muted),
-            Self::Unmute | Self::Follow => true,
+/// Применяет настройки владельца к личке или точной теме канала.
+fn notification_scope_for(
+    stream: &WireStream,
+    topic: &WireTopic,
+    incoming: &IncomingMessage,
+    markdown: &str,
+) -> Option<HistoryScope> {
+    let allowed = match topic.notification_mode {
+        TopicNotificationMode::Mute => false,
+        TopicNotificationMode::Default => stream.notification_mode != StreamNotificationMode::Muted,
+        TopicNotificationMode::Unmute | TopicNotificationMode::Follow => true,
+    };
+    (allowed
+        && (stream.private
+            || topic.notification_mode == TopicNotificationMode::Follow
+            || stream.notification_mode == StreamNotificationMode::AllMessages
+            || incoming.mentioned
+            || has_wildcard_mention(markdown)))
+    .then_some(HistoryScope {
+        stream_id: incoming.stream,
+        topic_id: (!stream.private).then_some(incoming.topic),
+    })
+}
+
+/// Ищет массовую отметку по границам слова, как в политике Electron.
+fn has_wildcard_mention(markdown: &str) -> bool {
+    markdown.match_indices('@').any(|(index, _)| {
+        let prefix = markdown[..index].chars().next_back();
+        if !prefix.is_none_or(|ch| ch.is_whitespace() || "([{\"'.,!?;:".contains(ch)) {
+            return false;
         }
-    }
+        let suffix = &markdown[index + 1..];
+        ["all", "everyone", "channel"].into_iter().any(|word| {
+            suffix
+                .get(..word.len())
+                .is_some_and(|part| part.eq_ignore_ascii_case(word))
+                && !suffix[word.len()..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        })
+    })
 }
 
 /// Проверяет поля владельца, когда сервер повторяет их в полезной нагрузке.
@@ -2028,7 +2316,7 @@ pub(super) fn wire_event(
     } else {
         None
     };
-    let Some(body) = body.into_message_body(canonical)? else {
+    let Some(mut body) = body.into_message_body(canonical)? else {
         if message_updated {
             return Ok((
                 Event::HistoryChanged {
@@ -2040,6 +2328,11 @@ pub(super) fn wire_event(
         }
         return Ok((Event::Checkpoint(cursor), None));
     };
+    if let (MessageBody::Poll(poll), Some(state)) = (&mut body, payload.poll_state) {
+        if let Some(fields) = poll.as_object_mut() {
+            fields.insert("_poll_state".to_owned(), state);
+        }
+    }
     // Уведомления для защищённых тел подключаются вместе с поддержкой защищённых чатов.
     let incoming = incoming.filter(|_| body.markdown().is_some());
     let message = Message { id, body };
@@ -2050,6 +2343,7 @@ pub(super) fn wire_event(
                 change: HistoryChange::Edit {
                     message,
                     placement,
+                    starred: payload.starred,
                     reactions: value["payload"].get("reactions").and_then(|counts| {
                         reactions::aggregate(counts, value["payload"].get("reaction_users"), owner)
                     }),
@@ -2092,6 +2386,95 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// Даже при совпадении UUID и тела нужна нативная квитанция с состоянием опроса.
+    #[test]
+    fn poll_receipt_rejects_missing_state_or_wrong_source() {
+        let author = Uuid::from_u128(4);
+        let mut owner = owner();
+        owner.user_id = author.to_string();
+        let snapshot = super::super::send::PreparedPoll::simple(
+            owner.clone(),
+            SessionGeneration(1),
+            Uuid::from_u128(3),
+            Uuid::from_u128(2),
+            "Когда?",
+            &["Утром", "Вечером"],
+        )
+        .unwrap();
+        let good = json!({
+            "uuid": snapshot.public_id, "stream_uuid": snapshot.stream_id,
+            "topic_uuid": snapshot.topic_id, "project_id": owner.project_id,
+            "user_uuid": author, "author_uuid": author, "source_name": "native",
+            "created_at": "2026-01-01T12:00:00Z", "payload": snapshot.payload,
+            "poll_state": {"is_closed": false, "questions": []}
+        });
+        let parse = |value| {
+            serde_json::from_value::<WireHistoryMessage>(value)
+                .unwrap()
+                .into_poll_receipt(&owner, &snapshot)
+        };
+        assert_eq!(parse(good.clone()).unwrap().id, snapshot.public_id);
+        for (field, invalid) in [
+            ("source_name", json!("zulip")),
+            ("source_name", Value::Null),
+            ("poll_state", Value::Null),
+            ("poll_state", json!([])),
+        ] {
+            let mut bad = good.clone();
+            bad[field] = invalid;
+            assert_eq!(parse(bad), Err(SendError::Unknown));
+        }
+    }
+
+    #[test]
+    fn poll_receipt_allows_server_state_changes_but_keeps_original_options() {
+        let original = json!({
+            "questions": [{"uuid":"q1", "text":"When?", "options":[
+                {"uuid":"a1", "text":"Morning"}, {"uuid":"a2", "text":"Evening"}
+            ]}],
+            "multiple_answers": false, "is_anonymous": true,
+            "allow_revote": false, "results_visibility":"always"
+        });
+        let current = json!({
+            "questions": [{"uuid":"q1", "text":"When?", "options":[
+                {"uuid":"a1", "text":"Morning"}, {"uuid":"a2", "text":"Evening"},
+                {"uuid":"a3", "text":"Later"}
+            ]}],
+            "multiple_answers": false, "is_anonymous": true,
+            "allow_revote": false, "results_visibility":"always",
+            "allow_adding_options": true, "closed_at": null
+        });
+        assert!(poll_receipt_matches(&original, &current));
+        let changed = json!({"questions":[{"uuid":"q1","text":"When?","options":[
+            {"uuid":"a1","text":"Morning changed"},{"uuid":"a2","text":"Evening"}
+        ]}],"multiple_answers":false,"is_anonymous":true,"allow_revote":false,"results_visibility":"always"});
+        assert!(!poll_receipt_matches(&original, &changed));
+    }
+
+    #[test]
+    fn poll_wire_payload_is_preserved_as_a_distinct_message_body() {
+        let payload = serde_json::json!({
+            "kind": "poll",
+            "questions": [{
+                "uuid": "1a7d6a86-21e4-4a2d-b257-7dfb3b0d7dc0",
+                "text": "Время?",
+                "options": [
+                    {"uuid": "c2fb4ccd-3f3f-4e31-b9f0-56a47d4681b0", "text": "Утром"},
+                    {"uuid": "8b6591b5-b89f-47dc-9ec8-f2ea97db3452", "text": "Вечером"}
+                ]
+            }],
+            "multiple_answers": false,
+            "is_anonymous": true,
+            "allow_revote": false,
+            "results_visibility": "always"
+        });
+        let wire: WireMessageBody = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            wire.into_message_body(None).unwrap(),
+            Some(MessageBody::Poll(payload))
+        );
+    }
     use crate::context::AccountId;
 
     /// Создаёт владельца данных для тестов журнала.
@@ -2103,6 +2486,82 @@ mod tests {
             project_id: "project".into(),
             user_id: "recipient".into(),
         }
+    }
+
+    /// Проверяет настройки тем, серверное упоминание и границы массовой отметки.
+    #[test]
+    fn notification_policy_returns_true_conversation_scope() {
+        let stream_id = Uuid::from_u128(101);
+        let topic_id = Uuid::from_u128(102);
+        let mut stream: WireStream = serde_json::from_value(json!({
+            "uuid": stream_id, "private": false, "is_archived": false,
+            "notification_mode": "mentions_only"
+        }))
+        .unwrap();
+        let mut topic: WireTopic = serde_json::from_value(json!({
+            "uuid": topic_id, "stream_uuid": stream_id, "notification_mode": "default"
+        }))
+        .unwrap();
+        let mut incoming = IncomingMessage {
+            stream: stream_id,
+            topic: topic_id,
+            author: Uuid::from_u128(103),
+            mentioned: false,
+        };
+        let channel = Some(HistoryScope {
+            stream_id,
+            topic_id: Some(topic_id),
+        });
+        let dm = Some(HistoryScope {
+            stream_id,
+            topic_id: None,
+        });
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            None
+        );
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "(@ALL)"),
+            channel
+        );
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "x@all @everyone_else"),
+            None
+        );
+        incoming.mentioned = true;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        stream.notification_mode = StreamNotificationMode::Muted;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            None
+        );
+        incoming.mentioned = false;
+        topic.notification_mode = TopicNotificationMode::Follow;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        stream.notification_mode = StreamNotificationMode::AllMessages;
+        topic.notification_mode = TopicNotificationMode::Default;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            channel
+        );
+        topic.notification_mode = TopicNotificationMode::Mute;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "(@all)"),
+            None
+        );
+        stream.private = true;
+        stream.notification_mode = StreamNotificationMode::MentionsOnly;
+        topic.notification_mode = TopicNotificationMode::Default;
+        assert_eq!(
+            notification_scope_for(&stream, &topic, &incoming, "text"),
+            dm
+        );
     }
 
     /// Создаёт позицию тестового журнала с заданным номером.
@@ -2333,6 +2792,7 @@ mod tests {
         let mut update = message(100);
         update["action"] = json!("updated");
         update["payload"]["kind"] = json!("message.updated");
+        update["payload"]["starred"] = json!(true);
 
         assert_eq!(
             decode_page(vec![message(20), update], &owner, &cursor(3)).unwrap(),
@@ -2350,6 +2810,7 @@ mod tests {
                 Event::HistoryChanged {
                     cursor: cursor(100),
                     change: HistoryChange::Edit {
+                        starred: Some(true),
                         reactions: None,
                         message: Message {
                             id: "message-uuid".to_owned(),
@@ -2412,6 +2873,7 @@ mod tests {
                 Event::HistoryChanged {
                     cursor: cursor(2),
                     change: HistoryChange::Edit {
+                        starred: None,
                         reactions: None,
                         message,
                         placement: None

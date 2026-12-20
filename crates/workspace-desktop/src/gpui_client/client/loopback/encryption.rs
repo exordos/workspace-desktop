@@ -1,4 +1,4 @@
-//! Открывает защищённую личку через штатный каталог и меняет только локальный ключ поколения.
+//! Проверяет защищённую историю, действия с сообщениями и обмен ключами через штатный клиент.
 
 use gpui::{ScrollDelta, ScrollWheelEvent, point};
 use workspace_core::messenger::encryption::GroupKey;
@@ -12,6 +12,8 @@ const SEALED_B: Uuid = Uuid::from_u128(188);
 const LOCKED_A: &str = "history-encrypted-00000000-0000-0000-0000-0000000000ba-locked";
 const LOCKED_B: &str = "history-encrypted-00000000-0000-0000-0000-0000000000bc-locked";
 const READABLE_A: &str = "history-encrypted-00000000-0000-0000-0000-0000000000ba-readable";
+// Конверт Node/OpenSSL для канала и ключа [7;32]. Тело содержит только ссылку на PEER.
+const PROTECTED_MENTION: &str = "GhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhoaGhqtrVedJ3vTcNeSjAfnSj2nhqvwb8v4MUtORuC3d5kX0bXgdWyEyDq+grm9pAOo5RPVtWXSXrmsEtO+dC5RoheEs49qp7RZYEuFkkFPwDxebN0H1p/z";
 // Вектор получен через Node/OpenSSL, с тестовым ключом [7;32].
 const CIPHERTEXT: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM1BE3iAOkrgJ3KRf/RmAQZdeFqucTcLZYqkvZLUm+5hT2YqTPupmbNHVCmw77C/ZSMcN1WTelv3nhrIi1blpcecnNKAV8=";
 // Синтетические конверты Node/OpenSSL с разными поколениями: цитата + изображение и точный оригинал.
@@ -349,6 +351,7 @@ pub(super) struct ProtectedWire {
     bulk: bool,         // Дополнительная тема известна SQLite, но отсутствует на открытой странице.
     unavailable_reply: Mutex<Option<Uuid>>, // Один точный запрос подтверждения вернёт временный отказ.
     omitted_from_page: Mutex<Option<Uuid>>, // Прежний оригинал может отсутствовать в новом окне истории.
+    mention: bool, // История канала содержит синтетическое защищённое упоминание.
 }
 
 /// Управляет моментом ответа в проверке открытия звонка.
@@ -376,6 +379,9 @@ impl ProtectedWire {
         peer: &str,
     ) -> Option<Response<Full<Bytes>>> {
         let path = request.uri().path();
+        if self.mention {
+            return Self::mention_history(request, user, peer);
+        }
         if self.bulk && path == format!("/api/workspace/v1/users/{peer}") {
             return Some(json_response(
                 StatusCode::OK,
@@ -496,6 +502,28 @@ impl ProtectedWire {
             });
         }
         None
+    }
+
+    /// Отдаёт защищённое упоминание через страницу истории и точное чтение того же сообщения.
+    fn mention_history(
+        request: &Request<Incoming>,
+        user: &str,
+        peer: &str,
+    ) -> Option<Response<Full<Bytes>>> {
+        let path = request.uri().path();
+        let is_page = path == MESSAGES
+            && query_value(request, "stream_uuid") == Some(CHANNEL)
+            && query_value(request, "topic_uuid") == Some(CHANNEL_TOPIC);
+        let is_message =
+            path.strip_prefix(MESSAGES).and_then(|id| id.parse().ok()) == Some(SEALED_A);
+        if request.method() != Method::GET || !(is_page || is_message) {
+            return None;
+        }
+        let mut row = topic_message(user, peer, SEALED_A, "2026-11-17T10:00:00Z", "");
+        row["source_name"] = json!("native");
+        row["payload"] = json!({"kind": "e2ee", "key_uuid": KEY, "content": PROTECTED_MENTION});
+        let value = if is_page { json!([row]) } else { row };
+        Some(json_response(StatusCode::OK, value))
     }
 
     /// Проверяет формат закрытого тела, вычисляет размещение и сохраняет HTTP-ответ.
@@ -945,6 +973,130 @@ fn protected_history_quote_click_enter_and_key_revocation(cx: &mut TestAppContex
         source_route,
         "после отзыва ключа переход не меняется"
     );
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
+/// Создаёт личку из упоминания, нажатого в расшифрованном теле истории.
+#[gpui::test]
+fn protected_mention_direct_opens_created_chat(cx: &mut TestAppContext) {
+    protected_mention_direct(cx, false);
+}
+
+/// Отзыв ключа во время создания лички оставляет открытой исходную тему.
+#[gpui::test]
+fn protected_mention_direct_ignores_response_after_key_revocation(cx: &mut TestAppContext) {
+    protected_mention_direct(cx, true);
+}
+
+/// Нажимает защищённое упоминание и управляет моментом подтверждения создания лички.
+fn protected_mention_direct(cx: &mut TestAppContext, revoke_key: bool) {
+    use super::member_direct::{Fixture, WRITE, active_contact, direct_ready, start};
+
+    const MENTION: &str = "history-protected-inline-00000000-0000-0000-0000-0000000000ba-0";
+    let (release, gate) = oneshot::channel();
+    let server = Server::serve(Received {
+        topic: Some(TopicAcceptance::default()),
+        details: Some(DetailsFixture {
+            membership: Some(ChannelMembership::default()),
+            ..DetailsFixture::default()
+        }),
+        member_direct: Some(Fixture::with_protected_mention(gate)),
+        protected_wire: Some(ProtectedWire {
+            mention: true,
+            ..Default::default()
+        }),
+        ..Received::default()
+    });
+    let fixture = server.state.member_direct.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (client, ui, runtime, _) = start(cx, &profile, &server, false);
+    click(ui, CHANNEL_CHEVRON);
+    until(
+        ui,
+        "видна тема защищённого канала",
+        |ui| ui.debug_bounds(CHANNEL_TOPIC_ROW).is_some(),
+    );
+    click(ui, CHANNEL_TOPIC_ROW);
+    until(
+        ui,
+        "сообщение закрыто до получения ключа",
+        |ui| ui.debug_bounds(LOCKED_A).is_some(),
+    );
+    let source = ui.read(|app| client.read(app).shell.conversation().unwrap().clone());
+    let stream = CHANNEL.parse().unwrap();
+    assert_eq!(source.route.scope.stream_id, stream);
+    assert_eq!(
+        source.route.scope.topic_id,
+        Some(CHANNEL_TOPIC.parse().unwrap())
+    );
+    let (engine, activation) = ui.read(|app| {
+        runtime
+            .message_encryption(&client.read(app).shell.selected().unwrap().clone())
+            .unwrap()
+    });
+    let key_id = KEY.parse().unwrap();
+    engine
+        .save_key(&activation, stream, key_id, &GroupKey::from_bytes([7; 32]))
+        .unwrap();
+    until(
+        ui,
+        "упоминание видно после расшифровки",
+        |ui| ui.debug_bounds(MENTION).is_some(),
+    );
+    click_protected(ui, MENTION);
+    until(
+        ui,
+        "из защищённого упоминания открылась карточка контакта",
+        |ui| {
+            ui.read(|app| {
+                active_contact(&client, app)
+                    .is_some_and(|view| view.read(app).tested_profile(app).is_some())
+            }) && ui.debug_bounds(WRITE).is_some()
+        },
+    );
+    let contact = ui.read(|app| active_contact(&client, app).unwrap());
+    click(ui, WRITE);
+    until(
+        ui,
+        "сервер удерживает ответ создания лички",
+        |_| fixture.posts.load(Ordering::SeqCst) == 1,
+    );
+    assert!(ui.read(|app| contact.read(app).tested_direct_pending()));
+    if revoke_key {
+        engine.remove_key(&activation, stream, key_id).unwrap();
+        assert!(!engine.has_local_key(&activation, stream).unwrap());
+        until(
+            ui,
+            "после отзыва ключа упоминание снова закрыто",
+            |ui| {
+                ui.read(|app| {
+                    client.read(app).conversation.as_ref().is_some_and(|view| {
+                        view.read(app).tested_history_encryption_state(SEALED_A) == Some("locked")
+                    })
+                })
+            },
+        );
+        assert!(ui.read(|app| contact.read(app).tested_direct_pending()));
+    }
+    release.send(()).unwrap();
+    if revoke_key {
+        until(
+            ui,
+            "карточка получила поздний ответ",
+            |ui| ui.read(|app| !contact.read(app).tested_direct_pending()),
+        );
+        assert_eq!(
+            ui.read(|app| client.read(app).shell.conversation().cloned()),
+            Some(source),
+        );
+    } else {
+        direct_ready(&client, ui);
+    }
+    assert_eq!(fixture.lookups.load(Ordering::SeqCst), 1);
+    assert_eq!(fixture.posts.load(Ordering::SeqCst), 1);
     assert_eq!(
         futures::executor::block_on(runtime.shutdown()),
         RuntimeExit::Clean
@@ -1653,6 +1805,7 @@ fn protected_preview_after_commit(cx: &mut TestAppContext, change: PreviewInvali
                         topic_id: TOPIC.into(),
                     }),
                     reactions: None,
+                    starred: None,
                 },
             },
             if saving {

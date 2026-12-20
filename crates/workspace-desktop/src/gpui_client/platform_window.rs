@@ -16,8 +16,8 @@ mod windows_frame;
 #[cfg(target_os = "windows")]
 mod windows_icon;
 
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{future::Future, path::Path, time::Duration};
 
 use futures::StreamExt;
 #[cfg(target_os = "macos")]
@@ -30,7 +30,7 @@ use gpui::{
 use gpui::{Menu, MenuItem};
 #[cfg(target_os = "macos")]
 use objc2::runtime::AnyObject;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use workspace_core::context::{AccountId, OwnerContext};
 
@@ -42,12 +42,33 @@ use crate::platform::notifications::{
 };
 #[cfg(target_os = "macos")]
 use crate::platform::{
-    tray::{Command, Tray},
+    tray::{Command, Section as TraySection, Tray},
     wake::WakeObserver,
 };
 #[cfg(target_os = "macos")]
 use macos::NativeWindow;
 use window_size::{SizeObserver, SizeWriter};
+
+/// Повторяет снятие только того ID, который был отозван первым запросом.
+async fn retry_notification_removal<F, P>(
+    id: &str,
+    mut result: Result<(), NotificationError>,
+    mut remove: impl FnMut(&str) -> F,
+    mut pause: impl FnMut(Duration) -> P,
+) -> Result<(), NotificationError>
+where
+    F: Future<Output = Result<(), NotificationError>>,
+    P: Future<Output = ()>,
+{
+    for delay in [Duration::from_millis(250), Duration::from_millis(750)] {
+        if result.is_ok() {
+            break;
+        }
+        pause(delay).await;
+        result = remove(id).await;
+    }
+    result
+}
 
 /// Подключает обновление значка главного окна при смене системной темы.
 pub(super) fn install_app_icon(window: &mut Window, app: &mut App) {
@@ -57,6 +78,22 @@ pub(super) fn install_app_icon(window: &mut Window, app: &mut App) {
     macos_icon::install(window, app);
     #[cfg(target_os = "windows")]
     windows_icon::install(window, app);
+}
+
+/// Берёт HWND рабочего окна для индикатора на панели задач.
+#[cfg(target_os = "windows")]
+pub(super) fn windows_hwnd(window: &Window) -> Option<std::num::NonZeroIsize> {
+    // У тестового окна GPUI системного дескриптора нет.
+    if cfg!(test) {
+        return None;
+    }
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        return Some(handle.hwnd);
+    }
+    log::warn!("event=workspace_windows_taskbar_missing_hwnd");
+    None
 }
 
 /// Привязывает локальный монитор левой и правой Command к нативному окну GPUI.
@@ -135,6 +172,9 @@ impl WindowPlatform {
                 px(window_size::MIN_HEIGHT),
             )),
             window_bounds: Some(WindowBounds::centered(window_size::load(profile), app)),
+            // Окно Windows покажем после установки обработчика TaskbarButtonCreated.
+            #[cfg(target_os = "windows")]
+            show: false,
             titlebar: Some(TitlebarOptions {
                 title: Some(WINDOW_TITLE.into()),
                 appears_transparent: cfg!(any(target_os = "macos", target_os = "windows")),
@@ -158,6 +198,7 @@ impl WindowPlatform {
         runtime: RuntimeClient,
         mut on_click: impl FnMut(NotificationClick, &mut Window, &mut App) + 'static,
         #[cfg(target_os = "macos")] on_update_click: impl Fn(String, &mut App) + 'static,
+        #[cfg(target_os = "macos")] mut on_tray_section: impl FnMut(TraySection, &mut App) + 'static,
     ) -> gpui::Result<()> {
         if app.try_global::<Self>().is_some() {
             return Err(std::io::Error::other("Адаптеры окна уже подключены").into());
@@ -179,8 +220,9 @@ impl WindowPlatform {
         let (commands, mut menu) = mpsc::unbounded();
         #[cfg(target_os = "macos")]
         let tray = if std::env::var_os("WORKSPACE_DESKTOP_DISABLE_TRAY").is_none() {
-            let (show, quit) = menu_labels(Preferences::read(app).language);
-            Tray::install(main_thread, commands, show, quit)
+            let (show, messenger, calendar, mail, quit) =
+                menu_labels(Preferences::read(app).language);
+            Tray::install(main_thread, commands, show, messenger, calendar, mail, quit)
         } else {
             None
         };
@@ -224,6 +266,10 @@ impl WindowPlatform {
                 if app
                     .update(|app| match command {
                         Command::Show => Self::show_window(app),
+                        Command::OpenSection(section) => {
+                            Self::show_window(app);
+                            on_tray_section(section, app);
+                        }
                         Command::Quit => Self::request_quit(app),
                     })
                     .is_err()
@@ -295,14 +341,14 @@ impl WindowPlatform {
         app.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         app.on_action(|_: &Quit, app| Self::request_quit(app));
         #[cfg(target_os = "macos")]
-        bind_menu_labels(app, |app, show, quit| {
+        bind_menu_labels(app, |app, show, messenger, calendar, mail, quit| {
             set_app_menu(app, quit);
             if let Some(tray) = app
                 .try_global::<Self>()
                 .and_then(|platform| platform.tray.as_ref())
                 && let Some(main_thread) = macos::main_thread()
             {
-                tray.set_labels(main_thread, show, quit);
+                tray.set_labels(main_thread, show, messenger, calendar, mail, quit);
             }
         });
 
@@ -412,8 +458,13 @@ impl WindowPlatform {
         raise_window(app, platform.window, platform.native.clone(), operation());
     }
 
-    /// Просит macOS показать баннер с подписью аккаунта и исходной целью перехода.
-    pub fn show_notification(app: &mut App, click: NotificationClick, label: Option<&str>) {
+    /// Просит ОС показать или обновить баннер с подписью аккаунта и целью перехода.
+    pub fn show_notification(
+        app: &mut App,
+        id: &str,
+        click: NotificationClick,
+        label: Option<&str>,
+    ) {
         let Some(platform) = app
             .try_global::<Self>()
             .filter(|platform| !platform.quitting)
@@ -432,20 +483,55 @@ impl WindowPlatform {
             }
         }
         let AccountId(account) = &target.context.account_id;
-        let id = format!(
-            "{}/{}/{}",
-            account, target.context.project_id, target.message_id
-        );
         let label = label.unwrap_or_else(|| account.get(..8).unwrap_or(account));
         let (title, body) = notification_text(app, &target.context, label);
         let delivery = platform
             .notifications
-            .show(&id, title, &body, target, click.generation);
+            .show(id, title, &body, target, click.generation);
         let op_id = operation();
         log::debug!("op_id={op_id} event=workspace_notification_requested");
         app.spawn(async move |_| {
             let result = delivery.await;
             Self::notification_finished(op_id, result);
+        })
+        .detach();
+    }
+
+    /// Снимает баннер мессенджера независимо от того, успела ли ОС его показать.
+    pub(super) fn remove_notification(app: &mut App, id: &str) {
+        let Some(platform) = app.try_global::<Self>() else {
+            return;
+        };
+        let removal = platform.notifications.remove(id);
+        let op_id = operation();
+        log::debug!("op_id={op_id} event=workspace_notification_removal_requested");
+        let id = id.to_owned();
+        app.spawn(async move |cx| {
+            let result = retry_notification_removal(
+                &id,
+                removal.await,
+                |id| {
+                    let retry = cx
+                        .update(|app| {
+                            app.try_global::<Self>()
+                                .map(|platform| platform.notifications.remove(id))
+                        })
+                        .ok()
+                        .flatten();
+                    async move {
+                        match retry {
+                            Some(removal) => removal.await,
+                            None => Err(NotificationError::Unavailable),
+                        }
+                    }
+                },
+                |delay| cx.background_executor().timer(delay),
+            )
+            .await;
+            let status = Self::notification_result(&result);
+            log::debug!(
+                "op_id={op_id} event=workspace_notification_removal_finished result={status}"
+            );
         })
         .detach();
     }
@@ -566,9 +652,20 @@ impl WindowPlatform {
 
 /// Получает тексты системных команд по языку выбранного входа.
 #[cfg(target_os = "macos")]
-fn menu_labels(language: Language) -> (&'static str, &'static str) {
+fn menu_labels(
+    language: Language,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+) {
     (
         language.tr("desktop.menu.showWindow"),
+        language.tr("desktop.menu.messenger"),
+        language.tr("desktop.menu.calendar"),
+        language.tr("desktop.menu.mail"),
         language.tr("desktop.menu.quit"),
     )
 }
@@ -577,19 +674,26 @@ fn menu_labels(language: Language) -> (&'static str, &'static str) {
 #[cfg(target_os = "macos")]
 fn bind_menu_labels(
     app: &mut App,
-    mut update: impl FnMut(&mut App, &'static str, &'static str) + 'static,
+    mut update: impl FnMut(
+        &mut App,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) + 'static,
 ) {
     let mut previous = Preferences::read(app).language;
-    let (show, quit) = menu_labels(previous);
-    update(app, show, quit);
+    let (show, messenger, calendar, mail, quit) = menu_labels(previous);
+    update(app, show, messenger, calendar, mail, quit);
     app.observe_global::<Preferences>(move |app| {
         let current = Preferences::read(app).language;
         if current == previous {
             return;
         }
         previous = current;
-        let (show, quit) = menu_labels(current);
-        update(app, show, quit);
+        let (show, messenger, calendar, mail, quit) = menu_labels(current);
+        update(app, show, messenger, calendar, mail, quit);
     })
     .detach();
 }

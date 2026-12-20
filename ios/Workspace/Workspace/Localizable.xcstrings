@@ -1,0 +1,139 @@
+{
+  "sourceLanguage": "en",
+  "strings": {
+    "Encryption key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ключ шифрования" } } }
+    },
+    "Current key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Текущий ключ" } } }
+    },
+    "Copy key ID": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать ID ключа" } } }
+    },
+    "Rotate key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сменить ключ" } } }
+    },
+    "Request current key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Запросить текущий ключ" } } }
+    },
+    "Delete local key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить локальный ключ" } } }
+    },
+    "Local keys": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Локальные ключи" } } }
+    },
+    "Confirm key action": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Подтвердите действие с ключом" } } }
+    },
+    "Participants may need to request the new key.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участникам может потребоваться запросить новый ключ." } } }
+    },
+    "This key will be removed from this device.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ключ будет удалён с этого устройства." } } }
+    },
+    "Couldn’t confirm key action": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось подтвердить действие с ключом" } } }
+    },
+    "Incoming requests (%lld)": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Входящие запросы (%lld)" } } }
+    },
+    "Rejected requests (%lld)": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отклонённые запросы (%lld)" } } }
+    },
+    "Grant access": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выдать доступ" } } }
+    },
+    "Reject": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отклонить" } } }
+    },
+    "Grant all requests": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выдать доступ всем" } } }
+    },
+    "Key requested": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ключ запрошен" } } }
+    },
+    "Key granted": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ключ выдан" } } }
+    },
+    "Key request rejected": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "В выдаче ключа отказано" } } }
+    },
+    "New encryption key": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Новый ключ шифрования" } } }
+    },
+    "New encrypted channel": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Новый защищённый канал" } } }
+    },
+    "Unfinished creations": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Незавершённое создание" } } }
+    },
+    "Members": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участники" } } }
+    },
+    "Find a member": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Найти участника" } } }
+    },
+    "Resume creation": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Продолжить создание" } } }
+    },
+    "Couldn’t confirm channel creation. Try again.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось подтвердить создание канала. Повторите попытку." } } }
+    },
+    "Couldn’t load members. Try again.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось загрузить участников. Повторите попытку." } } }
+    },
+    "Search chats and topics": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Найти чаты и темы" } } }
+    },
+    "Clear search": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Очистить поиск" } } }
+    },
+    "Reply with quote": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
+    },
+    "Edit": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Изменить" } } }
+    },
+    "Copy link": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать ссылку" } } }
+    },
+    "Copy text": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать текст" } } }
+    },
+    "Forward": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Переслать" } } }
+    },
+    "Delete": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить" } } }
+    },
+    "More reactions": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Другие реакции" } } }
+    },
+    "Heart": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сердце" } } }
+    },
+    "Thumbs up": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Нравится" } } }
+    },
+    "Beaming face": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Улыбка" } } }
+    },
+    "OK hand": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "ОК" } } }
+    },
+    "Crying": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Плач" } } }
+    },
+    "You": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Вы"
+          }
+        }
+      }
+    }
+  },
+  "version": "1.0"
+}

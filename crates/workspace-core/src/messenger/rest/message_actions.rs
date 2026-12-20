@@ -1,14 +1,20 @@
-//! Проверяет серверный адрес редактируемой или удаляемой строки и выполняет одну HTTPS-мутацию.
+//! Выполняет адресные действия над сообщениями и читает списки голосовавших.
+
+use std::{collections::HashSet, future::poll_fn, pin::pin, task::Poll};
 
 use reqwest::{StatusCode, header::ACCEPT};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
-    context::OwnerContext,
+    auth::Auth,
+    context::{OwnerContext, SessionGeneration},
     messenger::{
         history::OpenHistoryError,
-        message_actions::{DeleteError, MessageTarget},
+        message_actions::{
+            DeleteError, MessageTarget, PollVote, PollVotersError, PollVotersPage, PollVotersQuery,
+            StarError, VoteError,
+        },
         send::SendError,
     },
     runtime::SourceError,
@@ -17,10 +23,222 @@ use crate::{
 
 use super::{
     MESSAGES_PATH, RestClient, WireHistoryMessage, check_explicit_owner, check_status,
-    encrypted_payload, mutations::mutation_id, parse_uuid, request_error, workspace_origin,
+    encrypted_payload, mutations::mutation_id, parse_uuid, read_bounded_response, request_error,
+    workspace_origin,
 };
 
 impl RestClient {
+    /// Читает страницу по публичному UUID размещения и связывает запрос с исходной сессией.
+    pub(in crate::messenger) async fn poll_voters(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        token: &str,
+        target: MessageTarget,
+        query: PollVotersQuery,
+    ) -> Result<PollVotersPage, PollVotersError> {
+        let path = format!("{MESSAGES_PATH}{}/poll_voters/", target.message_id);
+        let mut request = self.request(owner, token, &path)?.query(&[
+            ("question_uuid", query.option.question_id),
+            ("option_uuid", query.option.option_id),
+        ]);
+        if let Some(marker) = query.page_marker {
+            request = request.query(&[("page_marker", marker)]);
+        }
+        if let Some(limit) = query.limit {
+            request = request.query(&[("page_limit", limit)]);
+        }
+        let mut response = pin!(read_bounded_response(request, 32 * 1024));
+        let response = poll_fn(|context| {
+            match auth.with_active_generation(owner, generation, || response.as_mut().poll(context))
+            {
+                Ok(Poll::Ready(result)) => Poll::Ready(result.map_err(PollVotersError::from)),
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error.into())),
+            }
+        })
+        .await?;
+        if response.status == StatusCode::FORBIDDEN {
+            return Err(PollVotersError::Forbidden);
+        }
+        if matches!(
+            response.status,
+            StatusCode::UNAUTHORIZED | StatusCode::NOT_FOUND
+        ) {
+            return Err(PollVotersError::Unavailable);
+        }
+        check_status(response.status)?;
+        let body = response.body.ok_or(SourceError::InvalidResponse)?;
+        Ok(decode_poll_voters(
+            &body,
+            response.pagination_marker.as_deref(),
+            query,
+        )?)
+    }
+
+    /// Подтверждает нативную открытую проекцию независимо от разрешения отправлять сообщения в тему.
+    pub(in crate::messenger) async fn check_poll_vote_target(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+    ) -> Result<bool, OpenHistoryError> {
+        let topic = self
+            .topic_access(owner, token, target.scope.stream_id, target.topic_id)
+            .await?;
+        check_explicit_owner(
+            owner,
+            topic.project_id.as_deref(),
+            topic.user_uuid.as_deref(),
+        )?;
+        let stream = self
+            .stream_access(owner, token, target.scope.stream_id)
+            .await?;
+        check_explicit_owner(
+            owner,
+            stream.project_id.as_deref(),
+            stream.user_uuid.as_deref(),
+        )?;
+        Ok(!stream.is_archived
+            && stream.direct_user_uuid.is_none()
+            && stream.source_name.as_deref() == Some("native")
+            && stream.encryption == Some(Value::Bool(false)))
+    }
+
+    /// Устанавливает один выбор и проверяет адрес, формат и владельца ответного снимка.
+    pub(in crate::messenger) async fn vote_in_poll(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        token: &str,
+        target: MessageTarget,
+        vote: PollVote,
+    ) -> Result<HistoryMessage, VoteError> {
+        let mut url = workspace_origin(owner)?;
+        url.set_path(&format!(
+            "{MESSAGES_PATH}{}/actions/vote/invoke",
+            target.message_id
+        ));
+        let request = self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .json(&serde_json::json!({
+                "question_uuid": vote.question_id,
+                "option_uuid": vote.option_id,
+                "selected": vote.selected,
+            }))
+            .send();
+        let mut request = pin!(request);
+        let response = poll_fn(|context| {
+            match auth.with_active_generation(owner, generation, || request.as_mut().poll(context))
+            {
+                Ok(Poll::Ready(result)) => {
+                    Poll::Ready(result.map_err(request_error).map_err(VoteError::from))
+                }
+                Ok(Poll::Pending) => Poll::Pending,
+                Err(error) => Poll::Ready(Err(error.into())),
+            }
+        })
+        .await?;
+        let status = response.status();
+        if status.is_client_error() {
+            return Err(VoteError::Rejected(status.as_u16()));
+        }
+        check_status(status)?;
+        if status != StatusCode::OK {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        let row: WireHistoryMessage = response.json().await.map_err(request_error)?;
+        check_explicit_owner(owner, row.project_id.as_deref(), row.user_uuid.as_deref())?;
+        let state = row
+            .poll_state
+            .as_ref()
+            .ok_or(SourceError::InvalidResponse)?;
+        if row.uuid != target.message_id
+            || row.stream_uuid != target.scope.stream_id
+            || row.topic_uuid != target.topic_id
+            || row.author_uuid.is_nil()
+            || row.source_name.as_deref() != Some("native")
+            || row.payload.kind != "poll"
+            || state.get("revision").and_then(Value::as_u64).is_none()
+            || state.get("is_closed").and_then(Value::as_bool).is_none()
+            || state.get("voter_count").and_then(Value::as_u64).is_none()
+            || state.get("questions").and_then(Value::as_array).is_none()
+            || state.get("my_votes").and_then(Value::as_array).is_none()
+        {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        Ok(row
+            .into_history(owner, target.scope.stream_id)?
+            .ok_or(SourceError::InvalidResponse)?)
+    }
+
+    /// Отправляет ровно один POST без тела и проверяет только целевой личный флаг.
+    pub(in crate::messenger) async fn set_message_star(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+        starred: bool,
+    ) -> Result<(), StarError> {
+        let action = if starred { "star" } else { "unstar" };
+        let mut url = workspace_origin(owner)?;
+        url.set_path(&format!(
+            "{MESSAGES_PATH}{}/actions/{action}/invoke",
+            target.message_id
+        ));
+        let response = self
+            .send
+            .post(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(token)
+            .send()
+            .await
+            .map_err(request_error)?;
+        match response.status() {
+            StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND => {
+                return Err(StarError::Rejected(response.status().as_u16()));
+            }
+            status => check_status(status)?,
+        }
+        let row: WireStarMessage = response.json().await.map_err(request_error)?;
+        if row.checked_star(owner, target)? != starred {
+            return Err(SourceError::InvalidResponse.into());
+        }
+        Ok(())
+    }
+
+    /// Читает точный флаг после конфликтующей квитанции или события.
+    pub(in crate::messenger) async fn message_star(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        target: MessageTarget,
+    ) -> Result<Option<bool>, SourceError> {
+        let response = self
+            .request(
+                owner,
+                token,
+                &format!("{MESSAGES_PATH}{}", target.message_id),
+            )?
+            .send()
+            .await
+            .map_err(request_error)?;
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::FORBIDDEN
+        ) {
+            return Ok(None);
+        }
+        check_status(response.status())?;
+        let row: WireStarMessage = response.json().await.map_err(request_error)?;
+        row.checked_star(owner, target).map(Some)
+    }
+
     /// Читает исходное нативное сообщение по подтверждённому размещению и проверяет автора.
     pub(in crate::messenger) async fn encrypted_edit_source(
         &self,
@@ -276,4 +494,118 @@ fn matches_native_edit_target(
         && row.source_name.as_deref() == Some("native")
         && row.payload.kind == kind
         && parse_uuid(&owner.user_id) == Some(row.author_uuid)
+}
+
+/// Поля квитанции, необходимые для подтверждения личного флага.
+#[derive(serde::Deserialize)]
+struct WireStarMessage {
+    uuid: Uuid,         // Публичный UUID размещения.
+    stream_uuid: Uuid,  // Стрим размещения.
+    topic_uuid: Uuid,   // Тема размещения.
+    project_id: String, // Проект проекции.
+    user_uuid: String,  // Владелец проекции.
+    starred: bool,      // Подтверждённое сервером состояние отметки.
+}
+
+impl WireStarMessage {
+    /// Сверяет владельца и размещение, не читая тело и другие поля из квитанции.
+    fn checked_star(
+        self,
+        owner: &OwnerContext,
+        target: MessageTarget,
+    ) -> Result<bool, SourceError> {
+        check_explicit_owner(owner, Some(&self.project_id), Some(&self.user_uuid))?;
+        if self.uuid != target.message_id
+            || self.stream_uuid != target.scope.stream_id
+            || self.topic_uuid != target.topic_id
+        {
+            return Err(SourceError::InvalidResponse);
+        }
+        Ok(self.starred)
+    }
+}
+
+/// Строка серверной страницы с участником, проголосовавшим за выбранный вариант.
+#[derive(serde::Deserialize)]
+struct WirePollVoter {
+    uuid: Uuid, // UUID пользователя проекта.
+}
+
+/// Убирает повторяющиеся UUID, сохраняя порядок, и проверяет продвижение курсора.
+fn decode_poll_voters(
+    body: &[u8],
+    marker: Option<&str>,
+    query: PollVotersQuery,
+) -> Result<PollVotersPage, SourceError> {
+    let rows: Vec<WirePollVoter> =
+        serde_json::from_slice(body).map_err(|_| SourceError::InvalidResponse)?;
+    if rows.len() > usize::from(query.limit.unwrap_or(50))
+        || rows.iter().any(|row| row.uuid.is_nil())
+    {
+        return Err(SourceError::InvalidResponse);
+    }
+    let mut seen = HashSet::new();
+    let mut last = None;
+    let voter_ids = rows
+        .into_iter()
+        .map(|row| row.uuid)
+        .filter(|id| query.page_marker.is_none_or(|previous| *id > previous))
+        .inspect(|id| last = Some(*id))
+        .filter(|id| seen.insert(*id))
+        .collect();
+    let next_page_marker = match marker {
+        Some(marker) => {
+            let marker = parse_uuid(marker).ok_or(SourceError::InvalidResponse)?;
+            if last != Some(marker) {
+                return Err(SourceError::InvalidResponse);
+            }
+            Some(marker)
+        }
+        None => None,
+    };
+    Ok(PollVotersPage {
+        voter_ids,
+        next_page_marker,
+    })
+}
+
+#[cfg(test)]
+mod poll_voter_tests {
+    use super::*;
+    use crate::messenger::message_actions::PollOption;
+
+    /// Проверяет исключающий курсор, порядок выдачи и обработку повторных UUID.
+    #[test]
+    fn poll_voters_page_deduplicates_and_requires_cursor_progress() {
+        let previous = Uuid::from_u128(100);
+        let first = Uuid::from_u128(101);
+        let last = Uuid::from_u128(102);
+        let body = serde_json::to_vec(&serde_json::json!([
+            {"uuid": previous}, {"uuid": first}, {"uuid": first}, {"uuid": last}
+        ]))
+        .unwrap();
+        let query = PollVotersQuery {
+            option: PollOption {
+                question_id: Uuid::from_u128(1),
+                option_id: Uuid::from_u128(2),
+            },
+            page_marker: Some(previous),
+            limit: Some(5),
+        };
+        assert_eq!(
+            decode_poll_voters(&body, Some(&last.to_string()), query),
+            Ok(PollVotersPage {
+                voter_ids: vec![first, last],
+                next_page_marker: Some(last),
+            })
+        );
+        assert_eq!(
+            decode_poll_voters(&body, Some(&previous.to_string()), query),
+            Err(SourceError::InvalidResponse)
+        );
+        assert_eq!(
+            decode_poll_voters(br#"[{"uuid":"invalid"}]"#, None, query),
+            Err(SourceError::InvalidResponse)
+        );
+    }
 }

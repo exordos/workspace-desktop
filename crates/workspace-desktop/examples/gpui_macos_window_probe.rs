@@ -77,7 +77,15 @@ mod macos {
             {
                 None
             } else {
-                Tray::install(main_thread, commands, "Show", "Quit")
+                Tray::install(
+                    main_thread,
+                    commands,
+                    "Show",
+                    "Messenger",
+                    "Calendar",
+                    "Mail",
+                    "Quit",
+                )
             };
             let has_tray = tray.is_some();
             eprintln!("event=started main_thread=true tray={has_tray}");
@@ -139,7 +147,7 @@ mod macos {
                     let _tray = tray;
                     while let Some(command) = receiver.next().await {
                         match command {
-                            Command::Show => {
+                            Command::Show | Command::OpenSection(_) => {
                                 let result = window.update(cx, |probe, window, cx| {
                                     let id = window.window_handle().window_id();
                                     eprintln!("event=tray_show window={id:?} count={}", probe.count);

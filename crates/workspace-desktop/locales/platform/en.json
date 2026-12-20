@@ -1,6 +1,11 @@
 {
   "desktop.menu.showWindow": "Show window",
+  "desktop.menu.messenger": "Messenger",
+  "desktop.menu.calendar": "Calendar",
+  "desktop.menu.mail": "Mail",
   "desktop.menu.quit": "Quit",
+  "desktop.taskbar.unreadCount": "Unread: %{count}",
+  "desktop.taskbar.unreadOther": "Unread items in another organization",
   "desktop.window.minimize": "Minimize",
   "desktop.window.maximize": "Maximize",
   "desktop.window.restore": "Restore",

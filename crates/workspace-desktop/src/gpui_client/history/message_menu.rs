@@ -99,6 +99,8 @@ enum Action {
     CopyLink,   // Скопировать веб-адрес под указателем.
     Copy,       // Скопировать выделение или тело сообщения.
     Permalink,  // Скопировать ссылку на сообщение.
+    Star,       // Поставить личную отметку.
+    Unstar,     // Снять личную отметку.
     Select,     // Войти в режим выбора нескольких сообщений.
     Edit,       // Открыть правку собственного сообщения.
     Delete,     // Открыть подтверждение удаления.
@@ -124,6 +126,16 @@ impl Action {
                 "history-copy-message-link",
                 "message.copyMessageLink",
                 Icon::Links,
+            ),
+            Self::Star => (
+                "history-star-message",
+                "message.addToStarred",
+                Icon::StarOutline,
+            ),
+            Self::Unstar => (
+                "history-unstar-message",
+                "message.removeFromStarred",
+                Icon::Star,
             ),
             Self::Select => ("history-select-message", "message.select", Icon::Check),
             Self::Edit => ("history-edit-message", "message.edit", Icon::Stylus),
@@ -257,6 +269,7 @@ impl Conversation {
         (!target.invalidated
             && current.stream_id == target.row.stream_id
             && current.topic_id == target.row.topic_id
+            && current.starred == target.row.starred
             && current.metadata == target.row.metadata
             && current.body == target.row.body)
             .then_some(target)
@@ -273,7 +286,19 @@ impl Conversation {
             Action::Permalink,
             message_permalink(&self.address.route.owner, id).is_some(),
         );
+        let star = (
+            if row.starred == Some(true) {
+                Action::Unstar
+            } else {
+                Action::Star
+            },
+            self.can_set_message_star(row),
+        );
         let mut entries = Entries::default();
+        if matches!(row.body, MessageBody::Poll(_)) {
+            entries.group([permalink, star]);
+            return entries;
+        }
         let encryption = self.encryption.as_ref();
         let protected = matches!(row.body, MessageBody::Encrypted { .. });
         let decrypted = encryption.is_some_and(|encryption| {
@@ -299,7 +324,7 @@ impl Conversation {
                         )
                     })
             });
-            entries.group([(Action::RequestKey, can_request), permalink]);
+            entries.group([(Action::RequestKey, can_request), permalink, star]);
             return entries;
         }
 
@@ -349,7 +374,7 @@ impl Conversation {
                 .into_iter()
                 .chain(download)
                 .chain(link)
-                .chain([(Action::Copy, true), permalink])
+                .chain([(Action::Copy, true), permalink, star])
                 .chain((!protected).then_some((Action::Select, self.can_select_message(id)))),
         );
 
@@ -489,6 +514,9 @@ impl Conversation {
                 {
                     self.save_history_attachment(key, window, cx);
                 }
+            }
+            Action::Star | Action::Unstar => {
+                self.set_message_star(&row, action == Action::Star, cx)
             }
             Action::Select => self.toggle_message_selection(id, window, cx),
         }

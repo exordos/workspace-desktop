@@ -1,6 +1,8 @@
 //! Проверяет путь от окна через каталог и очередь до локального HTTPS/WSS-сервера.
 
 mod activity_drafts;
+mod activity_stars;
+mod calendar;
 mod calls;
 mod composer_attachments;
 mod drafts;
@@ -11,14 +13,18 @@ mod gallery;
 mod key_lifecycle;
 mod mail;
 mod media;
+mod member_direct;
 mod message_navigation;
 mod new_chats;
+mod notification_groups;
+mod polls;
 mod position;
 mod reactions;
 mod read_boundary;
 mod shared_scenario;
 mod stand_scenario;
 mod stickers;
+mod zulip_pilot;
 
 use std::{
     convert::Infallible,
@@ -87,6 +93,8 @@ const INVITEE_BINDING: &str = "10000000-0000-4000-8000-000000000013";
 const NEXT_DIRECT_TOPIC: &str = "10000000-0000-4000-8000-000000000014";
 const PICK_INVITEE: &str = "details-member-picker-user-10000000-0000-4000-8000-000000000011";
 const REMOVE_INVITEE: &str = "details-remove-member-10000000-0000-4000-8000-000000000013";
+const INVITEE_PROFILE_ROW: &str = "details-member-10000000-0000-4000-8000-000000000011";
+const INVITEE_EMAIL: &str = "invitee@fixture.test";
 const LEAVE_CHANNEL: &str = "details-remove-member-10000000-0000-4000-8000-000000000010";
 const CHANNEL_SECOND_TOPIC_ROW: &str = "details-topic-10000000-0000-4000-8000-000000000008";
 const BINDINGS: &str = "/api/workspace/v1/messenger/stream_bindings/";
@@ -171,9 +179,9 @@ impl SecretStore for LocalSecrets {
         unreachable!()
     }
 
-    /// В этом прогоне нет выхода из аккаунта.
+    /// Синтетический маркер не занимает места в системном хранилище.
     fn remove(&self, _: &str) -> Result<(), StoreError> {
-        unreachable!()
+        Ok(())
     }
 }
 
@@ -288,6 +296,9 @@ const AVATAR_PNG: &[u8] = &[
 struct ChannelMembership {
     invited: AtomicBool, // Третий пользователь присутствует в составе канала.
     left: AtomicBool,    // B удалил собственную привязку.
+    invitee_unavailable: AtomicBool, // Адресный запрос профиля приглашённого возвращает 404.
+    invitee_gate: Mutex<Option<watch::Receiver<bool>>>, // Удерживает профиль до смены входа.
+    invitee_waiting: AtomicBool, // Запрос профиля дошёл до сервера и ждёт разрешения.
 }
 
 impl ChannelMembership {
@@ -317,7 +328,10 @@ impl ChannelMembership {
             INVITEE => "Новый коллега",
             _ => unreachable!(),
         };
-        json!({"uuid":id, "username":name, "first_name":name, "status":"active"})
+        json!({
+            "uuid": id, "username": name, "first_name": name, "status": "active",
+            "email": (id == INVITEE).then_some(INVITEE_EMAIL),
+        })
     }
 }
 
@@ -360,12 +374,16 @@ impl DetailsFixture {
 /// Записывает наблюдения сервера о готовности подключений и принятой отправке.
 #[derive(Default)]
 struct Received {
-    mail: Option<mail::Fixture>, // Почтовые ящики и управляемые ответы страниц.
+    external_accounts: Option<external_accounts::Fixture>, // Тестовые подключения и ответы PUT.
+    calendar: Option<calendar::Fixture>, // Каталоги и управляемые ответы периода Calendar.
+    mail: Option<mail::Fixture>,         // Почтовые ящики и управляемые ответы страниц.
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
-    media: Option<media::Fixture>, // Карточка фото из обычного сообщения и наблюдения HTTPS.
+    media: Option<media::Fixture>,       // Карточка фото из обычного сообщения и наблюдения HTTPS.
     composer_attachments: Option<composer_attachments::Fixture>, // Multipart, удаление и отправка вложений.
     stickers: Option<stickers::Fixture>, // Каталог, медиа и сообщения со стикерами.
+    polls: Option<polls::Fixture>,       // Отказ, подтверждение и событие создания опроса.
     drafting: Option<drafts::Fixture>,   // Сообщения и задержка проверки цитаты для черновиков.
+    stars: Option<activity_stars::Fixture>, // Личная отметка сообщения и её события.
     server_drafts: Option<activity_drafts::Fixture>, // Страницы, чтение и удаление серверных черновиков.
     encrypted_history: bool,                         // Штатный каталог и история защищённой лички.
     fragment_forward: Option<fragment_forward::Fixture>, // Снимок и отправка защищённого фрагмента.
@@ -379,6 +397,7 @@ struct Received {
     encryption_live: Option<broadcast::Sender<RecoverySignal>>, // Правки шифротекста через настоящий WSS.
     history_position: Option<position::Fixture>, // Длинная личка и управляемая догрузка старой страницы.
     message_navigation: Option<message_navigation::Fixture>, // Цели перехода и задержка страницы истории.
+    notification_groups: Option<notification_groups::Fixture>, // Живые сообщения, флаги и счётчики баннеров.
     read_boundary: Option<read_boundary::Fixture>, // Серверная граница чтения и отложенные счётчики.
     reactions: Option<reactions::Fixture>,         // Реакция в истории и её серверные команды.
     sent: Mutex<Vec<(Uuid, &'static str)>>, // Публичный UUID и тема принятого POST в порядке поступления.
@@ -396,7 +415,8 @@ struct Received {
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
     folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
-    external_accounts: Option<external_accounts::Fixture>, // Страницы и события подключений Zulip.
+    zulip_pilot: Option<zulip_pilot::Fixture>, // Страницы и события подключений Zulip.
+    member_direct: Option<member_direct::Fixture>, // Ответы поиска и создания лички из карточки участника.
 }
 
 impl Received {
@@ -548,11 +568,14 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             .unwrap();
         let two_accounts = state.delayed.is_some()
             || state.shared.is_some()
+            || state.notification_groups.is_some()
             || state.recovery.is_some()
             || state.topic.is_some()
             || state.protected_wire.is_some()
             || state.new_chats.is_some()
             || state.mail.is_some()
+            || state.calendar.is_some()
+            || state.zulip_pilot.is_some()
             || state.external_accounts.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
@@ -601,15 +624,26 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         {
             live = Some((fixture.live.subscribe(), false));
         }
+        if let Some(fixture) = &state.polls {
+            live = Some((fixture.poll_events(user).subscribe(), false));
+        }
+        if user == USER
+            && let Some(fixture) = &state.stars
+        {
+            live = Some((fixture.live.subscribe(), false));
+        }
         if user == PEER
             && let Some(fixture) = &state.shared
         {
             live = Some((fixture.live.subscribe(), false));
         }
         if user == USER
-            && let Some(fixture) = &state.external_accounts
+            && let Some(fixture) = &state.zulip_pilot
         {
             live = Some((fixture.live.subscribe(), false));
+        }
+        if let Some(fixture) = &state.notification_groups {
+            live = Some((fixture.events(user).subscribe(), false));
         }
         let key = request.headers().get(header::SEC_WEBSOCKET_KEY).unwrap();
         let accept = derive_accept_key(key.as_bytes());
@@ -661,27 +695,45 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         "Bearer local-user" => (USER, PEER),
         "Bearer local-peer"
             if state.shared.is_some()
+                || state.notification_groups.is_some()
                 || state.delayed.is_some()
                 || state.recovery.is_some()
                 || state.topic.is_some()
                 || state.protected_wire.is_some()
                 || state.new_chats.is_some()
+                || state.calendar.is_some()
                 || state.mail.is_some()
+                || state.zulip_pilot.is_some()
                 || state.external_accounts.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
-    if let Some(fixture) = &state.external_accounts
+    if let Some(fixture) = &state.zulip_pilot
         && fixture.handles(path)
     {
         return fixture.respond(request, user).await;
+    }
+    if let Some(fixture) = &state.notification_groups
+        && let Some(response) = fixture.response(&request, user)
+    {
+        return response;
+    }
+    if let Some(calendar) = &state.calendar
+        && calendar::handles(&request)
+    {
+        return calendar.respond(request, user).await;
     }
     if let Some(mail) = &state.mail
         && mail::handles(path)
     {
         return mail.respond(request, user).await;
+    }
+    if let Some(fixture) = &state.external_accounts
+        && external_accounts::handles(path)
+    {
+        return fixture.respond(request, user).await;
     }
     if let Some(fixture) = &state.shared
         && fixture.handles(&request)
@@ -702,6 +754,26 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && fixture.handles(&request)
     {
         return fixture.response(request, user).await;
+    }
+    if let Some(fixture) = &state.polls
+        && path == MESSAGES
+        && request.method() == Method::POST
+    {
+        return fixture.accept(request, user).await;
+    }
+    if let Some(fixture) = &state.polls
+        && path.starts_with(MESSAGES)
+        && path.ends_with("/actions/vote/invoke")
+        && request.method() == Method::POST
+    {
+        return fixture.vote(request, user).await;
+    }
+    if let Some(fixture) = &state.polls
+        && path.starts_with(MESSAGES)
+        && path.ends_with("/poll_voters/")
+        && request.method() == Method::GET
+    {
+        return fixture.voters(request, user).await;
     }
     if let Some(media) = &state.media
         && let Some(response) = media.response(&request, user, peer)
@@ -736,6 +808,11 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
     {
         return response;
     }
+    if let Some(stars) = &state.stars
+        && stars.handles(&request)
+    {
+        return stars.response(request, user, peer).await;
+    }
     // У активности тот же URL, что у истории, но отдельные фильтры и ответы фикстуры.
     if path == MESSAGES
         && request.method() == Method::GET
@@ -751,6 +828,18 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         return response;
     }
     if let Some(fixture) = &state.new_chats
+        && fixture.handles(&request)
+    {
+        return fixture.response(request, user, peer).await;
+    }
+    if let Some(profile) = state
+        .member_direct
+        .as_ref()
+        .and_then(|fixture| fixture.profile_override(path))
+    {
+        return json_response(StatusCode::OK, profile);
+    }
+    if let Some(fixture) = &state.member_direct
         && fixture.handles(&request)
     {
         return fixture.response(request, user, peer).await;
@@ -898,6 +987,16 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             if let Some(id) = path.strip_prefix("/api/workspace/v1/users/")
                 && [USER, PEER, INVITEE].contains(&id)
             {
+                if id == INVITEE {
+                    if membership.invitee_unavailable.load(Ordering::SeqCst) {
+                        return json_response(StatusCode::NOT_FOUND, Value::Null);
+                    }
+                    let gate = membership.invitee_gate.lock().unwrap().clone();
+                    if let Some(mut gate) = gate {
+                        membership.invitee_waiting.store(true, Ordering::SeqCst);
+                        let _ = gate.wait_for(|ready| *ready).await;
+                    }
+                }
                 return json_response(StatusCode::OK, ChannelMembership::profile(id));
             }
             if path == format!("{STREAMS}{CHANNEL}/actions/add_users/invoke") {
@@ -1002,7 +1101,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         .as_ref()
         .map_or(("local", 1, 0), |r| r.baseline(user));
     let result = match path {
-        STREAMS if state.fragment_forward.is_some() => {
+        STREAMS if state.fragment_forward.is_some() || state.polls.is_some() => {
             let mut channel = topic_channel(user, false);
             channel["source_name"] = json!("native");
             json!([stream, channel])
@@ -1020,7 +1119,14 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 "name": "Общая", "is_default": true},
             channel_topic(user, TopicGate::Open),
         ]),
-        TOPICS if state.topic.is_some() => json!([channel_topic(user, TopicGate::Open)]),
+        TOPICS if state.polls.is_some() && let Some(topic) = &state.topic => {
+            json!([channel_topic(user, *topic.gate.lock().unwrap())])
+        }
+        TOPICS if state.topic.is_some() => state
+            .member_direct
+            .as_ref()
+            .and_then(|fixture| fixture.catalog_topics(user))
+            .unwrap_or_else(|| json!([channel_topic(user, TopicGate::Open)])),
         MESSAGES
             if state.topic.is_some() && query_value(&request, "stream_uuid") == Some(CHANNEL) =>
         {
@@ -1029,12 +1135,16 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 return json_response(StatusCode::OK, json!([]));
             }
             assert_eq!(requested_topic, CHANNEL_TOPIC);
+            let mention = state
+                .member_direct
+                .as_ref()
+                .and_then(member_direct::Fixture::mention_text);
             let mut rows = vec![topic_message(
                 user,
                 peer,
                 CHANNEL_HISTORY,
                 "2026-11-17T10:00:00Z",
-                "Строка синтетической темы",
+                mention.as_deref().unwrap_or("Строка синтетической темы"),
             )];
             rows.extend(
                 state
@@ -1048,6 +1158,9 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                     .filter(|post| post.author == user)
                     .map(|post| topic_message(user, user, post.id, "2026-11-17T10:01:00Z", MARKER)),
             );
+            if let Some(poll) = state.polls.as_ref().and_then(|fixture| fixture.for_reader(user)) {
+                rows.insert(0, poll);
+            }
             json!(rows)
         }
         MESSAGES if state.history_position.is_some() => {
@@ -1121,8 +1234,14 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         path if state.topic.is_some() && path.ends_with(CHANNEL) => {
             state.targets.fetch_add(1, Ordering::SeqCst);
             let gate = *state.topic.as_ref().unwrap().gate.lock().unwrap();
-            let mut channel = topic_channel(user, gate == TopicGate::Encrypted);
-            if state.fragment_forward.is_some() {
+            let mut channel = if let Some(fixture) = &state.member_direct
+                && fixture.protected_mention
+            {
+                fixture.channel_row(user)
+            } else {
+                topic_channel(user, gate == TopicGate::Encrypted)
+            };
+            if state.fragment_forward.is_some() || state.polls.is_some() {
                 channel["source_name"] = json!("native");
             }
             if let Some(details) = &state.details {
@@ -2623,9 +2742,10 @@ fn conversation_details_stay_with_the_verified_route(cx: &mut TestAppContext) {
     );
 }
 
-/// Проверяет кнопки владельца, приглашение, событие состава и выход без лишнего доступа.
+/// Проверяет профиль из состава, приглашение, удаление и права разных участников.
 #[gpui::test]
 fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut TestAppContext) {
+    use crate::gpui_client::conversation::ContactPanel;
     use gpui::{ScrollDelta, ScrollWheelEvent, point};
     use workspace_core::messenger::details::{ChannelSidebar, StreamRole};
 
@@ -2678,7 +2798,7 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
     click(ui, CHANNEL_CHEVRON);
     ui.run_until_parked();
     click(ui, CHANNEL_TOPIC_ROW);
-    let _ = topic_ready(&client, ui, "владелец читает тему");
+    let address = topic_ready(&client, ui, "владелец читает тему");
     click(ui, DETAILS_TRIGGER);
     let channel_matches = |ui: &mut VisualTestContext,
                            matches: &dyn Fn(&ChannelSidebar) -> bool| {
@@ -2764,6 +2884,83 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
         "подтверждённое приглашение закрывает диалог",
         |ui| ui.read(|app| !client.read(app).right_panel.read(app).has_modal()),
     );
+
+    let active_contact = |app: &gpui::App| {
+        client
+            .read(app)
+            .right_panel
+            .read(app)
+            .tested_active_view::<ContactPanel>()
+    };
+    let profile_closed = |ui: &mut VisualTestContext| ui.read(|app| active_contact(app).is_none());
+    let profile_open = |ui: &mut VisualTestContext| {
+        ui.read(|app| {
+            active_contact(app).is_some_and(|view| {
+                view.read(app).tested_profile(app).is_some_and(|profile| {
+                    profile.display_name == "Новый коллега"
+                        && profile.email.as_deref() == Some(INVITEE_EMAIL)
+                })
+            })
+        }) && ui.debug_bounds("catalog-contact-panel").is_some()
+            && ui.debug_bounds("conversation-details-peer").is_some()
+            && ui
+                .debug_bounds("conversation-details-peer-presence")
+                .is_some()
+    };
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(ui, "клик открывает карточку приглашённого", profile_open);
+    assert_eq!(
+        topic_ready(&client, ui, "история и редактор видны рядом с карточкой"),
+        address
+    );
+    click(ui, "details-profile-copy-1");
+    assert_eq!(
+        ui.update(|_, app| app.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some(INVITEE_EMAIL)
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "Escape возвращает состав канала",
+        |ui| profile_closed(ui) && ui.debug_bounds(INVITEE_PROFILE_ROW).is_some(),
+    );
+    // Возврат в сведения восстанавливает фокус на строке, открывшей профиль.
+    press_enter(ui);
+    until(ui, "Enter открывает карточку из строки", profile_open);
+    assert_eq!(
+        topic_ready(&client, ui, "Enter сохраняет открытую тему"),
+        address
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "состав снова доступен для фокуса",
+        |ui| profile_closed(ui) && ui.debug_bounds(INVITEE_PROFILE_ROW).is_some(),
+    );
+    membership.invitee_unavailable.store(true, Ordering::SeqCst);
+    press_enter(ui);
+    until(
+        ui,
+        "404 показывает недоступность профиля",
+        |ui| {
+            ui.debug_bounds("catalog-contact-profile-unavailable")
+                .is_some()
+        },
+    );
+    assert!(ui.read(|app| {
+        active_contact(app).is_some_and(|view| view.read(app).tested_profile(app).is_none())
+    }));
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "после ошибки снова виден состав",
+        |ui| profile_closed(ui) && ui.debug_bounds(REMOVE_INVITEE).is_some(),
+    );
+    membership
+        .invitee_unavailable
+        .store(false, Ordering::SeqCst);
+
     click_member_action(ui, REMOVE_INVITEE);
     until(
         ui,
@@ -2773,6 +2970,7 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
                 && channel_matches(ui, &|channel| channel.members.len() == 2)
         },
     );
+    assert!(profile_closed(ui));
 
     membership.invited.store(true, Ordering::SeqCst);
     let member_joined = json!({
@@ -2789,7 +2987,24 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
         |ui| channel_matches(ui, &|channel| channel.members.len() == 3),
     );
 
+    let (release_invitee, gate) = watch::channel(false);
+    *membership.invitee_gate.lock().unwrap() = Some(gate);
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(
+        ui,
+        "сервер удерживает запрос открытой карточки A",
+        |ui| {
+            membership.invitee_waiting.load(Ordering::SeqCst)
+                && ui.read(|app| {
+                    active_contact(app)
+                        .is_some_and(|view| view.read(app).tested_profile(app).is_none())
+                })
+        },
+    );
     click_account(&client, ui, &b_id);
+    assert!(profile_closed(ui));
+    *membership.invitee_gate.lock().unwrap() = None;
+    release_invitee.send_replace(true);
     ui.run_until_parked();
     click(ui, CHANNEL_CHEVRON);
     ui.run_until_parked();
@@ -2809,6 +3024,19 @@ fn sidebar_members_offer_only_allowed_actions_and_refresh_after_changes(cx: &mut
                         .all(|member| member.can_remove == member.is_self)
             })
         },
+    );
+    assert!(profile_closed(ui));
+    click_member_action(ui, INVITEE_PROFILE_ROW);
+    until(
+        ui,
+        "участник без права удаления может открыть профиль",
+        profile_open,
+    );
+    ui.simulate_keystrokes("escape");
+    until(
+        ui,
+        "участник вернулся из карточки к составу",
+        |ui| profile_closed(ui) && ui.debug_bounds(LEAVE_CHANNEL).is_some(),
     );
     click_member_action(ui, LEAVE_CHANNEL);
     until(

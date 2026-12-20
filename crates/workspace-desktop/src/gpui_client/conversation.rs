@@ -33,13 +33,19 @@ mod message_delete;
 mod message_menu;
 #[path = "history/message_navigation.rs"]
 mod message_navigation;
+#[path = "history/message_poll.rs"]
+mod message_poll;
 #[path = "history/message_selection.rs"]
 mod message_selection;
+#[path = "history/message_star.rs"]
+mod message_star;
 pub(super) use message_navigation::{
     MessageNavigationSource, OpenMessageTarget, resolve_message_target,
 };
 #[path = "history/people.rs"]
 mod people;
+#[path = "history/poll_voters.rs"]
+mod poll_voters;
 #[path = "history/protected_body.rs"]
 mod protected_body;
 #[path = "history/protected_quotes.rs"]
@@ -68,7 +74,7 @@ use futures::channel::oneshot;
 use gpui::{
     AnyView, App, BackgroundExecutor, Context, Entity, EventEmitter, FocusHandle, IntoElement,
     KeyDownEvent, ObjectFit, Pixels, Render, ScrollWheelEvent, StyleRefinement, StyledImage,
-    Subscription, Task, Window, canvas, div, img, prelude::*, px,
+    Subscription, Task, WeakEntity, Window, canvas, div, img, prelude::*, px,
 };
 use tokio::sync::broadcast::{Receiver, error::TryRecvError};
 use uuid::Uuid;
@@ -89,6 +95,7 @@ use self::{
     encryption::{HistoryEncryption, PrepareEncrypted, PreparedBody, ciphertexts},
     gallery_source::GalleryExport,
     message_menu::MessageMenu,
+    message_star::MessageStars,
     people::HistoryPeople,
     reactions::Reactions,
     reply::ReplyControls,
@@ -381,6 +388,24 @@ pub(super) struct OpenDetailsTopic {
 
 impl EventEmitter<OpenDetailsTopic> for Conversation {}
 
+/// Источник маршрута лички после нажатия «Написать».
+#[derive(Clone, Copy)]
+pub(super) enum ContactDirectTarget {
+    CatalogPeer(Uuid),     // UUID собеседника для поиска в актуальном каталоге.
+    ConfirmedStream(Uuid), // UUID лички, подтверждённой Core.
+}
+
+/// Цель переписки и карточка контакта, из которой началось открытие.
+pub(super) struct OpenContactDirect {
+    pub panel: WeakEntity<ContactPanel>, // Экземпляр карточки, которому принадлежит ответ.
+    pub session: AccountSession,         // Вход, для которого открыли карточку.
+    pub address: ConversationAddress,    // Разговор, из которого открыли карточку.
+    pub target: ContactDirectTarget,     // Как оболочка найдёт маршрут лички.
+    pub revision: u64,                   // Номер показа карточки на момент нажатия.
+}
+
+impl EventEmitter<OpenContactDirect> for Conversation {}
+
 /// Действие профиля, для которого нужен маршрут рабочего окна.
 #[derive(Clone, Copy)]
 pub(super) enum DetailsProfileAction {
@@ -431,7 +456,10 @@ pub struct Conversation {
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
     message_selection: message_selection::MessageSelection, // UUID, отмеченные в текущей истории.
-    reactions: Reactions,     // Популярность и ожидающие реакции открытого разговора.
+    poll_voters_dialog: Option<WeakEntity<poll_voters::VotersDialog>>, // Окно участников текущего опроса.
+    message_polls: message_poll::MessagePolls, // Голосование и сроки опросов открытой истории.
+    message_stars: MessageStars,               // Операции личной отметки и события во время чтения.
+    reactions: Reactions, // Популярность и ожидающие реакции открытого разговора.
     message_delete: message_delete::MessageDelete, // Подтверждение и ход удаления одного сообщения.
     time_reference: Option<references::TimeReference>, // Панель момента из активной строки истории.
     sending: Option<Sending>, // Рабочий редактор; изолированные тесты истории могут его не подключать.
@@ -641,6 +669,9 @@ impl Conversation {
             history_focus: cx.focus_handle().tab_stop(true),
             message_menu: MessageMenu::new(cx.focus_handle()),
             message_selection: message_selection::MessageSelection::new(cx.focus_handle()),
+            poll_voters_dialog: None,
+            message_polls: message_poll::MessagePolls::default(),
+            message_stars: MessageStars::default(),
             reactions: Reactions::default(),
             message_delete: message_delete::MessageDelete::default(),
             time_reference: None,
@@ -870,6 +901,9 @@ impl Conversation {
                     ComposerEvent::Send(submission) => {
                         conversation.save_submission(sender, submission, cx)
                     }
+                    ComposerEvent::CreatePoll { attempt, snapshot } => {
+                        conversation.send_poll(sender, *attempt, snapshot.clone(), cx)
+                    }
                     ComposerEvent::StickerDeleted(id) => {
                         conversation.attachments.invalidate_sticker(*id, cx);
                     }
@@ -928,6 +962,99 @@ impl Conversation {
                 editor.retry_destination(&sending.source, cx)
             });
         }
+    }
+
+    /// Отправляет закреплённый poll payload и принимает ответ только исходной сессией.
+    fn send_poll(
+        &mut self,
+        sender: Entity<Composer>,
+        attempt: Uuid,
+        snapshot: workspace_core::messenger::send::PreparedPoll,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(sending) = self
+            .sending
+            .as_ref()
+            .filter(|sending| sending.view == sender)
+        else {
+            return;
+        };
+        if !self.has_access()
+            || snapshot.stream_id() != self.address.route.scope.stream_id
+            || self.address.route.scope.topic_id != Some(snapshot.topic_id())
+        {
+            sender.update(cx, |composer, cx| {
+                composer.finish_poll(
+                    attempt,
+                    Err(workspace_core::messenger::send::SendError::InvalidInput),
+                    cx,
+                )
+            });
+            return;
+        }
+        let send = sending.source.poll.clone();
+        let address = self.address.clone();
+        let send_epoch = self.send_epoch;
+        log::debug!("gpui_send op_id={attempt} event=poll_post_started");
+        cx.spawn(async move |conversation, cx| {
+            let Some(result) = send(address.clone(), snapshot)
+                .await
+                .for_current(Some(&address))
+            else {
+                return;
+            };
+            let _ = conversation.update(cx, |view, cx| {
+                if view.address == address && view.send_epoch == send_epoch {
+                    match result {
+                        Ok(message) => {
+                            log::debug!(
+                                "gpui_send op_id={attempt} event=poll_post_confirmed message_id={}",
+                                message.id
+                            );
+                            // Событие может записать опрос за краем текущего окна. Тогда
+                            // чтение истории запросит его вместе с другими исходящими UUID.
+                            view.pending_confirmations.insert(message.id);
+                            if let State::Ready(window) = &mut view.state
+                                && window.scope.stream_id == message.stream_id
+                                && window.scope.topic_id == Some(message.topic_id)
+                                && !window.messages.iter().any(|row| row.id == message.id)
+                            {
+                                let at_tail = view.viewport.at_tail();
+                                window.messages.push(message);
+                                window.messages.sort_by(|left, right| {
+                                    left.metadata.created_at.cmp(&right.metadata.created_at)
+                                });
+                                view.viewport.replace(
+                                    window,
+                                    &view.outbox,
+                                    address.route.owner.user_id.parse().ok(),
+                                    if at_tail {
+                                        Position::Tail
+                                    } else {
+                                        Position::Reading
+                                    },
+                                    attempt,
+                                    view.encryption.as_ref(),
+                                );
+                            }
+                            let _ = sender.update(cx, |composer, cx| {
+                                composer.finish_poll(attempt, Ok(()), cx)
+                            });
+                        }
+                        Err(error) => {
+                            log::debug!(
+                                "gpui_send op_id={attempt} event=poll_post_failed error={error:?}"
+                            );
+                            let _ = sender.update(cx, |composer, cx| {
+                                composer.finish_poll(attempt, Err(error), cx)
+                            });
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Перепроверяет адрес экрана и запускает одну запись очереди для принятого намерения.
@@ -1001,6 +1128,27 @@ impl Conversation {
         &self.address
     }
 
+    /// Передаёт оболочке цель, подтверждённую из карточки этого разговора.
+    fn confirm_contact_direct(
+        &self,
+        panel: WeakEntity<ContactPanel>,
+        session: AccountSession,
+        address: ConversationAddress,
+        target: ContactDirectTarget,
+        revision: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if self.address == address {
+            cx.emit(OpenContactDirect {
+                panel,
+                session,
+                address,
+                target,
+                revision,
+            });
+        }
+    }
+
     /// Выбирает оформление чата с собой сразу после создания экрана.
     pub(super) fn set_favorites_presentation(&mut self, favorites: bool) {
         self.favorites_presentation = favorites;
@@ -1067,6 +1215,7 @@ impl Conversation {
     fn set_heading(&mut self, heading: Heading, cx: &mut Context<Self>) {
         if heading != self.heading {
             self.heading = heading;
+            self.reconcile_poll_voters(cx);
             self.refresh_heading_avatar(cx);
             if self.avatars_visible
                 && self.has_access()
@@ -1224,6 +1373,7 @@ impl Conversation {
         self.avatars_visible = visible;
         self.refresh_heading_avatar(cx);
         if !visible {
+            self.invalidate_poll_voters(cx);
             self.message_selection.clear();
             self.clear_history_avatars();
             self.cancel_gallery_export();
@@ -1330,6 +1480,13 @@ impl Conversation {
                 self.attachments
                     .invalidate(|key| key.message == *message_id, cx);
                 self.invalidate_gallery_export(|message, _| message == *message_id);
+            }
+            SyncChange::HistoryMessageStarChanged {
+                message_id,
+                starred,
+            } => {
+                self.message_menu.invalidate(Some(*message_id));
+                self.apply_message_star(*message_id, *starred, cx);
             }
             SyncChange::QuoteOriginChanged { message_id } => {
                 self.quoted_origin_changed(*message_id, cx);
@@ -1469,6 +1626,9 @@ impl Conversation {
         self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
+        self.message_stars.clear_visible();
+        self.invalidate_poll_voters(cx);
+        self.message_polls = message_poll::MessagePolls::default();
         // Повтор текущего маршрута, в том числе явный переход в конец, сохраняет его цель.
         self.start(Load::Open(self.opening_entry()), cx);
         if let Some(sending) = &self.sending {
@@ -1527,6 +1687,9 @@ impl Conversation {
         self.message_selection.clear();
         self.message_delete.clear();
         self.reactions.clear_visible();
+        self.message_stars.clear_visible();
+        self.invalidate_poll_voters(cx);
+        self.message_polls = message_poll::MessagePolls::default();
         cx.notify();
     }
 
@@ -1582,6 +1745,7 @@ impl Conversation {
             load,
         };
         self.active = Some(flight);
+        self.message_stars.begin_read();
         if self.action_error.is_some_and(|failed| failed.load == load) {
             self.action_error = None;
         }
@@ -1684,6 +1848,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         self.active = None;
+        self.finish_poll_read(flight.id);
         if let Err(reason) = &result {
             log::debug!(
                 "gpui_history op_id={} event=request_failed reason={reason:?}",
@@ -1780,8 +1945,8 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) {
         let Snapshot {
-            window,
-            sent,
+            mut window,
+            mut sent,
             outbox,
             media_access,
             first_unread,
@@ -1799,6 +1964,8 @@ impl Conversation {
             }
             return;
         }
+        self.message_stars.reconcile(&mut window.messages);
+        self.message_stars.reconcile(&mut sent);
         for message in &window.messages {
             self.pending_confirmations.remove(&message.id);
         }
@@ -1901,6 +2068,9 @@ impl Conversation {
         self.message_selection
             .retain(|id| self.viewport.can_select_message(id));
         self.state = State::Ready(window);
+        self.reconcile_poll_votes();
+        self.reconcile_poll_voters(cx);
+        self.arm_poll_deadline(cx);
         self.refresh_gallery_counts(cx);
         if first_view {
             self.refresh_heading_details(cx);
@@ -2140,6 +2310,7 @@ impl Conversation {
                             Preferences::read_for(cx, &self.address.route.owner).language,
                             cx,
                         ),
+                        self.poll_controls(cx),
                     ))
                 },
             )
@@ -2468,7 +2639,8 @@ impl Conversation {
             .bg(palette.background)
             .child(self.render_heading(palette, window, cx))
             .children(self.call_error(palette, cx))
-            .children(self.reaction_error(palette, locale));
+            .children(self.reaction_error(palette, locale))
+            .children(self.message_star_error(palette, locale));
         let centered = div()
             .flex()
             .flex_1()
@@ -2579,6 +2751,7 @@ impl Conversation {
                                 )
                                 .show_full_quote_text,
                                 quick_reply,
+                                polls: self.poll_controls(cx),
                                 reactions: self.reaction_controls(locale, cx),
                                 people: self.history_people.labels.clone(),
                                 quick_hidden: self.message_menu.is_open()

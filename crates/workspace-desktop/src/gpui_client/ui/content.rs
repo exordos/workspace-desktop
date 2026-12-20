@@ -500,13 +500,12 @@ pub struct MessageBubble {
 pub(in crate::gpui_client) enum BubbleContent {
     Inline(AnyElement),     // Текст может перейти на безопасную строку времени.
     InlineTail(AnyElement), // Последняя строка оставляет место для метаданных.
-    TextWithReactions {
-        content: AnyElement,        // Тело заканчивается текстом без резерва для времени.
-        reactions: Vec<AnyElement>, // Чипы переносятся в левой части нижнего ряда.
+    ReactionFooter {
+        content: Option<AnyElement>, // Тело может отсутствовать у одиночного медиа.
+        reactions: Vec<AnyElement>,  // Чипы занимают левую часть нижнего ряда.
     },
     Blocks {
-        content: AnyElement,        // Самостоятельные карточки занимают всю ширину тела.
-        reactions: Vec<AnyElement>, // Кнопки и время укладываются одним потоком.
+        content: AnyElement, // Самостоятельные карточки занимают всю ширину тела.
     },
 }
 
@@ -516,12 +515,10 @@ impl BubbleContent {
         match self {
             Self::Inline(content) => message_body(content, metadata, false),
             Self::InlineTail(content) => message_body(content, metadata, true),
-            Self::TextWithReactions { content, reactions } => {
+            Self::ReactionFooter { content, reactions } => {
                 message_blocks(content, reactions, metadata, true)
             }
-            Self::Blocks { content, reactions } => {
-                message_blocks(content, reactions, metadata, false)
-            }
+            Self::Blocks { content } => message_blocks(Some(content), Vec::new(), metadata, false),
         }
     }
 }
@@ -582,6 +579,7 @@ impl MessageBubble {
         accessory: Option<AnyElement>,
         overlay: Option<AnyElement>,
     ) -> Div {
+        // При реакциях время уходит под медиа, чтобы не вставать над чипами.
         let time_on_media = caption.is_none();
         let metadata = self.metadata(palette, time_on_media);
         let (media_metadata, caption_metadata) = if time_on_media {
@@ -641,6 +639,7 @@ impl MessageBubble {
         palette: Palette,
         media: AnyElement,
         width: Pixels,
+        metadata_in_footer: bool,
         accessory: Option<AnyElement>,
         overlay: Option<AnyElement>,
     ) -> Div {
@@ -648,14 +647,19 @@ impl MessageBubble {
             Some(DeliveryMark::Failed | DeliveryMark::Unknown) => self.time.clone(),
             _ => None,
         };
-        let time = self.metadata(palette, true).map(|time| {
-            media_time(time)
-                .max_w(relative(0.9))
-                .id("media-time")
-                .when_some(failure_caption, |time, caption| {
-                    time.tooltip(move |_, cx| super::popup::tooltip(palette, caption.clone(), cx))
-                })
-        });
+        let time = (!metadata_in_footer)
+            .then(|| self.metadata(palette, true))
+            .flatten()
+            .map(|time| {
+                media_time(time)
+                    .max_w(relative(0.9))
+                    .id("media-time")
+                    .when_some(failure_caption, |time, caption| {
+                        time.tooltip(move |_, cx| {
+                            super::popup::tooltip(palette, caption.clone(), cx)
+                        })
+                    })
+            });
         self.align(
             div()
                 .id(id)
@@ -668,6 +672,17 @@ impl MessageBubble {
                 .children(overlay)
                 .debug_selector(|| "history-sticker-message".into()),
         )
+    }
+
+    /// Размещает реакции и метаданные одним нижним рядом специальных карточек.
+    pub(in crate::gpui_client) fn reaction_footer(
+        &self,
+        palette: Palette,
+        reactions: Vec<AnyElement>,
+    ) -> Div {
+        message_blocks(None, reactions, self.metadata(palette, false), true)
+            .px(px(12.))
+            .pb(px(8.))
     }
 
     /// Готовит одинаковый текстовый элемент для обычного и раскрытого пузыря.
@@ -858,11 +873,13 @@ fn message_body(content: impl IntoElement, metadata: Option<Div>, has_tail: bool
 
 /// Ставит нижний ряд после тела. У текста с реакциями переносит только чипы.
 fn message_blocks(
-    content: AnyElement,
+    content: Option<AnyElement>,
     reactions: Vec<AnyElement>,
     metadata: Option<Div>,
     wrap_chips_only: bool,
 ) -> Div {
+    // Время закрепляется в правом нижнем углу общего ряда реакций.
+    let wrap_chips_only = wrap_chips_only || !reactions.is_empty();
     let footer = (!reactions.is_empty() || metadata.is_some()).then(|| {
         let row = div()
             .flex()
@@ -896,7 +913,7 @@ fn message_blocks(
     });
     // У flex-колонки GPUI сначала измеряет текст в нулевой ширине. Блочная
     // раскладка берёт естественную ширину текста до переноса по границе бабла.
-    div().min_w_0().child(content).children(footer)
+    div().min_w_0().children(content).children(footer)
 }
 
 /// Уменьшает радиус со стороны автора, чтобы соседние пузыри выглядели как группа.
@@ -1218,7 +1235,10 @@ mod radius_tests {
                     .into_any_element();
                 message.render_with_content(
                     palette,
-                    Some(BubbleContent::TextWithReactions { content, reactions }),
+                    Some(BubbleContent::ReactionFooter {
+                        content: Some(content),
+                        reactions,
+                    }),
                     true,
                     None,
                     None,

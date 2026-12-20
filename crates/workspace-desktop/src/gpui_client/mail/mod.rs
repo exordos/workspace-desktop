@@ -7,7 +7,7 @@ mod live;
 mod reader;
 mod toolbar;
 
-pub(super) use live::{LiveMail, LiveMailSendFeedback};
+pub(super) use live::{LiveMail, LiveMailSendFeedback, MailPageSnapshot};
 
 use std::borrow::Cow;
 

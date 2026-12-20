@@ -112,6 +112,7 @@ pub(super) struct RightPanel {
     modal: Option<Modal>,       // Модальное окно текущей страницы.
     account: Option<AccountSession>, // Текущий вход, включая его поколение.
     conversation: Option<ConversationAddress>, // Текущий адрес рабочего разговора.
+    visibility_revision: u64,   // Номер показа для проверки действий с поздним ответом.
     fallback: FocusHandle,      // Корень окна для возврата фокуса после смены маршрута.
     restore: Option<(FocusHandle, FocusHandle)>, // Удалённая область и безопасный фокус.
     end: FocusHandle,           // Точка после кнопок панели для обратного обхода в узком окне.
@@ -126,6 +127,7 @@ impl RightPanel {
             modal: None,
             account: None,
             conversation: None,
+            visibility_revision: 0,
             fallback,
             restore: None,
             end: cx.focus_handle(),
@@ -217,10 +219,36 @@ impl RightPanel {
         self.entries.last().is_some_and(|entry| &entry.key == key)
     }
 
-    /// Возвращает текущее содержимое стека для проверки состояния открытой страницы.
-    #[cfg(all(test, feature = "gpui-test"))]
-    pub(super) fn tested_active_view<T: 'static>(&self) -> Option<Entity<T>> {
-        self.entries.last()?.body.clone().downcast::<T>().ok()
+    /// Находит экран заданного вида только у текущего входа, в том числе в скрытом стеке.
+    pub(super) fn view_for_account<T: 'static>(
+        &self,
+        session: &AccountSession,
+    ) -> Option<Entity<T>> {
+        if self.account.as_ref() != Some(session) {
+            return None;
+        }
+        let scope = Scope::Account(session.clone());
+        self.entries
+            .iter()
+            .rev()
+            .chain(self.hidden_account.iter().rev())
+            .filter(|entry| entry.key.scope == scope)
+            .find_map(|entry| entry.body.clone().downcast().ok())
+    }
+
+    /// Возвращает номер показа, если виден именно этот экземпляр экрана.
+    pub fn active_view_revision(&self, id: EntityId) -> Option<u64> {
+        (!self.has_modal()
+            && self
+                .entries
+                .last()
+                .is_some_and(|entry| entry.body.entity_id() == id))
+        .then_some(self.visibility_revision)
+    }
+
+    /// Отмечает смену показа, в том числе когда всю панель закрывает другой экран окна.
+    pub(super) fn invalidate_visibility(&mut self) {
+        self.visibility_revision = self.visibility_revision.wrapping_add(1);
     }
 
     /// Проверяет, что экран есть в стеке, даже если его прикрыла другая панель.
@@ -276,6 +304,18 @@ impl RightPanel {
     pub fn set_parent_opener(&mut self, opener: FocusHandle) {
         if let Some(entry) = self.entries.last_mut() {
             entry.parent_opener = Some(opener);
+        }
+    }
+
+    /// Возвращает фокус к кнопке закрытия родительской панели, если её пункт исчез.
+    pub fn parent_opener_removed(&mut self, opener: &FocusHandle) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.parent_opener.as_ref() == Some(opener))
+            && index > 0
+        {
+            self.entries[index].parent_opener = Some(self.entries[index - 1].close.clone());
         }
     }
 
@@ -410,12 +450,6 @@ impl RightPanel {
             .is_some_and(|modal| modal.body.entity_type() == std::any::TypeId::of::<V>())
     }
 
-    /// Возвращает текущий диалог для проверки его состояния без кэша отрисовки.
-    #[cfg(all(test, feature = "gpui-test"))]
-    pub(super) fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
-        self.modal.as_ref()?.body.clone().downcast::<T>().ok()
-    }
-
     /// Проверяет, что результат фоновой команды относится к тому же экземпляру диалога.
     pub(super) fn modal_has_entity(&self, id: EntityId) -> bool {
         self.modal
@@ -434,6 +468,19 @@ impl RightPanel {
     pub fn set_modal_dismiss(&mut self, allowed: impl Fn(&App) -> bool + 'static) {
         if let Some(modal) = &mut self.modal {
             modal.dismiss = Some(Rc::new(allowed));
+        }
+    }
+
+    /// Возвращает фокус в заголовок после закрытия диалога, если его кнопка исчезает.
+    pub(super) fn restore_modal_focus_to_header(
+        &mut self,
+        opener_removed: impl FnOnce(&FocusHandle) -> bool,
+    ) {
+        if let Some(entry) = self.entries.last()
+            && let Some(modal) = self.modal.as_mut()
+            && opener_removed(&modal.opener)
+        {
+            modal.opener = entry.close.clone();
         }
     }
 
@@ -626,13 +673,14 @@ impl RightPanel {
     }
 
     /// Перерисовывает окно сразу после дискретного перехода, даже если его фокус уже установлен.
-    fn visible_change(&self, event: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn visible_change(&mut self, event: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.changed(event, cx);
         window.refresh();
     }
 
     /// Обновляет разметку окна и кнопки, которые показывают состояние стека.
-    fn changed(&self, event: &str, cx: &mut Context<Self>) {
+    fn changed(&mut self, event: &str, cx: &mut Context<Self>) {
+        self.invalidate_visibility();
         log::debug!(
             "gpui_right_panel event={event} depth={}",
             self.entries.len()
@@ -866,6 +914,18 @@ impl RightPanel {
     #[cfg(all(test, feature = "gpui-test"))]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Возвращает текущее содержимое стека, пока GPUI хранит координаты старых элементов.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_active_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.entries.last()?.body.clone().downcast().ok()
+    }
+
+    /// Возвращает содержимое живого диалога, если он ещё открыт.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub fn tested_modal_view<T: 'static>(&self) -> Option<Entity<T>> {
+        self.modal.as_ref()?.body.clone().downcast().ok()
     }
 
     /// Возвращает живой фокус кнопки закрытия для проверок окна.

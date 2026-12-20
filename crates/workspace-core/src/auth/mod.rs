@@ -1,6 +1,7 @@
 //! Управляет входом, восстановлением сессий и выходом из аккаунта.
 //! Контракты вынесены в contracts, продление токенов — в refresh. Здесь хранятся состояния и публикуются их изменения.
 
+mod account_store;
 mod contracts;
 mod refresh;
 
@@ -17,6 +18,7 @@ use uuid::Uuid;
 
 use crate::context::{AccountId, OwnerContext, SessionGeneration};
 
+pub use account_store::JsonAccountStore;
 pub use contracts::*;
 use refresh::{RefreshFlight, TimedToken};
 
@@ -175,6 +177,39 @@ impl Auth {
         self.inner.publication.lock().unwrap().snapshot()
     }
 
+    /// Читает выбранный аккаунт профиля. Его текущий контекст и поколение берутся из снимка.
+    pub fn preferred_account(&self) -> Result<Option<AccountId>, AuthError> {
+        self.inner.accounts.preferred_account().map_err(Into::into)
+    }
+
+    /// Сохраняет аккаунт, только пока на экране подтверждённый контекст актуального входа.
+    pub fn save_preferred_account(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), AuthError> {
+        self.with_active_generation(context, generation, || {
+            self.inner
+                .accounts
+                .save_preferred_account(&context.account_id)
+        })?
+        .map_err(Into::into)
+    }
+
+    /// После выхода сохраняет запасной активный вход, если другого выбора уже нет.
+    pub fn save_fallback_account(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<AccountId, AuthError> {
+        self.with_active_generation(context, generation, || {
+            self.inner
+                .accounts
+                .save_fallback_account(&context.account_id)
+        })?
+        .map_err(Into::into)
+    }
+
     /// Выполняет запись под той же блокировкой, что и отзыв сессии.
     /// Переданная функция не должна обращаться к авторизации или выполнять сетевые запросы.
     pub(crate) fn with_active_generation<T>(
@@ -204,8 +239,9 @@ impl Auth {
         }
     }
 
-    /// Разрешает чтение кэша во время временного сбоя у уже подтверждённого входа.
-    pub(crate) fn with_confirmed_generation<T>(
+    /// Выполняет короткое чтение под блокировкой уже подтверждённого входа.
+    /// Разрешает чтение при временном сбое. Внутри нельзя вызывать Auth, сеть или диск.
+    pub fn with_confirmed_generation<T>(
         &self,
         context: &OwnerContext,
         generation: SessionGeneration,
@@ -321,6 +357,16 @@ impl Auth {
         attempt: LoginAttemptId,
         project_id: &str,
     ) -> Result<OwnerContext, AuthError> {
+        self.complete_login_with_generation(attempt, project_id)
+            .map(|(owner, _)| owner)
+    }
+
+    /// Возвращает владельца и поколение, записанные одной операцией входа.
+    pub fn complete_login_with_generation(
+        &self,
+        attempt: LoginAttemptId,
+        project_id: &str,
+    ) -> Result<(OwnerContext, SessionGeneration), AuthError> {
         let (server, user_id, refresh_token, project) = {
             let mut attempts = self.inner.attempts.lock().unwrap();
             if attempts
@@ -395,7 +441,7 @@ impl Auth {
             return Err(AuthError::AttemptUnavailable);
         }
         self.commit_login(&mut state, context.clone(), token, refresh_token)?;
-        Ok(context)
+        Ok((context, state.generation))
     }
 
     /// Загружает сохранённые аккаунты и ждёт обновления сессий или очистки после выхода.

@@ -4,7 +4,10 @@
 mod attachments;
 mod background;
 mod bulk;
+mod connections;
 mod drafts;
+mod mailbox_form;
+mod snapshot;
 mod trash;
 mod view;
 mod write;
@@ -35,6 +38,8 @@ use crate::gpui_client::{
 };
 
 use super::reader::{MailReader, ReaderEvent};
+use background::Reconciliation;
+pub(in crate::gpui_client) use snapshot::MailPageSnapshot;
 use write::Changes;
 
 const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(30).unwrap();
@@ -76,7 +81,9 @@ impl Problem {
             Ok(Err(
                 MailError::Unauthorized
                 | MailError::Auth(
-                    AuthError::SessionUnavailable | AuthError::ReauthenticationRequired,
+                    AuthError::SessionUnavailable
+                    | AuthError::ReauthenticationRequired
+                    | AuthError::LogoutPending,
                 ),
             )) => Err(Self::Session),
             Ok(Err(MailError::Forbidden)) => Err(Self::Forbidden),
@@ -91,6 +98,14 @@ impl Problem {
             | Err(RequestError::Busy) => Err(Self::Temporary),
             _ => Err(Self::Unexpected),
         }
+    }
+
+    /// Проверяет, нужно ли удалить данные, доступ к которым отклонён.
+    fn invalidates_data(self) -> bool {
+        matches!(
+            self,
+            Self::Session | Self::Forbidden | Self::Missing | Self::Invalid
+        )
     }
 
     /// Разрешает повтор там, где тот же запрос может завершиться при следующей попытке.
@@ -196,6 +211,7 @@ pub(in crate::gpui_client) struct LiveMail {
     list_focus: FocusHandle,             // Фокус догрузки или повтора списка.
     retry_focus: FocusHandle,            // Фокус повтора карточки.
     back_focus: FocusHandle,             // Фокус возврата до загрузки карточки.
+    reconciliation: Reconciliation,      // Метки свежести и очередь одной фоновой сверки.
     directory_task: Option<Task<()>>,    // Отменяемое чтение каталога одного входа.
     list_task: Option<Task<()>>,         // Отменяемое чтение страницы списка.
     reader_task: Option<Task<()>>,       // Отменяемое чтение карточки.
@@ -203,15 +219,17 @@ pub(in crate::gpui_client) struct LiveMail {
     bulk: bulk::Bulk,                    // Выделение строк и результат массовой команды.
     trash: trash::Trash,                 // Подтверждение и результат окончательного удаления.
     drafts: drafts::Drafts,              // Редактор, список и очередь серверных черновиков.
+    connections: connections::Connections, // Подключение и состояние внешних ящиков.
     attachments: attachments::PageAttachments, // Загрузка файлов страницы и проверенные карточки.
 }
 
 impl LiveMail {
-    /// Создаёт страницу для одного входа и начинает чтение ящиков и папок.
+    /// Восстанавливает подтверждённые данные входа или начинает холодную загрузку.
     pub(in crate::gpui_client) fn new(
         runtime: RuntimeClient,
         session: AccountSession,
         language: Language,
+        snapshot: Option<MailPageSnapshot>,
         cx: &mut Context<Self>,
     ) -> Self {
         let back_focus = cx.focus_handle().tab_stop(true);
@@ -254,6 +272,7 @@ impl LiveMail {
             list_focus: focus(cx),
             retry_focus: focus(cx),
             back_focus,
+            reconciliation: Reconciliation::default(),
             directory_task: None,
             list_task: None,
             reader_task: None,
@@ -261,10 +280,12 @@ impl LiveMail {
             bulk: bulk::Bulk::new(cx),
             trash: trash::Trash::new(cx),
             drafts: drafts::Drafts::new(language, cx),
+            connections: connections::Connections::new(cx),
             attachments: Default::default(),
         };
-        page.watch_changes(cx);
-        page.load_directory(cx);
+        if !page.restore_snapshot(snapshot, cx) {
+            page.load_directory(cx);
+        }
         page
     }
 
@@ -282,7 +303,9 @@ impl LiveMail {
     /// Проверяет, что текущая страница списка применилась, включая пустой результат.
     #[cfg(all(test, feature = "gpui-test"))]
     pub(in crate::gpui_client) fn tested_list_ready(&self) -> bool {
-        matches!(self.list, Load::Ready)
+        matches!(self.directory, Load::Ready)
+            && matches!(self.list, Load::Ready)
+            && self.list_task.is_none()
     }
 
     /// Возвращает выбранное письмо и доступность полной карточки.
@@ -334,6 +357,7 @@ impl LiveMail {
         if self.language != language {
             self.language = language;
             self.localize_drafts(cx);
+            self.localize_mailbox_form(cx);
             let stamp = self
                 .reading
                 .as_ref()
@@ -347,26 +371,26 @@ impl LiveMail {
 
     /// Запрашивает серверные ящики и папки от имени того же входа.
     fn load_directory(&mut self, cx: &mut Context<Self>) {
-        if self.directory_task.is_some() {
+        if self.directory_task.is_some() || self.reconciliation.active.is_some() {
             return;
         }
         self.directory = Load::Loading;
         let runtime = self.runtime.clone();
-        let AccountSession { owner, generation } = self.session.clone();
+        let session = self.session.clone();
+        let operation = self.reconciliation.operation;
         self.directory_task = Some(cx.spawn(async move |page, cx| {
-            let reply = runtime
-                .request(move |services| async move {
-                    let mailboxes = services.mail.list_mailboxes(&owner, generation).await?;
-                    let folders = services.mail.list_folders(&owner, generation).await?;
-                    Ok((mailboxes, folders))
-                })
-                .await;
+            let result = background::read_directory(&runtime, session, true).await;
             let _ = page.update(cx, |page, cx| {
                 page.directory_task = None;
-                match Problem::result(reply) {
-                    Ok((mailboxes, folders)) => page.show_directory(mailboxes, folders, cx),
+                match result {
+                    Ok((mailboxes, folders)) => {
+                        page.reconciliation.directory_confirmed();
+                        page.show_directory(mailboxes.unwrap_or_default(), folders, cx);
+                    }
                     Err(problem) => page.directory = Load::Failed(problem),
                 }
+                log::debug!("Почта: операция={operation} этап=каталог режим=первичный");
+                page.schedule_reconciliation(cx);
                 cx.notify();
             });
         }));
@@ -380,6 +404,24 @@ impl LiveMail {
         folders: Vec<Folder>,
         cx: &mut Context<Self>,
     ) {
+        // Исчезнувший ящик больше не разрешает читать его старую выбранную папку.
+        let vanished_mailbox = self.folder.and_then(|selected| {
+            self.groups.iter().find_map(|group| {
+                let GroupSource::External(old) = &group.source else {
+                    return None;
+                };
+                (group
+                    .folders
+                    .iter()
+                    .any(|folder| folder.data.id == selected)
+                    && !mailboxes.iter().any(|mailbox| mailbox.id == old.id))
+                .then_some(old.id)
+            })
+        });
+        let mut folders = folders;
+        if let Some(mailbox) = vanished_mailbox {
+            folders.retain(|folder| folder.mailbox_id != Some(mailbox));
+        }
         let mut previous = std::mem::take(&mut self.groups);
         self.groups = mailboxes
             .into_iter()
@@ -476,6 +518,7 @@ impl LiveMail {
             self.row_ids.clear();
             self.next = None;
             self.loaded_pages = 0;
+            self.reconciliation.list_confirmed = None;
             self.list = Load::Ready;
         }
     }
@@ -543,7 +586,10 @@ impl LiveMail {
             return;
         };
         let marker = if mode == ListRequest::More {
-            if self.list_task.is_some() || self.next.is_none() {
+            if self.list_task.is_some()
+                || self.reconciliation.active.is_some()
+                || self.next.is_none()
+            {
                 return;
             }
             self.next.clone()
@@ -554,12 +600,19 @@ impl LiveMail {
                 self.row_ids.clear();
                 self.next = None;
                 self.loaded_pages = 0;
+                self.reconciliation.list_confirmed = None;
                 self.list_scroll.set_offset(point(px(0.), px(0.)));
                 self.restore_focus = None;
             }
             None
         };
-        self.list = Load::Loading;
+        // При повторной сверке подтверждённый пустой список остаётся видимым.
+        self.list = if mode == ListRequest::Refresh && self.loaded_pages > 0 {
+            Load::Ready
+        } else {
+            Load::Loading
+        };
+        let operation = self.reconciliation.operation;
         self.list_revision = self.list_revision.wrapping_add(1);
         let revision = self.list_revision;
         let page_count = if mode == ListRequest::Refresh {
@@ -604,16 +657,33 @@ impl LiveMail {
                 }
                 page.list_task = None;
                 match Problem::result(reply) {
-                    Ok(messages) => page.apply_list(messages, mode, cx),
+                    Ok(messages) => {
+                        log::debug!(
+                            "Почта: операция={operation} этап=список строки={} страницы={}",
+                            messages.messages.len(),
+                            messages.pages
+                        );
+                        if mode != ListRequest::More {
+                            page.reconciliation.list_confirmed = Some(std::time::Instant::now());
+                        }
+                        page.apply_list(messages, mode, cx);
+                    }
                     Err(Problem::Missing) if mode == ListRequest::More => {
                         page.list = Load::Failed(Problem::Refresh);
                         page.list_retry = ListRequest::Refresh;
                     }
                     Err(problem) => {
+                        if problem.invalidates_data() {
+                            page.invalidate_list(cx);
+                            if problem == Problem::Session {
+                                page.invalidate_directory(problem, cx);
+                            }
+                        }
                         page.list = Load::Failed(problem);
                         page.list_retry = mode;
                     }
                 }
+                page.finish_list_reconciliation(cx);
                 cx.notify();
             });
         }));

@@ -118,7 +118,7 @@ const COMMANDS: [Command; 10] = [
 const STYLE_GROUP_END: usize = 4;
 const DIVIDERS: [usize; 2] = [STYLE_GROUP_END, 6];
 const TOOLBAR_GAP: Pixels = px(8.);
-const EXTRA_COMMANDS: usize = 4;
+const EXTRA_COMMANDS: usize = 5;
 /// Ширина и высота квадратной кнопки с иконкой.
 pub(super) const ICON_BUTTON_SIZE: Pixels = px(32.);
 
@@ -133,10 +133,10 @@ pub(super) struct ToolbarExtras {
 pub(super) struct Toolbar {
     toggle: FocusHandle,         // Кнопка раскрытия переезжает из поля в ряд.
     commands: [FocusHandle; 10], // Кнопки сохраняют фокус при перерисовке.
-    extras: [FocusHandle; EXTRA_COMMANDS], // Фокус для файла, времени, фрагмента и диктовки.
-    scroll: ScrollHandle,        // Показывает команды за правой границей узкого окна.
-    last_focused: Option<usize>, // Дочерний элемент, который уже показан прокруткой.
-    last_width: Rc<Cell<Pixels>>, // Фактическая ширина ряда после расчёта размеров.
+    extras: [FocusHandle; EXTRA_COMMANDS], // Фокус для файла, времени, фрагмента, опроса и диктовки.
+    scroll: ScrollHandle,                  // Показывает команды за правой границей узкого окна.
+    last_focused: Option<usize>,           // Дочерний элемент, который уже показан прокруткой.
+    last_width: Rc<Cell<Pixels>>,          // Фактическая ширина ряда после расчёта размеров.
 }
 
 impl Toolbar {
@@ -199,7 +199,7 @@ impl Toolbar {
         window: &Window,
         cx: &Context<Composer>,
     ) -> Stateful<Div> {
-        let [file_focus, time_focus, fragment_focus, _] = &self.extras;
+        let [file_focus, time_focus, fragment_focus, _, _] = &self.extras;
         let mut items: Vec<(AnyElement, Option<&FocusHandle>)> = vec![(
             self.toggle(true, palette, language, cx).into_any_element(),
             Some(&self.toggle),

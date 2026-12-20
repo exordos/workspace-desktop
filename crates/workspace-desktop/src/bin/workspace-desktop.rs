@@ -91,6 +91,7 @@ impl log::Log for DesktopLog {
         let target = metadata.target();
         target.starts_with("workspace_desktop::gpui_client")
             || target == "workspace_desktop::platform::microphone"
+            || target == "workspace_desktop::platform::dock_badge::windows"
     }
 
     /// Выводит безопасную диагностическую запись рабочего окна.

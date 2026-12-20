@@ -5,19 +5,19 @@ use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 use workspace_core::{
     auth::SessionStatus,
-    bootstrap::{ChatList, ChatLists},
+    bootstrap::{ChatList, ChatListStatus, ChatLists},
     context::{AccountId, OwnerContext, SessionGeneration},
     messenger::{FolderSnapshot, activity::ActivityMessage, catalog::Chat},
     notification_target::NotificationTarget,
-    storage::HistoryScope,
+    storage::{HistoryScope, HistoryTime},
     sync::{SyncChange, SyncUpdate},
 };
 
 use super::contracts::{
     AccountSession, AccountSnapshot, ActivityAddress, ActivityPage, ChatEntry, ChatRoute,
-    ConversationAddress, ConversationReference, NavigationRevision, NotificationReply,
-    NotificationRequest, NotificationRouteError, RuntimeEvent, ShellAction, SidebarAction,
-    default_topic,
+    ConversationAddress, ConversationReference, DeepLinkTarget, NavigationRevision,
+    NotificationReply, NotificationRequest, NotificationRouteError, RuntimeEvent, ShellAction,
+    SidebarAction, default_topic,
 };
 use crate::platform::notifications::NotificationClick;
 
@@ -28,9 +28,16 @@ pub enum ShellEffect {
     CloseConversation,                     // Снять экран истории при смене видимого входа.
     RetryCatalog(AccountSession),          // Повторить загрузку каталога указанного входа.
     ResolveNotification(NotificationRequest), // Проверить цель на рабочем потоке.
-    ShowNotification(NotificationClick),   // Попросить ОС показать баннер без текста сообщения.
+    ShowNotification(NotificationClick, Option<HistoryTime>), // Попросить ОС показать баннер без текста сообщения.
     ReloadConversation(ConversationAddress), // Перечитать историю после пропуска событий.
     ConversationUpdated(ConversationAddress, Box<SyncUpdate>), // Передать событие владельцу экрана истории.
+}
+
+/// Описывает, что должна сделать очередь с ещё не обработанной ссылкой.
+pub(super) enum DeepLinkResolution {
+    Pending(Option<AccountSession>), // Ждёт вход или каталог; Some фиксирует поколение владельца.
+    Rejected,                        // Цель отсутствует, контекст изменился или выбор неоднозначен.
+    Opened(ShellEffect),             // Цель проверена и готова к обычному переходу.
 }
 
 /// Хранит состояние окна независимо от фонового исполнителя и разметки GPUI.
@@ -131,7 +138,127 @@ impl Shell {
                     .then_some(ShellEffect::RetryCatalog(session))
             }
             ShellAction::NotificationClicked(click) => self.request_notification(click),
+            ShellAction::OpenDeepLink(target) => match self.resolve_deep_link(&target, None) {
+                DeepLinkResolution::Opened(effect) => Some(effect),
+                DeepLinkResolution::Pending(_) | DeepLinkResolution::Rejected => None,
+            },
         }
+    }
+
+    /// Ждёт загрузку точного входа и каталога, не перепривязывая ссылку к новому поколению.
+    pub(super) fn resolve_deep_link(
+        &mut self,
+        target: &DeepLinkTarget,
+        expected: Option<&AccountSession>,
+    ) -> DeepLinkResolution {
+        let matches = self
+            .accounts
+            .iter()
+            .filter(|account| {
+                let owner = &account.session.owner;
+                matches!(
+                    account.status,
+                    SessionStatus::Active
+                        | SessionStatus::Restoring
+                        | SessionStatus::TemporarilyUnavailable
+                ) && owner.organization_id == target.organization_id
+                    && owner.project_id == target.project_id
+            })
+            .collect::<Vec<_>>();
+        let session = if let Some(expected) = expected {
+            let Some(account) = matches.iter().find(|account| account.session == *expected) else {
+                log::debug!("event=deeplink_rejected reason=session_changed");
+                return DeepLinkResolution::Rejected;
+            };
+            if matches.len() > 1 {
+                let active = matches
+                    .iter()
+                    .filter(|account| account.status == SessionStatus::Active)
+                    .count();
+                if active > 1
+                    || matches.iter().any(|account| {
+                        account.session != *expected
+                            && account.status == SessionStatus::TemporarilyUnavailable
+                    })
+                {
+                    log::debug!("event=deeplink_rejected reason=ambiguous_context");
+                    return DeepLinkResolution::Rejected;
+                }
+                return DeepLinkResolution::Pending(Some(expected.clone()));
+            }
+            account.session.clone()
+        } else {
+            match matches.as_slice() {
+                [] => {
+                    log::debug!("event=deeplink_rejected reason=context_unavailable");
+                    return DeepLinkResolution::Rejected;
+                }
+                [account] => account.session.clone(),
+                accounts => {
+                    let active = accounts
+                        .iter()
+                        .filter(|account| account.status == SessionStatus::Active)
+                        .collect::<Vec<_>>();
+                    if active.len() > 1
+                        || accounts
+                            .iter()
+                            .any(|account| account.status == SessionStatus::TemporarilyUnavailable)
+                    {
+                        log::debug!("event=deeplink_rejected reason=ambiguous_context");
+                        return DeepLinkResolution::Rejected;
+                    }
+                    return DeepLinkResolution::Pending(
+                        active.first().map(|account| account.session.clone()),
+                    );
+                }
+            }
+        };
+        match self
+            .accounts
+            .iter()
+            .find(|account| account.session == session)
+            .map(|account| account.status)
+        {
+            Some(SessionStatus::Restoring) => {
+                return DeepLinkResolution::Pending(Some(session));
+            }
+            Some(SessionStatus::Active) => {}
+            _ => return DeepLinkResolution::Rejected,
+        }
+        let Some(catalog) = self.catalogs.get(&session.owner) else {
+            return DeepLinkResolution::Pending(Some(session));
+        };
+        if catalog.generation != session.generation || catalog.status == ChatListStatus::Loading {
+            return DeepLinkResolution::Pending(Some(session));
+        }
+        let Some(chats) = session.catalog_chats(
+            Some(catalog),
+            self.folders.get(&session.owner).map(Arc::as_ref),
+        ) else {
+            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
+            return DeepLinkResolution::Rejected;
+        };
+        let reference = match target.topic_id {
+            Some(topic_id) => ConversationReference::Topic {
+                stream_id: Some(target.stream_id),
+                topic_id,
+            },
+            None => ConversationReference::Stream(target.stream_id),
+        };
+        let Some(scope) = reference_scope(chats, reference) else {
+            log::debug!("event=deeplink_rejected reason=conversation_unavailable");
+            return DeepLinkResolution::Rejected;
+        };
+        let route = ChatRoute {
+            owner: session.owner.clone(),
+            scope,
+            entry: ChatEntry::Latest,
+        };
+        self.begin_navigation();
+        self.preferred = None;
+        self.selected = Some(session.clone());
+        log::debug!("gpui_shell op_id={} event=deeplink_opened", self.revision.0);
+        DeepLinkResolution::Opened(self.open_conversation(route, session.generation))
     }
 
     /// Применяет снимки и обновления после их доставки на поток окна.
@@ -745,23 +872,22 @@ impl Shell {
                 return None;
             }
             SyncChange::MessengerReset => account.unread = None,
-            SyncChange::IncomingDirectMessage {
-                conversation_id,
+            SyncChange::IncomingMessage {
+                scope,
                 message_id,
+                created_at,
             } => {
-                return self
-                    .selected()
-                    .filter(|selected| selected.owner.account_id != update.context.account_id)
-                    .map(|_| {
-                        ShellEffect::ShowNotification(NotificationClick {
-                            target: NotificationTarget {
-                                context: update.context.clone(),
-                                conversation_id: conversation_id.clone(),
-                                message_id: message_id.clone(),
-                            },
-                            generation: update.generation,
-                        })
-                    });
+                return Some(ShellEffect::ShowNotification(
+                    NotificationClick {
+                        target: NotificationTarget {
+                            context: update.context.clone(),
+                            scope: *scope,
+                            message_id: message_id.clone(),
+                        },
+                        generation: update.generation,
+                    },
+                    created_at.clone(),
+                ));
             }
             _ => {}
         }
@@ -782,11 +908,10 @@ fn notification_session(click: &NotificationClick) -> AccountSession {
     }
 }
 
-/// Проверяет, что ответ относится к исходной цели личного сообщения.
+/// Проверяет, что ответ относится к исходному входу, области и сообщению.
 fn matches_notification(route: &ChatRoute, target: &NotificationTarget) -> bool {
     route.owner == target.context
-        && route.scope.topic_id.is_none()
-        && target.conversation_id.parse::<Uuid>() == Ok(route.scope.stream_id)
+        && route.scope == target.scope
         && matches!(route.entry, ChatEntry::Around(id) if target.message_id.parse::<Uuid>() == Ok(id))
 }
 

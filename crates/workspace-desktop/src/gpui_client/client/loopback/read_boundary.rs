@@ -223,7 +223,11 @@ fn unread(ui: &VisualTestContext, client: &Entity<Client>) -> Option<u32> {
 }
 
 /// Проверяет флаг в сохранённой истории через штатный поток клиента.
-fn stored_read(runtime: &RuntimeClient, address: &ConversationAddress, id: u128) -> Option<bool> {
+pub(super) fn stored_read(
+    runtime: &RuntimeClient,
+    address: &ConversationAddress,
+    id: u128,
+) -> Option<bool> {
     let address = address.clone();
     futures::executor::block_on(runtime.request(move |services| async move {
         services

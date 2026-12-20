@@ -3,7 +3,7 @@
 use gpui::{AnyElement, Div, FontWeight, SharedString, div, prelude::*, px};
 
 use super::{
-    Palette, TextRole, ellipsized_label, label,
+    Palette, TextRole, ellipsized_label, ellipsized_text, label, text_role,
     theme::{CONTROL_RADIUS, PANEL_RADIUS, first_line_label},
 };
 
@@ -40,13 +40,16 @@ pub(in crate::gpui_client) fn quote_frame_heading(
     };
     let title = match surface {
         QuoteSurface::Composer => ellipsized_label(title_palette, TextRole::Label, heading),
-        QuoteSurface::Message | QuoteSurface::TintedMessage => {
-            label(title_palette, TextRole::Caption, heading)
+        QuoteSurface::Message | QuoteSurface::TintedMessage => ellipsized_text(
+            text_role(title_palette, TextRole::Caption)
                 .text_color(title_palette.text)
                 .font_weight(FontWeight::MEDIUM)
-                .line_height(px(16.))
-                .truncate()
-        }
+                .line_height(px(16.)),
+            heading,
+            px(16.),
+            None,
+            None,
+        ),
     };
     title.debug_selector(|| "quote-frame-heading".into())
 }

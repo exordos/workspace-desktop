@@ -20,6 +20,204 @@ const STREAM: Uuid = Uuid::from_u128(1);
 const MESSAGE: Uuid = Uuid::from_u128(2);
 const DIRECT_TOPIC: Uuid = Uuid::from_u128(9);
 
+/// Открывает только существующую тему в единственном точном контексте.
+#[test]
+fn deep_link_opens_latest_in_unique_matching_context() {
+    let b = account("b", 2);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![b.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        b.session.owner.clone(),
+        direct_catalog(&b.session, None),
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: Some(DIRECT_TOPIC),
+    };
+    let Some(ShellEffect::OpenConversation(address)) =
+        shell.handle_action(ShellAction::OpenDeepLink(target))
+    else {
+        panic!("доступная ссылка должна открыть разговор")
+    };
+    assert_eq!(address.route.owner, b.session.owner);
+    assert_eq!(address.route.scope.topic_id, Some(DIRECT_TOPIC));
+    assert_eq!(address.route.entry, ChatEntry::Latest);
+}
+
+/// Открывает прямую ссылку на существующий канал без темы.
+#[test]
+fn deep_link_opens_an_existing_stream_without_a_topic() {
+    let session = account("channel", 1).session;
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![account("channel", 1)]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        session.owner.clone(),
+        ChatList {
+            generation: session.generation,
+            status: ChatListStatus::Ready,
+            chats: Some(Arc::new([Chat {
+                id: STREAM,
+                name: "Канал".into(),
+                direct: false,
+                topics: vec![Topic {
+                    id: DIRECT_TOPIC,
+                    name: "Общая тема".into(),
+                    metadata: Default::default(),
+                }],
+                metadata: workspace_core::messenger::catalog::ChatMetadata {
+                    default_topic_id: Some(DIRECT_TOPIC),
+                    ..Default::default()
+                },
+            }])),
+        },
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: session.owner.organization_id.clone(),
+        project_id: session.owner.project_id.clone(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    assert!(matches!(
+        shell.handle_action(ShellAction::OpenDeepLink(target)),
+        Some(ShellEffect::OpenConversation(address))
+            if address.route.scope.stream_id == STREAM
+                && address.route.scope.topic_id == Some(DIRECT_TOPIC)
+                && address.route.entry == ChatEntry::Latest
+    ));
+}
+
+/// Оставляет ссылку в ожидании при пустом каталоге и открывает её после свежего снимка.
+#[test]
+fn deep_link_waits_for_a_loading_catalog_then_uses_its_default_topic() {
+    let active = account("delayed", 7);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![active.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        active.session.owner.clone(),
+        ChatList {
+            generation: active.session.generation,
+            status: ChatListStatus::Loading,
+            chats: None,
+        },
+    )])));
+    let before = shell.selected().cloned();
+    let revision = shell.revision;
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    let DeepLinkResolution::Pending(Some(expected)) = shell.resolve_deep_link(&target, None) else {
+        panic!("ссылка ждёт каталог")
+    };
+    assert_eq!(shell.selected().cloned(), before);
+    assert_eq!(shell.revision, revision);
+
+    let channel = Chat {
+        id: STREAM,
+        name: "Канал".into(),
+        direct: false,
+        topics: vec![Topic {
+            id: DIRECT_TOPIC,
+            name: "Общая тема".into(),
+            metadata: Default::default(),
+        }],
+        metadata: workspace_core::messenger::catalog::ChatMetadata {
+            default_topic_id: Some(DIRECT_TOPIC),
+            ..Default::default()
+        },
+    };
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        active.session.owner.clone(),
+        ChatList {
+            generation: active.session.generation,
+            status: ChatListStatus::Ready,
+            chats: Some(Arc::new([channel])),
+        },
+    )])));
+    let DeepLinkResolution::Opened(ShellEffect::OpenConversation(address)) =
+        shell.resolve_deep_link(&target, Some(&expected))
+    else {
+        panic!("свежий каталог открывает цель")
+    };
+    assert_eq!(address.route.scope.topic_id, Some(DIRECT_TOPIC));
+    assert_eq!(address.route.entry, ChatEntry::Latest);
+}
+
+/// Отбрасывает ожидающую ссылку после смены поколения её уже выбранного входа.
+#[test]
+fn deep_link_does_not_move_to_a_new_session_generation() {
+    let first = account("generation", 1);
+    let mut shell = Shell::new(None);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![first.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        first.session.owner.clone(),
+        ChatList {
+            generation: first.session.generation,
+            status: ChatListStatus::Loading,
+            chats: None,
+        },
+    )])));
+    let target = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    let DeepLinkResolution::Pending(Some(expected)) = shell.resolve_deep_link(&target, None) else {
+        panic!("ссылка ждёт каталог")
+    };
+    let next = account("generation", 2);
+    shell.handle_runtime(RuntimeEvent::Accounts(vec![next.clone()]));
+    shell.handle_runtime(RuntimeEvent::Catalog(HashMap::from([(
+        next.session.owner.clone(),
+        direct_catalog(&next.session, None),
+    )])));
+    let before = shell.selected().cloned();
+    let revision = shell.revision;
+    assert!(matches!(
+        shell.resolve_deep_link(&target, Some(&expected)),
+        DeepLinkResolution::Rejected
+    ));
+    assert_eq!(shell.selected().cloned(), before);
+    assert_eq!(shell.revision, revision);
+}
+
+/// Оставляет экран без изменений при неоднозначном аккаунте или недоступном разговоре.
+#[test]
+fn deep_link_rejects_ambiguous_or_missing_context_without_changing_route() {
+    let (mut shell, a, _) = setup();
+    let before = shell.selected().cloned();
+    let duplicate = DeepLinkTarget {
+        organization_id: "organization".into(),
+        project_id: "project".into(),
+        stream_id: STREAM,
+        topic_id: None,
+    };
+    assert!(
+        shell
+            .handle_action(ShellAction::OpenDeepLink(duplicate))
+            .is_none()
+    );
+    assert_eq!(shell.selected().cloned(), before);
+
+    let unavailable = DeepLinkTarget {
+        organization_id: a.session.owner.organization_id.clone(),
+        project_id: a.session.owner.project_id.clone(),
+        stream_id: Uuid::from_u128(123),
+        topic_id: None,
+    };
+    assert!(
+        shell
+            .handle_action(ShellAction::OpenDeepLink(unavailable))
+            .is_none()
+    );
+    assert_eq!(shell.selected().cloned(), before);
+}
+
 /// Открывает только доступную точную тему и игнорирует ссылку со старого экрана.
 #[test]
 fn reference_topic_checks_parent_and_conversation_revision() {
@@ -89,7 +287,7 @@ fn click(session: &AccountSession) -> NotificationClick {
     NotificationClick {
         target: NotificationTarget {
             context: session.owner.clone(),
-            conversation_id: STREAM.to_string(),
+            scope: route(session, ChatEntry::Around(MESSAGE)).scope,
             message_id: MESSAGE.to_string(),
         },
         generation: session.generation,
@@ -481,13 +679,14 @@ fn background_badge_and_valid_notification_preserve_context_until_confirmed() {
     let banner = sync(
         &mut shell,
         &b.session,
-        SyncChange::IncomingDirectMessage {
-            conversation_id: STREAM.to_string(),
+        SyncChange::IncomingMessage {
+            scope: route(&b.session, ChatEntry::Around(MESSAGE)).scope,
             message_id: MESSAGE.to_string(),
+            created_at: None,
         },
     );
     assert!(
-        matches!(banner, Some(ShellEffect::ShowNotification(banner)) if banner == click(&b.session))
+        matches!(banner, Some(ShellEffect::ShowNotification(banner, None)) if banner == click(&b.session))
     );
     let request = request(&mut shell, &b.session);
     assert_eq!(shell.conversation(), Some(&route_a));
@@ -673,6 +872,43 @@ fn invalid_notification_reports_error_without_replacing_open_conversation() {
         Some(NotificationRouteError::LookupFailed)
     );
     assert_eq!(shell.conversation(), Some(&route_a));
+}
+
+/// Проверяет точную тему клика и сохраняет старый разговор при подмене темы.
+#[test]
+fn topic_notification_cannot_open_another_topic() {
+    let (mut shell, a, b) = setup();
+    let route_a = open_sidebar(&mut shell, &a.session);
+    let mut click = click(&b.session);
+    click.target.scope.topic_id = Some(Uuid::from_u128(22));
+    let pending = |shell: &mut Shell, click| {
+        let Some(ShellEffect::ResolveNotification(request)) =
+            shell.handle_action(ShellAction::NotificationClicked(click))
+        else {
+            panic!("Цель баннера не передана на проверку");
+        };
+        request
+    };
+
+    let mut resolved = route(&b.session, ChatEntry::Around(MESSAGE));
+    resolved.scope.topic_id = Some(Uuid::from_u128(13));
+    let request = pending(&mut shell, click.clone());
+    assert!(
+        shell
+            .handle_notification_reply(NotificationReply {
+                request,
+                result: Ok(resolved.clone()),
+            })
+            .is_none()
+    );
+    assert_eq!(shell.conversation(), Some(&route_a));
+
+    resolved.scope = click.target.scope;
+    let request = pending(&mut shell, click);
+    assert!(matches!(shell.handle_notification_reply(NotificationReply {
+        request,
+        result: Ok(resolved.clone()),
+    }), Some(ShellEffect::OpenConversation(address)) if address.route == resolved));
 }
 
 /// Изменения истории идут только в текущий вход и адрес, а при пропуске запрашивается перечитывание.

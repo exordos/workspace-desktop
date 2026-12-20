@@ -1,4 +1,4 @@
-//! Создаёт меню Workspace в строке macOS и передаёт команды показа и выхода.
+//! Создаёт меню Workspace в строке macOS и передаёт команды разделов, показа и выхода.
 
 use futures::channel::mpsc::UnboundedSender;
 use objc2::rc::{Allocated, Retained};
@@ -11,8 +11,17 @@ use objc2_foundation::{MainThreadMarker, NSString};
 /// Команда, которую меню передаёт оконному циклу.
 #[derive(Debug, Clone)]
 pub enum Command {
-    Show, // Вернуть существующее окно.
-    Quit, // Завершить оконный цикл.
+    Show,                 // Вернуть существующее окно.
+    OpenSection(Section), // Открыть раздел в текущем окне.
+    Quit,                 // Завершить оконный цикл.
+}
+
+/// Разделы, доступные из системного меню.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum Section {
+    Messenger, // Мессенджер текущего аккаунта.
+    Calendar,  // Календарь текущего аккаунта.
+    Mail,      // Почта текущего аккаунта.
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -41,6 +50,28 @@ declare_class!(
             let _ = self.ivars().unbounded_send(Command::Show);
         }
 
+        /// Просит оболочку открыть мессенджер текущего аккаунта.
+        #[method(workspaceMessenger:)]
+        fn messenger(&self, _sender: &NSObject) {
+            let _ = self
+                .ivars()
+                .unbounded_send(Command::OpenSection(Section::Messenger));
+        }
+
+        /// Просит оболочку открыть календарь текущего аккаунта.
+        #[method(workspaceCalendar:)]
+        fn calendar(&self, _sender: &NSObject) {
+            let _ = self
+                .ivars()
+                .unbounded_send(Command::OpenSection(Section::Calendar));
+        }
+
+        /// Просит оболочку открыть почту текущего аккаунта.
+        #[method(workspaceMail:)]
+        fn mail(&self, _sender: &NSObject) {
+            let _ = self.ivars().unbounded_send(Command::OpenSection(Section::Mail));
+        }
+
         /// Просит оболочку завершить приложение.
         #[method(workspaceQuit:)]
         fn quit(&self, _sender: &NSObject) {
@@ -54,6 +85,9 @@ pub struct Tray {
     bar: Retained<NSObject>,       // Системная строка меню.
     item: Retained<NSObject>,      // Значок, который нужно убрать при выходе.
     show: Retained<NSObject>,      // Строка возврата окна, её подпись меняется при выборе языка.
+    messenger: Retained<NSObject>, // Пункт мессенджера с подписью текущего языка.
+    calendar: Retained<NSObject>,  // Пункт календаря с подписью текущего языка.
+    mail: Retained<NSObject>,      // Пункт почты с подписью текущего языка.
     quit: Retained<NSObject>,      // Строка выхода с обновляемой подписью.
     _target: Retained<MenuTarget>, // AppKit хранит слабую ссылку на получателя.
 }
@@ -64,6 +98,9 @@ impl Tray {
         _main_thread: MainThreadMarker,
         commands: UnboundedSender<Command>,
         show_label: &str,
+        messenger_label: &str,
+        calendar_label: &str,
+        mail_label: &str,
         quit_label: &str,
     ) -> Option<Self> {
         // Все обращения к AppKit выполняются на главном потоке.
@@ -81,7 +118,10 @@ impl Tray {
             let target: Retained<MenuTarget> =
                 msg_send_id![super(MenuTarget::alloc().set_ivars(commands)), init];
             let menu: Retained<NSObject> = msg_send_id![class!(NSMenu), new];
-            let [show, quit] = [
+            let [messenger, calendar, mail, show, quit] = [
+                (messenger_label, sel!(workspaceMessenger:)),
+                (calendar_label, sel!(workspaceCalendar:)),
+                (mail_label, sel!(workspaceMail:)),
                 (show_label, sel!(workspaceShow:)),
                 (quit_label, sel!(workspaceQuit:)),
             ]
@@ -101,6 +141,9 @@ impl Tray {
                 bar,
                 item,
                 show,
+                messenger,
+                calendar,
+                mail,
                 quit,
                 _target: target,
             })
@@ -108,9 +151,20 @@ impl Tray {
     }
 
     /// Меняет только подписи, оставляя системный значок и команды на месте.
-    pub fn set_labels(&self, _main_thread: MainThreadMarker, show: &str, quit: &str) {
+    pub fn set_labels(
+        &self,
+        _main_thread: MainThreadMarker,
+        show: &str,
+        messenger: &str,
+        calendar: &str,
+        mail: &str,
+        quit: &str,
+    ) {
         unsafe {
             let _: () = msg_send![&self.show, setTitle: &*NSString::from_str(show)];
+            let _: () = msg_send![&self.messenger, setTitle: &*NSString::from_str(messenger)];
+            let _: () = msg_send![&self.calendar, setTitle: &*NSString::from_str(calendar)];
+            let _: () = msg_send![&self.mail, setTitle: &*NSString::from_str(mail)];
             let _: () = msg_send![&self.quit, setTitle: &*NSString::from_str(quit)];
         }
     }

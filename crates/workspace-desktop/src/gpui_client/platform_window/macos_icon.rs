@@ -96,7 +96,12 @@ impl DockIconTarget {
 
         // nil возвращает светлый значок из Info.plist и сохраняет штатное оформление Dock.
         let image = dark.then_some(&*state.dark_image);
-        unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(image) };
+        unsafe {
+            let app = NSApplication::sharedApplication(main_thread);
+            app.setApplicationIconImage(image);
+            // Вид плитки с красной точкой сам перерисовывает обновлённый значок.
+            app.dockTile().display();
+        }
         let theme = if dark { "dark" } else { "light" };
         log::debug!("event=workspace_dock_icon_updated theme={theme}");
     }

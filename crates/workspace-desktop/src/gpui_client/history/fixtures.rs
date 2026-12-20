@@ -9,6 +9,7 @@ use workspace_core::storage::{
 pub(super) fn fixture_rows(scope: HistoryScope, start: u128, end: u128) -> Vec<HistoryMessage> {
     (start..=end)
         .map(|number| HistoryMessage {
+            starred: None,
             read: None,
             id: Uuid::from_u128(number),
             stream_id: scope.stream_id,

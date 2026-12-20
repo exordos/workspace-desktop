@@ -345,7 +345,11 @@ fn mail_compose_saves_reopens_and_sends_once(cx: &mut TestAppContext) {
     );
     {
         let records = fixture.records.lock().unwrap();
-        let draft = records.drafts.values().next().expect("сохранённый черновик");
+        let draft = records
+            .drafts
+            .values()
+            .next()
+            .expect("сохранённый черновик");
         assert_eq!(
             draft["payload"]["parts"],
             json!([{"kind": "text", "content": "**Body**"}]),

@@ -3,10 +3,13 @@
 
 mod activity;
 mod avatars;
+pub mod calendar;
 mod client;
 pub mod composer;
 pub mod contracts;
 pub mod conversation;
+#[cfg(target_os = "macos")]
+mod deeplink;
 mod dictation;
 mod emoji_data;
 mod i18n;
@@ -40,7 +43,7 @@ use platform_window::WindowPlatform;
 use runtime::{RuntimeClient, RuntimeEvents, StartupError};
 use sidebar::Sidebar;
 use sign_in::SignIn;
-use ui::WorkspaceAssets;
+use ui::{TopBarSection, WorkspaceAssets};
 
 actions!(
     workspace_focus,
@@ -115,6 +118,13 @@ fn run_in(
     let startup_failure = Rc::clone(&failed);
     let application = Application::new().with_assets(WorkspaceAssets);
     application.on_reopen(WindowPlatform::show_window);
+    #[cfg(target_os = "macos")]
+    let pending_urls = Rc::new(std::cell::RefCell::new(std::collections::VecDeque::new()));
+    #[cfg(target_os = "macos")]
+    {
+        let pending = Rc::clone(&pending_urls);
+        application.on_open_urls(move |urls| pending.borrow_mut().extend(urls));
+    }
     application.run(move |app| {
         bind_keys(app);
         mail::register_fonts(app);
@@ -147,6 +157,25 @@ fn run_in(
         };
 
         let target = client.downgrade();
+        #[cfg(target_os = "macos")]
+        let tray_target = target.clone();
+        #[cfg(target_os = "macos")]
+        {
+            let pending = Rc::clone(&pending_urls);
+            let target = target.clone();
+            app.spawn(async move |cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(100))
+                        .await;
+                    let urls = pending.borrow_mut().drain(..).collect::<Vec<_>>();
+                    for url in urls {
+                        let _ = target.update(cx, |client, cx| client.receive_system_url(url, cx));
+                    }
+                }
+            })
+            .detach();
+        }
         #[cfg(target_os = "macos")]
         let update_target = target.clone();
         let _ = window.update(app, |_, window, cx| {
@@ -209,6 +238,15 @@ fn run_in(
                     client.update_notification_clicked(tag, cx);
                 });
             },
+            #[cfg(target_os = "macos")]
+            move |section, app| {
+                let section = match section {
+                    crate::platform::tray::Section::Messenger => TopBarSection::Chats,
+                    crate::platform::tray::Section::Calendar => TopBarSection::Calendar,
+                    crate::platform::tray::Section::Mail => TopBarSection::Mail,
+                };
+                let _ = tray_target.update(app, |client, cx| client.open_section(section, cx));
+            },
         )
         .is_err()
         {
@@ -219,6 +257,22 @@ fn run_in(
         // Передаём первый снимок той же подписке, которая затем обновляет живое окно.
         let subscription = events.attach(&client, app, Client::handle_runtime);
         client.update(app, |client, cx| client.attach(subscription, cx));
+        #[cfg(target_os = "windows")]
+        {
+            // GPUI применит начальный размер и покажет окно после подключения обработчика панели задач.
+            if window
+                .update(app, |client, window, cx| {
+                    if let Some(hwnd) = platform_window::windows_hwnd(window) {
+                        client.attach_taskbar_badge(hwnd, cx);
+                    }
+                    window.activate_window();
+                })
+                .is_err()
+            {
+                startup_failure.set(true);
+                return quit_after_window_failure(app, runtime);
+            }
+        }
         app.activate(true);
     });
     if failed.get() {

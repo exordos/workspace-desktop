@@ -42,6 +42,55 @@ mod dictation_ui;
 const MESSAGE: Uuid = Uuid::from_u128(2001);
 const TOPIC: Uuid = Uuid::from_u128(2002);
 
+/// Показывает подтверждённое тело poll через штатный бабл истории.
+#[gpui::test]
+fn native_poll_message_uses_poll_bubble_in_history(cx: &mut TestAppContext) {
+    let (_view, ui, requests) = start(cx);
+    let message = HistoryMessage {
+        id: Uuid::from_u128(2099),
+        stream_id: Uuid::from_u128(1000),
+        topic_id: TOPIC,
+        body: MessageBody::Poll(serde_json::json!({
+            "kind": "poll",
+            "questions": [{
+                "uuid": "00000000-0000-0000-0000-000000002101",
+                "text": "Когда созвон?",
+                "options": [
+                    {"uuid": "00000000-0000-0000-0000-000000002102", "text": "Утром"},
+                    {"uuid": "00000000-0000-0000-0000-000000002103", "text": "Вечером"}
+                ]
+            }],
+            "multiple_answers": false,
+            "is_anonymous": true,
+            "_poll_state": {
+                "voter_count": 1,
+                "questions": [{"voter_count": 1, "option_counts": {
+                    "00000000-0000-0000-0000-000000002102": 1,
+                    "00000000-0000-0000-0000-000000002103": 0
+                }}]
+            }
+        })),
+        metadata: HistoryMetadata {
+            author_id: Some(Uuid::from_u128(900)),
+            created_at: HistoryTime::parse("2026-12-12T10:00:00Z").unwrap(),
+            updated_at: None,
+            native_source: Some(true),
+        },
+        starred: None,
+        reactions: vec![],
+        read: Some(true),
+    };
+    publish(
+        &requests,
+        Load::Open(ChatEntry::Latest),
+        vec![message],
+        vec![],
+        ui,
+    );
+    allow(&requests, Ok(TOPIC), ui);
+    assert!(ui.debug_bounds("poll-bubble").is_some());
+}
+
 impl Conversation {
     /// Передаёт сквозному тесту редактор разговора после проверки истории.
     pub(in crate::gpui_client) fn tested_composer(&self) -> Option<&Entity<Composer>> {
@@ -181,6 +230,14 @@ fn conversation_with_panel(
         SendSource {
             resolve: Arc::new(move |address, _| send_request(&resolve, address)),
             save: Arc::new(move |submission| send_request(&save, submission)),
+            poll: Arc::new(|address, _| {
+                Box::pin(async move {
+                    ConversationReply {
+                        address,
+                        value: Err(workspace_core::messenger::send::SendError::Unknown),
+                    }
+                })
+            }),
         },
         panel,
         None,
@@ -1108,6 +1165,7 @@ fn editor_growth_preserves_reading_anchor_and_tail(cx: &mut TestAppContext) {
     let stream_id = ui.read(|app| view.read(app).address().route.scope.stream_id);
     let messages = (1..=60)
         .map(|index| HistoryMessage {
+            starred: None,
             read: None,
             id: Uuid::from_u128(index),
             stream_id,
@@ -1367,6 +1425,7 @@ fn keeps_unknown_delivery_and_deduplicates_after_confirmation(cx: &mut TestAppCo
     assert!(ui.debug_bounds("history-delivery-unknown").is_some());
 
     let confirmed = HistoryMessage {
+        starred: None,
         read: None,
         id: MESSAGE,
         stream_id: scope.stream_id,

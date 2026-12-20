@@ -52,6 +52,7 @@ impl Render for Bubble {
                 accessory: None,
                 fragments: None,
                 reaction_avatars: &self.reaction_avatars,
+                avatar_images: &HashMap::new(),
                 app: None,
             },
         );

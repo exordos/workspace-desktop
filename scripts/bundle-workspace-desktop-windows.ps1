@@ -1,4 +1,4 @@
-# Упаковывает клиент в MSI и проверяет значки и запуск установленного файла.
+# Упаковывает клиент в MSI и проверяет AUMID ярлыка, значки и запуск установленного файла.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Executable,
@@ -7,6 +7,23 @@ param(
     [switch]$Prerelease,
     [string]$WixBin = (Join-Path $env:WIX 'bin')
 )
+
+# Проверяет, какой AUMID Windows Installer запишет в ярлык меню «Пуск».
+function Assert-MsiStartMenuAumid([string]$MsiPath, [string]$ScratchPath) {
+    $installerApi = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installerApi.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installerApi, @($MsiPath, 0))
+
+    # В IDT первые три строки описывают схему. Дальше идут записи ярлыков.
+    $null = $database.GetType().InvokeMember('Export', 'InvokeMethod', $null, $database,
+        @('MsiShortcutProperty', $ScratchPath, 'MsiShortcutProperty.idt'))
+    $rows = Get-Content -LiteralPath (Join-Path $ScratchPath 'MsiShortcutProperty.idt')
+    $header = $rows[0] -split "`t"
+    $aumid = @($rows | Select-Object -Skip 3 | ConvertFrom-Csv -Delimiter "`t" -Header $header |
+        Where-Object { $_.Shortcut_ -ceq 'StartMenuShortcut' -and $_.PropertyKey -ceq 'System.AppUserModel.ID' })
+    if ($aumid.Count -ne 1 -or $aumid[0].PropVariantValue -cne 'Exordos.WorkspaceDesktop') {
+        throw 'The Windows installer must set System.AppUserModel.ID exactly once to Exordos.WorkspaceDesktop on StartMenuShortcut'
+    }
+}
 
 # Проверяет, что список установленных приложений получит ожидаемый значок из MSI.
 function Assert-MsiAppIcon([string]$MsiPath, [string]$IconPath, [string]$ScratchPath) {
@@ -101,6 +118,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not compile the Windows installer' }
     & (Join-Path $WixBin 'light.exe') -nologo -spdb -out $installerPath $object
     if ($LASTEXITCODE -ne 0) { throw 'WiX could not link the Windows installer' }
+    Assert-MsiStartMenuAumid $installerPath $scratch.FullName
 
     $expanded = Join-Path $scratch.FullName 'expanded'
     $log = Join-Path $scratch.FullName 'expand.log'

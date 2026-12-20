@@ -97,7 +97,56 @@ impl QuoteSourceFence {
     }
 }
 
+/// Оригинал целого обычного ответа и подтверждение его последней версии.
+pub struct PlainReplySource {
+    pub(crate) original: HistoryMessage, // Подтверждённое сообщение из точной темы.
+    pub(crate) fence: QuoteSourceFence,  // Ревизии оригинала и доступа.
+    owner: OwnerContext,                 // Аккаунт, сервер и проект запроса.
+    generation: SessionGeneration,       // Тот же подтверждённый вход.
+}
+
+impl PlainReplySource {
+    /// Определяет, принадлежит ли подтверждённое сообщение текущему участнику.
+    pub fn is_own_message(&self) -> bool {
+        self.original.metadata.author_id.is_some()
+            && self.original.metadata.author_id == self.owner.user_id.parse().ok()
+    }
+
+    /// Сверяет, что ответ относится к тому же входу, который проверял оригинал.
+    pub(crate) fn belongs_to(&self, owner: &OwnerContext, generation: SessionGeneration) -> bool {
+        &self.owner == owner && self.generation == generation
+    }
+}
+
 impl MessengerSource {
+    /// Проверяет доступ и обычное непустое тело оригинала перед записью ответа.
+    pub async fn verify_plain_reply(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_id: Uuid,
+    ) -> Result<PlainReplySource, SourceCheckError> {
+        let (original, fence) = self
+            .quote_original_with_fence(sync, owner, generation, Some(scope), message_id)
+            .await?;
+        if original.metadata.native_source == Some(false)
+            || original
+                .body
+                .markdown()
+                .is_none_or(|text| text.trim().is_empty())
+        {
+            return Err(SourceCheckError::Missing);
+        }
+        Ok(PlainReplySource {
+            original,
+            fence,
+            owner: owner.clone(),
+            generation,
+        })
+    }
+
     /// Подтверждает точные версии целых защищённых оригиналов перед записью ответа.
     pub async fn verify_protected_reply_sources(
         &self,

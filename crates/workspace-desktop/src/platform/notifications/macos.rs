@@ -1,18 +1,22 @@
 //! Подключает центр уведомлений macOS, отправляет баннер и передаёт оболочке нажатие.
 //! Цели баннеров хранятся в памяти процесса, а macOS получает только идентификатор запроса.
 
-use std::collections::VecDeque;
+use std::collections::HashMap;
 use std::future::Future;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::thread;
 
 use block2::{Block, RcBlock};
-use futures::channel::{mpsc, oneshot};
-use objc2::rc::Retained;
+use futures::{
+    channel::{mpsc, oneshot},
+    executor::block_on,
+};
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{Bool, ProtocolObject};
 use objc2::{ClassType, DeclaredClass, declare_class, mutability};
 use objc2_app_kit::NSWorkspace;
-use objc2_foundation::{NSBundle, NSError, NSObject, NSObjectProtocol, NSString, NSURL, NSUUID};
+use objc2_foundation::{NSArray, NSBundle, NSError, NSObject, NSObjectProtocol, NSString, NSURL};
 use objc2_user_notifications::{
     UNAlertStyle, UNAuthorizationOptions, UNAuthorizationStatus, UNErrorCode, UNErrorDomain,
     UNMutableNotificationContent, UNNotification, UNNotificationDefaultActionIdentifier,
@@ -23,7 +27,6 @@ use objc2_user_notifications::{
 
 use super::{NotificationClick, NotificationError, NotificationPermission};
 
-const RECENT_NOTIFICATIONS: usize = 128;
 const CLICK_BUFFER: usize = 32;
 const UPDATE_NOTICE_PREFIX: &str = "desktop-update-policy-";
 
@@ -31,8 +34,9 @@ const UPDATE_NOTICE_PREFIX: &str = "desktop-update-policy-";
 pub(super) struct Center {
     center: Retained<UNUserNotificationCenter>, // Общий центр уведомлений приложения.
     _delegate: Retained<NotificationDelegate>,  // Центр держит слабую ссылку на обработчик.
-    prefix: String, // Случайный префикс идентификаторов этой копии приложения.
-    clicks: Arc<Mutex<ClickQueue>>, // Цели баннеров и канал к оболочке, общие с обработчиком.
+    prefix: String, // Случайный префикс уведомлений об обновлении этой копии приложения.
+    commands: std_mpsc::Sender<Command>, // Последовательно выполняет показы и закрытия баннеров сообщений.
+    clicks: Arc<Mutex<ClickQueue>>,      // Цели баннеров и канал к оболочке, общие с обработчиком.
     click_receiver: Mutex<Option<mpsc::Receiver<NotificationClick>>>, // Поток, который оболочка забирает один раз.
     update_receiver: Mutex<Option<mpsc::Receiver<String>>>, // Теги обновлений из нажатых баннеров.
 }
@@ -51,16 +55,24 @@ impl Center {
         let (sender, receiver) = mpsc::channel(CLICK_BUFFER);
         let (update_sender, update_receiver) = mpsc::channel(1);
         let clicks = Arc::new(Mutex::new(ClickQueue {
-            targets: VecDeque::new(),
+            groups: HashMap::new(),
+            targets: HashMap::new(),
             sender,
             update_sender,
         }));
         let delegate = NotificationDelegate::new(Arc::clone(&clicks));
         unsafe { center.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+        let (commands, requests) = std_mpsc::channel();
+        let worker_clicks = Arc::clone(&clicks);
+        thread::Builder::new()
+            .name("workspace-notifications-macos".into())
+            .spawn(move || run_worker(requests, &worker_clicks))
+            .ok()?;
         Some(Self {
             center,
             _delegate: delegate,
-            prefix: NSUUID::UUID().UUIDString().to_string(),
+            prefix: uuid::Uuid::new_v4().to_string(),
+            commands,
             clicks,
             click_receiver: Mutex::new(Some(receiver)),
             update_receiver: Mutex::new(Some(update_receiver)),
@@ -84,7 +96,18 @@ impl Center {
         title: &str,
         body: &str,
     ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static {
-        self.show(&format!("{UPDATE_NOTICE_PREFIX}{tag}"), title, body, None)
+        let id = format!("{}/{UPDATE_NOTICE_PREFIX}{tag}", self.prefix);
+        let (title, body) = (title.to_owned(), body.to_owned());
+        let (sender, receiver) = oneshot::channel();
+        read_permission(&self.center, move |permission| {
+            if permission != NotificationPermission::Enabled {
+                let _ = sender.send(Err(NotificationError::PermissionDenied));
+                return;
+            }
+            let center = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
+            submit(&center, &id, &title, &body, sender);
+        });
+        await_callback(receiver)
     }
 
     /// Возвращает текущие настройки баннеров без запроса разрешения.
@@ -93,7 +116,7 @@ impl Center {
     ) -> impl Future<Output = Result<NotificationPermission, NotificationError>> + Send + 'static
     {
         let (sender, receiver) = oneshot::channel();
-        self.read_permission(move |permission| {
+        read_permission(&self.center, move |permission| {
             let _ = sender.send(Ok(permission));
         });
         await_callback(receiver)
@@ -110,78 +133,202 @@ impl Center {
         await_callback(receiver)
     }
 
-    /// После проверки разрешения отправляет запрос и возвращает ответ центра уведомлений.
+    /// Ставит замену баннера в очередь и сразу отзывает цель предыдущей версии.
     pub(super) fn show(
         &self,
         id: &str,
         title: &str,
         body: &str,
-        target: Option<NotificationClick>,
+        target: NotificationClick,
     ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static + use<> {
-        let (sender, receiver) = oneshot::channel();
-        let id = format!("{}/{id}", self.prefix);
-        let (title, body) = (title.to_owned(), body.to_owned());
-        let clicks = Arc::clone(&self.clicks);
-        self.read_permission(move |permission| {
-            if permission != NotificationPermission::Enabled {
-                let _ = sender.send(Err(NotificationError::PermissionDenied));
-                return;
-            }
-            // Центр доступен из любого потока. Создаём объекты уведомления в самом обработчике.
-            let center = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
-            let content = unsafe { UNMutableNotificationContent::new() };
-            let request = unsafe {
-                content.setTitle(&NSString::from_str(&title));
-                content.setBody(&NSString::from_str(&body));
-                UNNotificationRequest::requestWithIdentifier_content_trigger(
-                    &NSString::from_str(&id),
-                    &content,
-                    None,
-                )
-            };
-            // Цель должна появиться до отправки запроса: macOS может показать баннер сразу.
-            if let Some(target) = target
-                && let Ok(mut queue) = clicks.lock()
-            {
-                queue.remember(id.clone(), target);
-            }
-            let callback = RcBlock::new(once(move |error: *mut NSError| {
-                let result = system_result(unsafe { error.as_ref() });
-                if result.is_err()
-                    && let Ok(mut queue) = clicks.lock()
-                {
-                    queue.forget(&id);
-                }
-                let _ = sender.send(result);
-            }));
-            unsafe {
-                center.addNotificationRequest_withCompletionHandler(&request, Some(&callback))
-            };
-        });
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let group = id.to_owned();
+        if let Ok(mut queue) = self.clicks.lock() {
+            queue.remember(group.clone(), request_id.clone(), target);
+        }
+        let (response, receiver) = oneshot::channel();
+        let command = Command::Show {
+            group,
+            request_id,
+            title: title.to_owned(),
+            body: body.to_owned(),
+            response,
+        };
+        let _ = self.commands.send(command);
         await_callback(receiver)
     }
 
-    /// Считывает актуальное разрешение и стиль баннеров, заданные пользователем.
-    fn read_permission(&self, complete: impl FnOnce(NotificationPermission) + Send + 'static) {
-        let callback = RcBlock::new(once(move |settings: NonNull<UNNotificationSettings>| {
-            let settings = unsafe { settings.as_ref() };
-            let permission = match unsafe { settings.authorizationStatus() } {
-                UNAuthorizationStatus::NotDetermined => NotificationPermission::NeedsPermission,
-                UNAuthorizationStatus::Authorized
-                    if unsafe { settings.alertSetting() } == UNNotificationSetting::Enabled
-                        && unsafe { settings.alertStyle() } != UNAlertStyle::None =>
-                {
-                    NotificationPermission::Enabled
-                }
-                _ => NotificationPermission::NeedsSettings,
-            };
-            complete(permission);
-        }));
-        unsafe {
-            self.center
-                .getNotificationSettingsWithCompletionHandler(&callback)
-        };
+    /// Отзывает цель сразу и ставит очистку доставленного и ожидающего баннера в очередь.
+    pub(super) fn remove(
+        &self,
+        id: &str,
+    ) -> impl Future<Output = Result<(), NotificationError>> + Send + 'static + use<> {
+        if let Ok(mut queue) = self.clicks.lock() {
+            queue.remove_group(id);
+        }
+        let (response, receiver) = oneshot::channel();
+        let _ = self.commands.send(Command::Remove(id.to_owned(), response));
+        await_callback(receiver)
     }
+}
+
+/// Возвращает результат выполнения команды центра.
+type Response = oneshot::Sender<Result<(), NotificationError>>;
+
+/// Передаёт показы и закрытия единственному потоку, который ждёт ответы macOS.
+enum Command {
+    Show {
+        group: String,      // Группа сообщений, для которой меняется баннер.
+        request_id: String, // Точный идентификатор одной версии запроса macOS.
+        title: String,      // Заголовок баннера.
+        body: String,       // Текст баннера.
+        response: Response, // Итог запроса на показ.
+    },
+    Remove(String, Response), // Группа сообщений и итог очистки.
+}
+
+/// Обрабатывает запросы по порядку, включая асинхронный ответ на каждый показ.
+fn run_worker(requests: std_mpsc::Receiver<Command>, clicks: &Mutex<ClickQueue>) {
+    let mut delivered = HashMap::<String, String>::new();
+    for command in requests {
+        autoreleasepool(|_| {
+            let center = unsafe { UNUserNotificationCenter::currentNotificationCenter() };
+            match command {
+                Command::Show {
+                    group,
+                    request_id,
+                    title,
+                    body,
+                    response,
+                } => {
+                    let result = show_group(
+                        &center,
+                        &mut delivered,
+                        clicks,
+                        &group,
+                        &request_id,
+                        &title,
+                        &body,
+                    );
+                    let _ = response.send(result);
+                }
+                Command::Remove(group, response) => {
+                    if let Some(id) = delivered.remove(&group) {
+                        remove_request(&center, &id);
+                    }
+                    let _ = response.send(Ok(()));
+                }
+            }
+        });
+    }
+}
+
+/// Заменяет баннер, если его версия ещё актуальна после проверки разрешения.
+fn show_group(
+    center: &UNUserNotificationCenter,
+    delivered: &mut HashMap<String, String>,
+    clicks: &Mutex<ClickQueue>,
+    group: &str,
+    request_id: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), NotificationError> {
+    if let Some(old) = delivered.remove(group) {
+        remove_request(center, &old);
+    }
+    let is_current = || {
+        clicks
+            .lock()
+            .is_ok_and(|queue| queue.is_current(group, request_id))
+    };
+    if !is_current() {
+        return Ok(());
+    }
+
+    let (permission, settings) = oneshot::channel();
+    read_permission(center, move |value| {
+        let _ = permission.send(value);
+    });
+    let enabled = block_on(settings).map_err(|_| NotificationError::Unavailable)?
+        == NotificationPermission::Enabled;
+    if !is_current() {
+        return Ok(());
+    }
+    if !enabled {
+        if let Ok(mut queue) = clicks.lock() {
+            queue.revoke(group, request_id);
+        }
+        return Err(NotificationError::PermissionDenied);
+    }
+
+    let (response, completion) = oneshot::channel();
+    submit(center, request_id, title, body, response);
+    let result = block_on(await_callback(completion));
+    // Пока macOS подтверждала показ, чтение или замена могли отозвать эту версию.
+    if result.is_ok() && is_current() {
+        delivered.insert(group.to_owned(), request_id.to_owned());
+    } else {
+        remove_request(center, request_id);
+        if let Ok(mut queue) = clicks.lock() {
+            queue.revoke(group, request_id);
+        }
+    }
+    result
+}
+
+/// Удаляет одну версию из обеих очередей macOS.
+fn remove_request(center: &UNUserNotificationCenter, id: &str) {
+    let identifiers = NSArray::from_vec(vec![NSString::from_str(id)]);
+    unsafe {
+        center.removePendingNotificationRequestsWithIdentifiers(&identifiers);
+        center.removeDeliveredNotificationsWithIdentifiers(&identifiers);
+    }
+}
+
+/// Передаёт запрос ОС и возвращает её асинхронный ответ.
+fn submit(
+    center: &UNUserNotificationCenter,
+    id: &str,
+    title: &str,
+    body: &str,
+    response: Response,
+) {
+    let content = unsafe { UNMutableNotificationContent::new() };
+    let request = unsafe {
+        content.setTitle(&NSString::from_str(title));
+        content.setBody(&NSString::from_str(body));
+        UNNotificationRequest::requestWithIdentifier_content_trigger(
+            &NSString::from_str(id),
+            &content,
+            None,
+        )
+    };
+    let callback = RcBlock::new(once(move |error: *mut NSError| {
+        let _ = response.send(system_result(unsafe { error.as_ref() }));
+    }));
+    unsafe { center.addNotificationRequest_withCompletionHandler(&request, Some(&callback)) };
+}
+
+/// Считывает актуальное разрешение и стиль баннеров, заданные пользователем.
+fn read_permission(
+    center: &UNUserNotificationCenter,
+    complete: impl FnOnce(NotificationPermission) + Send + 'static,
+) {
+    let callback = RcBlock::new(once(move |settings: NonNull<UNNotificationSettings>| {
+        let settings = unsafe { settings.as_ref() };
+        let permission = match unsafe { settings.authorizationStatus() } {
+            UNAuthorizationStatus::NotDetermined => NotificationPermission::NeedsPermission,
+            UNAuthorizationStatus::Authorized
+                if unsafe { settings.alertSetting() } == UNNotificationSetting::Enabled
+                    && unsafe { settings.alertStyle() } != UNAlertStyle::None =>
+            {
+                NotificationPermission::Enabled
+            }
+            _ => NotificationPermission::NeedsSettings,
+        };
+        complete(permission);
+    }));
+    unsafe { center.getNotificationSettingsWithCompletionHandler(&callback) };
 }
 
 /// Открывает раздел уведомлений в новых и старых версиях macOS.
@@ -197,47 +344,58 @@ pub(super) fn open_settings() -> bool {
 
 /// Хранит цели последних отправленных баннеров и передаёт известные клики приложению.
 struct ClickQueue {
-    targets: VecDeque<(String, NotificationClick)>, // Цели по идентификатору запроса, от старой к новой.
+    groups: HashMap<String, String>, // Актуальный запрос каждой группы, даже после клика.
+    targets: HashMap<String, NotificationClick>, // Цели запросов до получения первого клика.
     sender: mpsc::Sender<NotificationClick>, // Канал к подписке оболочки, допускает отправку до запуска окна.
     update_sender: mpsc::Sender<String>,     // Канал тегов из уведомлений об обновлении.
 }
 
 impl ClickQueue {
-    /// Запоминает цель по идентификатору, ограничивая память для старых баннеров.
-    fn remember(&mut self, id: String, click: NotificationClick) {
-        self.forget(&id);
-        if self.targets.len() == RECENT_NOTIFICATIONS {
-            self.targets.pop_front();
-        }
-        self.targets.push_back((id, click));
+    /// Принимает новую версию группы и отзывает цель предыдущего запроса.
+    fn remember(&mut self, group: String, id: String, click: NotificationClick) {
+        self.remove_group(&group);
+        self.groups.insert(group, id.clone());
+        self.targets.insert(id, click);
     }
 
-    /// Убирает цель баннера, отправку которого система отклонила.
-    fn forget(&mut self, id: &str) {
-        self.targets.retain(|(key, _)| key != id);
+    /// Сверяет версию запроса с последним изменением группы.
+    fn is_current(&self, group: &str, id: &str) -> bool {
+        self.groups.get(group).is_some_and(|latest| latest == id)
+    }
+
+    /// Очищает группу только при совпадении версии, которую отклонила ОС.
+    fn revoke(&mut self, group: &str, id: &str) {
+        if self.is_current(group, id) {
+            self.remove_group(group);
+        }
+    }
+
+    /// Отзывает цель запроса, если удаляется вся группа.
+    fn remove_group(&mut self, group: &str) {
+        if let Some(id) = self.groups.remove(group) {
+            self.targets.remove(&id);
+        }
     }
 
     /// Передаёт цель один раз. Неизвестные идентификаторы игнорирует.
     fn dispatch(&mut self, id: &str) {
-        if let Some(tag) = id
-            .rsplit_once('/')
-            .and_then(|(_, name)| name.strip_prefix(UPDATE_NOTICE_PREFIX))
-            .filter(|tag| !tag.is_empty())
-        {
+        if let Some(tag) = update_tag(id) {
             let _ = self.update_sender.try_send(tag.to_owned());
             return;
         }
-        let Some(position) = self.targets.iter().position(|(key, _)| key == id) else {
-            return;
-        };
-        if self
-            .sender
-            .try_send(self.targets[position].1.clone())
-            .is_ok()
+        if let Some(click) = self.targets.get(id)
+            && self.sender.try_send(click.clone()).is_ok()
         {
-            self.targets.remove(position);
+            self.targets.remove(id);
         }
     }
+}
+
+/// Извлекает тег только из идентификатора баннера приложения об обновлении.
+fn update_tag(id: &str) -> Option<&str> {
+    id.rsplit_once('/')
+        .and_then(|(_, name)| name.strip_prefix(UPDATE_NOTICE_PREFIX))
+        .filter(|tag| !tag.is_empty())
 }
 
 /// Просит разрешение только на показ уведомлений. Звук и счётчик на иконке не используются.
@@ -325,13 +483,19 @@ declare_class!(
         fn userNotificationCenter_willPresentNotification_withCompletionHandler(
             &self,
             _center: &UNUserNotificationCenter,
-            _notification: &UNNotification,
+            notification: &UNNotification,
             completion: &Block<dyn Fn(UNNotificationPresentationOptions)>,
         ) {
-            completion.call((
+            let id = unsafe { notification.request().identifier() }.to_string();
+            let show = update_tag(&id).is_some()
+                || self.ivars().lock().is_ok_and(|queue| queue.targets.contains_key(&id));
+            let options = if show {
                 UNNotificationPresentationOptions::UNNotificationPresentationOptionBanner
-                    | UNNotificationPresentationOptions::UNNotificationPresentationOptionList,
-            ));
+                    | UNNotificationPresentationOptions::UNNotificationPresentationOptionList
+            } else {
+                UNNotificationPresentationOptions::empty()
+            };
+            completion.call((options,));
         }
 
         /// Передаёт клик по баннеру, игнорирует закрытие и всегда отвечает системе.
@@ -371,6 +535,7 @@ mod tests {
     use workspace_core::{
         context::{AccountId, OwnerContext, SessionGeneration},
         notification_target::NotificationTarget,
+        storage::HistoryScope,
     };
 
     /// Проверяет, что системный делегат зарегистрировал обработчик нажатия, а очередь сохраняет цель.
@@ -379,7 +544,8 @@ mod tests {
         let (sender, mut receiver) = mpsc::channel(CLICK_BUFFER);
         let (update_sender, mut update_receiver) = mpsc::channel(1);
         let clicks = Arc::new(Mutex::new(ClickQueue {
-            targets: VecDeque::new(),
+            groups: HashMap::new(),
+            targets: HashMap::new(),
             sender,
             update_sender,
         }));
@@ -397,17 +563,37 @@ mod tests {
                     project_id: "project".into(),
                     user_id: "user".into(),
                 },
-                conversation_id: "conversation".into(),
+                scope: HistoryScope {
+                    stream_id: uuid::Uuid::nil(),
+                    topic_id: None,
+                },
                 message_id: "message".into(),
             },
             generation: SessionGeneration(42),
         };
         {
             let mut queue = delegate.ivars().lock().unwrap();
-            queue.remember("current-process/banner".into(), click.clone());
+            queue.remember(
+                "group".into(),
+                "previous-process/banner".into(),
+                click.clone(),
+            );
+            queue.remember(
+                "group".into(),
+                "current-process/banner".into(),
+                click.clone(),
+            );
+            queue.revoke("group", "previous-process/banner");
             queue.dispatch("previous-process/banner");
             queue.dispatch("current-process/banner");
             queue.dispatch("current-process/banner");
+            queue.remember(
+                "group".into(),
+                "current-process/removed".into(),
+                click.clone(),
+            );
+            queue.remove_group("group");
+            queue.dispatch("current-process/removed");
             queue.dispatch("current-process/desktop-update-policy-v0.1.10");
         }
         drop(delegate);

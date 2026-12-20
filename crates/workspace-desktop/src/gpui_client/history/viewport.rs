@@ -18,6 +18,7 @@ use workspace_core::{
     messenger::{
         calls::JitsiSettings,
         encryption::ProtectedMessage,
+        message_actions::PollVote,
         references::{MediaReference, WorkspaceReferenceTarget, media_references},
         sticker_reference::standalone_sticker_id,
     },
@@ -39,6 +40,7 @@ use super::{
     key_exchange::{KeyAction, KeyActionState, KeyPermission},
     media_album::{self, Tile},
     message_menu::MenuHit,
+    message_poll::{self, PollControls, VoteFeedback},
     message_selection::{SelectionControls, selected_bubble_color},
     protected_body::{ProtectedLayout, ProtectedReferenceControls},
     protected_quotes::{QuotePresentation, QuoteSlot, render_quote},
@@ -109,6 +111,9 @@ struct Row {
     body: Rc<Body>,       // Данные обычного тела из снимка; не зависят от координаты строки.
     encrypted: Option<EncryptedPresentation>, // Состояние E2EE; None для обычной строки.
     service: Option<KeyServiceRow>, // Видимая часть служебного сообщения без криптографического тела.
+    starred: bool,                  // Личная отметка владельца на подтверждённой строке.
+    poll_native: bool,              // Источник сообщения подтверждён сервером.
+    poll: Option<serde_json::Value>, // Подтверждённое тело опроса для отдельного бабла.
     retry_send: Option<Uuid>, // Канонический UUID защищённой попытки, которую можно повторить.
     plain_text: bool,         // Обычное текстовое содержимое без зависимости от других строк.
     media: Vec<MediaReference>, // Прямые вложения подтверждённой строки или очереди.
@@ -165,6 +170,7 @@ pub(super) struct HistoryControls {
     pub show_full_quote_text: bool,   // Показывать тело цитаты с переносами.
     pub quick_reply: bool,            // Готовый обычный редактор позволяет показать быструю кнопку.
     pub quick_hidden: bool,           // Активное контекстное меню закрывает быстрые действия.
+    pub polls: Option<PollControls>,  // Действия голосования и состояние запросов.
     pub reactions: Option<ReactionControls>, // Состояние реакций в текущем разговоре.
     pub people: Rc<HashMap<Uuid, HistoryPerson>>, // Публичные имена видимых участников.
     pub conversation: Option<WeakEntity<Conversation>>, // Повтор расшифровки в открытом экране.
@@ -1016,6 +1022,28 @@ impl Viewport {
             .is_some_and(|bounds| bounds.intersects(&self.list.viewport_bounds()))
     }
 
+    /// Обновляет отметку без пересоздания тела строки и её загрузчиков.
+    pub(super) fn set_message_star(&mut self, id: Uuid, starred: bool) {
+        if let Some(message) = self.sent.iter_mut().find(|message| message.id == id) {
+            message.starred = Some(starred);
+        }
+        let Some(&index) = self.index.get(&id) else {
+            return;
+        };
+        let row = &self.rows[index];
+        if row.confirmed() && row.starred != starred {
+            Rc::make_mut(&mut self.rows)[index].starred = starred;
+            self.invalidate_row_height(id);
+        }
+    }
+
+    /// Считывает состояние значка из текущей строки viewport, которую использует отрисовка.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn tested_message_starred(&self, id: Uuid) -> Option<bool> {
+        let row = &self.rows[*self.index.get(&id)?];
+        row.confirmed().then_some(row.starred)
+    }
+
     /// Просит GPUI заново измерить строку, сохраняя текущий индекс и смещение внутри него.
     pub(super) fn invalidate_row_height(&self, id: Uuid) {
         if let Some(&index) = self.index.get(&id) {
@@ -1202,6 +1230,7 @@ impl Viewport {
                         accessory: accessory(row.id),
                         fragments: Some(&fragments),
                         reaction_avatars: &reaction_avatars,
+                        avatar_images: &images,
                         app: Some(app),
                     },
                 );
@@ -1612,6 +1641,7 @@ impl Viewport {
         conversation: WeakEntity<Conversation>,
         previous: &[Uuid],
         reactions: Option<ReactionControls>,
+        polls: Option<PollControls>,
     ) -> impl IntoElement {
         let rows = self.rows.clone();
         let index = self.index.clone();
@@ -1627,6 +1657,7 @@ impl Viewport {
                     &painted.borrow(),
                     list_state.viewport_bounds(),
                     reactions.as_ref(),
+                    polls.as_ref(),
                 );
                 if users == previous {
                     return;
@@ -1688,6 +1719,7 @@ impl Viewport {
             &self.painted.borrow(),
             self.list.viewport_bounds(),
             None,
+            None,
         )
     }
 }
@@ -1738,6 +1770,7 @@ fn visible_avatar_users(
     painted: &HashMap<Uuid, Bounds<Pixels>>,
     viewport: Bounds<Pixels>,
     reactions: Option<&ReactionControls>,
+    polls: Option<&PollControls>,
 ) -> Vec<Uuid> {
     if viewport.size.height <= px(0.) || viewport.size.width <= px(0.) {
         return Vec::new();
@@ -1751,6 +1784,39 @@ fn visible_avatar_users(
             continue;
         };
         users.extend(row.avatar_author());
+        if let Some((controls, payload)) = polls
+            .zip(row.poll.as_ref())
+            .filter(|_| row.confirmed() && row.poll_native)
+        {
+            for question in payload
+                .get("questions")
+                .and_then(serde_json::Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                let question_id = question.get("uuid").and_then(serde_json::Value::as_str);
+                for option in question
+                    .get("options")
+                    .and_then(serde_json::Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let option_id = option.get("uuid").and_then(serde_json::Value::as_str);
+                    if let Some(result) = question_id
+                        .zip(option_id)
+                        .and_then(|(question, option)| poll_option_key(question, option))
+                        .and_then(|option| controls.inspect(row.id, payload, option))
+                    {
+                        users.extend(
+                            result
+                                .preview
+                                .into_iter()
+                                .take(crate::gpui_client::ui::poll::MAX_VOTER_AVATARS),
+                        );
+                    }
+                }
+            }
+        }
         if let Some(reactions) = reactions.filter(|_| row.reactions_readable()) {
             users.extend(reaction_participants(reactions.groups(*id)));
         }
@@ -1865,11 +1931,23 @@ fn date_separator(palette: Palette, date: CalendarDate, id: Uuid, locale: Langua
 
 /// Передаёт дополнительные элементы содержимого при отрисовке одного бабла.
 struct RowBodyExtras<'a> {
-    media: Option<&'a Cards>,              // Карточки вложений рабочего чата.
+    media: Option<&'a Cards>,             // Карточки вложений рабочего чата.
     accessory: Option<AnyElement>, // Управляемый блок, который появляется внутри бабла на стенде.
     fragments: Option<&'a FragmentViews>, // Кэш спойлеров этого списка.
+    avatar_images: &'a HashMap<Uuid, ImageSource>, // Загруженные аватары видимой истории.
     reaction_avatars: &'a ReactionAvatars, // Готовые изображения для групп этой строки.
     app: Option<&'a mut App>,      // Контекст для создания элементов видимой строки.
+}
+
+/// Собирает точный адрес варианта из строки истории.
+fn poll_option_key(
+    question: &str,
+    option: &str,
+) -> Option<workspace_core::messenger::message_actions::PollOption> {
+    Some(workspace_core::messenger::message_actions::PollOption {
+        question_id: question.parse().ok()?,
+        option_id: option.parse().ok()?,
+    })
 }
 
 /// Рисует сообщение с общим пузырём и оставляет место аватару в группе собеседника.
@@ -1894,6 +1972,232 @@ fn message_row(
                 .debug_selector(move || format!("history-message-{id}")),
             None,
         );
+    }
+    if let Some(poll) = &row.poll {
+        use super::super::ui::poll::{
+            MAX_VOTER_AVATARS, PollAction, PollBubble, PollOption, PollQuestion, PollResult,
+        };
+        let state = poll.get("_poll_state");
+        let closed = message_poll::closed(poll, message_poll::now_utc());
+        let voting = controls.polls.as_ref().filter(|_| row.confirmed());
+        let can_vote =
+            voting.is_some_and(|controls| controls.can_vote) && message_poll::supports_vote(poll);
+        let show_all_results = closed
+            || poll
+                .get("results_visibility")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("always")
+                == "always";
+        let questions: Vec<_> = poll
+            .get("questions")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|question| {
+                let id = question.get("uuid")?.as_str()?;
+                let text = question.get("text")?.as_str()?;
+                let own = message_poll::my_options(poll, id);
+                let feedback = id
+                    .parse()
+                    .ok()
+                    .and_then(|question| voting?.feedback(row.id, question));
+                let show_results = show_all_results || !own.is_empty();
+                let enabled = message_poll::can_change_vote(poll, own);
+                let question_state = state
+                    .and_then(|state| state.get("questions"))
+                    .and_then(serde_json::Value::as_array)
+                    .and_then(|states| {
+                        states.iter().find(|candidate| {
+                            candidate
+                                .get("question_uuid")
+                                .and_then(serde_json::Value::as_str)
+                                == Some(id)
+                        })
+                    });
+                let participants = show_results
+                    .then(|| {
+                        question_state
+                            .and_then(|state| state.get("voter_count"))
+                            .and_then(serde_json::Value::as_u64)
+                    })
+                    .flatten();
+                let options = question
+                    .get("options")?
+                    .as_array()?
+                    .iter()
+                    .filter_map(|option| {
+                        let option_id = option.get("uuid")?.as_str()?;
+                        let inspection = poll_option_key(id, option_id).and_then(|option| {
+                            voting
+                                .filter(|_| row.poll_native)?
+                                .inspect(row.id, poll, option)
+                        });
+                        Some(PollOption {
+                            id: option_id.to_owned().into(),
+                            text: option.get("text")?.as_str()?.to_owned().into(),
+                            selected: own.iter().any(|vote| vote.as_str() == Some(option_id)),
+                            correctness: None,
+                            enabled,
+                            result: show_results
+                                .then(|| {
+                                    question_state
+                                        .and_then(|state| state.get("option_counts"))
+                                        .and_then(|counts| counts.get(option_id))
+                                        .and_then(serde_json::Value::as_u64)
+                                        .map(|votes| PollResult {
+                                            votes,
+                                            percent: participants
+                                                .filter(|count| *count > 0)
+                                                .map_or(0, |count| {
+                                                    let count = u128::from(count);
+                                                    ((u128::from(votes) * 100 + count / 2) / count)
+                                                        .min(100)
+                                                        as u8
+                                                }),
+                                        })
+                                })
+                                .flatten(),
+                            view_voters: inspection.as_ref().is_some_and(|result| result.count > 0),
+                            voters: inspection
+                                .into_iter()
+                                .flat_map(|result| result.preview)
+                                .take(MAX_VOTER_AVATARS)
+                                .map(|id| {
+                                    let mut avatar = crate::gpui_client::ui::Avatar::from_initials(
+                                        controls
+                                            .people
+                                            .get(&id)
+                                            .map_or_else(SharedString::default, |person| {
+                                                person.initials.clone()
+                                            }),
+                                    );
+                                    avatar.image = extras.avatar_images.get(&id).cloned();
+                                    avatar
+                                })
+                                .collect(),
+                        })
+                    })
+                    .collect();
+                Some(PollQuestion {
+                    id: id.to_owned().into(),
+                    text: text.to_owned().into(),
+                    participants,
+                    pending: matches!(
+                        feedback,
+                        Some(VoteFeedback::Sending { .. } | VoteFeedback::Reading { .. })
+                    ),
+                    error: None,
+                    correct_answer: None,
+                    reserve_correct_answer: false,
+                    add_option: None,
+                    options,
+                })
+            })
+            .collect();
+        let author = row.author_profile(peer, controls).map_or_else(
+            || controls.locale.tr("desktop.messenger.participant").into(),
+            |peer| peer.name.clone(),
+        );
+        let message = MessageBubble {
+            author: (!row.own && row.starts_group).then_some(author),
+            body: SharedString::default(),
+            time: row.time.caption(controls.locale),
+            own: row.own,
+            delivery: row.delivery,
+        };
+        let show_summary = show_all_results
+            || (!questions.is_empty()
+                && questions
+                    .iter()
+                    .all(|question| question.options.iter().any(|option| option.selected)));
+        let vote_error = questions.iter().any(|question| {
+            matches!(
+                question
+                    .id
+                    .parse()
+                    .ok()
+                    .and_then(|question| voting?.feedback(id, question)),
+                Some(VoteFeedback::Failed(_))
+            )
+        });
+        let voting = voting.cloned();
+        let revision = message_poll::revision(poll);
+        let bubble = PollBubble {
+            id: row.id.to_string().into(),
+            anonymous: poll
+                .get("is_anonymous")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true),
+            multiple_answers: poll
+                .get("multiple_answers")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            closed,
+            read_only: false,
+            can_vote,
+            participants: show_summary
+                .then(|| {
+                    state
+                        .and_then(|state| state.get("voter_count"))
+                        .and_then(serde_json::Value::as_u64)
+                })
+                .flatten(),
+            view_votes: questions
+                .iter()
+                .any(|question| question.options.iter().any(|option| option.view_voters)),
+            status_date: None,
+            error: vote_error.then(|| controls.locale.tr("poll_bubble.vote_error").into()),
+            questions,
+        }
+        .render(
+            message,
+            palette,
+            controls.locale,
+            false,
+            move |action, window, app| {
+                let Some(conversation) = &voting else { return };
+                match action {
+                    PollAction::Vote {
+                        question,
+                        option,
+                        selected,
+                    } => {
+                        if let Some(option) = poll_option_key(&question, &option) {
+                            conversation.vote(
+                                id,
+                                PollVote {
+                                    question_id: option.question_id,
+                                    option_id: option.option_id,
+                                    selected,
+                                },
+                                revision,
+                                app,
+                            );
+                        }
+                    }
+                    PollAction::Voters { question, option } => {
+                        if let Some(option) = poll_option_key(&question, &option) {
+                            conversation.voters(id, Some(option), window, app);
+                        }
+                    }
+                    PollAction::Overview => conversation.voters(id, None, window, app),
+                    PollAction::AddOption { .. } => {}
+                }
+            },
+        );
+        let bubble = if row.starred {
+            div()
+                .child(bubble)
+                .child(message_star_badge(palette, controls.locale))
+        } else {
+            bubble
+        }
+        .debug_selector(move || format!("history-message-{id}"));
+        let bubble = match controls.reply.as_ref().filter(|_| row.confirmed()) {
+            Some(reply) => div().child(reply.row(id, bubble)),
+            None => bubble,
+        };
+        return (bubble, None);
     }
     let author = row.author_profile(peer, controls).map_or_else(
         || controls.locale.tr("desktop.messenger.participant").into(),
@@ -2155,23 +2459,27 @@ fn message_row(
                 }
             }))
         } else {
-            let structured = quote_content(
-                row,
-                true,
-                bubble_palette,
-                palette.accent,
-                window,
-                caption_metadata,
-                peer,
-                (rows, index),
-                None,
-                FragmentContent::new(
-                    controls,
-                    extras.fragments,
-                    extras.media,
-                    extras.app.as_deref_mut(),
-                ),
-            );
+            let structured = has_visible_caption_parts(&prepared.parts, controls.locale)
+                .then(|| {
+                    quote_content(
+                        row,
+                        true,
+                        bubble_palette,
+                        palette.accent,
+                        window,
+                        caption_metadata,
+                        peer,
+                        (rows, index),
+                        None,
+                        FragmentContent::new(
+                            controls,
+                            extras.fragments,
+                            extras.media,
+                            extras.app.as_deref_mut(),
+                        ),
+                    )
+                })
+                .flatten();
             has_terminal_text &= !prepared.text.trim().is_empty();
             let content = structured.or_else(|| {
                 (!prepared.text.trim().is_empty()).then(|| {
@@ -2298,6 +2606,18 @@ fn message_row(
             .into_any_element(),
         )
     });
+    let accessory = if row.starred {
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .children(accessory)
+                .child(message_star_badge(bubble_palette, controls.locale))
+                .into_any_element(),
+        )
+    } else {
+        accessory
+    };
     let parts = row
         .body
         .caption
@@ -2307,45 +2627,40 @@ fn message_row(
             caption.parts.as_slice()
         });
     let inline_tail = has_terminal_text && metadata.is_some();
-    let text_reaction_footer = has_terminal_text && has_reaction_chips && media.is_empty();
-    let (content, accessory) = if text_reaction_footer && content.is_some() {
+    let shared_reaction_footer =
+        has_reaction_chips && !standalone_sticker && !is_call_bubble && protected_call.is_none();
+    let special_reaction_footer =
+        has_reaction_chips && (standalone_sticker || is_call_bubble || protected_call.is_some());
+    let (content, accessory) = if shared_reaction_footer {
+        let content = BubbleContent::ReactionFooter {
+            content,
+            reactions: chips,
+        };
+        (Some(content), accessory)
+    } else if special_reaction_footer {
+        let footer = bubble
+            .reaction_footer(bubble_palette, chips)
+            .into_any_element();
+        let accessory = Some(match accessory {
+            Some(existing) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(existing)
+                .child(footer)
+                .into_any_element(),
+            None => footer,
+        });
         (
-            content.map(|content| BubbleContent::TextWithReactions {
-                content,
-                reactions: chips,
-            }),
+            content.map(|content| BubbleContent::Blocks { content }),
             accessory,
         )
     } else if content.is_some() && has_forward_cards(parts) && !inline_tail {
         (
-            content.map(|content| BubbleContent::Blocks {
-                content,
-                reactions: chips,
-            }),
+            content.map(|content| BubbleContent::Blocks { content }),
             accessory,
         )
     } else {
-        let strip = (!chips.is_empty()).then(|| {
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .mt_1()
-                .children(chips)
-                .into_any_element()
-        });
-        let accessory = match (accessory, strip) {
-            (Some(existing), Some(strip)) => Some(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(existing)
-                    .child(strip)
-                    .into_any_element(),
-            ),
-            (existing, strip) => existing.or(strip),
-        };
         (
             content.map(|content| {
                 if compact_placeholder {
@@ -2353,10 +2668,7 @@ fn message_row(
                 } else if inline_tail {
                     BubbleContent::InlineTail(content)
                 } else {
-                    BubbleContent::Blocks {
-                        content,
-                        reactions: Vec::new(),
-                    }
+                    BubbleContent::Blocks { content }
                 }
             }),
             accessory,
@@ -2402,10 +2714,21 @@ fn message_row(
             controls.locale,
             row.confirmed(),
         );
+        let card_bubble = MessageBubble {
+            author: bubble.author.clone(),
+            body: bubble.body.clone(),
+            time: (!special_reaction_footer)
+                .then(|| bubble.time.clone())
+                .flatten(),
+            own: bubble.own,
+            delivery: (!special_reaction_footer)
+                .then_some(bubble.delivery)
+                .flatten(),
+        };
         let room = GuardedText::call_room(access.clone(), controls.jitsi.clone(), controls.locale);
         let card = call_card(
             bubble_palette,
-            &bubble,
+            &card_bubble,
             controls.locale.tr("call.messageTitle").into(),
             |palette| {
                 text_role(palette, TextRole::Label)
@@ -2429,6 +2752,7 @@ fn message_row(
             controls.jitsi_location.clone(),
             row.time.caption(controls.locale),
             row.delivery,
+            special_reaction_footer,
             row.confirmed(),
             id,
             expected_body,
@@ -2443,6 +2767,7 @@ fn message_row(
             bubble_palette,
             sticker,
             Cards::STICKER_SIDE,
+            special_reaction_footer,
             accessory,
             overlay,
         )
@@ -2570,6 +2895,20 @@ fn message_row(
     (message, text_layout)
 }
 
+/// Показывает подтверждённую личную отметку у нижнего края пузыря.
+fn message_star_badge(palette: Palette, language: Language) -> Stateful<Div> {
+    let caption = SharedString::from(language.tr("message.starred"));
+    div()
+        .id("history-message-star")
+        .debug_selector(|| "history-message-star".into())
+        .ml_auto()
+        .w(px(16.))
+        .flex()
+        .justify_end()
+        .child(Icon::Star.element(px(14.), palette.message_time))
+        .tooltip(move |_, cx| tooltip(palette, caption.clone(), cx))
+}
+
 /// Рисует карточку звонка в сообщении и оставляет метаданные справа в нижней строке.
 fn call_bubble(
     palette: Palette,
@@ -2579,6 +2918,7 @@ fn call_bubble(
     location: Option<String>,
     time: Option<SharedString>,
     delivery: Option<DeliveryMark>,
+    metadata_in_footer: bool,
     confirmed: bool,
     id: Uuid,
     expected_body: SharedString,
@@ -2587,15 +2927,16 @@ fn call_bubble(
     overlay: Option<AnyElement>,
     selected: bool,
 ) -> Div {
+    let card_bubble = MessageBubble {
+        author: None,
+        body: SharedString::default(),
+        time: if metadata_in_footer { None } else { time },
+        own,
+        delivery: if metadata_in_footer { None } else { delivery },
+    };
     let card = call_card(
         palette,
-        &MessageBubble {
-            author: None,
-            body: SharedString::default(),
-            time,
-            own,
-            delivery,
-        },
+        &card_bubble,
         title,
         |palette| ellipsized_label(palette, TextRole::Label, room),
         location,
@@ -3379,6 +3720,18 @@ fn caption_text_content(
             body.debug_selector(|| "message-terminal-tail-text".into())
         })
         .into_any_element()
+}
+
+/// Проверяет, содержит ли подпись видимый текст или самостоятельную карточку.
+fn has_visible_caption_parts(parts: &[BodyPart], language: Language) -> bool {
+    parts.iter().any(|part| match part {
+        BodyPart::Text { text, .. } => !text.trim().is_empty(),
+        BodyPart::Inline { text, .. } => !text.visible(language).trim().is_empty(),
+        BodyPart::Preview(_)
+        | BodyPart::Fragment { .. }
+        | BodyPart::Forward { .. }
+        | BodyPart::Quote { .. } => true,
+    })
 }
 
 /// Ставит спойлеры рядом с открытыми кусками и оставляет цитаты отдельными блоками.
@@ -4265,6 +4618,7 @@ fn build_rows(
             let own = user.is_some() && message.metadata.author_id == user;
             let (encrypted, text) = match &message.body {
                 MessageBody::Markdown(text) => (None, text.as_str()),
+                MessageBody::Poll(_) => (None, ""),
                 MessageBody::Encrypted { .. } => {
                     let state = encryption
                         .and_then(|encryption| encryption.presentation(message.id))
@@ -4291,6 +4645,7 @@ fn build_rows(
                     KeyServicePayload::Reject(target) => KeyServiceRow::Reject(target.clone()),
                     KeyServicePayload::Announced { .. } => KeyServiceRow::Announced,
                 }),
+                MessageBody::Poll(_) => None,
                 _ => None,
             };
             let stamp = local.history_stamp(&message.metadata.created_at);
@@ -4302,6 +4657,7 @@ fn build_rows(
                 && service.is_none()
                 && media.is_empty()
                 && body.plain()
+                && !matches!(&message.body, MessageBody::Poll(_))
                 && standalone_sticker_id(text).is_none();
             let time = stamp.as_ref().map(|local| local.short_time());
             Row {
@@ -4313,6 +4669,12 @@ fn build_rows(
                 body,
                 encrypted,
                 service,
+                starred: in_history && message.starred == Some(true),
+                poll_native: message.metadata.native_source == Some(true),
+                poll: match &message.body {
+                    MessageBody::Poll(payload) => Some(payload.clone()),
+                    _ => None,
+                },
                 retry_send: None,
                 plain_text,
                 media,
@@ -4368,6 +4730,9 @@ fn build_rows(
                         body,
                         encrypted: state,
                         service: None,
+                        starred: false,
+                        poll_native: false,
+                        poll: None,
                         retry_send,
                         plain_text: false,
                         media,

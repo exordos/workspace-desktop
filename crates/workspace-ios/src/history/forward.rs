@@ -1,0 +1,390 @@
+//! Подбирает получателей из каталога мобильного профиля и ставит пересылку в очередь Core.
+
+use uuid::Uuid;
+use workspace_core::{
+    messenger::{
+        catalog::Chat,
+        encryption::fragments::fragment_preview,
+        forward::{ForwardOrigin, forward_preview, forward_spans},
+        quote::{self, Block},
+    },
+    storage::HistoryScope,
+};
+
+use super::{
+    MobileHistoryDelivery, MobileHistoryError, MobileHistoryStatus, MobileHistorySubscription,
+};
+
+/// Читаемая карточка пересылки для истории. Служебный URL остаётся в исходном теле.
+#[derive(uniffi::Record, Clone, Eq, PartialEq)]
+pub struct MobileForwardCard {
+    pub author: Option<String>, // Подпись оригинала, если тело содержит одну корректную карточку.
+    pub text: String,           // Открытый текст, защищённые ссылки заменены коротким превью.
+}
+
+impl MobileForwardCard {
+    /// Проецирует одиночную карточку и скрывает внутренние адреса в других формах пересылки.
+    pub(super) fn from_markdown(markdown: &str) -> Option<Self> {
+        let spans = forward_spans(markdown);
+        if spans.is_empty() {
+            return None;
+        }
+        if let [span] = spans.as_slice()
+            && let Some(reference) = span.reference.as_ref()
+            && markdown[..span.range.start].trim().is_empty()
+            && markdown[span.range.end..].trim().is_empty()
+        {
+            let text = if reference.plain {
+                reference.snapshot.clone()
+            } else {
+                let public_text = forward_preview(&reference.snapshot);
+                let public_text = fragment_preview(&public_text);
+                quote::blocks(&public_text)
+                    .into_iter()
+                    .map(|block| match block {
+                        Block::Text(text) => text.to_owned(),
+                        Block::Quote(quote) => quote.author,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            };
+            return Some(Self {
+                author: Some(reference.author.clone()),
+                text,
+            });
+        }
+        Some(Self {
+            author: None,
+            text: fragment_preview(&forward_preview(markdown)).into_owned(),
+        })
+    }
+}
+
+/// Уже существующий нативный разговор для выбора получателя.
+#[derive(uniffi::Record)]
+pub struct MobileForwardChat {
+    pub id: String,                      // UUID лички или канала.
+    pub title: String,                   // Подпись из каталога.
+    pub direct: bool,                    // У лички тему выбирает Core.
+    pub email: Option<String>,           // Помогает различить одноимённых собеседников.
+    pub topics: Vec<MobileForwardTopic>, // Открытые темы канала, начиная с общей.
+}
+
+/// Точная тема получателя, видимая в каталоге.
+#[derive(uniffi::Record)]
+pub struct MobileForwardTopic {
+    pub id: String,    // UUID темы в выбранном канале.
+    pub title: String, // Название темы из каталога.
+}
+
+impl MobileForwardChat {
+    /// Принимает только точную открытую тему выбранного канала или маршрут лички.
+    fn selected_topic(&self, topic_id: Option<String>) -> Result<Option<Uuid>, MobileHistoryError> {
+        match topic_id {
+            None if self.direct => Ok(None),
+            Some(id) if !self.direct && self.topics.iter().any(|topic| topic.id == id) => Ok(Some(
+                id.parse().map_err(|_| MobileHistoryError::InvalidTopic)?,
+            )),
+            _ => Err(MobileHistoryError::ConversationUnavailable),
+        }
+    }
+
+    /// Проецирует только нативные адреса, пригодные для выбора по правилам Desktop.
+    fn from_chat(chat: &Chat) -> Option<Self> {
+        if !chat.metadata.native_markdown {
+            return None;
+        }
+        let mut topics: Vec<_> = chat
+            .topics
+            .iter()
+            .filter(|topic| !topic.metadata.is_done)
+            .collect();
+        topics.sort_by_cached_key(|topic| {
+            (
+                !topic.metadata.is_default,
+                topic.name.to_lowercase(),
+                topic.id,
+            )
+        });
+        if !chat.direct && topics.is_empty() {
+            return None;
+        }
+        Some(Self {
+            id: chat.id.to_string(),
+            title: chat.name.clone(),
+            direct: chat.direct,
+            email: chat.metadata.direct_peer_email.clone(),
+            topics: if chat.direct {
+                Vec::new()
+            } else {
+                topics
+                    .into_iter()
+                    .map(|topic| MobileForwardTopic {
+                        id: topic.id.to_string(),
+                        title: topic.name.clone(),
+                    })
+                    .collect()
+            },
+        })
+    }
+}
+
+impl MobileHistorySubscription {
+    /// Проверяет, что исходный экран всё ещё может выполнять команды в своём входе.
+    fn check_forward_access(&self) -> Result<(), MobileHistoryError> {
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if self.snapshots.borrow().status != MobileHistoryStatus::Ready
+            || !self.address.visible(&self.auth)
+        {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Читает действующий каталог из того же профиля, включая прямые чаты и открытые темы.
+    fn forward_catalog(&self) -> Result<Vec<Chat>, MobileHistoryError> {
+        self.check_forward_access()?;
+        self.services
+            .folders
+            .snapshot(&self.auth, &self.address.owner, self.address.generation)
+            .map(|snapshot| snapshot.chats)
+            .map_err(|_| MobileHistoryError::ConversationUnavailable)
+    }
+}
+
+#[uniffi::export]
+impl MobileHistorySubscription {
+    /// Возвращает получателей каталога одного входа для системного листа iOS.
+    pub fn forward_chats(&self) -> Result<Vec<MobileForwardChat>, MobileHistoryError> {
+        let mut chats: Vec<_> = self
+            .forward_catalog()?
+            .iter()
+            .filter_map(MobileForwardChat::from_chat)
+            .collect();
+        chats.sort_by_cached_key(|chat| (chat.title.to_lowercase(), chat.id.clone()));
+        self.check_forward_access()?;
+        Ok(chats)
+    }
+
+    /// Ставит одно видимое подтверждённое сообщение в общую очередь пересылки.
+    pub async fn forward_message(
+        &self,
+        message_id: String,
+        chat_id: String,
+        topic_id: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
+        let permit = self
+            .forwarding
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| MobileHistoryError::ActionBusy)?;
+        let chats = self.forward_catalog()?;
+        let selected = chats
+            .iter()
+            .find(|chat| chat.id.to_string() == chat_id)
+            .and_then(MobileForwardChat::from_chat)
+            .ok_or(MobileHistoryError::ConversationUnavailable)?;
+        let topic_id = selected.selected_topic(topic_id)?;
+        let target = HistoryScope {
+            stream_id: chat_id
+                .parse()
+                .map_err(|_| MobileHistoryError::InvalidChat)?,
+            topic_id,
+        };
+        let message_uuid: Uuid = message_id
+            .parse()
+            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+        let (topic, author_id) = self
+            .snapshots
+            .borrow()
+            .rows
+            .iter()
+            .find(|row| row.id == message_id && row.delivery == MobileHistoryDelivery::Confirmed)
+            .and_then(|row| {
+                Some((
+                    row.forward_topic.as_deref()?.parse().ok()?,
+                    row.forward_author
+                        .as_deref()
+                        .and_then(|id| id.parse::<Uuid>().ok()),
+                ))
+            })
+            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        let address = self.address.clone();
+        let original_chat = chats.iter().find(|chat| chat.id == address.scope.stream_id);
+        let peer_label = author_id.and_then(|author| {
+            chats
+                .iter()
+                .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(author))
+                .map(|chat| chat.name.clone())
+        });
+        let mut origin = ForwardOrigin {
+            scope: HistoryScope {
+                stream_id: address.scope.stream_id,
+                topic_id: Some(topic),
+            },
+            message_id: message_uuid,
+            author: peer_label.unwrap_or_default(),
+            chat: original_chat
+                .map(|chat| chat.name.clone())
+                .unwrap_or_default(),
+        };
+        self.check_forward_access()?;
+        let services = self.services.clone();
+        let worker = services
+            .read_executor
+            .clone()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let result = worker
+            .spawn(async move {
+                // Допуск живёт вместе с задачей Rust, даже если Swift отменил ожидание результата.
+                let _permit = permit;
+                // После явного подтверждения команда принадлежит исходному входу, а не листу.
+                if origin.author.is_empty()
+                    && let Some(author_id) = author_id
+                    && let Ok(directory) = services
+                        .source
+                        .sidebar_directory(&services.sync, &address.owner, address.generation)
+                        .await
+                    && let Some((_, author)) =
+                        directory.into_iter().find(|(id, _)| *id == author_id)
+                {
+                    origin.author = author.display_name;
+                }
+                services
+                    .source
+                    .prepare_messages_forward(
+                        &services.sync,
+                        &address.owner,
+                        address.generation,
+                        &[origin],
+                        target,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| {
+                        log::debug!("mobile_history event=forward_preparation_failed");
+                        MobileHistoryError::ActionFailed
+                    })
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
+        result?;
+        // Подтверждение уже записано. Поздний результат не принадлежит сменившемуся экрану.
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use workspace_core::messenger::forward::ForwardReference;
+
+    use super::*;
+
+    /// Каталог предлагает открытые темы только их канала и существующие нативные лички.
+    #[test]
+    fn forward_picker_projects_native_chats_and_open_channel_topics() {
+        use workspace_core::messenger::catalog::{ChatMetadata, Topic, TopicMetadata};
+
+        let topic = |id, is_default, is_done| Topic {
+            id: Uuid::from_u128(id),
+            name: format!("Тема {id}"),
+            metadata: TopicMetadata {
+                is_default,
+                is_done,
+                ..Default::default()
+            },
+        };
+        let chat = |id, direct, native_markdown, topics| Chat {
+            id: Uuid::from_u128(id),
+            name: format!("Чат {id}"),
+            direct,
+            topics,
+            metadata: ChatMetadata {
+                native_markdown,
+                ..Default::default()
+            },
+        };
+        let channel = MobileForwardChat::from_chat(&chat(
+            1,
+            false,
+            true,
+            vec![
+                topic(11, false, false),
+                topic(12, true, false),
+                topic(13, false, true),
+            ],
+        ))
+        .unwrap();
+        assert_eq!(channel.id, Uuid::from_u128(1).to_string());
+        assert_eq!(
+            channel
+                .topics
+                .iter()
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                Uuid::from_u128(12).to_string(),
+                Uuid::from_u128(11).to_string()
+            ]
+        );
+        assert_eq!(
+            channel
+                .selected_topic(Some(Uuid::from_u128(11).to_string()))
+                .unwrap(),
+            Some(Uuid::from_u128(11))
+        );
+        assert!(
+            channel
+                .selected_topic(Some(Uuid::from_u128(31).to_string()))
+                .is_err()
+        );
+        assert!(
+            channel
+                .selected_topic(Some(Uuid::from_u128(13).to_string()))
+                .is_err()
+        );
+        assert!(channel.selected_topic(None).is_err());
+        let direct = MobileForwardChat::from_chat(&chat(2, true, true, vec![])).unwrap();
+        assert!(direct.direct && direct.topics.is_empty());
+        assert_eq!(direct.selected_topic(None).unwrap(), None);
+        assert!(
+            direct
+                .selected_topic(Some(Uuid::from_u128(11).to_string()))
+                .is_err()
+        );
+        assert!(
+            MobileForwardChat::from_chat(&chat(3, false, true, vec![topic(31, false, true)]))
+                .is_none()
+        );
+        assert!(
+            MobileForwardChat::from_chat(&chat(4, false, false, vec![topic(41, true, false)]))
+                .is_none()
+        );
+    }
+
+    /// В карточке остаются подпись и ответ, но не переданная в цитате выдержка или URN.
+    #[test]
+    fn displays_forwardable_snapshot_without_service_links() {
+        let quote = quote::reference(Uuid::from_u128(2), "Вера", Some("Скрытая выдержка"));
+        let source = ForwardReference {
+            id: Uuid::from_u128(1),
+            author: "Ира".to_owned(),
+            snapshot: format!("{quote}\n\nПривет!"),
+            plain: false,
+            source: None,
+        };
+        let card = MobileForwardCard::from_markdown(&source.to_markdown()).unwrap();
+        assert_eq!(card.author.as_deref(), Some("Ира"));
+        assert_eq!(card.text, "Вера\n\nПривет!");
+    }
+}

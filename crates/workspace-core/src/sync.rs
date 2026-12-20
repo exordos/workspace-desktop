@@ -29,20 +29,23 @@ use crate::{
         encryption::fragments::has_protected_draft,
         files::OpenMediaError,
         media::MediaLoads,
+        message_actions::{MessageTarget, PollVote},
         quick_reactions::{self, QuickReactionUsage},
         quote::QuoteSourceFence,
-        send::PlainSendTarget,
+        send::{CurrentPlainSendTarget, PlainSendTarget},
     },
     notification_target::{NotificationTarget, NotificationTargetError},
     storage::{
-        AvatarEvent, ConfirmedEdit, Cursor, DeliveryStatus, DraftAccess, DraftOpening, DraftScope,
-        DraftVersion, DraftWriteOutcome, EncryptedEditVersion, EventReadMarks, EventWrite,
-        FolderChange, HistoryChange, HistoryMessage, HistoryMetadata, HistoryPageEdges,
-        HistoryPageGuard, HistoryPageOutcome, HistoryPageTarget, HistoryReadFence,
-        HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryTime, HistoryWindow,
-        KeyRequestCursor, KeyRequestPage, KeyResponseCursor, KeyResponsePage, KeyServicePayload,
-        Message, MessageBody, MessagePlacement, OutboxEntry, PlaintextDraft, PreparedSend,
-        PreparedSendBody, Storage, StorageError,
+        AvatarEvent, ComposerDraftMatch, ConfirmedEdit, Cursor, DeliveryStatus, DraftAccess,
+        DraftOpening, DraftReplies, DraftReply, DraftScope, DraftVersion, DraftWriteOutcome,
+        EventReadMarks, EventWrite, FolderChange, HistoryChange, HistoryMessage, HistoryMetadata,
+        HistoryPageEdges, HistoryPageGuard, HistoryPageOutcome, HistoryPageTarget,
+        HistoryReadFence, HistoryReadGuard, HistoryReadRow, HistoryScope, HistoryStarFence,
+        HistoryTime, HistoryWindow, KeyRequestCursor, KeyRequestPage, KeyResponseCursor,
+        KeyResponsePage, KeyServicePayload, Message, MessageBody, MessageEditVersion,
+        MessagePlacement, OutboxEntry, PlaintextDraft, PollCreationChange, PollPlacementFence,
+        PreparedSend, PreparedSendBody, StarCheck, StarConfirmation, StarEvent, Storage,
+        StorageError, is_mobile_draft,
         media::{
             MediaCache, MediaCacheError, MediaCachePolicy, MediaClearReport, MediaCopyPage,
             MediaCopyQuery, MediaEstimate, MediaFilter,
@@ -103,6 +106,11 @@ pub enum SyncChange {
     HistoryMessageReactionsChanged {
         message_id: Uuid, // UUID строки с изменившимися реакциями.
     },
+    HistoryMessageStarChanged {
+        message_id: Uuid, // Публичный UUID размещения для обновления ленты и списка.
+        starred: bool,    // Подтверждённая личная отметка этого владельца.
+    },
+    StarredActivityChanged, // Совпавший снимок позволяет повторно сверить список отмеченных.
     HistoryReadChanged {
         scope: HistoryScope, // Тема или окно, где изменились сохранённые флаги чтения.
     },
@@ -132,9 +140,10 @@ pub enum SyncChange {
     OutboxChanged {
         scope: HistoryScope, // Исходная тема, очередь которой нужно перечитать.
     },
-    IncomingDirectMessage {
-        conversation_id: String, // Идентификатор личного разговора на сервере.
-        message_id: String,      // Идентификатор нового сообщения.
+    IncomingMessage {
+        scope: HistoryScope,             // Тема канала или весь стрим личного разговора.
+        message_id: String,              // Идентификатор нового сообщения.
+        created_at: Option<HistoryTime>, // Серверное время, если снимок его содержит.
     },
 }
 
@@ -171,13 +180,13 @@ pub enum Event {
         metadata: Option<HistoryMetadata>,   // Автор и время, если снимок пригоден для истории.
         read: Option<bool>,                  // Флаг чтения владельца в снимке.
     },
-    IncomingDirectMessage {
-        cursor: Cursor,          // Позиция нового события после готовности WebSocket.
-        message: Message,        // Входящее непрочитанное сообщение для локальной базы.
-        conversation_id: String, // Проверенный идентификатор личного разговора.
+    IncomingMessage {
+        cursor: Cursor,      // Позиция нового события после готовности WebSocket.
+        message: Message,    // Входящее непрочитанное сообщение для локальной базы.
+        scope: HistoryScope, // Область, подтверждённая для уведомления.
         placement: Option<MessagePlacement>, // Стрим и тема из снимка.
         metadata: Option<HistoryMetadata>, // Автор и время, если снимок пригоден для истории.
-        read: Option<bool>,      // Флаг чтения владельца в снимке.
+        read: Option<bool>,  // Флаг чтения владельца в снимке.
     },
     HistoryChanged {
         cursor: Cursor,        // Позиция изменения в журнале.
@@ -241,7 +250,7 @@ impl Event {
     pub fn cursor(&self) -> &Cursor {
         match self {
             Self::MessageCreated { cursor, .. }
-            | Self::IncomingDirectMessage { cursor, .. }
+            | Self::IncomingMessage { cursor, .. }
             | Self::HistoryChanged { cursor, .. }
             | Self::OwnMessageReactionChanged { cursor, .. }
             | Self::SidebarChanged { cursor, .. }
@@ -263,7 +272,7 @@ impl Event {
     /// Возвращает сообщение, если оно есть в событии.
     pub fn message(&self) -> Option<&Message> {
         match self {
-            Self::MessageCreated { message, .. } | Self::IncomingDirectMessage { message, .. } => {
+            Self::MessageCreated { message, .. } | Self::IncomingMessage { message, .. } => {
                 Some(message)
             }
             _ => None,
@@ -326,6 +335,17 @@ struct ExternalAccountsSubscription {
     changes: watch::Sender<()>,    // Последняя отметка о необходимости сверки.
 }
 
+/// Дополнительные условия, проверяемые под блокировкой Auth при записи тела.
+enum SendPermit<'a> {
+    Plain(&'a DraftAccess, ComposerDraftMatch<'a>), // Ревизия темы и снимок редактора.
+    Reply(
+        &'a DraftAccess,
+        ComposerDraftMatch<'a>,
+        &'a crate::messenger::quote::PlainReplySource,
+    ), // Исходная строка и её ревизия.
+    Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
+}
+
 /// Проверяет право сессии на запись и передаёт события в хранилище.
 pub struct Sync {
     pub(crate) avatar_cache: AvatarCache, // Временные файлы аватаров по владельцу и сессии.
@@ -334,13 +354,14 @@ pub struct Sync {
     auth: Auth,                           // Авторизация для проверки владельца и поколения сессии.
     storage: Arc<Storage>,                // Общая локальная база сообщений, позиций и счётчиков.
     updates: broadcast::Sender<SyncUpdate>, // Канал изменений. Оформление окна получает их после записи.
-    fragment_origins: FragmentOrigins,      // Версии доступа исходных чатов открытых фрагментов.
-    quote_origins: QuoteOrigins,            // Проверенные версии исходников защищённых цитат.
+    star_checks: watch::Sender<()>, // Будит фоновую сверку личных отметок после записи курсора.
+    fragment_origins: FragmentOrigins, // Версии доступа исходных чатов открытых фрагментов.
+    quote_origins: QuoteOrigins,    // Проверенные версии исходников защищённых цитат.
     protected_files: CommittedOrigins<Uuid>, // Проверенные версии серверных файлов по владельцу.
-    media_cache: Option<MediaCache>,        // Дисковые копии вложений, если профиль указал каталог.
-    media_authority: Arc<()>,               // Отличает допуск этого экземпляра от другого профиля.
-    media_updates: watch::Sender<()>,       // Сигнал повторно проверить незавершённое чтение.
-    pub(crate) media_loads: MediaLoads,     // Одна работа на вложение и поколение сессии.
+    media_cache: Option<MediaCache>, // Дисковые копии вложений, если профиль указал каталог.
+    media_authority: Arc<()>,       // Отличает допуск этого экземпляра от другого профиля.
+    media_updates: watch::Sender<()>, // Сигнал повторно проверить незавершённое чтение.
+    pub(crate) media_loads: MediaLoads, // Одна работа на вложение и поколение сессии.
     external_account_updates: Mutex<HashMap<OwnerContext, ExternalAccountsSubscription>>, // Один сигнал на владельца с открытым списком.
     pub(crate) zulip_connection_flights: Mutex<HashSet<OwnerContext>>, // Владельцы с начатой командой или сверкой.
 }
@@ -355,6 +376,7 @@ impl Sync {
             avatar_cache: AvatarCache::default(),
             avatar_loads: AvatarLoads::default(),
             updates: broadcast::channel(128).0,
+            star_checks: watch::channel(()).0,
             fragment_origins: FragmentOrigins::default(),
             quote_origins: QuoteOrigins::default(),
             protected_files: CommittedOrigins::default(),
@@ -688,6 +710,12 @@ impl Sync {
             if changed {
                 self.publish(owner, generation, SyncChange::HistoryReadChanged { scope });
                 self.publish(owner, generation, SyncChange::ActivityChanged);
+                // Если отдельное событие счётчиков не пришло, каталог и папки сверятся с сервером.
+                if let Err(error) = self.storage.request_catalog_and_folder_refresh(owner) {
+                    log::warn!(
+                        "Не удалось поставить сверку счётчиков прочтения в очередь: {error}"
+                    );
+                }
             }
             Ok(changed)
         })?
@@ -836,25 +864,181 @@ impl Sync {
         })?
     }
 
+    /// Закрепляет активный опрос и доступ к нему перед сетевой командой.
+    pub(crate) fn prepare_poll_vote(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        vote: PollVote,
+    ) -> Result<Option<PollPlacementFence>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.prepare_poll_vote(owner, target, vote)?)
+        })?
+    }
+
+    /// Применяет личный HTTP-снимок в исходном входе и сообщает истории о новом состоянии.
+    pub(crate) fn confirm_poll_vote(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        fence: &PollPlacementFence,
+        receipt: &HistoryMessage,
+    ) -> Result<bool, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let outcome = self
+                .storage
+                .confirm_poll_vote(owner, target, fence, receipt)?;
+            if outcome == Some(true) {
+                self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageChanged {
+                        message_id: target.message_id,
+                    },
+                );
+            }
+            Ok(outcome.is_some())
+        })?
+    }
+
+    /// Закрепляет состояние доступа перед первым или повторным POST создания опроса.
+    pub(crate) fn prepare_poll_creation(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<i64, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.media_history_generation(owner)?)
+        })?
+    }
+
+    /// Принимает состояние опроса после создания и возвращает общую строку истории.
+    pub(crate) fn confirm_poll_creation(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        local_generation: i64,
+        receipt: &HistoryMessage,
+    ) -> Result<Option<HistoryMessage>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let Some((message, outcome)) =
+                self.storage
+                    .confirm_poll_creation(owner, local_generation, receipt)?
+            else {
+                return Ok(None);
+            };
+            let update = match outcome {
+                PollCreationChange::Inserted => Some(SyncChange::HistoryMessageCreated {
+                    scope: HistoryScope {
+                        stream_id: message.stream_id,
+                        topic_id: Some(message.topic_id),
+                    },
+                    message_id: message.id,
+                }),
+                PollCreationChange::Updated => Some(SyncChange::HistoryMessageChanged {
+                    message_id: message.id,
+                }),
+                PollCreationChange::Unchanged => None,
+            };
+            if let Some(update) = update {
+                self.publish(owner, generation, update);
+            }
+            Ok(Some(message))
+        })?
+    }
+
+    /// Снимает версию размещения перед запросом от того же владельца и входа.
+    pub(crate) fn prepare_message_star(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: crate::messenger::message_actions::MessageTarget,
+    ) -> Result<Option<HistoryStarFence>, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            Ok(self.storage.prepare_message_star(owner, target)?)
+        })?
+    }
+
+    /// Применяет подтверждение флага и сообщает ленте и коллекции отмеченных сообщений.
+    pub(crate) fn confirm_message_star(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: crate::messenger::message_actions::MessageTarget,
+        starred: bool,
+        before: HistoryStarFence,
+    ) -> Result<StarConfirmation, SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            let outcome = self
+                .storage
+                .confirm_message_star(owner, target, starred, before)?;
+            match outcome {
+                StarConfirmation::Applied => self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageStarChanged {
+                        message_id: target.message_id,
+                        starred,
+                    },
+                ),
+                StarConfirmation::Reconcile => {
+                    self.star_checks.send_replace(());
+                }
+                StarConfirmation::Stale => {}
+            }
+            Ok(outcome)
+        })?
+    }
+
+    /// Подписывает фоновую задачу на появление несогласованных флагов.
+    pub(crate) fn subscribe_star_checks(&self) -> watch::Receiver<()> {
+        self.star_checks.subscribe()
+    }
+
+    /// Применяет результат сверки только в исходном входе и сообщает о видимой смене флага.
+    pub(crate) fn finish_star_check(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        check: &StarCheck,
+        starred: Option<bool>,
+    ) -> Result<(), SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            if let Some(starred) = self.storage.finish_star_check(owner, check, starred)? {
+                self.publish(
+                    owner,
+                    generation,
+                    SyncChange::HistoryMessageStarChanged {
+                        message_id: check.target.message_id,
+                        starred,
+                    },
+                );
+            }
+            Ok(())
+        })?
+    }
+
     /// Закрепляет действующую версию строки, которую показал редактор, перед PUT.
-    pub(crate) fn prepare_encrypted_edit(
+    pub(crate) fn prepare_message_edit(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
         expected: &HistoryMessage,
-    ) -> Result<Option<EncryptedEditVersion>, SyncError> {
+    ) -> Result<Option<MessageEditVersion>, SyncError> {
         Ok(self.auth.with_active_generation(owner, generation, || {
-            self.storage.prepare_encrypted_edit(owner, expected)
+            self.storage.prepare_message_edit(owner, expected)
         })??)
     }
 
     /// Публикует подтверждённую правку точной строки без продвижения курсора журнала.
-    pub(crate) fn confirm_encrypted_edit(
+    pub(crate) fn confirm_message_edit(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,
         expected: &HistoryMessage,
-        version: EncryptedEditVersion,
+        version: MessageEditVersion,
         confirmed: &HistoryMessage,
     ) -> Result<bool, SyncError> {
         self.auth.with_active_generation(owner, generation, || {
@@ -862,7 +1046,7 @@ impl Sync {
                 owner,
                 || {
                     self.storage
-                        .confirm_encrypted_edit(owner, expected, version, confirmed)
+                        .confirm_message_edit(owner, expected, version, confirmed)
                 },
                 |origin, _, outcome| {
                     *outcome == ConfirmedEdit::Applied && origin.id == confirmed.id
@@ -1237,6 +1421,211 @@ impl Sync {
         )
     }
 
+    /// Восстанавливает обычный текст для подтверждённой темы. Сложные черновики остаются в базе.
+    pub fn read_current_text_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+    ) -> Result<Option<PlaintextDraft>, SyncError> {
+        let (target, access) = target.parts();
+        let (owner, generation, _) = target.address();
+        let draft = self.auth.with_active_generation(owner, generation, || {
+            self.storage.read_composer_draft(access, None, true)
+        })??;
+        Ok(draft.map(|(draft, _)| draft))
+    }
+
+    /// Восстанавливает обычный текст из каталога, когда отправка недоступна.
+    pub fn read_cached_text_draft(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        history: HistoryScope,
+    ) -> Result<Option<PlaintextDraft>, SyncError> {
+        let draft = self
+            .auth
+            .with_confirmed_generation(owner, generation, || {
+                self.storage
+                    .read_catalog_composer_draft(owner, history, None, true)
+            })??;
+        Ok(draft.flatten().map(|(draft, _)| draft))
+    }
+
+    /// Повышает локальную версию текста или начинает отдельный черновик.
+    pub fn save_current_text_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+    ) -> Result<DraftVersion, SyncError> {
+        self.save_current_composer_draft(target, previous, markdown, None)
+    }
+
+    /// Сохраняет обычный ввод или один ответ на целое сообщение в том же формате, что Desktop.
+    pub fn save_current_composer_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+        source: Option<Uuid>,
+    ) -> Result<DraftVersion, SyncError> {
+        let (target, access) = target.parts();
+        let (owner, generation, _) = target.address();
+        if !target.literal_markers_allowed() && has_protected_draft(&markdown) {
+            return Err(StorageError::InvalidDraftRecord.into());
+        }
+        if source.is_some_and(|source| source.is_nil() || target.literal_markers_allowed()) {
+            return Err(StorageError::InvalidDraftRecord.into());
+        }
+        let snapshot = |id, version| {
+            let replies = source.map(|message_id| {
+                let active = Uuid::new_v4();
+                DraftReplies {
+                    active,
+                    tabs: vec![DraftReply {
+                        id: active,
+                        message_id,
+                        fragment: None,
+                        answer: markdown.clone(),
+                        creation: 0,
+                    }],
+                }
+            });
+            PlaintextDraft {
+                id,
+                version,
+                markdown: if replies.is_some() {
+                    String::new()
+                } else {
+                    markdown.clone()
+                },
+                replies,
+            }
+        };
+        self.auth.with_confirmed_generation(owner, generation, || {
+            // При смене темы или конфликте версии сохраняем введённый текст отдельно.
+            // Чужая правка остаётся в исходной записи.
+            if let Some(previous) = previous
+                && let Some((current, composer_text)) =
+                    self.storage
+                        .read_composer_draft(access, Some(previous.id), false)?
+                && current.version == previous.version
+                && is_mobile_draft(&current, composer_text)
+                && let Some(version) = previous
+                    .version
+                    .checked_add(1)
+                    .filter(|version| i64::try_from(*version).is_ok())
+            {
+                let draft = snapshot(previous.id, version);
+                if matches!(
+                    self.storage
+                        .save_plaintext_draft_with_origin(access, &draft, true)?,
+                    DraftWriteOutcome::Saved | DraftWriteOutcome::Unchanged
+                ) {
+                    return Ok(DraftVersion {
+                        id: draft.id,
+                        version,
+                    });
+                }
+            }
+
+            let draft = snapshot(Uuid::new_v4(), 1);
+            match self
+                .storage
+                .save_plaintext_draft_with_origin(access, &draft, true)?
+            {
+                DraftWriteOutcome::Saved | DraftWriteOutcome::Unchanged => Ok(DraftVersion {
+                    id: draft.id,
+                    version: draft.version,
+                }),
+                _ => Err(StorageError::InvalidDraftVersion.into()),
+            }
+        })?
+    }
+
+    /// Готовит проверенный открытый текст, пока точная тема сохраняет выданный доступ.
+    pub fn prepare_current_plain_send(
+        &self,
+        target: &CurrentPlainSendTarget,
+        markdown: String,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        self.prepare_current_plain_send_with_draft(target, markdown, None)
+    }
+
+    /// Передаёт очереди именно ту версию текста, которую приняло нажатие «Отправить».
+    pub fn prepare_current_plain_send_with_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        markdown: String,
+        draft: Option<(DraftVersion, &str)>,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, access) = target.parts();
+        if markdown.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || (has_protected_draft(&markdown) && !target.literal_markers_allowed())
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        let (owner, generation, scope) = target.address();
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            draft.map(|(version, _)| (access, version)),
+            Some(SendPermit::Plain(
+                access,
+                ComposerDraftMatch {
+                    text: draft.map_or("", |(_, text)| text),
+                    source: None,
+                },
+            )),
+        )
+    }
+
+    /// Формирует ссылку на подтверждённый оригинал и ставит ответ в очередь обычной темы.
+    pub fn prepare_current_plain_reply(
+        &self,
+        target: &CurrentPlainSendTarget,
+        answer: String,
+        draft: Option<DraftVersion>,
+        source: &crate::messenger::quote::PlainReplySource,
+        author: &str,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, access) = target.parts();
+        let (owner, generation, scope) = target.address();
+        let original = &source.original;
+        if original.stream_id != scope.stream_id
+            || original.topic_id != scope.topic_id
+            || !source.belongs_to(owner, generation)
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        let reference = crate::messenger::quote::reference(original.id, author, None);
+        let markdown = format!("{reference}\n\n{answer}");
+        if target.literal_markers_allowed()
+            || answer.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || has_protected_draft(&answer)
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            draft.map(|version| (access, version)),
+            Some(SendPermit::Reply(
+                access,
+                ComposerDraftMatch {
+                    text: &answer,
+                    source: Some(original.id),
+                },
+                source,
+            )),
+        )
+    }
+
     /// Сохраняет одну пересылку, пока каждый оригинал и тема назначения доступны.
     pub(crate) fn prepare_forward(
         &self,
@@ -1252,7 +1641,7 @@ impl Sync {
             scope,
             PreparedSendBody::Markdown(markdown),
             None,
-            Some(permit),
+            Some(SendPermit::Forward(permit)),
         )
     }
 
@@ -1264,7 +1653,7 @@ impl Sync {
         scope: DraftScope,
         body: PreparedSendBody,
         draft: Option<(&DraftAccess, DraftVersion)>,
-        forward: Option<ForwardPermit<'_>>,
+        permit: Option<SendPermit<'_>>,
     ) -> Result<PreparedSend, PrepareSendError> {
         let DraftScope {
             stream_id,
@@ -1272,7 +1661,7 @@ impl Sync {
         } = scope;
         self.auth
             .with_active_generation(owner, generation, || {
-                let save = || {
+                let save = |plain: Option<(&DraftAccess, ComposerDraftMatch<'_>)>| {
                     let canonical_id = uuid::Uuid::new_v4();
                     let message = PreparedSend {
                         canonical_id,
@@ -1283,7 +1672,7 @@ impl Sync {
                     };
                     if !self
                         .storage
-                        .save_prepared_send_with_draft(owner, &message, draft)
+                        .save_prepared_send_with_access(owner, &message, draft, plain)
                         .map_err(SyncError::from)?
                     {
                         return Err(PrepareSendError::IdCollision);
@@ -1291,8 +1680,18 @@ impl Sync {
                     self.publish_send(owner, generation, &message);
                     Ok(message)
                 };
-                match forward {
-                    Some(permit) => permit
+                match permit {
+                    Some(SendPermit::Plain(access, expected)) => save(Some((access, expected))),
+                    Some(SendPermit::Reply(access, expected, source)) => {
+                        if !source
+                            .fence
+                            .still_matches(&self.storage, owner, &source.original)?
+                        {
+                            return Err(PrepareSendError::SourceChanged);
+                        }
+                        save(Some((access, expected)))
+                    }
+                    Some(SendPermit::Forward(permit)) => permit
                         .streams
                         .with_current(|| {
                             // Auth держит блокировку владельца до сохранения. События истории
@@ -1314,10 +1713,10 @@ impl Sync {
                                     return Err(PrepareSendError::SourceChanged);
                                 }
                             }
-                            save()
+                            save(None)
                         })
                         .ok_or(PrepareSendError::SourceChanged)?,
-                    None => save(),
+                    None => save(None),
                 }
             })
             .map_err(SyncError::from)?
@@ -1382,6 +1781,40 @@ impl Sync {
         }
     }
 
+    /// Сверяет подтверждённые флаги всех сообщений одной группы в действующей сессии.
+    pub fn notification_messages_read(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        message_ids: &[Uuid],
+    ) -> Result<bool, SyncError> {
+        Ok(self.auth.with_active_generation(owner, generation, || {
+            self.storage
+                .notification_messages_read(owner, scope, message_ids)
+        })??)
+    }
+
+    /// Применяет точные серверные флаги, пока владелец и версия истории актуальны.
+    pub(crate) fn save_notification_read(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        before: HistoryReadFence,
+        messages: &[HistoryReadRow],
+    ) -> Result<(), SyncError> {
+        self.auth.with_active_generation(owner, generation, || {
+            if self
+                .storage
+                .save_notification_read(owner, scope, before, messages)?
+            {
+                self.publish(owner, generation, SyncChange::HistoryReadChanged { scope });
+            }
+            Ok(())
+        })?
+    }
+
     /// Проверяет цель клика в действующей сессии и возвращает подтверждённый адрес сообщения.
     pub fn resolve_notification_target(
         &self,
@@ -1432,28 +1865,26 @@ impl Sync {
                 Event::UnreadChanged { count, .. } => Some(*count),
                 _ => None,
             };
-            let conversation = match &event {
-                Event::IncomingDirectMessage {
-                    conversation_id,
-                    message,
-                    ..
-                } if message.body.markdown().is_some() => Some(conversation_id.as_str()),
+            let notification_scope = match &event {
+                Event::IncomingMessage { scope, message, .. }
+                    if message.body.markdown().is_some() =>
+                {
+                    Some(*scope)
+                }
                 _ => None,
             };
             let placement = match &event {
                 Event::MessageCreated { placement, .. }
-                | Event::IncomingDirectMessage { placement, .. } => placement.as_ref(),
+                | Event::IncomingMessage { placement, .. } => placement.as_ref(),
                 _ => None,
             };
             let metadata = match &event {
                 Event::MessageCreated { metadata, .. }
-                | Event::IncomingDirectMessage { metadata, .. } => metadata.as_ref(),
+                | Event::IncomingMessage { metadata, .. } => metadata.as_ref(),
                 _ => None,
             };
             let created_read = match &event {
-                Event::MessageCreated { read, .. } | Event::IncomingDirectMessage { read, .. } => {
-                    *read
-                }
+                Event::MessageCreated { read, .. } | Event::IncomingMessage { read, .. } => *read,
                 _ => None,
             };
             let read_marks = match &event {
@@ -1519,7 +1950,7 @@ impl Sync {
                     EventWrite {
                         message: event.message(),
                         unread,
-                        notification_conversation: conversation,
+                        notification_scope,
                         placement,
                         metadata,
                         history,
@@ -1595,6 +2026,12 @@ impl Sync {
                         generation,
                         SyncChange::HistoryMessageCreated { scope, message_id },
                     );
+                } else if saved.created_poll_updated {
+                    self.publish(
+                        owner,
+                        generation,
+                        SyncChange::HistoryMessageChanged { message_id },
+                    );
                 }
                 // REST может записать эту строку первым. Допуск рабочего процесса зависит от
                 // нового курсора WS, а не от результата INSERT для общего тела истории.
@@ -1614,6 +2051,24 @@ impl Sync {
                 }
                 if matches!(event, Event::ExternalAccountsChanged(_)) {
                     self.note_external_accounts_change(owner, generation);
+                }
+                if let Some((message_id, starred, outcome)) = saved.star_update {
+                    if matches!(outcome, StarEvent::Check { .. }) {
+                        self.star_checks.send_replace(());
+                    }
+                    let change = match outcome {
+                        StarEvent::Publish => Some(SyncChange::HistoryMessageStarChanged {
+                            message_id,
+                            starred,
+                        }),
+                        StarEvent::Refresh | StarEvent::Check { refresh: true } => {
+                            Some(SyncChange::StarredActivityChanged)
+                        }
+                        StarEvent::Unchanged | StarEvent::Check { refresh: false } => None,
+                    };
+                    if let Some(change) = change {
+                        self.publish(owner, generation, change);
+                    }
                 }
                 if let Some(message_id) = saved.reaction_message {
                     self.publish(
@@ -1706,9 +2161,10 @@ impl Sync {
                 }
             }
             if saved.message_inserted
-                && let Event::IncomingDirectMessage {
+                && let Event::IncomingMessage {
                     message,
-                    conversation_id,
+                    scope,
+                    metadata,
                     ..
                 } = event
                 && message.body.markdown().is_some()
@@ -1716,9 +2172,10 @@ impl Sync {
                 self.publish(
                     owner,
                     generation,
-                    SyncChange::IncomingDirectMessage {
-                        conversation_id,
+                    SyncChange::IncomingMessage {
+                        scope,
                         message_id: message.id,
+                        created_at: metadata.map(|row| row.created_at),
                     },
                 );
             }

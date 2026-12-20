@@ -236,6 +236,10 @@ impl QuoteOrigin {
                 stamp.update(ciphertext.as_bytes());
             }
             MessageBody::KeyService { .. } => stamp.update([3]),
+            MessageBody::Poll(payload) => {
+                stamp.update([4]);
+                stamp.update(payload.to_string().as_bytes());
+            }
         }
         Self {
             id: message.id,
@@ -292,6 +296,7 @@ mod tests {
     /// Создаёт обычный снимок с известным либо отсутствующим временем правки.
     fn snapshot(id: Uuid, body: &str, updated: Option<&str>) -> QuoteOrigin {
         QuoteOrigin::from_message(&HistoryMessage {
+            starred: None,
             read: None,
             reactions: Vec::new(),
             id,

@@ -11,6 +11,7 @@
     "deadline": "До %{date}",
     "read_only": "Только для чтения",
     "add_option_placeholder": "Добавить вариант ответа…",
+    "vote_error": "Не удалось сохранить голос. Попробуйте ещё раз.",
     "add_error": "Не удалось добавить вариант. Попробуйте ещё раз.",
     "participant_count_one": "%{count} участник",
     "participant_count_few": "%{count} участника",
@@ -22,6 +23,13 @@
     "completed_at": "Завершён %{date}",
     "unavailable": "Не удалось загрузить опрос",
     "gallery_motion_on": "Анимации опроса включены",
-    "gallery_motion_off": "Анимации опроса выключены"
+    "gallery_motion_off": "Анимации опроса выключены",
+    "voters": "Голосовавшие",
+    "voters_loading": "Загружаем список…",
+    "voters_empty": "За этот вариант пока никто не голосовал",
+    "voters_error": "Не удалось загрузить список",
+    "voters_unavailable": "Список голосовавших недоступен",
+    "voters_retry": "Повторить",
+    "voters_more": "Загрузить ещё"
   }
 }

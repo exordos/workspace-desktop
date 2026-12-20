@@ -15,7 +15,7 @@ use crate::gpui_client::Language;
 mod result_motion;
 
 const POLL_FONT: &str = "Montserrat";
-const MAX_VOTER_AVATARS: usize = 5;
+pub(in crate::gpui_client) const MAX_VOTER_AVATARS: usize = 5;
 const VOTER_AVATAR_SIZE: f32 = 28.;
 const VOTER_AVATAR_OVERLAP: f32 = 8.;
 
@@ -26,6 +26,7 @@ pub struct PollBubble {
     pub multiple_answers: bool,    // Подпись о возможности выбрать несколько ответов.
     pub closed: bool,              // Опрос завершён, в том числе по истечении срока.
     pub read_only: bool,           // Снимок для чтения с отдельной подписью.
+    pub can_vote: bool,            // Разрешено ли запускать голосование для этого показа.
     pub participants: Option<u64>, // Видимое общее число участников, включая ноль.
     pub view_votes: bool,          // На сводке доступен переход к списку голосов.
     pub status_date: Option<SharedString>, // Готовая локальная дата срока или завершения.
@@ -54,6 +55,7 @@ pub struct PollOption {
     pub correctness: Option<bool>,  // Some(true) — верный, Some(false) — выбранный неверный.
     pub enabled: bool,              // Этому варианту разрешено изменить выбор.
     pub result: Option<PollResult>, // None скрывает числа, полосу и аватары.
+    pub view_voters: bool,          // Можно открыть список даже без готовых аватаров.
     pub voters: Vec<Avatar>,        // Видимые аватары участников в порядке показа.
 }
 
@@ -145,7 +147,7 @@ impl PollBubble {
         let style = PollStyle {
             palette,
             language,
-            can_vote: !self.closed && !self.read_only,
+            can_vote: self.can_vote && !self.closed && !self.read_only,
             show_voters: !self.anonymous && !self.read_only,
             motion,
             on_action: Rc::new(on_action),
@@ -260,28 +262,31 @@ impl PollBubble {
     /// Показывает итоги на последней строке и открывает сводку там, где она доступна.
     fn summary(&self, quiz: bool, style: &PollStyle) -> Div {
         let line = status_line(style.palette);
-        let Some(count) = self.participants else {
-            return line.child(style.language.tr("poll_bubble.results_after_vote"));
-        };
-        let label = style
-            .language
-            .plural("poll_bubble.participant_count", count);
-        if quiz {
+        let count = self.participants.map(|count| {
+            style
+                .language
+                .plural("poll_bubble.participant_count", count)
+        });
+        let waiting = style.language.tr("poll_bubble.results_after_vote");
+        if quiz && let Some(count) = count.as_ref() {
             return line.child(format!(
-                "{label} · {}",
+                "{count} · {}",
                 style.language.tr("poll_bubble.you_voted")
             ));
         }
-        if self.view_votes && style.show_voters && !self.closed {
-            let label = format!("{label} · {}", style.language.tr("poll_bubble.view_votes"));
+        if self.view_votes && style.show_voters {
+            let action = style.language.tr("poll_bubble.view_votes");
+            let label =
+                count.map_or_else(|| action.to_owned(), |count| format!("{count} · {action}"));
             let link = div()
                 .id("poll-overview")
+                .debug_selector(|| "poll-overview".into())
                 .text_color(style.palette.accent)
                 .hover(|style| style.underline())
                 .child(label);
             return line.child(poll_control(link, true, PollAction::Overview, style));
         }
-        line.child(label)
+        line.child(count.unwrap_or_else(|| waiting.to_owned()))
     }
 
     /// Собирает видимые подписи срока, режима чтения и ошибки опроса.
@@ -306,7 +311,9 @@ impl PollBubble {
                     .then(|| style.language.tr("poll_bubble.read_only")),
             )
             .children(self.error.as_ref().map(|error| {
+                let id = self.id.clone();
                 div()
+                    .debug_selector(move || format!("poll-vote-error-{id}"))
                     .min_w_0()
                     .max_w_full()
                     .text_color(style.palette.danger)
@@ -448,6 +455,10 @@ impl PollOption {
             .into(),
             None => self.text,
         };
+        let option_id = self.id.clone();
+        let selection_id = self.id.clone();
+        let result_id = self.id.clone();
+        let votes = self.result.as_ref().map(|result| result.votes);
         let choice = div()
             .id("poll-choice")
             .flex_1()
@@ -460,20 +471,29 @@ impl PollOption {
             .text_size(px(14.))
             .line_height(px(17.))
             .when(can_vote, |choice| choice.hover(|style| style.underline()))
-            .child(Checkbox::circle(
-                "poll-choice-checkbox",
-                self.selected || correct,
-                if correct { color } else { palette.accent },
-                style.motion,
-            ))
+            .child(
+                div()
+                    .when(self.selected, |mark| {
+                        mark.debug_selector(move || format!("poll-selected-{selection_id}"))
+                    })
+                    .child(Checkbox::circle(
+                        "poll-choice-checkbox",
+                        self.selected || correct,
+                        if correct { color } else { palette.accent },
+                        style.motion,
+                    )),
+            )
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(text)
-                    .when(self.result.is_some(), |label| {
+                    .debug_selector(move || match votes {
+                        Some(votes) => format!("poll-answer-result-{result_id}-{votes}"),
+                        None => format!("poll-answer-result-hidden-{result_id}"),
+                    })
+                    .child(div().child(text).when(votes.is_some(), |label| {
                         label.debug_selector(|| "poll-answer-with-result".into())
-                    }),
+                    })),
             );
         let choice = poll_control(
             choice,
@@ -487,14 +507,18 @@ impl PollOption {
         )
         .debug_selector(|| "poll-choice".into());
         let visible_voters = self.voters.len().min(MAX_VOTER_AVATARS);
-        let voters =
-            (style.show_voters && self.result.is_some() && visible_voters > 0).then(|| {
+        let voters_id = self.id.clone();
+        let voters = (style.show_voters
+            && self.result.is_some()
+            && (self.view_voters || visible_voters > 0))
+            .then(|| {
                 // Полоса аватаров занимает место в строке до расчёта ширины текста.
                 let width = VOTER_AVATAR_SIZE
-                    + (visible_voters - 1) as f32 * (VOTER_AVATAR_SIZE - VOTER_AVATAR_OVERLAP);
+                    + visible_voters.saturating_sub(1) as f32
+                        * (VOTER_AVATAR_SIZE - VOTER_AVATAR_OVERLAP);
                 let avatars = div()
                     .id("poll-voters")
-                    .w(px(width + 2.))
+                    .when(visible_voters > 0, |row| row.w(px(width + 2.)))
                     .flex()
                     .flex_none()
                     .items_center()
@@ -517,17 +541,26 @@ impl PollOption {
                                         None,
                                     ))
                             }),
-                    );
-                poll_control(
-                    avatars,
-                    true,
-                    PollAction::Voters {
-                        question: question.clone(),
-                        option: self.id.clone(),
-                    },
-                    style,
-                )
-                .debug_selector(|| "poll-voters".into())
+                    )
+                    .when(visible_voters == 0, |row| {
+                        row.text_color(palette.accent)
+                            .text_size(px(12.))
+                            .child(style.language.tr("poll_bubble.voters"))
+                    });
+                div()
+                    .debug_selector(move || format!("poll-option-voters-{voters_id}"))
+                    .child(
+                        poll_control(
+                            avatars,
+                            true,
+                            PollAction::Voters {
+                                question: question.clone(),
+                                option: self.id.clone(),
+                            },
+                            style,
+                        )
+                        .debug_selector(|| "poll-voters".into()),
+                    )
             });
         div()
             .id(self.id)
@@ -540,6 +573,7 @@ impl PollOption {
                     .min_w_0()
                     .items_center()
                     .gap(px(8.))
+                    .debug_selector(move || format!("poll-choice-{option_id}"))
                     .child(choice)
                     .children(voters),
             )

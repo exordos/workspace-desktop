@@ -7,6 +7,8 @@ mod attachments;
 mod drafts;
 #[path = "mail/events.rs"]
 mod events;
+#[path = "mail/mailboxes.rs"]
+mod mailboxes;
 #[path = "mail/write.rs"]
 mod write;
 
@@ -22,7 +24,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     sync::oneshot,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -38,7 +40,7 @@ use workspace_core::{
 
 use super::Fixture;
 
-const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
+pub(super) const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
 const API: &str = "/api/workspace/v1";
@@ -55,7 +57,7 @@ const THIRD: Uuid = Uuid::from_u128(33);
 const TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Ожидаемый запрос и ответ тестового сервера.
-struct Step {
+pub(super) struct Step {
     method: &'static str,   // Метод, который должен использовать клиент.
     payload: Option<Value>, // JSON команды или None для запроса без тела.
     multipart: Option<(&'static str, &'static str)>, // Имя и содержимое ожидаемого вложения владельца.
@@ -70,7 +72,7 @@ struct Step {
 
 impl Step {
     /// Возвращает успешный JSON для указанного запроса.
-    fn get(user: &'static str, path: impl Into<String>, body: Value) -> Self {
+    pub(super) fn get(user: &'static str, path: impl Into<String>, body: Value) -> Self {
         Self {
             method: "GET",
             payload: None,
@@ -95,26 +97,67 @@ impl Step {
     }
 
     /// Подменяет ожидаемый HTTP-статус.
-    fn status(mut self, status: u16) -> Self {
+    pub(super) fn status(mut self, status: u16) -> Self {
         self.status = status;
         self
     }
 
     /// Имитирует потерю ответа после получения тела команды.
-    fn lost(mut self) -> Self {
+    pub(super) fn lost(mut self) -> Self {
         self.disconnect = true;
         self
     }
 
     /// Добавляет UUID, который сервер печатает в заголовке продолжения.
-    fn marker(mut self, id: Uuid) -> Self {
+    pub(super) fn marker(mut self, id: Uuid) -> Self {
         self.headers = format!("X-Pagination-Marker: {id}\r\n");
+        self
+    }
+
+    /// Добавляет фактический размер страницы в заголовок Workspace.
+    pub(super) fn page_limit(mut self, limit: u16) -> Self {
+        self.headers
+            .push_str(&format!("X-Pagination-Limit: {limit}\r\n"));
+        self
+    }
+
+    /// Сверяет точный путь DELETE без тела и возвращает заданный статус.
+    pub(super) fn delete(user: &'static str, path: impl Into<String>, status: u16) -> Self {
+        Self {
+            method: "DELETE",
+            status,
+            body: String::new(),
+            ..Self::get(user, path, Value::Null)
+        }
+    }
+
+    /// Сверяет один PUT с полным JSON команды и возвращает заданный ответ.
+    pub(super) fn put(
+        user: &'static str,
+        path: impl Into<String>,
+        sent: Value,
+        body: Value,
+    ) -> Self {
+        Self {
+            method: "PUT",
+            payload: Some(sent),
+            ..Self::get(user, path, body)
+        }
+    }
+
+    /// Приостанавливает ответ после того, как сервер целиком принял запрос.
+    pub(super) fn pause(
+        mut self,
+        ready: oneshot::Sender<()>,
+        resume: oneshot::Receiver<()>,
+    ) -> Self {
+        self.pause = Some((ready, resume));
         self
     }
 }
 
 /// HTTPS-сервер, который сверяет все обращения с ожидаемым списком.
-struct Server {
+pub(super) struct Server {
     origin: String,            // Корневой URL сервера, где выдаются письма.
     stop: oneshot::Sender<()>, // Запрос на завершение проверки.
     worker: JoinHandle<()>,    // Задача, которая сообщает о лишних и пропущенных запросах.
@@ -122,7 +165,7 @@ struct Server {
 
 impl Server {
     /// Слушает временный порт и проверяет авторизацию и каждый путь.
-    async fn start(steps: Vec<Step>) -> Self {
+    pub(super) async fn start(steps: Vec<Step>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
         let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -138,12 +181,13 @@ impl Server {
         let (stop, mut stopping) = oneshot::channel();
         let worker = tokio::spawn(async move {
             let mut steps = VecDeque::from(steps);
+            let mut paused_responses = JoinSet::new();
             loop {
                 tokio::select! {
                     biased;
                     connection = listener.accept() => {
                         let (socket, _) = connection.unwrap();
-                        let step = steps.pop_front().expect("лишний HTTPS-запрос почты");
+                        let step = steps.pop_front().expect("лишний HTTPS-запрос");
                         let mut tls = BufReader::new(tls.accept(socket).await.unwrap());
                         let mut line = String::new();
                         tls.read_line(&mut line).await.unwrap();
@@ -151,6 +195,7 @@ impl Server {
                         let mut header = None;
                         let mut length = 0;
                         let mut media_type = None;
+                        let mut transfer_encoding = false;
                         loop {
                             line.clear();
                             assert_ne!(tls.read_line(&mut line).await.unwrap(), 0);
@@ -162,6 +207,7 @@ impl Server {
                                     "authorization" => header = Some(value.trim().to_owned()),
                                     "content-length" => length = value.trim().parse().unwrap(),
                                     "content-type" => media_type = Some(value.trim().to_owned()),
+                                    "transfer-encoding" => transfer_encoding = true,
                                     _ => {}
                                 }
                             }
@@ -183,27 +229,38 @@ impl Server {
                             assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
                         } else {
                             assert_eq!(length, 0);
+                            assert!(!transfer_encoding);
                         }
+                        let response = async move {
+                            if !step.disconnect {
+                                let response = format!(
+                                    "HTTP/1.1 {} response\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
+                                    step.status, step.body.len(), step.headers, step.body,
+                                );
+                                tls.get_mut().write_all(response.as_bytes()).await.unwrap();
+                                tls.get_mut().shutdown().await.unwrap();
+                            }
+                        };
                         if let Some((ready, pause)) = step.pause {
+                            // Пока этот ответ ждёт сигнала, сервер может принять следующий запрос.
                             ready.send(()).unwrap();
-                            pause.await.unwrap();
+                            paused_responses.spawn(async move {
+                                pause.await.unwrap();
+                                response.await;
+                            });
+                        } else {
+                            response.await;
                         }
-                        if step.disconnect {
-                            continue;
-                        }
-                        let response = format!(
-                            "HTTP/1.1 {} response\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}",
-                            step.status, step.body.len(), step.headers, step.body,
-                        );
-                        tls.get_mut().write_all(response.as_bytes()).await.unwrap();
-                        tls.get_mut().shutdown().await.unwrap();
                     }
                     _ = &mut stopping => break,
                 }
             }
+            while let Some(response) = paused_responses.join_next().await {
+                response.unwrap();
+            }
             assert!(
                 steps.is_empty(),
-                "почта пропустила запрос {:?}",
+                "клиент пропустил запрос {:?}",
                 steps.front().map(|step| &step.path)
             );
         });
@@ -215,7 +272,7 @@ impl Server {
     }
 
     /// Завершает работу сервера и проверяет все запросы.
-    async fn verify(self) {
+    pub(super) async fn verify(self) {
         self.stop.send(()).unwrap();
         timeout(TIMEOUT, self.worker)
             .await
@@ -230,7 +287,7 @@ impl Server {
     }
 
     /// Выполняет вход и находит поколение именно этого пользователя.
-    fn login(&self, fixture: &Fixture, user: &str) -> (OwnerContext, SessionGeneration) {
+    pub(super) fn login(&self, fixture: &Fixture, user: &str) -> (OwnerContext, SessionGeneration) {
         let owner = fixture.login_at(&self.origin, user);
         let generation = fixture
             .auth

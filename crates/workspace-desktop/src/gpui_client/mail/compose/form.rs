@@ -29,8 +29,12 @@ impl MailCompose {
                     .gap_2()
                     .items_center()
                     .child(
-                        label(palette, TextRole::Caption, self.language.tr("mail.compose.from"))
-                            .flex_none(),
+                        label(
+                            palette,
+                            TextRole::Caption,
+                            self.language.tr("mail.compose.from"),
+                        )
+                        .flex_none(),
                     )
                     .child(
                         div()
@@ -58,9 +62,13 @@ impl MailCompose {
                         .overflow_y_scroll()
                         .debug_selector(|| "mail-compose-read-only-body".into())
                         .child(
-                            label(palette, TextRole::Body, self.body.read(cx).text().to_owned())
-                                .text_size(px(16.))
-                                .line_height(px(24.)),
+                            label(
+                                palette,
+                                TextRole::Body,
+                                self.body.read(cx).text().to_owned(),
+                            )
+                            .text_size(px(16.))
+                            .line_height(px(24.)),
                         ),
                 ),
             );

@@ -2,6 +2,7 @@
 //! Здесь также собирается основная разметка окна из готовых компонентов.
 
 mod activity;
+mod calendar;
 mod dictation;
 mod encrypted_channel;
 mod history_positions;
@@ -9,12 +10,14 @@ mod key_inbox;
 mod mail_background;
 mod message_navigation;
 mod new_chats;
+mod notification_groups;
 mod notifications;
 mod preference_runtime;
+mod system_badge;
 pub(super) mod updates;
 
 use std::borrow::BorrowMut;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use gpui::{
     AnyView, Context, Div, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
@@ -24,12 +27,15 @@ use workspace_core::{
     auth::SessionStatus,
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::UserProfile,
+    storage::HistoryScope,
 };
 
 use activity::FavoritesLoad;
+use calendar::{CalendarAttempts, CalendarPageSnapshot, LiveCalendar};
 use history_positions::HistoryPositions;
 use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
+use notification_groups::NotificationGroups;
 use notifications::NotificationInbox;
 
 use super::{
@@ -41,14 +47,15 @@ use super::{
     avatars::AvatarImages,
     contracts::{
         AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress,
-        NotificationRouteError, RuntimeEvent, RuntimeExit, ShellAction, SidebarAction,
+        ConversationReference, DeepLinkTarget, NotificationRouteError, RuntimeEvent, RuntimeExit,
+        ShellAction, SidebarAction,
     },
     conversation::{
-        Conversation, DetailsProfileAction, DetailsProfileIntent, HistoryTargetCleared,
-        OpenConversationReference, OpenDetailsTopic, OpenMessageTarget, PreparedMessageHistory,
-        ReadingAnchor,
+        ContactDirectTarget, Conversation, DetailsProfileAction, DetailsProfileIntent,
+        HistoryTargetCleared, OpenContactDirect, OpenConversationReference, OpenDetailsTopic,
+        OpenMessageTarget, PreparedMessageHistory, ReadingAnchor,
     },
-    mail::{LiveMail, LiveMailSendFeedback},
+    mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
     next_control,
     platform_window::{WindowPlatform, header::WindowHeader},
     previous_control,
@@ -162,8 +169,13 @@ pub(super) struct Client {
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
+    mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
+    calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
+    calendar_snapshot: Option<CalendarPageSnapshot>, // Подтверждённое расписание скрытого раздела.
+    calendar_attempts: HashMap<AccountSession, CalendarAttempts>, // Незавершённые записи живых входов.
     mail_feedback: Option<Subscription>, // Принимает подтверждённую отправку с видимой страницы.
-    mail_background: MailBackground, // Почтовые сводки всех действующих входов окна.
+    mail_background: MailBackground,     // Почтовые сводки всех действующих входов окна.
+    dock_badge: Option<crate::platform::dock_badge::DockBadge>, // Индикатор окна до остановки клиента.
     encrypted_channel: Option<encrypted_channel::OpenEncryptedChannel>, // Запрошенная форма для текущего входа.
     key_response_scan: Option<Task<()>>, // Чтение сохранённых ответов для текущего выбора входа.
     sidebar_visible: bool,               // Показывается ли каталог в рабочем разделе.
@@ -190,6 +202,7 @@ pub(super) struct Client {
     profile_details: Option<UserProfile>,     // Подтверждённое имя и статус шапки.
     labels: HashMap<AccountId, String>,       // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
+    notification_groups: NotificationGroups, // Группы системных баннеров по владельцу и области.
     notification_inbox: NotificationInbox, // Действия, которые ожидают решения в боксе.
     toasts: Entity<ToastHost>, // Краткие сообщения поверх рабочей области.
     updates: Entity<updates::UpdateCheck>, // Проверка версии общая для всех аккаунтов окна.
@@ -201,10 +214,17 @@ pub(super) struct Client {
     restore_focus: Option<ReturnFocus>, // После закрытия формы вернуть фокус в рабочую область.
     ready: bool,             // Рабочий поток открыл профиль и подготовил подписки.
     received_accounts: bool, // Пришёл первый снимок аккаунтов, может быть пустым.
+    pending_deep_links: VecDeque<PendingDeepLink>, // Ссылки ждут готовности входа и каталога.
     startup_error: Option<StartupError>, // Безопасная причина сбоя открытия профиля.
     stopped: bool,           // Фоновая работа завершилась с ошибкой.
     _sidebar_subscription: Subscription, // Направляет команды каталога в оболочку.
     runtime_events: Option<Task<()>>, // Подписка живёт столько же, сколько окно.
+}
+
+/// Хранит цель, ожидающую доступный каталог без привязки к следующему поколению сессии.
+struct PendingDeepLink {
+    target: DeepLinkTarget,          // Проверенная цель из URL.
+    session: Option<AccountSession>, // Уже выбранный точный вход; смена поколения отменяет цель.
 }
 
 impl Client {
@@ -256,12 +276,15 @@ impl Client {
             let pending = updates.read(cx).startup_pending();
             let blocked = updates.read(cx).is_blocked();
             client.policy_current_blocked = blocked;
+            client.sync_system_badge(cx);
             if pending {
                 cx.notify();
                 return;
             }
             if blocked {
                 client.policy_was_blocked = true;
+                client.sync_mail(cx);
+                client.sync_calendar(cx);
                 if client.policy_initial_released && !client.policy_shutdown_started {
                     client.policy_shutdown_started = true;
                     let runtime = client.runtime.clone();
@@ -298,7 +321,10 @@ impl Client {
         .detach();
         cx.observe_global::<super::preferences::Preferences>(|client, cx| {
             client.refresh_top_bar_accounts(cx);
+            #[cfg(target_os = "windows")]
+            client.sync_system_badge(cx);
             client.sync_mail(cx);
+            client.sync_calendar(cx);
             client.sidebar.update(cx, |_, cx| cx.notify());
             cx.notify();
         })
@@ -404,6 +430,15 @@ impl Client {
         });
 
         let mail_background = MailBackground::new(&runtime, cx);
+        cx.on_app_quit(|client, _| {
+            client.clear_system_badge();
+            std::future::ready(())
+        })
+        .detach();
+        cx.on_app_restart(|client, _| client.clear_system_badge())
+            .detach();
+        cx.on_release(|client, _| client.clear_system_badge())
+            .detach();
         Self {
             section: TopBarSection::default(),
             shell: Shell::new(options.active),
@@ -416,8 +451,13 @@ impl Client {
             policy_runtime_stopped: false,
             sidebar,
             mail: None,
+            mail_snapshot: None,
+            calendar: None,
+            calendar_snapshot: None,
+            calendar_attempts: HashMap::new(),
             mail_feedback: None,
             mail_background,
+            dock_badge: Some(Default::default()),
             sidebar_visible: true,
             search_return: None,
             idle: None,
@@ -444,6 +484,7 @@ impl Client {
             profile_details: None,
             labels: options.labels,
             top_bar,
+            notification_groups: NotificationGroups::default(),
             notification_inbox: NotificationInbox::default(),
             toasts,
             updates,
@@ -455,6 +496,7 @@ impl Client {
             restore_focus: None,
             ready: false,
             received_accounts: false,
+            pending_deep_links: VecDeque::new(),
             startup_error: None,
             stopped: false,
             _sidebar_subscription: subscription,
@@ -488,6 +530,8 @@ impl Client {
             }
         }
         self.apply(None, cx);
+        #[cfg(target_os = "macos")]
+        self.open_ready_deep_links(cx);
     }
 
     /// Передаёт тег из системного баннера той же модели, что обслуживает кнопку скачивания.
@@ -512,6 +556,47 @@ impl Client {
         }
         let effect = self.shell.handle_action(action);
         self.apply(effect, cx);
+    }
+
+    /// Принимает URL от GPUI и ждёт снимки, если окно ещё не загрузило доступные разговоры.
+    #[cfg(target_os = "macos")]
+    pub(super) fn receive_system_url(&mut self, value: String, cx: &mut Context<Self>) {
+        let Some(target) = super::deeplink::parse(&value) else {
+            log::debug!("event=deeplink_rejected reason=invalid_url");
+            return;
+        };
+        self.pending_deep_links.push_back(PendingDeepLink {
+            target,
+            session: None,
+        });
+        self.open_ready_deep_links(cx);
+    }
+
+    /// Открывает ожидающие цели только после первых снимков авторизации и каталогов.
+    #[cfg(target_os = "macos")]
+    fn open_ready_deep_links(&mut self, cx: &mut Context<Self>) {
+        if !self.ready || !self.workspace_allowed(cx) || !self.received_accounts {
+            return;
+        }
+        let count = self.pending_deep_links.len();
+        for _ in 0..count {
+            let Some(mut pending) = self.pending_deep_links.pop_front() else {
+                break;
+            };
+            match self
+                .shell
+                .resolve_deep_link(&pending.target, pending.session.as_ref())
+            {
+                super::shell::DeepLinkResolution::Pending(session) => {
+                    pending.session = session;
+                    self.pending_deep_links.push_back(pending);
+                }
+                super::shell::DeepLinkResolution::Rejected => {
+                    log::debug!("event=deeplink_discarded reason=target_unavailable");
+                }
+                super::shell::DeepLinkResolution::Opened(effect) => self.apply(Some(effect), cx),
+            }
+        }
     }
 
     /// Доставляет обновления аккаунтов и истории из подписки рабочего потока.
@@ -572,6 +657,13 @@ impl Client {
                     self.places.revoke_reading(update, revoked);
                     self.revoke_dictations(update, Some(revoked), cx);
                 }
+                if matches!(update.change, SyncChange::MessengerSourceReady) {
+                    let session = AccountSession {
+                        owner: update.context.clone(),
+                        generation: update.generation,
+                    };
+                    self.mark_calendar_for_reconcile(Some(&session), cx);
+                }
                 if matches!(update.change, SyncChange::MessengerReset) {
                     self.revoke_dictations(update, None, cx);
                 }
@@ -622,6 +714,7 @@ impl Client {
                 }
             }
             RuntimeEvent::SyncLagged => {
+                self.mark_calendar_for_reconcile(None, cx);
                 self.note_message_navigation_change(None);
                 if let Some(session) = self.shell.selected()
                     && let Some((_, activation)) = self.runtime.message_encryption(session)
@@ -629,11 +722,17 @@ impl Client {
                     self.reconcile_key_inbox(activation, cx);
                 }
             }
-            RuntimeEvent::Stopped(RuntimeExit::Failed) => self.stopped = true,
+            RuntimeEvent::Stopped(exit) => {
+                self.stopped |= *exit == RuntimeExit::Failed;
+                self.clear_system_badge();
+            }
             _ => {}
         }
+        self.sync_notification_groups(&event, cx);
         let effect = self.shell.handle_runtime(event);
         self.apply(effect, cx);
+        #[cfg(target_os = "macos")]
+        self.open_ready_deep_links(cx);
     }
 
     /// Передаёт запрос папок рабочему потоку и возвращает результат исходному показу.
@@ -734,9 +833,8 @@ impl Client {
                 })
                 .detach();
             }
-            Some(ShellEffect::ShowNotification(click)) => {
-                let label = self.labels.get(&click.target.context.account_id);
-                WindowPlatform::show_notification(cx, click, label.map(String::as_str));
+            Some(ShellEffect::ShowNotification(click, created_at)) => {
+                self.show_message_notification(click, created_at, cx);
             }
             Some(ShellEffect::ReloadConversation(address)) => {
                 if let Some(conversation) = &self.conversation {
@@ -751,6 +849,7 @@ impl Client {
             None => {}
         }
         self.refresh_top_bar_accounts(cx);
+        self.sync_system_badge(cx);
         let catalog = self.shell.selected_catalog();
         let conversation = self.shell.conversation();
         if let Some(view) = &self.conversation {
@@ -772,9 +871,86 @@ impl Client {
         });
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
+    }
+
+    /// Подключает индикатор до первого показа окна и передаёт уже известное состояние.
+    #[cfg(target_os = "windows")]
+    pub(super) fn attach_taskbar_badge(
+        &mut self,
+        hwnd: std::num::NonZeroIsize,
+        cx: &Context<Self>,
+    ) {
+        if let Some(badge) = &mut self.dock_badge {
+            badge.attach(hwnd);
+        }
+        self.sync_system_badge(cx);
+    }
+
+    /// Применяет счётчики текущих входов независимо от открытого раздела окна.
+    fn sync_system_badge(&mut self, cx: &Context<Self>) {
+        use crate::platform::dock_badge::BadgeState;
+
+        let state = if !self.policy_shutdown_started && self.workspace_allowed(cx) {
+            system_badge::badge_state(
+                self.shell.selected(),
+                self.shell.accounts(),
+                |session| self.mail_background.unread_count(session),
+                |_| None,
+            )
+        } else {
+            BadgeState::Hidden
+        };
+        if let Some(badge) = &mut self.dock_badge {
+            #[cfg(target_os = "windows")]
+            {
+                use super::preferences::Preferences;
+
+                let language = self
+                    .shell
+                    .selected()
+                    .map_or_else(
+                        || Preferences::read(cx),
+                        |session| Preferences::read_for(cx, &session.owner),
+                    )
+                    .language;
+                badge
+                    .set_with_description(state, &Self::taskbar_badge_description(state, language));
+            }
+            #[cfg(not(target_os = "windows"))]
+            badge.set(state);
+        }
+    }
+
+    /// Готовит подпись для экранного диктора с точным числом непрочитанного.
+    #[cfg(any(target_os = "windows", all(test, feature = "gpui-test")))]
+    fn taskbar_badge_description(
+        state: crate::platform::dock_badge::BadgeState,
+        language: super::preferences::Language,
+    ) -> String {
+        use crate::platform::dock_badge::BadgeState;
+
+        match state {
+            BadgeState::Count(count) => language.tr_with(
+                "desktop.taskbar.unreadCount",
+                &[("count", &count.to_string())],
+            ),
+            BadgeState::Dot => language.tr("desktop.taskbar.unreadOther").to_owned(),
+            BadgeState::Hidden => String::new(),
+        }
+    }
+
+    /// Снимает индикатор при выходе и запрещает поздним ответам показать его снова.
+    fn clear_system_badge(&mut self) {
+        if let Some(mut badge) = self.dock_badge.take() {
+            #[cfg(target_os = "windows")]
+            badge.set_with_description(crate::platform::dock_badge::BadgeState::Hidden, "");
+            #[cfg(not(target_os = "windows"))]
+            badge.set(crate::platform::dock_badge::BadgeState::Hidden);
+        }
     }
 
     /// Открывает сведения после того, как оболочка создала разговор для выбранного канала.
@@ -852,6 +1028,13 @@ impl Client {
                 client.open_details_topic(target, cx)
             },
         ));
+        cx.subscribe(
+            &conversation,
+            |client, sender, target: &OpenContactDirect, cx| {
+                client.open_contact_direct(&sender, target, cx);
+            },
+        )
+        .detach();
         cx.subscribe(
             &conversation,
             |client, sender, target: &OpenMessageTarget, cx| {
@@ -937,14 +1120,17 @@ impl Client {
             select_on_success: true,
         });
         self.sign_in = Some(form);
+        self.right_panel
+            .update(cx, |panel, _| panel.invalidate_visibility());
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         self.sync_conversation_avatar_visibility(cx);
         log::debug!("event=workspace_add_account_opened");
         cx.notify();
     }
 
     /// Меняет показанный раздел, сохраняя открытый разговор до возврата в мессенджер.
-    fn open_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
+    pub(super) fn open_section(&mut self, section: TopBarSection, cx: &mut Context<Self>) {
         if self.status().is_none() && (self.licenses.take().is_some() || self.section != section) {
             self.message_navigation = None;
             self.section = section;
@@ -955,6 +1141,7 @@ impl Client {
             self.sync_right_panel_context(cx);
             self.sync_activity(cx);
             self.sync_mail(cx);
+            self.sync_calendar(cx);
             self.top_bar
                 .update(cx, |bar, cx| bar.set_section(section, cx));
             log::debug!("event=workspace_section_opened section={}", section.id());
@@ -965,29 +1152,48 @@ impl Client {
 
     /// Жизнь страницы ограничена видимым маршрутом и активным поколением входа.
     fn sync_mail(&mut self, cx: &mut Context<Self>) {
+        let active = self.selected_session_status() == Some(SessionStatus::Active)
+            && self.status().is_none()
+            && self.workspace_allowed(cx);
+        let session = self.shell.selected().filter(|_| active).cloned();
+        if self
+            .mail_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| Some(snapshot.session()) != session.as_ref())
+        {
+            self.mail_snapshot = None;
+        }
         let visible = self.section == TopBarSection::Mail
             && self.sign_in.is_none()
-            && self.licenses.is_none()
-            && self.status().is_none()
-            && self.mail_session_status() == Some(SessionStatus::Active);
-        let Some(session) = self.shell.selected().filter(|_| visible) else {
+            && self.licenses.is_none();
+        let Some(session) = session.filter(|_| visible) else {
             self.mail_feedback = None;
-            self.mail = None;
+            if let Some(mail) = self.mail.take() {
+                let owner = mail.read(cx).session();
+                let can_save = active
+                    && self.shell.selected() == Some(owner)
+                    && self.mail_snapshot_allowed(owner);
+                mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+                self.mail_snapshot = can_save.then(|| mail.read(cx).snapshot()).flatten();
+            }
             return;
         };
         let language = super::preferences::Preferences::read(cx).language;
         if let Some(mail) = self
             .mail
             .as_ref()
-            .filter(|mail| mail.read(cx).session() == session)
+            .filter(|mail| mail.read(cx).session() == &session)
         {
             mail.update(cx, |page, cx| page.set_language(language, cx));
             return;
         }
-        let session = session.clone();
+        if let Some(mail) = self.mail.take() {
+            mail.update(cx, |page, cx| page.clear_mailbox_secret(cx));
+        }
         let runtime = self.runtime.clone();
+        let snapshot = self.mail_snapshot.take();
         // Новое представление имеет свои задачи и не принимает ответы прежнего входа.
-        let mail = cx.new(|cx| LiveMail::new(runtime, session, language, cx));
+        let mail = cx.new(|cx| LiveMail::new(runtime, session, language, snapshot, cx));
         self.mail_feedback = Some(cx.subscribe(
             &mail,
             |client, source, feedback: &LiveMailSendFeedback, cx| {
@@ -1005,8 +1211,108 @@ impl Client {
         self.mail = Some(mail);
     }
 
-    /// Проверяет состояние выбранного входа по текущему, полному снимку оболочки.
-    fn mail_session_status(&self) -> Option<SessionStatus> {
+    /// Сохраняет подтверждённое расписание при уходе и возвращает его тому же входу.
+    fn sync_calendar(&mut self, cx: &mut Context<Self>) {
+        self.calendar_attempts.retain(|session, _| {
+            self.shell.accounts().iter().any(|account| {
+                &account.session == session && account.status != SessionStatus::SigningOut
+            })
+        });
+        let active = self.selected_session_status() == Some(SessionStatus::Active)
+            && self.status().is_none()
+            && self.workspace_allowed(cx);
+        let session = self.shell.selected().filter(|_| active).cloned();
+        if self
+            .calendar_snapshot
+            .as_ref()
+            .is_some_and(|snapshot| Some(snapshot.session()) != session.as_ref())
+        {
+            self.calendar_snapshot = None;
+            log::debug!("event=calendar_snapshot_discarded reason=session_unavailable_or_changed");
+        }
+
+        let visible = self.section == TopBarSection::Calendar
+            && self.sign_in.is_none()
+            && self.licenses.is_none();
+        let Some(session) = session.as_ref().filter(|_| visible) else {
+            if let Some(calendar) = self.calendar.take() {
+                let owner = calendar.read(cx).session();
+                let can_save = Some(owner) == session.as_ref();
+                let pending_write = self
+                    .calendar_attempts
+                    .get(owner)
+                    .is_some_and(CalendarAttempts::needs_reconcile);
+                self.calendar_snapshot = calendar.update(cx, |page, cx| {
+                    let mut snapshot = can_save.then(|| page.snapshot()).flatten();
+                    // Сервер мог принять запись до закрытия страницы.
+                    if pending_write && let Some(snapshot) = &mut snapshot {
+                        snapshot.mark_dirty();
+                    }
+                    page.close(cx);
+                    snapshot
+                });
+                log::debug!(
+                    "event=calendar_page_closed snapshot_saved={}",
+                    self.calendar_snapshot.is_some()
+                );
+            }
+            return;
+        };
+
+        let language = super::preferences::Preferences::read(cx).language;
+        if let Some(calendar) = self
+            .calendar
+            .as_ref()
+            .filter(|calendar| calendar.read(cx).session() == session)
+        {
+            calendar.update(cx, |page, cx| page.set_language(language, cx));
+            return;
+        }
+        if let Some(calendar) = self.calendar.take() {
+            calendar.update(cx, |page, cx| page.close(cx));
+        }
+        let pending = self
+            .calendar_attempts
+            .entry(session.clone())
+            .or_default()
+            .clone();
+        let runtime = self.runtime.clone();
+        let snapshot = self.calendar_snapshot.take();
+        let session = session.clone();
+        log::debug!(
+            "event=calendar_page_opened snapshot_restored={}",
+            snapshot.is_some()
+        );
+        // Запросы нового экрана не могут получить ответ, адресованный прежней странице.
+        let page =
+            cx.new(|cx| LiveCalendar::new(runtime, session, language, pending, snapshot, cx));
+        self.calendar = Some(page);
+    }
+
+    /// После восстановления сети помечает скрытые данные или сверяет видимый период.
+    fn mark_calendar_for_reconcile(
+        &mut self,
+        session: Option<&AccountSession>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(snapshot) = self
+            .calendar_snapshot
+            .as_mut()
+            .filter(|snapshot| session.is_none_or(|session| snapshot.session() == session))
+        {
+            snapshot.mark_dirty();
+        }
+        if let Some(calendar) = self
+            .calendar
+            .as_ref()
+            .filter(|calendar| session.is_none_or(|session| calendar.read(cx).session() == session))
+        {
+            calendar.update(cx, |page, cx| page.refresh_from_server(cx));
+        }
+    }
+
+    /// Читает состояние выбранной сессии из полного снимка авторизации.
+    fn selected_session_status(&self) -> Option<SessionStatus> {
         let session = self.shell.selected()?;
         self.shell
             .accounts()
@@ -1028,6 +1334,7 @@ impl Client {
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         cx.notify();
     }
 
@@ -1039,6 +1346,7 @@ impl Client {
         self.sync_conversation_avatar_visibility(cx);
         self.sync_activity(cx);
         self.sync_mail(cx);
+        self.sync_calendar(cx);
         cx.notify();
         window.refresh();
     }
@@ -1057,15 +1365,20 @@ impl Client {
         }
     }
 
+    /// Проверяет, видна ли история под слоями рабочего окна.
+    fn conversation_read_surface_visible(&self, window: &Window, app: &gpui::App) -> bool {
+        self.section == TopBarSection::Chats
+            && self.licenses.is_none()
+            && self.sign_in.is_none()
+            && self.status().is_none()
+            && !self.right_panel.read(app).blocks_reading(window)
+            && !self.sidebar.read(app).folder_dialog().read(app).is_open()
+    }
+
     /// Передаёт истории, осталась ли она открытой и видимой под слоями рабочего окна.
     fn sync_conversation_read_visibility(&self, window: &Window, cx: &mut Context<Self>) {
         if let Some(conversation) = &self.conversation {
-            let visible = self.section == TopBarSection::Chats
-                && self.licenses.is_none()
-                && self.sign_in.is_none()
-                && self.status().is_none()
-                && !self.right_panel.read(cx).blocks_reading(window)
-                && !self.sidebar.read(cx).folder_dialog().read(cx).is_open();
+            let visible = self.conversation_read_surface_visible(window, cx);
             let address = self.shell.conversation();
             conversation.update(cx, |view, cx| {
                 view.set_read_surface_visible(visible && address == Some(view.address()), cx);
@@ -1301,6 +1614,54 @@ impl Client {
         }
     }
 
+    /// Открывает личку, пока видны исходный разговор и тот же показ карточки.
+    fn open_contact_direct(
+        &mut self,
+        source: &Entity<Conversation>,
+        target: &OpenContactDirect,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace_allowed(cx)
+            || self.section != TopBarSection::Chats
+            || self.status().is_some()
+            || self.sign_in.is_some()
+            || self.licenses.is_some()
+            || self.conversation.as_ref() != Some(source)
+            || self.shell.conversation() != Some(&target.address)
+            || target.address.route.owner != target.session.owner
+            || target.address.generation != target.session.generation
+        {
+            return;
+        }
+        let Some(panel) = target.panel.upgrade() else {
+            return;
+        };
+        let host = self.right_panel.read(cx);
+        if host.current_conversation() != Some(&target.address)
+            || host.active_view_revision(panel.entity_id()) != Some(target.revision)
+            || !panel.read(cx).can_open_contact_direct(cx)
+        {
+            return;
+        }
+        let effect = match target.target {
+            ContactDirectTarget::CatalogPeer(user_id) => self.shell.open_conversation_reference(
+                &target.address,
+                ConversationReference::Contact(user_id),
+            ),
+            ContactDirectTarget::ConfirmedStream(stream_id) => self.shell.open_confirmed_chat(
+                &target.session,
+                HistoryScope {
+                    stream_id,
+                    topic_id: None,
+                },
+                ChatEntry::Latest,
+            ),
+        };
+        if let Some(effect) = effect {
+            self.apply(Some(effect), cx);
+        }
+    }
+
     /// Показывает вход после чтения профиля и передаёт окно первой готовой сессии после входа.
     fn reconcile_sign_in(&mut self, cx: &mut Context<Self>) -> Option<ShellEffect> {
         let accounts = self.shell.accounts();
@@ -1437,6 +1798,7 @@ impl Client {
 impl Render for Client {
     /// Показывает форму входа или рабочую область с выбранным аккаунтом.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.notification_groups.window = Some(window.window_handle());
         if !self.workspace_allowed(cx) {
             let palette = Palette::for_window(window, cx);
             let locale = super::preferences::Preferences::read(cx).language;
@@ -1540,6 +1902,20 @@ impl Client {
                 .p_4()
                 .child(label(palette, TextRole::Label, locale.tr(status)))
                 .into_any_element()
+        } else if let Some(calendar) = &self.calendar {
+            div()
+                .id("workspace-section-calendar")
+                .debug_selector(|| "workspace-section-calendar".to_owned())
+                .relative()
+                .track_focus(&self.main_zone)
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .overflow_hidden()
+                .child(calendar.clone())
+                .children(RightPanel::frame(&self.right_panel, palette, window, cx))
+                .into_any_element()
         } else if let Some(mail) = &self.mail {
             div()
                 .relative()
@@ -1555,7 +1931,7 @@ impl Client {
         } else if self.section != TopBarSection::Chats {
             let section = self.section;
             let title = if section == TopBarSection::Mail {
-                locale.tr(match self.mail_session_status() {
+                locale.tr(match self.selected_session_status() {
                     Some(SessionStatus::Restoring) => "mail.page.restoringSession",
                     Some(SessionStatus::TemporarilyUnavailable) => "mail.page.temporarySession",
                     Some(SessionStatus::SigningOut) => "mail.page.signingOut",
@@ -1793,6 +2169,89 @@ mod tests {
             status: SessionStatus::Active,
             unread: None,
         }
+    }
+
+    /// Проверяет локализацию и точное число для экранного диктора.
+    #[test]
+    fn taskbar_badge_description_uses_exact_count_and_selected_language() {
+        use crate::gpui_client::preferences::Language;
+        use crate::platform::dock_badge::BadgeState::{Count, Dot, Hidden};
+
+        assert_eq!(
+            Client::taskbar_badge_description(Count(123), Language::En),
+            "Unread: 123"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Count(123), Language::Ru),
+            "Непрочитанных: 123"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Dot, Language::En),
+            "Unread items in another organization"
+        );
+        assert_eq!(
+            Client::taskbar_badge_description(Dot, Language::Ru),
+            "Есть непрочитанное в другой организации"
+        );
+        assert!(Client::taskbar_badge_description(Hidden, Language::Ru).is_empty());
+    }
+
+    /// Проверяет смену владельца индикатора, старое поколение и очистку после завершения worker.
+    #[gpui::test]
+    fn dock_badge_follows_shell_selection_and_runtime_lifecycle(cx: &mut TestAppContext) {
+        use crate::platform::dock_badge::BadgeState::{Count, Dot, Hidden};
+        use workspace_core::sync::{SyncChange, SyncUpdate};
+
+        let directory = tempfile::tempdir().unwrap();
+        cx.update(|app| Preferences::install(directory.path(), app));
+        let (runtime, _events) = RuntimeClient::start_in(directory.path().into()).unwrap();
+        let mut a = account("a");
+        a.unread = Some(3);
+        let mut b = account("b");
+        b.session.owner.organization_id = "other-org".into();
+        b.unread = Some(0);
+        let (client, ui) = cx.add_window_view(|_, cx| {
+            Client::new(
+                Options {
+                    active: Some(a.session.owner.account_id.clone()),
+                    ..Options::default()
+                },
+                runtime.clone(),
+                cx,
+            )
+        });
+        ui.update(|_, app| {
+            client.update(app, |view, cx| {
+                let state = |view: &Client| view.dock_badge.as_ref().unwrap().state();
+                view.handle_runtime(RuntimeEvent::Accounts(vec![a.clone(), b.clone()]), cx);
+                assert_eq!(state(view), Count(3));
+                view.handle_action(ShellAction::SelectAccount(b.session.clone()), cx);
+                assert_eq!(state(view), Dot);
+
+                let mut new_a = a.clone();
+                new_a.session.generation = SessionGeneration(2);
+                new_a.unread = None;
+                view.handle_runtime(RuntimeEvent::Accounts(vec![new_a, b.clone()]), cx);
+                assert_eq!(state(view), Hidden);
+                for (generation, expected) in [
+                    (SessionGeneration(0), Hidden),
+                    (b.session.generation, Count(8)),
+                ] {
+                    view.handle_runtime(
+                        RuntimeEvent::Sync(SyncUpdate {
+                            context: b.session.owner.clone(),
+                            generation,
+                            change: SyncChange::Unread(8),
+                        }),
+                        cx,
+                    );
+                    assert_eq!(state(view), expected);
+                }
+                view.handle_runtime(RuntimeEvent::Stopped(RuntimeExit::Failed), cx);
+                assert!(view.dock_badge.is_none());
+            });
+        });
+        futures::executor::block_on(runtime.shutdown());
     }
 
     /// Подменяет ответы системы для проверки списка в рабочем окне.
@@ -2263,6 +2722,27 @@ mod tests {
         click(ui, "workspace-top-bar-calendar");
         click(ui, "workspace-top-bar-mail");
         assert_eq!(ui.read(|app| client.read(app).section), TopBarSection::Mail);
+        let selected = ui.read(|app| client.read(app).shell.selected().cloned());
+        ui.update(|_, app| {
+            client.update(app, |view, cx| view.open_section(TopBarSection::Chats, cx));
+        });
+        assert_eq!(
+            ui.read(|app| client.read(app).section),
+            TopBarSection::Chats
+        );
+        assert_eq!(
+            ui.read(|app| client.read(app).shell.selected().cloned()),
+            selected
+        );
+        ui.update(|_, app| {
+            client.update(app, |view, cx| view.open_section(TopBarSection::Chats, cx));
+        });
+        assert_eq!(
+            ui.read(|app| client.read(app).shell.selected().cloned()),
+            selected
+        );
+        click(ui, "workspace-top-bar-calendar");
+        click(ui, "workspace-top-bar-mail");
         press_key(ui, "alt-left");
         assert_eq!(
             ui.read(|app| client.read(app).section),
