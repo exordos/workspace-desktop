@@ -22,6 +22,9 @@ struct WorkspaceTextComposer: View {
     @State private var showingEmoji = false
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var people: [WorkspaceMentionPerson] = []
+    @State private var loadedPeople = false
+    @State private var showingFormat = false
+    @State private var showingPreview = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.verticalInset) {
@@ -140,12 +143,30 @@ struct WorkspaceTextComposer: View {
                 .disabled(model.isSubmitting)
         }
         VStack(alignment: .leading, spacing: 4) {
+            if showingFormat {
+                HStack(spacing: 12) {
+                    formatButton("Bold", symbol: "bold", marker: "**")
+                    formatButton("Italic", symbol: "italic", marker: "_")
+                    formatButton("Strikethrough", symbol: "strikethrough", marker: "~~")
+                    formatButton("Code", symbol: "chevron.left.forwardslash.chevron.right", marker: "`")
+                    Button { showingPreview.toggle() } label: { Image(systemName: "eye") }
+                        .accessibilityLabel("Markdown preview")
+                        .accessibilityIdentifier("workspace.composer.preview")
+                }
+                .buttonStyle(.borderless)
+            }
+            if showingPreview {
+                Text(previewText)
+                    .font(.body)
+                    .foregroundStyle(WorkspaceColors.primaryText)
+                    .environment(\.openURL, OpenURLAction { _ in .discarded })
+                    .accessibilityIdentifier("workspace.composer.markdown-preview")
+            }
             if let query = mentionQuery, isEditing {
                 ForEach(people.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) || ($0.email?.localizedCaseInsensitiveContains(query.text) ?? false) }.prefix(5)) { person in
                     Button {
                         guard let link = mobileUserMention(name: person.name, userId: person.id) else { return }
                         replace(query.range, with: link + " ")
-                        people = []
                     } label: {
                         Text(verbatim: person.name).frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -162,12 +183,27 @@ struct WorkspaceTextComposer: View {
                 .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
         }
         .task(id: mentionQuery?.text) {
-            people = []
-            guard mentionQuery != nil, isEditing, let history else { return }
+            guard mentionQuery != nil, isEditing, let history, !loadedPeople else { return }
             let results = try? await history.mentionPeople()
             guard !Task.isCancelled else { return }
-            people = results ?? []
+            if let results {
+                people = results
+                loadedPeople = true
+            }
         }
+
+        Button {
+            showingFormat.toggle()
+            if !showingFormat { showingPreview = false }
+        } label: {
+            Image(systemName: "textformat")
+                .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(isFieldDisabled || model.isSubmitting)
+        .accessibilityLabel("Formatting")
+        .accessibilityIdentifier("workspace.composer.format")
 
         Button { showingEmoji = true } label: {
             Image(systemName: "face.smiling")
@@ -211,6 +247,31 @@ struct WorkspaceTextComposer: View {
         } else {
             model.edit(text)
         }
+    }
+
+    /// Разбирает Markdown для локального просмотра без переходов по ссылкам.
+    private var previewText: AttributedString {
+        (try? AttributedString(markdown: text(), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(text())
+    }
+
+    /// Оборачивает выделение в Markdown и оставляет курсор внутри пустого оформления.
+    private func format(_ marker: String) {
+        let value = text() as NSString
+        guard NSMaxRange(selection) <= value.length else { return }
+        let selected = value.substring(with: selection)
+        let location = selection.location + (marker as NSString).length
+        replace(selection, with: marker + selected + marker)
+        selection = NSRange(location: location, length: (selected as NSString).length)
+    }
+
+    /// Даёт каждому действию панели доступное имя и идентификатор.
+    private func formatButton(_ title: LocalizedStringKey, symbol: String, marker: String) -> some View {
+        Button { format(marker) } label: {
+            Image(systemName: symbol).frame(minWidth: 32, minHeight: 44)
+        }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("workspace.composer.format-" + symbol)
     }
 
     /// Находит запрос перед курсором в координатах UTF-16 системного редактора.
