@@ -31,6 +31,16 @@ enum WorkspaceColors {
 
     /// Цвета списка чатов и поиска в нём.
     enum Chat {
+        /// Передаёт цвет темы из каталога, с нейтральной меткой при отсутствии цвета.
+        static func topicAccent(_ rgb: UInt32?) -> Color {
+            guard let rgb else { return secondaryText }
+            return Color(
+                red: Double((rgb >> 16) & 255) / 255,
+                green: Double((rgb >> 8) & 255) / 255,
+                blue: Double(rgb & 255) / 255
+            )
+        }
+
         static let rowFill = themed(light: rgb(0xF2F4FA), dark: rgb(0x333333))
         static let outgoingBubble = themed(light: rgb(0xE7EAFD), dark: rgb(0x47382B))
         static let quoteIncoming = themed(light: rgb(0xE5E8F8), dark: rgb(0x47382B))

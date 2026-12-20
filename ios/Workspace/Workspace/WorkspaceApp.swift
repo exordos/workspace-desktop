@@ -53,7 +53,7 @@ struct WorkspaceApp: App {
 /// Подключает экраны первого входа к координатору и к системной навигации.
 struct WorkspaceAuthFlow: View {
     let coordinator: WorkspaceAuthCoordinator
-    var configuration = WorkspaceOrganizationScreen.Configuration()
+    var configuration: WorkspaceOrganizationScreen.Configuration = .publicService
     var needsReauthentication = false
 
     var body: some View {
@@ -85,6 +85,7 @@ struct WorkspaceAuthFlow: View {
             address: $coordinator.address,
             configuration: configuration,
             state: organizationState,
+            onFillAddress: coordinator.fillOrganizationAddress,
             onSelect: { coordinator.selectOrganization($0) }
         )
     }
@@ -281,28 +282,11 @@ private struct WorkspaceSignedInCatalog: View {
             streamID: selection.streamID,
             topicID: selection.topicID
         )
-        return WorkspaceHistoryScreen(route: route, title: selection.topicTitle, source: content.historySource(route))
-            .toolbar {
-                ToolbarItem(placement: .principal) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: selection.channelTitle)
-                            .font(WorkspaceType.messengerListTitle)
-                            .lineLimit(1)
-                        HStack(spacing: 4) {
-                            Capsule()
-                                .fill(WorkspaceColors.Chat.accent)
-                                .frame(width: 3, height: 12)
-                                .accessibilityHidden(true)
-                            Text(verbatim: "# \(selection.topicTitle)")
-                                .font(WorkspaceType.messengerListCaption)
-                                .foregroundStyle(WorkspaceColors.secondaryText)
-                                .lineLimit(1)
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(.isHeader)
-                }
-            }
+        return WorkspaceHistoryScreen(
+            route: route, title: selection.topicTitle, source: content.historySource(route),
+            channelTitle: selection.channelTitle, topicColor: selection.topicColor
+        )
+        .toolbar(.hidden, for: .tabBar)
     }
 }
 

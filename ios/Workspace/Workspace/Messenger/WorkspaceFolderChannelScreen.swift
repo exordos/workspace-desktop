@@ -315,7 +315,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 NavigationLink(value: WorkspaceFolderChannelRoute.topic(streamID: channel.id, topicID: topic.id)) {
                     WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author,
                                       time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()),
-                                      unreadCount: topic.unreadCount, isSelected: false, accentColor: topicColor(topic.color))
+                                      unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
                 }
                 .buttonStyle(.plain)
                 .accessibilityValue(unreadAccessibilityValue(topic.unreadCount))
@@ -441,7 +441,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                     LazyVStack(spacing: 0) {
                         ForEach(channel.topics) { topic in
                             NavigationLink(value: WorkspaceFolderChannelRoute.topic(streamID: channel.id, topicID: topic.id)) {
-                                WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author, time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()), unreadCount: topic.unreadCount, isSelected: false, accentColor: topicColor(topic.color))
+                                WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author, time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()), unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
                             }
                             .buttonStyle(.plain)
                             .accessibilityValue(unreadAccessibilityValue(topic.unreadCount))
@@ -610,13 +610,6 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         }
         .buttonStyle(.plain)
         .accessibilityValue(unreadAccessibilityValue(unreadCount))
-    }
-
-    private func topicColor(_ rgb: UInt32?) -> Color {
-        guard let rgb else { return WorkspaceColors.Chat.secondaryText }
-        return Color(red: Double((rgb >> 16) & 255) / 255,
-                     green: Double((rgb >> 8) & 255) / 255,
-                     blue: Double(rgb & 255) / 255)
     }
 
     private func catalogStatus(isEmpty: Bool) -> WorkspaceScreenStatus.State? {

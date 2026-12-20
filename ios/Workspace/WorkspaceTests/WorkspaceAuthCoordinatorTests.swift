@@ -228,6 +228,32 @@ final class WorkspaceAuthCoordinatorTests: XCTestCase {
     }
 
     @MainActor
+    func testDefaultOrganizationFillsAddressAndClearsErrorWithoutChecking() async {
+        let origin = "https://workspace.exordos.com"
+        let fixture = AuthFixture(checks: [
+            .failure(.Unavailable),
+            .success(.init(origin: origin, name: "Exordos Core Public")),
+        ])
+        let coordinator = WorkspaceAuthCoordinator(worker: fixture.worker)
+        coordinator.address = origin
+        await coordinator.selectOrganization(coordinator.address)?.value
+        XCTAssertEqual(coordinator.organizationState, .unavailable)
+
+        coordinator.fillOrganizationAddress(origin)
+        XCTAssertEqual(coordinator.address, origin)
+        XCTAssertEqual(coordinator.organizationState, .ready)
+        XCTAssertEqual(coordinator.route, .organization)
+        let checksBeforeSubmit = await fixture.checkAddresses
+        XCTAssertEqual(checksBeforeSubmit, [origin])
+
+        await coordinator.selectOrganization(coordinator.address)?.value
+        XCTAssertEqual(coordinator.route, .credentials)
+        XCTAssertEqual(coordinator.organizationOrigin, origin)
+        let checksAfterSubmit = await fixture.checkAddresses
+        XCTAssertEqual(checksAfterSubmit, [origin, origin])
+    }
+
+    @MainActor
     private func credentials(using fixture: AuthFixture) async -> WorkspaceAuthCoordinator {
         let coordinator = WorkspaceAuthCoordinator(worker: fixture.worker)
         await coordinator.selectOrganization("example.org")?.value

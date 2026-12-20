@@ -7,6 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */; };
+		F00000000000000000000001 /* JitsiMeetSDK in Frameworks */ = {isa = PBXBuildFile; productRef = F00000000000000000000002; };
+		F00000000000000000000003 /* WorkspaceJitsiCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
 		E1F000000000000000000008 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000009 /* Localizable.xcstrings */; };
 		E1F000000000000000000001 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000004 /* Inter-Regular.ttf */; };
 		E1F000000000000000000002 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000005 /* Inter-Medium.ttf */; };
@@ -104,6 +107,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProfileScreen.swift; sourceTree = "<group>"; };
+		F00000000000000000000004 /* WorkspaceJitsiCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceJitsiCall.swift; sourceTree = SOURCE_ROOT; };
 		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
@@ -198,6 +203,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                F00000000000000000000001,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -362,6 +368,7 @@
 				3E85AD81811C403C96C7A900 /* WorkspaceMessageActionsModel.swift */,
 				961ED42BC5F34D68912073F1 /* WorkspaceTextComposerModel.swift */,
 				A2E234157C07409FA808991B /* WorkspaceHistoryScreen.swift */,
+				BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */,
 				DD2B6DCE5C2941B4AD4B2458 /* WorkspaceForwardPicker.swift */,
 				DDCD2A938304480C88A7DDED /* WorkspaceMessageActionsView.swift */,
 				9F8469928C1241E98582EF9F /* WorkspaceTextComposer.swift */,
@@ -435,6 +442,7 @@
 			dependencies = (
 			);
 			name = Workspace;
+            packageProductDependencies = (F00000000000000000000002,);
 			productName = Workspace;
 			productReference = 8C5695A0746934236604C2E3 /* Workspace.app */;
 			productType = "com.apple.product-type.application";
@@ -479,7 +487,8 @@
 			minimizedProjectReferenceProxies = 0;
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 5859C6BF1E3FA1879DA1419E /* Products */;
-			projectDirPath = "";
+			packageReferences = (F00000000000000000000005,);
+            projectDirPath = "";
 			projectRoot = "";
 			targets = (
 				A2DD24AC1C8D5478EAE1F2D7 /* Workspace */,
@@ -566,6 +575,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+                F00000000000000000000003,
 				A11C0BFAAA00000000000004 /* WorkspaceTopicRow.swift in Sources */,
 				A11C0BFAAA00000000000002 /* WorkspaceStreamRow.swift in Sources */,
 				FE8CA88C2785E7C6B3704A35 /* WorkspaceApp.swift in Sources */,
@@ -601,6 +611,7 @@
 				173218CE8F6545D391777ED9 /* WorkspaceMessageActionsModel.swift in Sources */,
 				89B8409E51A449DDA7973C22 /* WorkspaceTextComposerModel.swift in Sources */,
 				98E95638BFEB4151939C695B /* WorkspaceHistoryScreen.swift in Sources */,
+				6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */,
 				B35A71368E1C44628EAB5B10 /* WorkspaceForwardPicker.swift in Sources */,
 				AEE49FDE26444D7BA3B9BBA5 /* WorkspaceMessageActionsView.swift in Sources */,
 				1E71032AEF48466B8C04EAC0 /* WorkspaceTextComposer.swift in Sources */,
@@ -856,6 +867,13 @@
 			name = Debug;
 		};
 /* End XCBuildConfiguration section */
+
+/* Begin XCRemoteSwiftPackageReference section */
+        F00000000000000000000005 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/jitsi/jitsi-meet-ios-sdk-releases.git"; requirement = {kind = exactVersion; version = 13.4.1; }; };
+/* End XCRemoteSwiftPackageReference section */
+/* Begin XCSwiftPackageProductDependency section */
+        F00000000000000000000002 = {isa = XCSwiftPackageProductDependency; package = F00000000000000000000005; productName = JitsiMeetSDK; };
+/* End XCSwiftPackageProductDependency section */
 
 /* Begin XCConfigurationList section */
 		15825CA20F258B90A462A77F /* Build configuration list for PBXProject "Workspace" */ = {

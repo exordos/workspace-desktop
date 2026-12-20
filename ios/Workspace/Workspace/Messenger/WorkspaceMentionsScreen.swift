@@ -85,16 +85,17 @@ struct WorkspaceMentionsScreen: View {
 
     /// Выбирает личку или точную тему только из каталога того же входа.
     private func destination(_ row: MobileMention) -> WorkspaceChatDestination? {
-        guard folders.accepts(scopeID: scopeID),
+        guard let messageID = UUID(uuidString: row.id),
+              folders.accepts(scopeID: scopeID),
               let catalog = folders.folders.first(where: { $0.id == .allChats }),
               let item = catalog.rows.first(where: { $0.streamID.lowercased() == row.streamId.lowercased() }) else { return nil }
         switch item {
         case let .chat(chat, _):
             guard let topicID = UUID(uuidString: row.topicId), chat.defaultTopicID == topicID else { return nil }
-            return .init(route: .init(scopeID: scopeID, chatID: chat.id, expectedTopicID: topicID), title: chat.title)
+            return .init(route: .init(scopeID: scopeID, chatID: chat.id, expectedTopicID: topicID), title: chat.title, mentionID: messageID.uuidString)
         case let .channel(channel):
             guard let topicID = UUID(uuidString: row.topicId), let topic = channel.topics.first(where: { $0.id == topicID }) else { return nil }
-            return .init(route: .init(scopeID: scopeID, streamID: channel.id, topicID: topicID), title: topic.title)
+            return .init(route: .init(scopeID: scopeID, streamID: channel.id, topicID: topicID), title: topic.title, mentionID: messageID.uuidString, channelTitle: channel.title, topicColor: topic.color)
         }
     }
 

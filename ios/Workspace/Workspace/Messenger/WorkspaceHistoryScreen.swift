@@ -3,15 +3,54 @@ import UIKit
 
 /// Назначение системного стека мессенджера с отдельной историей для каждого маршрута.
 struct WorkspaceHistoryScreen: View {
+    @Environment(\.workspaceProfileSource) private var profileSource
+    @State private var showingContact = false
+
     let route: WorkspaceHistoryRoute
     let title: String
     let source: WorkspaceHistorySource
+    var mentionID: String? = nil
+    var channelTitle: String? = nil
+    var topicColor: UInt32? = nil
 
     var body: some View {
-        WorkspaceHistoryContent(route: route, source: source)
+        WorkspaceHistoryContent(route: route, source: source, mentionID: mentionID, channelTitle: channelTitle, topicTitle: title, topicColor: topicColor)
             .id(route)
-            .navigationTitle(Text(verbatim: title))
+            .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if let profileSource, profileSource.scope == route.scopeID, directStreamID != nil {
+                    ToolbarItem(placement: .principal) {
+                        Button { showingContact = true } label: {
+                            Text(verbatim: title)
+                                .font(WorkspaceType.messengerListTitle)
+                                .foregroundStyle(WorkspaceColors.primaryText)
+                                .lineLimit(1)
+                        }
+                        .accessibilityHint("Opens the contact profile")
+                    }
+                }
+            }
+            .sheet(isPresented: $showingContact) {
+                if let profileSource, profileSource.scope == route.scopeID, let directStreamID {
+                    NavigationStack {
+                        WorkspaceProfileScreen(source: profileSource, streamID: directStreamID) { showingContact = false }
+                            .toolbar {
+                                ToolbarItem(placement: .cancellationAction) {
+                                    Button("Close") { showingContact = false }
+                                }
+                            }
+                    }
+                }
+            }
+    }
+
+    /// Берёт идентификатор лички из проверяемого маршрута истории.
+    private var directStreamID: String? {
+        switch route.conversation {
+        case let .direct(id), let .directMention(id, _): id.rawValue
+        case .topic: nil
+        }
     }
 }
 
@@ -20,6 +59,25 @@ private struct WorkspaceHistoryContent: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.workspaceHistoryTabActive) private var activeTab
     @State private var model: WorkspaceHistoryModel
+    let mentionID: String?
+    let channelTitle: String?
+    let topicTitle: String
+    let topicColor: UInt32?
+    @State private var compactTopicHeader = false
+    @State private var openedMention = false
+    @State private var requestingMention = false
+    @State private var selectedMessages: Set<String>? = nil
+    @State private var batchDelete: [WorkspaceMessageActions.Request] = []
+    @State private var deletingSelection = false
+    @State private var selectionFailed = false
+    @State private var incomingCallID: String?
+    @State private var acceptedCallID: String?
+    @State private var callURL: URL?
+    @State private var callPending = false
+    @State private var callFailed = false
+    @State private var callPermissionDenied = false
+    @State private var callJoined = false
+    @State private var confirmCall = false
     @State private var appeared = false
     @State private var clipboardActive = false
     @State private var clipboardEpoch = UUID()
@@ -39,7 +97,14 @@ private struct WorkspaceHistoryContent: View {
     @State private var viewportRevision = UUID()
 
     /// Создаёт новое состояние при смене владельца, поколения или чата.
-    init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
+    init(
+        route: WorkspaceHistoryRoute, source: WorkspaceHistorySource,
+        mentionID: String?, channelTitle: String?, topicTitle: String, topicColor: UInt32?
+    ) {
+        self.mentionID = mentionID
+        self.channelTitle = channelTitle
+        self.topicTitle = topicTitle
+        self.topicColor = topicColor
         _model = State(initialValue: WorkspaceHistoryModel(route: route, source: source))
     }
 
@@ -47,13 +112,14 @@ private struct WorkspaceHistoryContent: View {
         let attempt = model.attempt
         let command = model.command
 
-        timelineWithPresentations
+        timelineWithActions
         .onAppear { appeared = true }
         .onDisappear {
             model.closeQuoteSource()
             showingFiles = false
             showingProtectedKeys = false
             forwardRequest = nil
+            clearSelection()
             deleteConfirmation = nil
             messageMenu = nil
             reactionPickerActions = nil
@@ -74,13 +140,19 @@ private struct WorkspaceHistoryContent: View {
                 showingFiles = false
                 showingProtectedKeys = false
                 messageMenu = nil
+                clearSelection()
             }
         }
         .onChange(of: model.protectedAvailable) { _, available in
             if !available { showingProtectedKeys = false }
         }
         .onChange(of: model.status) { _, status in
-            if status != .ready { showingFiles = false; showingProtectedKeys = false; messageMenu = nil }
+            if status != .ready {
+                showingFiles = false
+                showingProtectedKeys = false
+                messageMenu = nil
+                clearSelection()
+            }
         }
         .onChange(of: deleteConfirmationAvailable) { _, available in
             if !available { deleteConfirmation = nil }
@@ -92,7 +164,15 @@ private struct WorkspaceHistoryContent: View {
             model.reportVisibleRows(ids)
         }
         .task(id: attempt) { await model.observe(attempt: attempt) }
+        .task(id: model.status) {
+            guard model.status == .ready, let mentionID, !openedMention else { return }
+            openedMention = true
+            requestingMention = true
+            await model.openMentionPosition(mentionID)
+            requestingMention = false
+        }
         .task(id: command) { await runCommand() }
+        .task(id: model.rows.map { $0.id + $0.body }) { await model.refreshVideoCalls() }
         .task(id: model.protectedAvailable) {
             if model.protectedAvailable { await model.loadProtectedInfo() }
         }
@@ -104,6 +184,12 @@ private struct WorkspaceHistoryContent: View {
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
+            if model.supportsVideoCall {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { confirmCall = true } label: { Label("Video call", systemImage: "video") }
+                        .disabled(callPending || !activeTab)
+                }
+            }
             if model.protectedAvailable {
                 ToolbarItem(placement: .primaryAction) {
                     Button { showingProtectedKeys = true } label: {
@@ -123,12 +209,113 @@ private struct WorkspaceHistoryContent: View {
                     .disabled(model.status != .ready || model.files == nil || !activeTab || !model.supportsFiles)
             }
         }
-        .alert("Unread messages", isPresented: Binding(
+        .alert(mentionID == nil ? "Unread messages" : "Mentioned message", isPresented: Binding(
             get: { model.firstUnreadMessage != nil },
             set: { if !$0 { model.dismissFirstUnreadMessage() } }
         )) { Button("OK", role: .cancel) { model.dismissFirstUnreadMessage() } } message: {
             Text(verbatim: model.firstUnreadMessage ?? "")
         }
+    }
+
+    /// Подключает подтверждения и конференцию к тому же окну истории.
+    private var timelineWithCalls: some View {
+        timelineWithPresentations
+        .confirmationDialog("Video call", isPresented: $confirmCall) {
+            Button("Start video call") {
+                guard !callPending else { return }
+                callPending = true
+                Task { @MainActor in
+                    defer { callPending = false }
+                    do {
+                        guard await WorkspaceCallPermissions.request() else {
+                            callPermissionDenied = true
+                            return
+                        }
+                        guard appeared, activeTab else { return }
+                        let url = try await model.startVideoCall()
+                        guard appeared, activeTab else { return }
+                        callURL = url
+                    } catch {
+                        if appeared { callFailed = true }
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Couldn’t start the call. Try again.", isPresented: $callFailed) {
+            Button("OK", role: .cancel) {}
+        }
+        .alert("Camera and microphone access required", isPresented: $callPermissionDenied) {
+            Button("Settings") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .sheet(isPresented: Binding(
+            get: { incomingCallID != nil },
+            set: { if !$0 { incomingCallID = nil } }
+        ), onDismiss: {
+            if let id = acceptedCallID {
+                acceptedCallID = nil
+                joinCall(id)
+            }
+        }) {
+            VStack(spacing: 20) {
+                WorkspaceCatalogAvatar(
+                    title: topicTitle,
+                    userID: model.rows.first(where: { $0.id == incomingCallID })?.authorID
+                )
+                .frame(width: 80, height: 80)
+                Text(verbatim: topicTitle).font(.title2.weight(.semibold))
+                Text("Incoming video call").foregroundStyle(.secondary)
+                HStack(spacing: 24) {
+                    Button(role: .destructive) { incomingCallID = nil } label: {
+                        Label("Decline", systemImage: "phone.down.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    Button {
+                        acceptedCallID = incomingCallID
+                        incomingCallID = nil
+                    } label: {
+                        Label("Accept", systemImage: "video.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                }
+            }
+            .foregroundStyle(.white)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .presentationBackground(Color(red: 0.13, green: 0.13, blue: 0.15))
+        }
+        .fullScreenCover(isPresented: Binding(
+            get: { callURL != nil }, set: { if !$0 { callJoined = false; callURL = nil } }
+        )) {
+            if let url = callURL {
+                WorkspaceJitsiCall(
+                    url: url, onJoined: { callJoined = true }, onEnded: {
+                        callJoined = false
+                        callURL = nil
+                    }, onFailure: {
+                        callJoined = false
+                        callURL = nil
+                        callFailed = true
+                    }
+                )
+                .ignoresSafeArea()
+                .overlay(alignment: .top) {
+                    if !callJoined { ProgressView().padding() }
+                }
+            }
+        }
+    }
+
+    /// Показывает листы истории поверх настроенной области сообщений.
+    private var timelineWithSheets: some View {
+        timelineWithCalls
         .sheet(isPresented: $showingProtectedKeys) {
             WorkspaceProtectedKeysScreen(model: model)
         }
@@ -169,12 +356,24 @@ private struct WorkspaceHistoryContent: View {
                isPresented: Binding(get: { model.failedToOpenQuote }, set: { _ in model.closeQuoteSource() })) {
             Button("OK", role: .cancel, action: model.closeQuoteSource)
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let channelTitle {
+                WorkspaceTopicHistoryHeader(channelTitle: channelTitle, topicTitle: topicTitle, color: topicColor, compact: compactTopicHeader)
+            }
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if model.status != .accessLost {
+            if selectedMessages != nil {
+                selectionActions
+            } else if model.status != .accessLost {
                 WorkspaceTextComposer(model: model.composer, sendText: model.sendText, history: model, openQuote: { openQuote($0, nil) })
             }
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
+    }
+
+    /// Связывает команды и системные подтверждения с текущим экраном.
+    private var timelineWithActions: some View {
+        timelineWithSheets
         .confirmationDialog(
             "Delete message?",
             isPresented: Binding(
@@ -192,20 +391,41 @@ private struct WorkspaceHistoryContent: View {
         } message: { _ in
             Text("This deletes the message for everyone. It can’t be undone.")
         }
+        .confirmationDialog("Delete selected messages?", isPresented: Binding(
+            get: { !batchDelete.isEmpty }, set: { if !$0 { batchDelete = [] } }
+        ), titleVisibility: .visible, presenting: batchDelete) { requests in
+            Button("Delete", role: .destructive) { Task { await deleteSelected(requests) } }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text("This deletes the messages for everyone. It can’t be undone.")
+        }
+        .alert("Couldn’t delete the selected messages", isPresented: $selectionFailed) {
+            Button("OK", role: .cancel) {}
+        }
         .confirmationDialog("Key request", isPresented: keyRequestPresented, titleVisibility: .visible) {
             keyRequestActions
         }
-        .sheet(item: $forwardRequest) { request in
-            WorkspaceForwardPicker(request: request, isCurrent: {
-                forwardRequest?.id == request.id && appeared && activeTab && model.canForward(request.messageID)
-            }) {
-                if forwardRequest?.id == request.id { forwardRequest = nil }
-            }
-        }
-        .onChange(of: forwardRequest.map { activeTab && model.canForward($0.messageID) }) { _, allowed in
-            if allowed == false { forwardRequest = nil }
+        .sheet(item: $forwardRequest, content: forwardPicker)
+        .onChange(of: forwardAvailable) { _, available in
+            if !available { forwardRequest = nil }
         }
         .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
+    }
+
+    /// Проверяет права для текущего набора сообщений на активном экране.
+    private var forwardAvailable: Bool {
+        guard let request = forwardRequest, appeared, activeTab, scenePhase == .active else { return false }
+        return request.messageIDs.allSatisfy { model.canForward($0) }
+    }
+
+    /// Открывает один выбор получателя для текущего набора сообщений.
+    private func forwardPicker(_ request: WorkspaceForwardRequest) -> some View {
+        WorkspaceForwardPicker(
+            request: request,
+            isCurrent: { forwardRequest?.id == request.id && forwardAvailable },
+            dismiss: { if forwardRequest?.id == request.id { forwardRequest = nil } },
+            onSent: { clearSelection() }
+        )
     }
 
     private var keyRequestPresented: Binding<Bool> {
@@ -222,6 +442,26 @@ private struct WorkspaceHistoryContent: View {
             }
         }
         Button("Cancel", role: .cancel) {}
+    }
+
+    /// Входит в комнату из строки после проверки Core.
+    private func joinCall(_ id: String) {
+        guard !callPending else { return }
+        callPending = true
+        Task { @MainActor in
+            defer { callPending = false }
+            do {
+                guard await WorkspaceCallPermissions.request() else {
+                    callPermissionDenied = true
+                    return
+                }
+                guard appeared, activeTab else { return }
+                let url = try await model.joinVideoCall(id)
+                if appeared && activeTab { callURL = url }
+            } catch {
+                if appeared { callFailed = true }
+            }
+        }
     }
 
     /// Выполняет действие с ключом только на активном экране.
@@ -274,6 +514,11 @@ private struct WorkspaceHistoryContent: View {
                     },
                     openQuote: openQuote,
                     keyAction: performKeyAction,
+                    joinCall: { row in
+                        if row.direction == .outgoing { joinCall(row.id) }
+                        else { incomingCallID = row.id }
+                    },
+                    videoCallIDs: model.videoCallIDs,
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -282,7 +527,7 @@ private struct WorkspaceHistoryContent: View {
                     canForward: { model.canForward($0.id) },
                     forward: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
-                        forwardRequest = model.forwardRequest(for: row.id)
+                        forwardRequest = model.forwardRequest(for: [row.id])
                     },
                     attachmentRoute: model.routeForFiles,
                     attachmentSource: model.receivedAttachmentPreview?.thumbnailSource,
@@ -290,7 +535,13 @@ private struct WorkspaceHistoryContent: View {
                     canOpenAttachment: appeared && activeTab && scenePhase == .active
                         && model.receivedAttachmentPreview?.hasAccess == true,
                     openAttachment: model.openReceivedAttachment(_:in:),
-                    reportVisibility: { visibleIDs = $0 }
+                    selectedMessages: selectedMessages,
+                    toggleSelection: toggleSelection,
+                    reportVisibility: { visibleIDs = $0 },
+                    reportScroll: { offset in
+                        if !compactTopicHeader && offset > 48 { compactTopicHeader = true }
+                        if compactTopicHeader && offset < 12 { compactTopicHeader = false }
+                    }
                 )
                 .id(viewportRevision)
             }
@@ -316,6 +567,7 @@ private struct WorkspaceHistoryContent: View {
                         self.messageMenu = nil
                         showingReactionPicker = true
                     },
+                    select: { toggleSelection(messageMenu.row.id) },
                     dismiss: { self.messageMenu = nil }
                 )
                 .frame(width: geometry.size.width, height: geometry.size.height)
@@ -370,7 +622,7 @@ private struct WorkspaceHistoryContent: View {
 
     /// Берёт видимый кадр только у активного экрана без открытого превью.
     private var readableRows: Set<String>? {
-        guard !positioning, appeared, activeTab, scenePhase == .active, model.status == .ready,
+        guard !positioning, !requestingMention, (mentionID == nil || openedMention), appeared, activeTab, scenePhase == .active, model.status == .ready,
               model.receivedAttachmentPreview?.presentation == nil, model.openedQuote == nil else { return nil }
         return Set(model.rows.filter { $0.unread && visibleIDs.contains($0.id) }.map(\.id))
     }
@@ -385,6 +637,82 @@ private struct WorkspaceHistoryContent: View {
         appeared && activeTab && scenePhase == .active && visibleIDs.contains(request.target.messageID)
             && model.rows.first(where: { $0.id == request.target.messageID })
                 .flatMap(model.actions(for:))?.deleteRequest == request
+    }
+
+    /// Выбирает только подтверждённое обычное сообщение из текущей истории.
+    private func toggleSelection(_ id: String) {
+        guard appeared, activeTab, scenePhase == .active, !deletingSelection,
+              model.status == .ready, let row = model.rows.first(where: { $0.id == id }),
+              row.delivery == .confirmed, row.protection == .plain else { return }
+        var selection = selectedMessages ?? []
+        if !selection.insert(id).inserted { selection.remove(id) }
+        selectedMessages = selection
+    }
+
+    /// Закрывает панель при уходе из разговора или потере доступа.
+    private func clearSelection() {
+        selectedMessages = nil
+        batchDelete = []
+    }
+
+    /// Сохраняет порядок сообщений из истории для групповых действий.
+    private var selectedRows: [WorkspaceHistoryRow] {
+        let selection = selectedMessages ?? []
+        return model.rows.filter { selection.contains($0.id) }
+    }
+
+    /// Показывает действия только когда все выбранные строки их поддерживают.
+    private var selectionActions: some View {
+        let rows = selectedRows
+        let deletes = rows.compactMap { model.actions(for: $0)?.deleteRequest }
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Selected messages: \(rows.count)")
+                .font(.caption)
+                .foregroundStyle(WorkspaceColors.secondaryText)
+            HStack {
+                Button(role: .destructive) { batchDelete = deletes } label: {
+                    Label("Delete", systemImage: "trash")
+                }
+                .disabled(rows.isEmpty || deletes.count != rows.count)
+                Spacer(minLength: 4)
+                Button("Cancel", action: clearSelection)
+                Button {
+                    forwardRequest = model.forwardRequest(for: rows.map(\.id))
+                } label: {
+                    Label("Forward", systemImage: "arrowshape.turn.up.right")
+                }
+                .disabled(rows.isEmpty || !rows.allSatisfy { model.canForward($0.id) })
+            }
+            .buttonStyle(.bordered)
+            .disabled(deletingSelection)
+            if deletingSelection { ProgressView() }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(WorkspaceColors.Chat.rowFill)
+        .accessibilityIdentifier("workspace.history.selection")
+    }
+
+    /// Перепроверяет право перед каждой отправкой команды и оставляет неудавшиеся строки в выборе.
+    private func deleteSelected(_ requests: [WorkspaceMessageActions.Request]) async {
+        guard !deletingSelection else { return }
+        deletingSelection = true
+        defer { deletingSelection = false }
+        for request in requests {
+            let id = request.target.messageID
+            guard appeared, activeTab, scenePhase == .active, !Task.isCancelled,
+                  selectedMessages?.contains(id) == true else { return }
+            let allowed = model.rows.first(where: { $0.id == id }).flatMap(model.actions(for:))?.deleteRequest
+            guard allowed == request else { selectionFailed = true; return }
+            await model.perform(request)
+            guard appeared, activeTab, selectedMessages != nil else { return }
+            if model.actionFailure != nil {
+                selectionFailed = true
+                return
+            }
+            selectedMessages?.remove(id)
+        }
+        clearSelection()
     }
 
     /// Открывает подтверждение удаления или передаёт обычное действие модели.
@@ -432,6 +760,39 @@ private struct WorkspaceHistoryContent: View {
     }
 }
 
+/// Показывает канал и тему, оставляя название темы при прокрутке.
+private struct WorkspaceTopicHistoryHeader: View {
+    let channelTitle: String
+    let topicTitle: String
+    let color: UInt32?
+    let compact: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if !compact {
+                Text(verbatim: channelTitle)
+                    .font(WorkspaceType.messengerListTitle)
+                    .lineLimit(1)
+            }
+            HStack(spacing: 5) {
+                Capsule()
+                    .fill(WorkspaceColors.Chat.topicAccent(color))
+                    .frame(width: 3, height: 14)
+                    .accessibilityHidden(true)
+                Text(verbatim: "# \(topicTitle)")
+                    .font(compact ? WorkspaceType.messengerListTitle : WorkspaceType.messengerListCaption)
+                    .lineLimit(1)
+            }
+        }
+        .foregroundStyle(WorkspaceColors.primaryText)
+        .frame(maxWidth: .infinity, minHeight: compact ? 46 : 66, alignment: .leading)
+        .padding(.horizontal, 16)
+        .background(WorkspaceColors.Chat.rowFill, in: .rect(bottomLeadingRadius: 12, bottomTrailingRadius: 12))
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+    }
+}
+
 /// Нативная прокрутка отсчитывает смещение от новых сообщений.
 private struct WorkspaceHistoryTimeline: View {
     let rows: [WorkspaceHistoryRow]
@@ -446,6 +807,8 @@ private struct WorkspaceHistoryTimeline: View {
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
     let keyAction: (WorkspaceHistoryRow) -> Void
+    let joinCall: (WorkspaceHistoryRow) -> Void
+    let videoCallIDs: Set<String>
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
@@ -455,7 +818,10 @@ private struct WorkspaceHistoryTimeline: View {
     let visibleIDs: Set<String>
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
+    let selectedMessages: Set<String>?
+    let toggleSelection: (String) -> Void
     let reportVisibility: (Set<String>) -> Void
+    let reportScroll: (CGFloat) -> Void
 
     @Namespace private var viewport
     @State private var frames: [String: CGRect] = [:]
@@ -473,7 +839,11 @@ private struct WorkspaceHistoryTimeline: View {
                     }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         let nextRow = rows.dropFirst(index + 1).first
-                        WorkspaceHistoryBubble(
+                        HStack(alignment: .center, spacing: 0) {
+                            if let selectedMessages {
+                                selectionControl(row, selected: selectedMessages.contains(row.id))
+                            }
+                            WorkspaceHistoryBubble(
                             row: row,
                             showsTail: nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true,
                             maxWidth: geometry.size.width * 0.8,
@@ -492,6 +862,8 @@ private struct WorkspaceHistoryTimeline: View {
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
                             keyAction: { keyAction(row) },
+                            isVideoCall: videoCallIDs.contains(row.id),
+                            joinCall: { joinCall(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
                                     original.replyTopic != nil && original.replyTopic == row.replyTopic ? original : nil
@@ -502,7 +874,9 @@ private struct WorkspaceHistoryTimeline: View {
                             canOpenAttachment: canOpenAttachment,
                             thumbnailEnabled: visibleIDs.contains(row.id),
                             openAttachment: openAttachment
-                        )
+                            )
+                            .allowsHitTesting(selectedMessages == nil)
+                        }
                             .background {
                                 GeometryReader { rowGeometry in
                                     Color.clear.preference(
@@ -517,6 +891,9 @@ private struct WorkspaceHistoryTimeline: View {
                 .padding(WorkspaceMetrics.Chat.horizontalInset)
                 .frame(minHeight: geometry.size.height, alignment: .bottom)
                 .accessibilityElement(children: .contain)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.frame(in: .named(viewport)).maxY - geometry.size.height
+                } action: { reportScroll($0) }
             }
             .modifier(WorkspaceHistoryScrollEdges())
             .defaultScrollAnchor(.bottom)
@@ -532,7 +909,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if framesFirstID == rows.first?.id { frames = latest }
                 let relevant = latest.filter { id, _ in
                     guard let row = byID[id] else { return false }
-                    return row.unread || row.deletable || !row.receivedAttachments.isEmpty
+                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty
                 }
                 reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
             }
@@ -570,6 +947,22 @@ private struct WorkspaceHistoryTimeline: View {
         }
         .tint(WorkspaceColors.accent)
         .frame(minHeight: WorkspaceMetrics.Auth.controlMinHeight)
+    }
+
+    /// Связывает флажок с видимой подтверждённой строкой.
+    private func selectionControl(_ row: WorkspaceHistoryRow, selected: Bool) -> some View {
+        Button { toggleSelection(row.id) } label: {
+            Image(systemName: selected ? "checkmark.square.fill" : "square")
+                .foregroundStyle(selected ? WorkspaceColors.Chat.accent : WorkspaceColors.secondaryText)
+                .frame(width: 44, height: 44)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .opacity(row.delivery == .confirmed && row.protection == .plain ? 1 : 0)
+        .disabled(row.delivery != .confirmed || row.protection != .plain)
+        .accessibilityHidden(row.delivery != .confirmed || row.protection != .plain)
+        .accessibilityLabel(selected ? "Deselect message" : "Select message")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     /// Группирует только соседние сообщения с известным автором в один день.
@@ -624,6 +1017,8 @@ private struct WorkspaceHistoryBubble: View {
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
     let keyAction: () -> Void
+    let isVideoCall: Bool
+    let joinCall: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
@@ -795,10 +1190,24 @@ private struct WorkspaceHistoryBubble: View {
             WorkspaceForwardMessage(card: card)
         } else {
             let text = row.renderBody ?? row.quote?.answer ?? row.body
-            if !text.isEmpty || row.receivedAttachments.isEmpty {
-                Text(verbatim: text)
-                    .font(WorkspaceType.messageBody)
-                    .foregroundStyle(WorkspaceColors.primaryText)
+            VStack(alignment: .leading, spacing: 6) {
+                if !text.isEmpty || row.receivedAttachments.isEmpty {
+                    Text(verbatim: text)
+                        .font(WorkspaceType.messageBody)
+                        .foregroundStyle(WorkspaceColors.primaryText)
+                }
+                // Адрес из сообщения служит подсказкой. Перед входом Core проверяет оригинал.
+                if isVideoCall {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("Video call", systemImage: "video.fill")
+                            .font(WorkspaceType.label)
+                        Button(action: joinCall) { Label("Join call", systemImage: "video") }
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .foregroundStyle(.white)
+                    .padding(12)
+                    .background(Color(red: 0.13, green: 0.13, blue: 0.15), in: RoundedRectangle(cornerRadius: 12))
+                }
             }
         }
     }
@@ -873,9 +1282,11 @@ private struct WorkspaceMessageActionsOverlay: View {
     let pending: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
     let chooseReaction: () -> Void
+    let select: () -> Void
     let dismiss: () -> Void
 
     private let menuWidth: CGFloat = 252
+    @ScaledMetric(relativeTo: .body) private var menuRowHeight: CGFloat = 44
 
     private var transitionAnimation: Animation? {
         reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.84)
@@ -885,10 +1296,10 @@ private struct WorkspaceMessageActionsOverlay: View {
 
     private var rowCount: Int {
         [selection.reply != nil, selection.actions.editRequest != nil, copyText != nil, selection.actions.canCopyLink,
-         selection.forward != nil, selection.actions.deleteRequest != nil].filter { $0 }.count
+         selection.forward != nil, selection.actions.deleteRequest != nil].filter { $0 }.count + 1
     }
 
-    private var menuHeight: CGFloat { (hasReactions ? 44 : 0) + CGFloat(rowCount) * 36 }
+    private var menuHeight: CGFloat { (hasReactions ? 44 : 0) + CGFloat(rowCount) * menuRowHeight }
 
     private var copyText: String? {
         let text = selection.row.renderBody ?? selection.row.quote?.answer ?? selection.row.body
@@ -970,6 +1381,7 @@ private struct WorkspaceMessageActionsOverlay: View {
                 row("Delete", icon: "trash", id: "workspace.history.delete") { perform(request) }
                     .disabled(pending.contains(request))
             }
+            row("Select", icon: "checkmark.circle", id: "workspace.history.select", action: select)
         }
         .frame(width: menuWidth)
         .background(Color(red: 0x33 / 255, green: 0x33 / 255, blue: 0x33 / 255))
@@ -1030,12 +1442,12 @@ private struct WorkspaceMessageActionsOverlay: View {
                     .foregroundStyle(Color(red: 0x70 / 255, green: 0x70 / 255, blue: 0x70 / 255))
                     .frame(width: 28, height: 28)
                 Text(key)
-                    .font(.custom("Inter-Regular", size: 14))
+                    .font(.custom("Inter-Regular", size: 14, relativeTo: .body))
                     .foregroundStyle(.white)
                 Spacer(minLength: 0)
             }
             .padding(.horizontal, 12)
-            .frame(height: 36)
+            .frame(minHeight: max(44, menuRowHeight))
             .contentShape(Rectangle())
         }
         .buttonStyle(WorkspaceMessageMenuButtonStyle())

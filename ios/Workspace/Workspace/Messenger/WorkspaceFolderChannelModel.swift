@@ -93,6 +93,7 @@ struct WorkspaceFolderChannelTopicSelection: Equatable, Sendable {
     let topicID: UUID
     let channelTitle: String
     let topicTitle: String
+    var topicColor: UInt32? = nil
 }
 
 /// Снимок уже проверен ядром на права, видимость и порядок строк.
@@ -287,7 +288,8 @@ final class WorkspaceFolderChannelModel {
             streamID: streamID,
             topicID: topicID,
             channelTitle: channel.title,
-            topicTitle: topic.title
+            topicTitle: topic.title,
+            topicColor: topic.color
         )
     }
 

@@ -151,6 +151,7 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
 
 /// Показывает выбранный проект и доступное действие выхода.
 struct WorkspaceProjectSummary: View {
+    @Environment(\.workspaceProfileSource) private var profileSource
     let scope: WorkspaceSignedInScope
     var onSignOut: (() -> Void)?
     var onShowAccounts: (() -> Void)?
@@ -176,6 +177,15 @@ struct WorkspaceProjectSummary: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button(action: onShowAccounts) {
                         Label("Organizations", systemImage: "building.2")
+                    }
+                }
+            }
+            if let profileSource, profileSource.scope == scope.id {
+                ToolbarItem(placement: .topBarTrailing) {
+                    NavigationLink {
+                        WorkspaceProfileScreen(source: profileSource, streamID: nil)
+                    } label: {
+                        Label("My profile", systemImage: "person.crop.circle")
                     }
                 }
             }

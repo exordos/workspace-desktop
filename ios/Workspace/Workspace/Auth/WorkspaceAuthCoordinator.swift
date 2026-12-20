@@ -142,6 +142,14 @@ final class WorkspaceAuthCoordinator {
         self.onSignIn = onSignIn
     }
 
+    /// Заполняет адрес готовой организации и убирает ошибку предыдущей проверки.
+    func fillOrganizationAddress(_ origin: String) {
+        guard route == .organization, organizationState != .checking else { return }
+        address = origin
+        checkedAddress = nil
+        organizationState = .ready
+    }
+
     /// Передаёт адрес ядру и открывает форму только для актуального запроса.
     @discardableResult
     func selectOrganization(_ address: String) -> Task<Void, Never>? {
