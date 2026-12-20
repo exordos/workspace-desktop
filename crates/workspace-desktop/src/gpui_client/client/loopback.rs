@@ -7,7 +7,6 @@ mod calls;
 mod composer_attachments;
 mod drafts;
 mod encryption;
-mod external_accounts;
 mod fragment_forward;
 mod gallery;
 mod key_lifecycle;
@@ -24,7 +23,6 @@ mod read_boundary;
 mod shared_scenario;
 mod stand_scenario;
 mod stickers;
-mod zulip_pilot;
 
 use std::{
     convert::Infallible,
@@ -374,7 +372,6 @@ impl DetailsFixture {
 /// Записывает наблюдения сервера о готовности подключений и принятой отправке.
 #[derive(Default)]
 struct Received {
-    external_accounts: Option<external_accounts::Fixture>, // Тестовые подключения и ответы PUT.
     calendar: Option<calendar::Fixture>, // Каталоги и управляемые ответы периода Calendar.
     mail: Option<mail::Fixture>,         // Почтовые ящики и управляемые ответы страниц.
     shared: Option<shared_scenario::Fixture>, // Общая история двух тестовых участников.
@@ -415,7 +412,6 @@ struct Received {
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
     folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
-    zulip_pilot: Option<zulip_pilot::Fixture>, // Страницы и события подключений Zulip.
     member_direct: Option<member_direct::Fixture>, // Ответы поиска и создания лички из карточки участника.
 }
 
@@ -574,9 +570,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.protected_wire.is_some()
             || state.new_chats.is_some()
             || state.mail.is_some()
-            || state.calendar.is_some()
-            || state.zulip_pilot.is_some()
-            || state.external_accounts.is_some();
+            || state.calendar.is_some();
         let user = match protocol {
             "workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
@@ -634,11 +628,6 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         }
         if user == PEER
             && let Some(fixture) = &state.shared
-        {
-            live = Some((fixture.live.subscribe(), false));
-        }
-        if user == USER
-            && let Some(fixture) = &state.zulip_pilot
         {
             live = Some((fixture.live.subscribe(), false));
         }
@@ -702,19 +691,12 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.protected_wire.is_some()
                 || state.new_chats.is_some()
                 || state.calendar.is_some()
-                || state.mail.is_some()
-                || state.zulip_pilot.is_some()
-                || state.external_accounts.is_some() =>
+                || state.mail.is_some() =>
         {
             (PEER, USER)
         }
         _ => panic!("HTTPS должен использовать тестовый вход открытого профиля"),
     };
-    if let Some(fixture) = &state.zulip_pilot
-        && fixture.handles(path)
-    {
-        return fixture.respond(request, user).await;
-    }
     if let Some(fixture) = &state.notification_groups
         && let Some(response) = fixture.response(&request, user)
     {
@@ -729,11 +711,6 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         && mail::handles(path)
     {
         return mail.respond(request, user).await;
-    }
-    if let Some(fixture) = &state.external_accounts
-        && external_accounts::handles(path)
-    {
-        return fixture.respond(request, user).await;
     }
     if let Some(fixture) = &state.shared
         && fixture.handles(&request)

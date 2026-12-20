@@ -5,7 +5,6 @@ mod avatars;
 mod catalog_counts;
 mod catalog_messages;
 mod drafts;
-mod external_accounts;
 mod folders;
 mod history;
 mod key_lifecycle;
@@ -22,7 +21,6 @@ pub use drafts::{
     DraftAccess, DraftListEntry, DraftOpening, DraftReplies, DraftReply, DraftScope, DraftVersion,
     DraftWriteOutcome, PlaintextDraft,
 };
-pub(crate) use external_accounts::{ZulipAttempt, ZulipAttemptStage};
 pub use folders::FolderChange;
 pub(crate) use history::{
     ConfirmedEdit, HistoryPageGuard, HistoryReadFence, HistoryReadGuard, HistoryReadRow,
@@ -285,8 +283,6 @@ pub enum StorageError {
     InvalidDraftVersion, // Версия черновика вышла за диапазон.
     #[error("invalid messenger draft record")]
     InvalidDraftRecord, // Хранилище вернуло повреждённый UUID или версию.
-    #[error("invalid stored Zulip connection attempt")]
-    InvalidZulipAttempt, // Запись попытки повреждена или уже заменена.
     #[error("the draft access scope changed")]
     StaleDraftAccess, // Доступ отозван или журнал сброшен после захвата области.
     #[error(transparent)]
@@ -507,7 +503,6 @@ impl Storage {
         outbox::initialize(&transaction)?;
         quick_reactions::initialize(&transaction)?;
         drafts::initialize(&transaction)?;
-        external_accounts::initialize(&transaction)?;
         folders::initialize(&transaction)?;
         avatars::initialize(&transaction)?;
         media::initialize(&transaction)?;

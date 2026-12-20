@@ -53,7 +53,7 @@ impl RestClient {
             .bearer_auth(token)
             .json(&json!({
                 "uuid": stream_id, "name": input.name, "description": input.description,
-                "source_name": "native", "invite_only": false, "announce": false,
+                "invite_only": false, "announce": false,
                 "encryption": true, "current_encryption_key_uuid": key_id,
             }))
             .send()
@@ -273,7 +273,10 @@ fn protected_stream_generation(
         .ok_or(SourceError::InvalidResponse)?;
     if parse_uuid(&stream.uuid) != Some(stream_id)
         || stream.is_archived
-        || stream.source_name.as_deref() != Some("native")
+        || stream
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
         || stream.encryption != Some(Value::Bool(true))
     {
         return Err(KeyLifecycleError::NotOwner);

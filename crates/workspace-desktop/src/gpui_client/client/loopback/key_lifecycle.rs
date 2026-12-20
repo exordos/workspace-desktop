@@ -26,7 +26,7 @@ impl Fixture {
         if path == STREAMS && method == Method::POST {
             let post = parse(request).await;
             assert_eq!(post["encryption"], true);
-            assert_eq!(post["source_name"], "native");
+            assert!(post.get("source_name").is_none());
             assert_eq!(post["name"], "GPUI encrypted channel");
             let id: Uuid = serde_json::from_value(post["uuid"].clone()).unwrap();
             let key: Uuid =

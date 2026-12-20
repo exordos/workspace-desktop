@@ -415,87 +415,24 @@ impl Api {
 
 /// Проверяет буквальные маркеры внешнего провайдера и нативный допуск удаления черновика.
 #[tokio::test]
-async fn fragment_capability_separates_external_markers_and_native_draft_purge() {
-    use workspace_core::storage::{DraftScope, DraftVersion, DraftWriteOutcome, PlaintextDraft};
-    let mut test = Test::new().await;
-    let (storage, sync) = test.open();
+async fn foreign_stream_cannot_prepare_send_but_source_less_native_can() {
+    let test = Test::new().await;
+    let (_storage, sync) = test.open();
     let generation = test.session().generation;
-    let owner = &test.b;
-    let scope = DraftScope {
-        stream_id: CHAT,
-        topic_id: TOPIC,
-    };
-    let access = storage.prepare_draft_access(owner, scope).unwrap();
-    let id = Uuid::new_v4();
-    let draft = PlaintextDraft {
-        id,
-        version: 1,
-        markdown: ":::буквальная разметка Zulip".into(),
-        replies: None,
-    };
-
     *test.api.access.lock().unwrap() = Access::ExternalMarkdown;
-    let external = test
-        .source
-        .resolve_plain_send(&sync, owner, generation, SCOPE)
-        .await
-        .unwrap();
-    assert!(!external.fragments_allowed() && external.literal_markers_allowed());
-    assert_eq!(
-        sync.save_external_draft(&external, &access, &draft)
-            .unwrap(),
-        DraftWriteOutcome::Saved
-    );
-    assert!(
-        sync.protect_draft(&external, &access, DraftVersion { id, version: 2 })
-            .is_err()
-    );
-    assert!(storage.read_plaintext_draft(&access, Some(id)).unwrap() == Some(draft.clone()));
-    let pending = sync
-        .prepare_external_send(&external, draft.markdown.clone(), None)
-        .unwrap();
-    let source = test.source.clone();
-    let owner = owner.clone();
-    let outgoing = pending.clone();
-    let sent = tokio::spawn(async move {
-        source
-            .post_prepared_message(&owner, &B.to_string(), &outgoing)
-            .await
-    });
-    let request = timeout(Duration::from_secs(3), test.requests.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(request.body["payload"]["content"], draft.markdown);
-    request
-        .reply
-        .send(Some(("201 Created", delivered(&pending))))
-        .unwrap();
-    assert!(sent.await.unwrap().is_ok());
-
-    *test.api.access.lock().unwrap() = Access::NativeMarkdown;
+    assert!(matches!(
+        test.source
+            .resolve_plain_send(&sync, &test.b, generation, SCOPE)
+            .await,
+        Err(workspace_core::messenger::send::DirectSendError::AccessLost)
+    ));
+    *test.api.access.lock().unwrap() = Access::Plain;
     let native = test
         .source
         .resolve_plain_send(&sync, &test.b, generation, SCOPE)
         .await
         .unwrap();
     assert!(native.fragments_allowed() && !native.literal_markers_allowed());
-    assert!(
-        test.source
-            .post_prepared_message(&test.b, &B.to_string(), &pending)
-            .await
-            .is_err()
-    );
-    assert!(
-        sync.protect_draft(&native, &access, DraftVersion { id, version: 2 })
-            .unwrap()
-    );
-    assert!(
-        storage
-            .read_plaintext_draft(&access, Some(id))
-            .unwrap()
-            .is_none()
-    );
 }
 
 /// Открывает правку обычной строки до появления первого фрагмента и отправляет только конверт.

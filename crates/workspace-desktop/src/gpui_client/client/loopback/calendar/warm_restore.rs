@@ -192,7 +192,6 @@ fn restores_ready_and_empty_calendar_without_reads(cx: &mut TestAppContext) {
         let event = (!empty).then(|| event_selector(visible_event_id(&before)));
         let before_reads = reads(fixture);
         let before_details = fixture.details_a.load(Ordering::SeqCst);
-        let before_caldav = fixture.caldav_reads.load(Ordering::SeqCst);
         for _ in 0..2 {
             leave_calendar(ui, &client);
             open_calendar(ui);
@@ -209,7 +208,6 @@ fn restores_ready_and_empty_calendar_without_reads(cx: &mut TestAppContext) {
             ui.run_until_parked();
             assert_eq!(reads(fixture), before_reads);
             assert_eq!(fixture.details_a.load(Ordering::SeqCst), before_details);
-            assert_eq!(fixture.caldav_reads.load(Ordering::SeqCst), before_caldav);
         }
         assert_eq!(
             futures::executor::block_on(runtime.shutdown()),

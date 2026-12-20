@@ -36,8 +36,6 @@ mod calendar;
 mod catalog_revocation;
 #[path = "support/direct_history.rs"]
 mod direct_history;
-#[path = "support/external_accounts.rs"]
-mod external_accounts;
 #[path = "support/mail.rs"]
 mod mail;
 #[path = "support/message_actions.rs"]

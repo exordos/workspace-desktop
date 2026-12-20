@@ -184,7 +184,7 @@ impl CalendarClient {
     }
 
     /// Проверяет актуальные метаданные личного календаря перед записью.
-    async fn check_personal_calendar(
+    pub(super) async fn check_personal_calendar(
         &self,
         owner: &OwnerContext,
         generation: SessionGeneration,

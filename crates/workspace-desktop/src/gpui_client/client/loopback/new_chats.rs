@@ -62,7 +62,7 @@ impl Fixture {
         let path = request.uri().path();
         if request.method() == Method::POST && path == STREAMS {
             let body = request_body(request).await;
-            assert_eq!(body["source_name"], "native");
+            assert!(body.get("source_name").is_none());
             if let Some(target) = body.get("direct_user_uuid") {
                 assert_eq!((user, target.as_str()), (USER, Some(PEER)));
                 assert!(body.get("uuid").is_none());

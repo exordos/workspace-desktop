@@ -1,4 +1,4 @@
-//! Читает календари и события, создаёт личные события и управляет подключениями CalDAV.
+//! Читает внутренние календари и события и создаёт личные события.
 //! Здесь описаны модели чтения, UTC окна и проверки поколения сессии.
 
 use std::collections::HashSet;
@@ -15,11 +15,11 @@ use crate::{
     workspace_direct::{WorkspaceRoute, https_origin},
 };
 
-mod caldav;
 mod create;
+mod update;
 
-pub use caldav::{CalDavConnection, CalDavError, CalDavStatus};
 pub use create::{CalendarCreateError, CalendarEventDraft};
+pub use update::CalendarEventUpdate;
 
 const CALENDARS_PATH: &str = "/api/workspace/v1/calendar/calendars/";
 const EVENTS_PATH: &str = "/api/workspace/v1/calendar/events/";
@@ -139,6 +139,20 @@ impl CalendarClient {
         owner: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<Vec<CalendarSummary>, CalendarError> {
+        self.calendar_catalog(owner, generation).await.map(|items| {
+            items
+                .into_iter()
+                .filter(|item| item.external_account_id.is_none())
+                .collect()
+        })
+    }
+
+    /// Читает каталог целиком, чтобы отличить старые внешние календари от неизвестных UUID.
+    pub async fn calendar_catalog(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<Vec<CalendarSummary>, CalendarError> {
         self.read_pages(
             owner,
             generation,
@@ -185,6 +199,16 @@ impl CalendarClient {
         let event = self.read_event_at(owner, generation, id).await?;
         if event.as_ref().is_some_and(|event| event.id != id) {
             return Err(CalendarError::InvalidResponse);
+        }
+        if let Some(item) = &event {
+            let calendars = self.calendar_catalog(owner, generation).await?;
+            let calendar = calendars
+                .iter()
+                .find(|calendar| calendar.id == item.calendar_id)
+                .ok_or(CalendarError::InvalidResponse)?;
+            if calendar.external_account_id.is_some() {
+                return Ok(None);
+            }
         }
         Ok(event)
     }

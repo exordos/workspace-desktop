@@ -119,7 +119,7 @@ impl Api {
     ) -> Option<(&'static str, Value)> {
         if method == "POST" && path.ends_with("/streams/") {
             assert_eq!(user, OWNER);
-            assert_eq!(request["source_name"], "native");
+            assert!(request.get("source_name").is_none());
             assert_eq!(request["encryption"], true);
             assert_eq!(request["invite_only"], false);
             assert_eq!(request["announce"], false);
@@ -202,7 +202,7 @@ impl Api {
             let public_id = Uuid::new_v5(&TOPIC, request["uuid"].as_str().unwrap().as_bytes());
             let row = json!({
                 "uuid": public_id, "stream_uuid": stream.unwrap(), "topic_uuid": TOPIC,
-                "project_id": "project", "user_uuid": user, "author_uuid": user, "source_name": "native",
+                "project_id": "project", "user_uuid": user, "author_uuid": user,
                 "payload": request["payload"],
             });
             self.stream.lock().unwrap().as_mut().unwrap()["current_encryption_key_uuid"] =

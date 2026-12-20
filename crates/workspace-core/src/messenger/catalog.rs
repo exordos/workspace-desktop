@@ -446,7 +446,10 @@ impl Catalog {
                     topics,
                     metadata: ChatMetadata {
                         default_topic_id,
-                        native_markdown: chat.source_name.as_deref() == Some("native")
+                        native_markdown: chat
+                            .source_name
+                            .as_deref()
+                            .is_none_or(|source| source == "native")
                             && chat.encryption == Some(serde_json::Value::Bool(false)),
                         direct_peer_id: peer_id,
                         direct_peer_username: peer.map(|profile| profile.username.clone()),

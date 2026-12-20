@@ -1,5 +1,10 @@
 # Внешние чаты Zulip в Workspace Desktop
 
+## Решение для Workspace UI 0.13.0
+
+Выпуск [Workspace UI 0.13.0](https://github.com/exordos/workspace_ui/releases/tag/0.13.0) и [Backend 4.0.0](https://github.com/exordos/workspace_backend/releases/tag/4.0.0) убирает интеграцию Zulip. Desktop удаляет пилот подключения и управление аккаунтами. История, вложения и доступ к импортированным данным остаются в штатных маршрутах Workspace по серверным правам. [Инструкция обновления](https://github.com/exordos/workspace_backend/blob/4.0.0/docs/workspace_v5_upgrade.md) описывает переход. [Миграция 0320](https://github.com/exordos/workspace_backend/blob/4.0.0/migrations/0320-Retire-Zulip-synchronization-and-keep-native-history-2a4a37.py) меняет поколение журнала и сохраняет идентификаторы сообщений и права доступа к импортированным темам и файлам. Старые этапы ниже сохранены как история разработки.
+
+
 [Сценарии MSG-INT-001–006](../features/messenger/integrations.md#внешний-аккаунт-и-чаты) · [План мессенджера](messenger-next.md#расширение-мессенджера) · [Синхронизация](../modules/sync.md) · [Хранение](../modules/storage.md)
 
 ## Результат итерации

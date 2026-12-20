@@ -436,7 +436,7 @@ impl WireStream {
     fn sidebar_kind(&self) -> SidebarStreamKind {
         let encrypted = match (self.encryption.as_ref(), self.source_name.as_deref()) {
             (Some(Value::Bool(false)), _) => false,
-            (Some(Value::Bool(true)), Some("native")) => true,
+            (Some(Value::Bool(true)), Some("native") | None) => true,
             _ => return SidebarStreamKind::Unsupported,
         };
         match (self.private, self.direct_user_uuid.as_deref()) {

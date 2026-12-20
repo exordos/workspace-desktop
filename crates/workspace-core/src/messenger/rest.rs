@@ -34,7 +34,7 @@ use std::{
 
 use futures::StreamExt;
 use reqwest::{Certificate, Client, RequestBuilder, StatusCode, Url, header::ACCEPT};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 
@@ -83,7 +83,6 @@ pub(super) struct RestClient {
 pub(super) struct BoundedPageResponse {
     pub(super) status: StatusCode,                // HTTP-статус ответа.
     pub(super) pagination_marker: Option<String>, // Маркер следующей страницы, если сервер его прислал.
-    pub(super) pagination_limit: Option<String>,  // Фактический лимит страницы из заголовка.
     pub(super) body: Option<Vec<u8>>, // None означает не-200 ответ или превышение лимита.
 }
 
@@ -100,10 +99,6 @@ async fn read_bounded_response(
         .map(|value| value.to_str().map(str::to_owned))
         .transpose()
         .map_err(|_| SourceError::InvalidResponse)?;
-    let pagination_limit = response
-        .headers()
-        .get("X-Pagination-Limit")
-        .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned());
     let body = if status == StatusCode::OK {
         read_bounded_body(response, max_bytes).await?
     } else {
@@ -112,7 +107,6 @@ async fn read_bounded_response(
     Ok(BoundedPageResponse {
         status,
         pagination_marker,
-        pagination_limit,
         body,
     })
 }
@@ -206,15 +200,7 @@ impl RestClient {
         url.set_path(MESSAGES_PATH);
         if matches!(&snapshot.body, PreparedSendBody::Markdown(text) if super::encryption::fragments::has_protected_draft(text))
         {
-            let stream = self
-                .stream_access(owner, token, snapshot.stream_id)
-                .await
-                .map_err(|_| SendError::InvalidInput)?;
-            if stream.check_plain_send().is_err()
-                || stream.markdown_origin(owner) != MarkdownOrigin::External
-            {
-                return Err(SendError::InvalidInput);
-            }
+            return Err(SendError::InvalidInput);
         }
         if matches!(&snapshot.body, PreparedSendBody::Markdown(text) if super::forward::has_forwarded_fragment(text))
         {
@@ -661,7 +647,10 @@ impl RestClient {
         row.check_plain_send()?;
         let origin = row.markdown_origin(owner);
         let poll_allowed = !direct
-            && row.source_name.as_deref() == Some("native")
+            && row
+                .source_name
+                .as_deref()
+                .is_none_or(|source| source == "native")
             && !row.is_archived
             && row.encryption == Some(Value::Bool(false));
         match topic.is_done {
@@ -688,7 +677,10 @@ impl RestClient {
         if stream.is_archived {
             return Err(DirectSendError::AccessLost);
         }
-        if stream.source_name.as_deref() != Some("native")
+        if stream
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
             || stream.encryption != Some(Value::Bool(true))
         {
             return Err(DirectSendError::EncryptionUnavailable);
@@ -1090,72 +1082,6 @@ impl RestClient {
         ]))
     }
 
-    /// Получает ограниченный ответ REST для журналов и снимков аккаунтов.
-    pub(super) async fn bounded_page_response(
-        &self,
-        owner: &OwnerContext,
-        access_token: &str,
-        path: &str,
-        query: &[(&str, String)],
-        max_bytes: usize,
-    ) -> Result<BoundedPageResponse, SourceError> {
-        let request = self.request(owner, access_token, path)?.query(query);
-        read_bounded_response(request, max_bytes).await
-    }
-
-    /// Готовит POST с токеном Workspace и без внутренних повторов транспорта.
-    pub(super) fn external_account_create_request(
-        &self,
-        owner: &OwnerContext,
-        access_token: &str,
-        path: &str,
-        body: &impl serde::Serialize,
-    ) -> Result<RequestBuilder, SourceError> {
-        Ok(self
-            .single_mutation_request(reqwest::Method::POST, owner, access_token, path)?
-            .json(body))
-    }
-
-    /// Готовит PUT без повторов и перенаправлений, сетевой вызов выполняет владелец команды.
-    pub(super) fn single_put_request(
-        &self,
-        owner: &OwnerContext,
-        token: &str,
-        path: &str,
-        payload: impl Serialize,
-    ) -> Result<RequestBuilder, SourceError> {
-        Ok(self
-            .single_mutation_request(reqwest::Method::PUT, owner, token, path)?
-            .json(&payload))
-    }
-
-    /// Готовит DELETE без тела, повторов и перенаправлений.
-    pub(super) fn single_delete_request(
-        &self,
-        owner: &OwnerContext,
-        token: &str,
-        path: &str,
-    ) -> Result<RequestBuilder, SourceError> {
-        self.single_mutation_request(reqwest::Method::DELETE, owner, token, path)
-    }
-
-    /// Настраивает общий клиент для разовой записи по адресу Workspace.
-    fn single_mutation_request(
-        &self,
-        method: reqwest::Method,
-        owner: &OwnerContext,
-        token: &str,
-        path: &str,
-    ) -> Result<RequestBuilder, SourceError> {
-        let mut url = workspace_origin(owner)?;
-        url.set_path(path);
-        Ok(self
-            .send
-            .request(method, url)
-            .header(ACCEPT, "application/json")
-            .bearer_auth(token))
-    }
-
     /// Запрашивает полный оригинал напрямую. Отказ доступа возвращается без чтения тела.
     pub(super) async fn media_download(
         &self,
@@ -1451,7 +1377,10 @@ impl WireHistoryMessage {
             || self.stream_uuid != snapshot.stream_id
             || self.topic_uuid != snapshot.topic_id
             || self.author_uuid != author
-            || self.source_name.as_deref() != Some("native")
+            || self
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
             || !self.poll_state.as_ref().is_some_and(Value::is_object)
             || check_explicit_owner(owner, self.project_id.as_deref(), self.user_uuid.as_deref())
                 .is_err()
@@ -1480,7 +1409,11 @@ impl WireHistoryMessage {
             || self.stream_uuid.is_nil()
             || self.topic_uuid.is_nil()
             || self.author_uuid.is_nil()
-            || (self.payload.kind == "e2ee" && self.source_name.as_deref() != Some("native"))
+            || (self.payload.kind == "e2ee"
+                && self
+                    .source_name
+                    .as_deref()
+                    .is_some_and(|source| source != "native"))
         {
             return Err(SourceError::InvalidResponse);
         }
@@ -1501,7 +1434,10 @@ impl WireHistoryMessage {
         }
         let canonical = if self.payload.is_key_service() {
             check_explicit_owner(owner, self.project_id.as_deref(), self.user_uuid.as_deref())?;
-            if self.source_name.as_deref() != Some("native")
+            if self
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
                 || self.author_uuid.is_nil()
                 || self.stream_uuid.is_nil()
             {
@@ -1539,7 +1475,11 @@ impl WireHistoryMessage {
                 author_id: Some(self.author_uuid),
                 created_at,
                 updated_at,
-                native_source: self.source_name.as_deref().map(|name| name == "native"),
+                native_source: Some(
+                    self.source_name
+                        .as_deref()
+                        .is_none_or(|name| name == "native"),
+                ),
             },
             reactions: self
                 .reactions
@@ -1651,7 +1591,10 @@ pub(super) struct IncomingMessage {
 impl IncomingMessage {
     /// Возвращает данные входящего непрочитанного сообщения из Workspace.
     fn from_wire(payload: &WirePayload, owner: &OwnerContext) -> Option<Self> {
-        if payload.source_name.as_deref() != Some("native")
+        if payload
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
             || payload.is_own != Some(false)
             || payload.read != Some(false)
         {
@@ -1677,7 +1620,11 @@ impl WirePayload {
             author_id: self.author_uuid.as_deref().and_then(parse_uuid),
             created_at: HistoryTime::parse(self.created_at.as_deref()?)?,
             updated_at: self.updated_at.as_deref().and_then(HistoryTime::parse),
-            native_source: self.source_name.as_deref().map(|name| name == "native"),
+            native_source: Some(
+                self.source_name
+                    .as_deref()
+                    .is_none_or(|name| name == "native"),
+            ),
         })
     }
 
@@ -1752,7 +1699,7 @@ impl WireStream {
             return MarkdownOrigin::Unknown;
         }
         match self.source_name.as_deref() {
-            Some("native") => MarkdownOrigin::Native,
+            Some("native") | None => MarkdownOrigin::Native,
             Some(source) if !source.trim().is_empty() => MarkdownOrigin::External,
             _ => MarkdownOrigin::Unknown,
         }
@@ -1770,7 +1717,12 @@ impl WireStream {
 
     /// Разрешает открытый текст только в рабочем стриме с явным отключением шифрования.
     fn check_plain_send(&self) -> Result<(), DirectSendError> {
-        if self.is_archived {
+        if self.is_archived
+            || self
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
+        {
             return Err(DirectSendError::AccessLost);
         }
         if !matches!(self.encryption, Some(Value::Bool(false))) {
@@ -1981,14 +1933,12 @@ pub(super) fn wire_event(
         // Снимки подключений используют один формат для всех провайдеров. Проверяем его
         // до выбора получателя и перечитываем только данные затронутого раздела.
         let provider = value["payload"]["snapshot"].get("provider");
-        let event = match (wire.object_type.as_str(), provider) {
-            ("external_account", Some(provider)) if provider.as_str() == Some("zulip") => {
-                Event::ExternalAccountsChanged(cursor)
-            }
-            ("external_account", Some(provider)) if provider.as_str() != Some("imap_smtp") => {
-                Event::Checkpoint(cursor)
-            }
-            _ => Event::MailChanged { cursor, change },
+        let event = if wire.object_type == "external_account"
+            && provider.and_then(Value::as_str) != Some("imap_smtp")
+        {
+            Event::Checkpoint(cursor)
+        } else {
+            Event::MailChanged { cursor, change }
         };
         return Ok((event, None));
     }
@@ -2296,7 +2246,10 @@ pub(super) fn wire_event(
         return Err(SourceError::InvalidResponse);
     }
     let canonical = if body.is_key_service() {
-        if payload.source_name.as_deref() != Some("native")
+        if payload
+            .source_name
+            .as_deref()
+            .is_some_and(|source| source != "native")
             || metadata
                 .as_ref()
                 .and_then(|value| value.author_id)
@@ -2417,7 +2370,6 @@ mod tests {
         assert_eq!(parse(good.clone()).unwrap().id, snapshot.public_id);
         for (field, invalid) in [
             ("source_name", json!("zulip")),
-            ("source_name", Value::Null),
             ("poll_state", Value::Null),
             ("poll_state", json!([])),
         ] {
@@ -3056,6 +3008,17 @@ mod tests {
         payload["topic_uuid"] = json!("32908e49-81f4-4c50-8bc3-2bb141038181");
         assert!(
             wire_event(value.clone(), &owner, "epoch")
+                .unwrap()
+                .1
+                .is_some()
+        );
+        let mut source_less = value.clone();
+        source_less["payload"]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_name");
+        assert!(
+            wire_event(source_less, &owner, "epoch")
                 .unwrap()
                 .1
                 .is_some()
