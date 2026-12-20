@@ -32,6 +32,9 @@ struct WorkspaceDirectChatSource: Sendable {
     var restoreChannel: (@Sendable (String) async throws -> Void)? = nil
     var canInviteChannelMember: (@Sendable (String) async throws -> Bool)? = nil
     var addChannelMember: (@Sendable (String, String) async throws -> Void)? = nil
+    var channelDetails: (@Sendable (String) async throws -> MobileChannelDetails)? = nil
+    var setChannelNotifications: (@Sendable (String, MobileChannelNotificationMode) async throws -> Void)? = nil
+    var removeChannelMember: (@Sendable (String, String) async throws -> Void)? = nil
     let history: @Sendable (WorkspaceHistoryRoute) -> WorkspaceHistorySource
 
     /// Связывает выбор и историю с одним профилем UniFFI.
@@ -60,6 +63,9 @@ struct WorkspaceDirectChatSource: Sendable {
             restoreChannel: { try await auth.restoreMobileChannel(owner: owner, generation: generation, channelId: $0) },
             canInviteChannelMember: { try await auth.canInviteMobileChannelMember(owner: owner, generation: generation, channelId: $0) },
             addChannelMember: { try await auth.addMobileChannelMember(owner: owner, generation: generation, channelId: $0, peerId: $1) },
+            channelDetails: { try await auth.mobileChannelDetails(owner: owner, generation: generation, channelId: $0) },
+            setChannelNotifications: { try await auth.setMobileChannelNotifications(owner: owner, generation: generation, channelId: $0, mode: $1) },
+            removeChannelMember: { try await auth.removeMobileChannelMember(owner: owner, generation: generation, channelId: $0, bindingId: $1) },
             history: { .live(auth: auth, owner: owner, route: $0) }
         )
     }
@@ -625,56 +631,129 @@ private struct WorkspaceChannelCatalogScreen: View {
     }
 }
 
-/// Загружает право только для выбранного канала и не открывает приглашение после закрытия.
-private struct WorkspaceChannelDetailsScreen: View {
+/// Показывает сведения обычного канала и выполняет разрешённые действия.
+struct WorkspaceChannelDetailsScreen: View {
     @Environment(\.dismiss) private var dismiss
     let source: WorkspaceDirectChatSource
     let channel: WorkspaceCatalogChannel
-    @State private var loading = true
-    @State private var allowed = false
+    @State private var details: MobileChannelDetails?
     @State private var failure: MobileDirectChatError?
     @State private var attempt = UUID()
-    @State private var active = true
+    @State private var busy = false
     @State private var showingInvite = false
+    @State private var removal: MobileChannelMember?
+    @State private var active = true
+
+    private func title(_ mode: MobileChannelNotificationMode) -> String {
+        switch mode {
+        case .allMessages: String(localized: "All messages")
+        case .mentionsOnly: String(localized: "Mentions only")
+        case .muted: String(localized: "Muted")
+        }
+    }
+
+    /// Переводит известную роль участника для экрана.
+    private func roleTitle(_ role: String) -> String {
+        switch role {
+        case "Guest": String(localized: "Guest")
+        case "Member": String(localized: "Member")
+        case "Moderator": String(localized: "Moderator")
+        case "Administrator": String(localized: "Administrator")
+        case "Owner": String(localized: "Owner")
+        default: String(localized: "Unknown role")
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                if loading { ProgressView() }
-                else if let failure {
-                    Text(failure == .StaleSession ? "This session is no longer available" : failure == .Rejected ? "Channel details are unavailable." : "Couldn’t check invitation permission. Try again.")
-                    if failure == .Unavailable { Button("Try again") { attempt = UUID() } }
-                } else if allowed && source.addChannelMember != nil {
-                    Button("Invite") { showingInvite = true }
-                        .accessibilityIdentifier("channel.invite.\(channel.id)")
-                } else {
-                    Text("You can’t invite people to this channel.")
+                if let failure {
+                    Text(failure == .StaleSession ? "This session is no longer available" : "Couldn’t load channel details. Try again.")
+                    if failure != .StaleSession { Button("Try again") { attempt = UUID() } }
                 }
+                if let details {
+                    if let description = details.description, !description.isEmpty {
+                        Text(verbatim: description)
+                    }
+                    Section("Notifications") {
+                        Picker("Notifications", selection: Binding(
+                            get: { details.notificationMode },
+                            set: { mode in Task { await change { guard let set = source.setChannelNotifications else { throw MobileDirectChatError.Unavailable }; try await set(channel.id, mode) } } }
+                        )) {
+                            ForEach([MobileChannelNotificationMode.allMessages, .mentionsOnly, .muted], id: \.self) { mode in
+                                Text(verbatim: title(mode)).tag(mode)
+                            }
+                        }
+                    }
+                    Section("Members") {
+                        if details.canAddMembers {
+                            Button("Invite") { showingInvite = true }
+                                .accessibilityIdentifier("channel.invite.\(channel.id)")
+                        }
+                        ForEach(details.members, id: \.bindingId) { member in
+                            HStack {
+                                VStack(alignment: .leading) {
+                                    Text(verbatim: member.name ?? member.bindingId)
+                                    Text(verbatim: roleTitle(member.role)).font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if member.canRemove && !member.isSelf {
+                                    Button("Remove", role: .destructive) { removal = member }
+                                }
+                            }
+                        }
+                    }
+                } else if failure == nil { ProgressView() }
             }
-            .navigationTitle(channel.name)
+            .disabled(busy)
+            .navigationTitle(details?.name ?? channel.name)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { active = false; dismiss() } } }
         }
-        .sheet(isPresented: $showingInvite) {
+        .sheet(isPresented: $showingInvite, onDismiss: { attempt = UUID() }) {
             WorkspaceChannelInviteScreen(source: source, channel: channel)
         }
-        .task(id: attempt) {
-            let current = attempt
-            loading = true
-            allowed = false
-            failure = nil
-            do {
-                guard let check = source.canInviteChannelMember else { throw MobileDirectChatError.Unavailable }
-                let result = try await check(channel.id)
-                guard active, current == attempt, !Task.isCancelled else { return }
-                allowed = result
-            } catch {
-                guard active, current == attempt, !Task.isCancelled else { return }
-                failure = error as? MobileDirectChatError ?? .Unavailable
+        .confirmationDialog("Remove this member?", isPresented: Binding(
+            get: { removal != nil }, set: { if !$0 { removal = nil } }
+        ), titleVisibility: .visible, presenting: removal) { member in
+            Button("Remove", role: .destructive) {
+                Task { await change { guard let remove = source.removeChannelMember else { throw MobileDirectChatError.Unavailable }; try await remove(channel.id, member.bindingId) } }
             }
-            loading = false
         }
-        .onDisappear { active = false; showingInvite = false }
+        .task(id: attempt) { await load() }
+        .onDisappear { active = false }
+    }
+
+    /// Перечитывает подтверждённый снимок после открытия и команд.
+    private func load() async {
+        failure = nil
+        do {
+            guard let read = source.channelDetails else { throw MobileDirectChatError.Unavailable }
+            let result = try await read(channel.id)
+            guard active, !Task.isCancelled else { return }
+            details = result
+        } catch {
+            guard active, !Task.isCancelled else { return }
+            details = nil
+            failure = error as? MobileDirectChatError ?? .Unavailable
+        }
+    }
+
+    /// Блокирует повторную команду и обновляет снимок даже при сетевом сбое.
+    private func change(_ operation: () async throws -> Void) async {
+        guard active, !busy else { return }
+        busy = true
+        do {
+            try await operation()
+            guard active else { return }
+            busy = false
+            attempt = UUID()
+        } catch {
+            guard active else { return }
+            busy = false
+            details = nil
+            failure = error as? MobileDirectChatError ?? .Unavailable
+        }
     }
 }
 

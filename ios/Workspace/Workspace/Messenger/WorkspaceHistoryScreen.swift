@@ -4,6 +4,8 @@ import UIKit
 /// Назначение системного стека мессенджера с отдельной историей для каждого маршрута.
 struct WorkspaceHistoryScreen: View {
     @Environment(\.workspaceProfileSource) private var profileSource
+    @Environment(\.workspaceDirectChatSource) private var channelSource
+    @State private var showingChannel = false
     @State private var showingContact = false
 
     let route: WorkspaceHistoryRoute
@@ -19,6 +21,12 @@ struct WorkspaceHistoryScreen: View {
             .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if channelTitle != nil, let channelSource, channelSource.scopeID == route.scopeID,
+                   case .topic = route.conversation {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { showingChannel = true } label: { Label("Channel details", systemImage: "info.circle") }
+                    }
+                }
                 if let profileSource, profileSource.scope == route.scopeID, directStreamID != nil {
                     ToolbarItem(placement: .principal) {
                         Button { showingContact = true } label: {
@@ -29,6 +37,14 @@ struct WorkspaceHistoryScreen: View {
                         }
                         .accessibilityHint("Opens the contact profile")
                     }
+                }
+            }
+            .sheet(isPresented: $showingChannel) {
+                if let channelSource, channelSource.scopeID == route.scopeID,
+                   case let .topic(streamID, topicID) = route.conversation {
+                    WorkspaceChannelDetailsScreen(source: channelSource, channel: .init(
+                        id: streamID.uuidString, name: channelTitle ?? "", archived: false, topicID: topicID.uuidString
+                    ))
                 }
             }
             .sheet(isPresented: $showingContact) {

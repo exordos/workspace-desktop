@@ -16,7 +16,7 @@ use workspace_core::{
     runtime::SourceError,
 };
 
-use crate::{MobileAuth, OwnerContext, history::HistoryServices, mobile_auth::on_worker};
+use crate::{history::HistoryServices, mobile_auth::on_worker, MobileAuth, OwnerContext};
 
 /// Строка выбора сотрудника в текущем проекте.
 #[derive(uniffi::Record)]
@@ -119,6 +119,34 @@ impl From<CatalogError> for MobileDirectChatError {
 #[derive(uniffi::Object)]
 pub struct MobileChannelCreation {
     attempt: ChannelCreation, // Поля и постоянный UUID попытки Core.
+}
+
+/// Режим уведомлений всего канала.
+#[derive(Clone, Copy, uniffi::Enum)]
+pub enum MobileChannelNotificationMode {
+    AllMessages,  // Все сообщения.
+    MentionsOnly, // Только упоминания.
+    Muted,        // Без уведомлений.
+}
+
+/// Подтверждённая привязка участника канала.
+#[derive(uniffi::Record)]
+pub struct MobileChannelMember {
+    pub binding_id: String,   // UUID привязки для удаления.
+    pub name: Option<String>, // Имя из каталога, если известно.
+    pub role: String,         // Роль из Core.
+    pub is_self: bool,        // Текущий пользователь.
+    pub can_remove: bool,     // Разрешено удаление.
+}
+
+/// Сведения обычного канала для мобильного экрана.
+#[derive(uniffi::Record)]
+pub struct MobileChannelDetails {
+    pub name: String,                                     // Название канала.
+    pub description: Option<String>,                      // Описание канала.
+    pub notification_mode: MobileChannelNotificationMode, // Личная настройка.
+    pub can_add_members: bool,                            // Право приглашения.
+    pub members: Vec<MobileChannelMember>,                // Подтверждённые участники.
 }
 
 #[uniffi::export]
@@ -264,6 +292,107 @@ impl MobileAuth {
         .await
     }
 
+    /// Читает сведения обычного канала в текущей сессии.
+    pub async fn mobile_channel_details(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        channel_id: String,
+    ) -> Result<MobileChannelDetails, MobileDirectChatError> {
+        use workspace_core::messenger::details::StreamNotificationMode;
+        let id = Uuid::parse_str(&channel_id).map_err(|_| MobileDirectChatError::Rejected)?;
+        self.run_direct_chat(
+            owner,
+            generation,
+            move |services, owner, generation| async move {
+                let details = services
+                    .source
+                    .sidebar_details(&services.sync, &owner, generation, id)
+                    .await?;
+                let SidebarDetails::Channel(channel) = details.as_ref() else {
+                    return Err(MobileDirectChatError::Rejected);
+                };
+                if channel.direct_peer.is_some() || channel.encrypted {
+                    return Err(MobileDirectChatError::Rejected);
+                }
+                Ok(MobileChannelDetails {
+                    name: channel.name.clone(),
+                    description: channel.description.clone(),
+                    notification_mode: match channel.notification_mode {
+                        StreamNotificationMode::AllMessages => {
+                            MobileChannelNotificationMode::AllMessages
+                        }
+                        StreamNotificationMode::MentionsOnly => {
+                            MobileChannelNotificationMode::MentionsOnly
+                        }
+                        StreamNotificationMode::Muted => MobileChannelNotificationMode::Muted,
+                    },
+                    can_add_members: channel.can_add_members,
+                    members: channel
+                        .members
+                        .iter()
+                        .map(|member| MobileChannelMember {
+                            binding_id: member.binding_id.to_string(),
+                            name: member
+                                .profile
+                                .as_ref()
+                                .map(|profile| profile.display_name.clone()),
+                            role: format!("{:?}", member.role),
+                            is_self: member.is_self,
+                            can_remove: member.can_remove,
+                        })
+                        .collect(),
+                })
+            },
+        )
+        .await
+    }
+
+    /// Меняет уведомления обычного канала через Core.
+    pub async fn set_mobile_channel_notifications(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        channel_id: String,
+        mode: MobileChannelNotificationMode,
+    ) -> Result<(), MobileDirectChatError> {
+        use workspace_core::messenger::details::StreamNotificationMode;
+        let id = Uuid::parse_str(&channel_id).map_err(|_| MobileDirectChatError::Rejected)?;
+        self.run_direct_chat(owner, generation, move |services, owner, generation| async move {
+            let details = services.source.sidebar_details(&services.sync, &owner, generation, id).await?;
+            if !matches!(details.as_ref(), SidebarDetails::Channel(c) if c.direct_peer.is_none() && !c.encrypted) {
+                return Err(MobileDirectChatError::Rejected);
+            }
+            let mode = match mode {
+                MobileChannelNotificationMode::AllMessages => StreamNotificationMode::AllMessages,
+                MobileChannelNotificationMode::MentionsOnly => StreamNotificationMode::MentionsOnly,
+                MobileChannelNotificationMode::Muted => StreamNotificationMode::Muted,
+            };
+            services.source.update_sidebar_notifications(&services.sync, &owner, generation, id, mode).await?;
+            Ok(())
+        }).await
+    }
+
+    /// Удаляет чужую привязку после проверки типа канала и права Core.
+    pub async fn remove_mobile_channel_member(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        channel_id: String,
+        binding_id: String,
+    ) -> Result<(), MobileDirectChatError> {
+        let id = Uuid::parse_str(&channel_id).map_err(|_| MobileDirectChatError::Rejected)?;
+        let binding = Uuid::parse_str(&binding_id).map_err(|_| MobileDirectChatError::Rejected)?;
+        self.run_direct_chat(owner, generation, move |services, owner, generation| async move {
+            let details = services.source.sidebar_details(&services.sync, &owner, generation, id).await?;
+            if !matches!(details.as_ref(), SidebarDetails::Channel(c) if c.direct_peer.is_none() && !c.encrypted && c.members.iter().any(|m| m.binding_id == binding && !m.is_self && m.can_remove)) {
+                return Err(MobileDirectChatError::Rejected);
+            }
+            services.source.remove_sidebar_member(&services.sync, &owner, generation, id, binding).await?;
+            Ok(())
+        }).await
+    }
+
     /// Читает право приглашения для активного обычного нативного канала.
     pub async fn can_invite_mobile_channel_member(
         &self,
@@ -358,8 +487,8 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
         operation: impl FnOnce(HistoryServices, CoreOwnerContext, SessionGeneration) -> F
-        + Send
-        + 'static,
+            + Send
+            + 'static,
     ) -> Result<T, MobileDirectChatError>
     where
         T: Send + 'static,
