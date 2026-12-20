@@ -200,6 +200,23 @@ final class WorkspaceTextComposerTests: XCTestCase {
         XCTAssertEqual(model.draft, "Current answer")
     }
 
+    func testRepeatingWholeReplyKeepsLegacyDraftUntilDistinctQuote() {
+        let model = readyComposer()
+        model.selectReply("first")
+        model.edit("Current answer")
+        model.addQuote("first")
+        XCTAssertEqual(model.replySource, "first")
+        XCTAssertEqual(model.draft, "Current answer")
+        XCTAssertTrue(model.quoteTabs.isEmpty)
+        XCTAssertNil(model.activeQuote)
+
+        model.addQuote("first", fragment: "part")
+        XCTAssertEqual(model.quoteTabs.count, 2)
+        XCTAssertNil(model.quoteTabs[0].fragment)
+        XCTAssertEqual(model.quoteTabs[0].answer, "Current answer")
+        XCTAssertEqual(model.quoteTabs[1].fragment, "part")
+    }
+
     private func readyComposer() -> WorkspaceTextComposerModel {
         let model = WorkspaceTextComposerModel(route: route())
         model.updateAvailability(.ready)

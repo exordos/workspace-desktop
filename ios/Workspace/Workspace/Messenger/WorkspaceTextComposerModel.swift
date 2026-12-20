@@ -267,6 +267,8 @@ final class WorkspaceTextComposerModel {
     /// Добавляет целый оригинал или выделенный фрагмент к текущему ответу.
     func addQuote(_ source: String, fragment: String? = nil) {
         guard !isInvalidated, !isSubmitting, availability == .ready else { return }
+        // Повторный выбор целого ответа оставляет прежний формат черновика.
+        if quoteTabs.isEmpty, fragment == nil, replySource == source { return }
         if quoteTabs.isEmpty, let replySource {
             let id = UUID().uuidString
             quoteTabs = [MobileQuoteTab(id: id, messageId: replySource, fragment: nil, answer: draft, creation: 0)]
