@@ -58,7 +58,28 @@ extension WorkspaceHistorySource {
             } else {
                 openQuote = nil
             }
-            return WorkspaceHistorySubscription(
+            let draft = FixtureQuoteDraftStore()
+            let textDraft: WorkspaceTextDraftSource? = bubbles ? .init(
+                load: { completion in
+                    let value = draft.read()
+                    Task { @MainActor in completion(.success(value)) }
+                },
+                save: { text, source, completion in
+                    let version = draft.saveText(text, source: source)
+                    Task { @MainActor in completion(.success(version)) }
+                },
+                send: { text, _, _ in try await fixture.sendText(text) },
+                loadQuotes: { draft.readQuotes() },
+                saveQuotes: { quotes, completion in
+                    let version = draft.saveQuotes(quotes)
+                    Task { @MainActor in completion(.success(version)) }
+                },
+                sendQuotes: { quotes in
+                    let text = quotes.tabs.map { $0.answer }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    return try await fixture.sendText(text)
+                }
+            ) : nil
+            var subscription = WorkspaceHistorySubscription(
                 next: {
                     var iterator = fixture.feed.stream.makeAsyncIterator()
                     return await iterator.next()
@@ -67,6 +88,7 @@ extension WorkspaceHistorySource {
                 loadOlder: { await fixture.loadOlder() },
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
+                textDraft: textDraft,
                 openQuoteSource: openQuote,
                 reactionParticipantName: { id in
                     ["fixture-peer-a": "Alex Morgan", "fixture-peer-b": "Taylor Chen"][id]
@@ -77,8 +99,66 @@ extension WorkspaceHistorySource {
                     try await fixture.preview(target)
                 }) : nil,
                 editText: { try await fixture.editText(id: $0, expectedBody: $1, expectedUpdatedAt: $2, text: $3) },
+                mentionPeople: {
+                    guard bubbles else { return [] }
+                    return [
+                        WorkspaceMentionPerson(id: "11111111-1111-4111-8111-111111111111", name: "Alex Morgan", email: nil),
+                        WorkspaceMentionPerson(id: "22222222-2222-4222-8222-222222222222", name: "Анна Волкова", email: nil)
+                    ]
+                },
                 deleteMessage: { try await fixture.deleteMessage(id: $0) }
             )
+            if bubbles {
+                subscription.confirmFirstUnread = { token in await fixture.finishPosition(token, cancel: false) }
+                subscription.cancelFirstUnread = { token in await fixture.finishPosition(token, cancel: true) }
+                subscription.forward = WorkspaceForwardSource(
+                    load: {
+                        [MobileForwardChat(id: "fixture-destination", title: "Fixture recipient", direct: true, email: nil, topics: [])]
+                    },
+                    send: { ids, chat, topic in try await fixture.forward(ids, chat: chat, topic: topic) },
+                    sendFragment: { id, fragment, chat, topic in
+                        try await fixture.forwardFragment(id, fragment: fragment, chat: chat, topic: topic)
+                    }
+                )
+                subscription.openQuotePosition = { id, quoted in try await fixture.quotePosition(id, quoted: quoted) }
+            }
+            return subscription
+        }
+    }
+}
+
+/// Хранит синтетический черновик фикстуры между действиями редактора.
+private final class FixtureQuoteDraftStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var version: UInt64 = 0
+    private var text: MobileTextDraft?
+    private var quotes: MobileQuoteDraft?
+
+    /// Возвращает текущий текст фикстуры.
+    func read() -> MobileTextDraft? { lock.withLock { text } }
+
+    /// Возвращает вкладки фикстуры.
+    func readQuotes() -> MobileQuoteDraft? { lock.withLock { quotes } }
+
+    /// Сохраняет обычный ввод.
+    func saveText(_ markdown: String, source: String?) -> MobileTextDraftVersion {
+        lock.withLock {
+            version += 1
+            let current = MobileTextDraftVersion(id: "fixture-draft", version: version)
+            text = MobileTextDraft(markdown: markdown, version: current, replySource: source)
+            quotes = nil
+            return current
+        }
+    }
+
+    /// Сохраняет вкладки в памяти фикстуры.
+    func saveQuotes(_ value: MobileQuoteDraft) -> MobileTextDraftVersion {
+        lock.withLock {
+            version += 1
+            let current = MobileTextDraftVersion(id: "fixture-draft", version: version)
+            quotes = value
+            text = MobileTextDraft(markdown: "", version: current, replySource: nil)
+            return current
         }
     }
 }
@@ -134,6 +214,8 @@ private actor HistoryFixtureFeed {
     private let receivedAttachments: Bool
     private let bubbles: Bool
     private var hasOlderPage = true
+    private var position: WorkspaceFirstUnreadPosition?
+    private var previousPage = true
     private var status: WorkspaceHistorySnapshot.Status = .loading
     private var outgoing: [WorkspaceHistoryRow] = []
     private var changedRows: [String: WorkspaceHistoryRow] = [:]
@@ -275,8 +357,57 @@ private actor HistoryFixtureFeed {
         publish(status: status)
     }
 
+    /// Записывает одну синтетическую отправку только для строк текущего окна.
+    func forward(_ ids: [String], chat: String, topic: String?) throws {
+        guard bubbles, status == .ready, chat == "fixture-destination", topic == nil,
+              !ids.isEmpty, Set(ids).count == ids.count,
+              ids.allSatisfy({ id in visibleRows.contains { $0.id == id && $0.forwardable } }) else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        outgoing.append(.init(id: UUID().uuidString, body: "Forwarded \(ids.count) messages: \(ids.joined(separator: ", "))",
+                              sentAt: Date(), direction: .outgoing, delivery: .confirmed))
+        publish(status: status)
+    }
+
+    /// Показывает только выделенный текст разрешённой синтетической строки.
+    func forwardFragment(_ id: String, fragment: String, chat: String, topic: String?) throws {
+        guard bubbles, status == .ready, chat == "fixture-destination", topic == nil,
+              let row = visibleRows.first(where: { $0.id == id && $0.forwardable }),
+              !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              row.body.contains(fragment) else { throw WorkspaceMessageActionFailure.unavailable }
+        outgoing.append(.init(id: UUID().uuidString, body: fragment, sentAt: Date(),
+                              direction: .outgoing, delivery: .confirmed))
+        publish(status: status)
+    }
+
+    /// Открывает старую страницу только для известной цитаты.
+    func quotePosition(_ id: String, quoted: String) throws -> String? {
+        guard bubbles, status == .ready, position == nil,
+              id == "fixture-message-5", quoted == "bubble-quote-older",
+              visibleRows.contains(where: { $0.id == quoted }) else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        previousPage = hasOlderPage
+        hasOlderPage = false
+        position = .init(token: 1, messageID: id)
+        publish(status: status)
+        return id
+    }
+
+    /// Подтверждает переход или возвращает прежнее окно.
+    func finishPosition(_ token: UInt64, cancel: Bool) {
+        guard position?.token == token else { return }
+        if cancel { hasOlderPage = previousPage }
+        position = nil
+        publish(status: status)
+    }
+
     /// Открывает только известную ссылку внутри синтетической истории.
     func openQuote(_ id: String, quotedID: String?) throws -> WorkspaceHistoryRow {
+        if bubbles, status == .ready, id == "fixture-message-5", quotedID == "bubble-quote-older",
+           visibleRows.contains(where: { $0.id == "bubble-quote-older" }) {
+            return .init(id: id, body: "Example message 5", sentAt: nil, direction: .outgoing, delivery: .confirmed, replyTopic: "fixture-topic")
+        }
         guard bubbles, status == .ready, id == "fixture-message-40", quotedID == "bubble-quote",
               visibleRows.contains(where: { $0.id == "bubble-quote" }),
               let row = visibleRows.first(where: { $0.id == id }) else {
@@ -337,6 +468,8 @@ private actor HistoryFixtureFeed {
                   ]),
             .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed),
             .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
+            .init(id: "bubble-quote-older", body: "An earlier note.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed, replyTopic: "fixture-topic",
+                  quote: .init(sourceID: "fixture-message-5", author: "Alex Morgan", fragment: "Example message 5", answer: "An earlier note.")),
             .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
                   quoteBlocks: [.text("First:"), .quote(sourceID: "first", author: "Alex Morgan", fragment: "A saved fragment"), .text("And another:"), .quote(sourceID: "second", author: "Taylor Chen", fragment: "Another saved fragment"), .text("A document is attached.")],
                   receivedAttachments: [attachment]),
@@ -382,14 +515,21 @@ private actor HistoryFixtureFeed {
         let videoRows: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-received-video")
             ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed, receivedAttachments: [Self.video])]
             : []
-        visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
+        visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { row in
+            var result = changedRows[row.id] ?? row
+            if bubbles && ["bubble-short", "bubble-long", "fixture-message-39"].contains(row.id) {
+                result.forwardable = true
+            }
+            return result
+        }
         feed.continuation.yield(.init(
             route: route,
             status: status,
             older: hasMessages && hasOlderPage ? .available : .end,
             composer: status == .ready ? .ready : .checking,
             rows: visibleRows,
-            replyTopic: bubbles ? "fixture-topic" : nil
+            replyTopic: bubbles ? "fixture-topic" : nil,
+            firstUnreadPosition: position
         ))
     }
 }

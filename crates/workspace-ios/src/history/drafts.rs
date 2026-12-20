@@ -73,7 +73,9 @@ impl MobileHistorySubscription {
                 .is_some_and(|draft| {
                     previous.is_some_and(|version| {
                         version.id == draft.id && version.version == draft.version
-                    }) && single_whole_reply(&draft).is_some_and(|reply| reply.message_id == source)
+                    }) && draft.replies.as_ref().is_some_and(|replies| {
+                        replies.tabs.iter().any(|reply| reply.message_id == source)
+                    })
                 })
         };
         if target.supports_reply() && (shown || persisted()) {
@@ -203,5 +205,223 @@ impl MobileHistorySubscription {
             })
             .transpose()?;
         self.request_send(markdown, Vec::new(), draft, source).await
+    }
+}
+
+/// Вкладка обычной цитаты, сохранённая вместе с текстом.
+#[derive(uniffi::Record, Clone)]
+pub struct MobileQuoteTab {
+    pub id: String,               // Постоянный UUID вкладки.
+    pub message_id: String,       // UUID оригинала.
+    pub fragment: Option<String>, // Выделение из оригинала.
+    pub answer: String,           // Ввод вкладки.
+    pub creation: u64,            // Порядок создания вкладки.
+}
+
+/// Полный снимок вкладок редактора.
+#[derive(uniffi::Record, Clone)]
+pub struct MobileQuoteDraft {
+    pub active: String,            // UUID активной вкладки.
+    pub tabs: Vec<MobileQuoteTab>, // Вкладки в порядке отправки.
+}
+
+impl TryFrom<MobileQuoteDraft> for workspace_core::storage::DraftReplies {
+    type Error = MobileHistoryError;
+    /// Проверяет UUID до передачи снимка в Core.
+    fn try_from(value: MobileQuoteDraft) -> Result<Self, Self::Error> {
+        let parse = |id: String| {
+            id.parse()
+                .map_err(|_| MobileHistoryError::MessageUnavailable)
+        };
+        Ok(Self {
+            active: parse(value.active)?,
+            tabs: value
+                .tabs
+                .into_iter()
+                .map(|tab| {
+                    Ok(workspace_core::storage::DraftReply {
+                        id: parse(tab.id)?,
+                        message_id: parse(tab.message_id)?,
+                        fragment: tab.fragment,
+                        answer: tab.answer,
+                        creation: tab.creation,
+                    })
+                })
+                .collect::<Result<_, MobileHistoryError>>()?,
+        })
+    }
+}
+
+#[uniffi::export]
+impl MobileHistorySubscription {
+    /// Восстанавливает вкладки обычного мобильного черновика.
+    pub fn read_quote_draft(
+        &self,
+        expected: Option<MobileTextDraftVersion>,
+    ) -> Result<Option<MobileQuoteDraft>, MobileHistoryError> {
+        let expected = expected.map(TryInto::try_into).transpose()?;
+        self.with_draft_target(|target| {
+            let draft = self
+                .services
+                .sync
+                .read_current_text_draft(target)
+                .map_err(|_| MobileHistoryError::QueueWriteFailed)?;
+            if draft.as_ref().map(|draft| (draft.id, draft.version))
+                != expected.map(|version: workspace_core::storage::DraftVersion| {
+                    (version.id, version.version)
+                })
+            {
+                return Err(MobileHistoryError::QueueWriteFailed);
+            }
+            Ok(draft
+                .and_then(|draft| draft.replies)
+                .map(|replies| MobileQuoteDraft {
+                    active: replies.active.to_string(),
+                    tabs: replies
+                        .tabs
+                        .into_iter()
+                        .map(|tab| MobileQuoteTab {
+                            id: tab.id.to_string(),
+                            message_id: tab.message_id.to_string(),
+                            fragment: tab.fragment,
+                            answer: tab.answer,
+                            creation: tab.creation,
+                        })
+                        .collect(),
+                }))
+        })
+    }
+
+    /// Сохраняет вкладки после проверки оригиналов в текущей теме.
+    pub fn save_quote_draft(
+        &self,
+        draft: MobileQuoteDraft,
+        previous: Option<MobileTextDraftVersion>,
+    ) -> Result<MobileTextDraftVersion, MobileHistoryError> {
+        let previous = previous.map(TryInto::try_into).transpose()?;
+        let replies: workspace_core::storage::DraftReplies = draft.try_into()?;
+        self.with_draft_target(|target| {
+            for tab in &replies.tabs {
+                self.check_draft_reply_source(target, previous, tab.message_id)?;
+            }
+            self.services
+                .sync
+                .save_current_reply_draft(target, previous, String::new(), Some(replies))
+                .map(Into::into)
+                .map_err(|_| MobileHistoryError::QueueWriteFailed)
+        })
+    }
+
+    /// Проверяет все оригиналы и передаёт их снимок очереди.
+    pub async fn send_quote_draft(
+        &self,
+        draft: MobileQuoteDraft,
+        version: Option<MobileTextDraftVersion>,
+    ) -> Result<String, MobileHistoryError> {
+        let replies: workspace_core::storage::DraftReplies = draft.try_into()?;
+        let version = version.map(TryInto::try_into).transpose()?;
+        let target = self
+            .services
+            .source
+            .resolve_current_plain_send(
+                &self.services.sync,
+                &self.address.owner,
+                self.address.generation,
+                self.address.scope,
+            )
+            .await
+            .map_err(|_| MobileHistoryError::ComposerUnavailable)?;
+        let mut sources = Vec::new();
+        let mut authors = Vec::new();
+        for tab in &replies.tabs {
+            let source = if let Some(fragment) = &tab.fragment {
+                self.services
+                    .source
+                    .verify_fragment_reply(
+                        &self.services.sync,
+                        &self.address.owner,
+                        self.address.generation,
+                        target.history_scope(),
+                        tab.message_id,
+                        fragment.clone(),
+                    )
+                    .await
+            } else {
+                self.services
+                    .source
+                    .verify_plain_reply(
+                        &self.services.sync,
+                        &self.address.owner,
+                        self.address.generation,
+                        target.history_scope(),
+                        tab.message_id,
+                    )
+                    .await
+            }
+            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+            let name = if let Some(id) = source.author_id() {
+                self.services
+                    .source
+                    .reference_user_profile(
+                        &self.services.sync,
+                        &self.address.owner,
+                        self.address.generation,
+                        id,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|profile| profile.display_name)
+                    .filter(|name| !name.trim().is_empty())
+            } else {
+                None
+            };
+            authors.push(name.unwrap_or_else(|| {
+                if source.is_own_message() {
+                    "You"
+                } else {
+                    "Participant"
+                }
+                .to_owned()
+            }));
+            sources.push(source);
+        }
+        let composer = self.composer.lock().unwrap();
+        if composer.closed
+            || !self.address.visible(&self.auth)
+            || !composer
+                .target
+                .as_ref()
+                .is_some_and(|frozen| target.same_destination(frozen))
+        {
+            return Err(MobileHistoryError::DraftDestinationChanged);
+        }
+        // Текст вкладок входит в ответ в том же порядке, что и цитаты.
+        let answer = replies
+            .tabs
+            .iter()
+            .map(|tab| tab.answer.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.services
+            .sync
+            .prepare_current_quoted_reply(
+                &target,
+                answer,
+                &sources,
+                &authors,
+                version.map(|version| (version, &replies)),
+            )
+            .map(|saved| saved.public_id.to_string())
+            .map_err(|error| match error {
+                workspace_core::sync::PrepareSendError::OpenQuoteCodeFence => {
+                    MobileHistoryError::OpenQuoteCodeFence
+                }
+                workspace_core::sync::PrepareSendError::InvalidText => {
+                    MobileHistoryError::InvalidMessage
+                }
+                _ => MobileHistoryError::QueueWriteFailed,
+            })
     }
 }

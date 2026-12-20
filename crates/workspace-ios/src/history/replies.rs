@@ -95,7 +95,7 @@ impl Worker {
     }
 
     /// Для принятой цитаты берёт фактическую тему её строки, для поля — подтверждённую тему отправки.
-    fn quote_scope(
+    pub(super) fn quote_scope(
         &self,
         source_id: &str,
         quoted_id: Option<&str>,

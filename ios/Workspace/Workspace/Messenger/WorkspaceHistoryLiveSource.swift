@@ -59,6 +59,12 @@ extension WorkspaceHistorySource {
                         } catch let error as MobileHistoryError {
                             throw WorkspaceTextComposerFailure(mobile: error)
                         }
+                    },
+                    loadQuotes: { try await draftIO.loadQuotes() },
+                    saveQuotes: { draftIO.saveQuotes($0, $1) },
+                    sendQuotes: { quotes in
+                        do { return try await draftIO.sendQuotes(quotes) }
+                        catch let error as MobileHistoryError { throw WorkspaceTextComposerFailure(mobile: error) }
                     }
                 ),
                 reportVisibleRows: { history.reportVisibleRows(messageIds: $0) },
@@ -68,11 +74,13 @@ extension WorkspaceHistorySource {
                 cancelFirstUnread: { try await history.cancelFirstUnreadPosition(token: $0) },
                 forward: .init(
                     load: { try history.forwardChats() },
-                    send: { try await history.forwardMessage(messageId: $0, chatId: $1, topicId: $2) }
+                    send: { try await history.forwardMessages(messageIds: $0, chatId: $1, topicId: $2) },
+                    sendFragment: { try await history.forwardFragment(messageId: $0, fragment: $1, chatId: $2, topicId: $3) }
                 ),
                 openQuoteSource: { id, quotedID in
                     .init(mobile: try await history.openQuoteSource(sourceId: id, quotedId: quotedID))
                 },
+                openQuotePosition: { try await history.openQuotePosition(sourceId: $0, quotedId: $1) },
                 reactionParticipantName: { await history.reactionParticipantName(userId: $0) },
                 toggleReaction: { id, emoji in
                     do {
@@ -168,6 +176,16 @@ extension WorkspaceHistorySource {
                 },
                 copyLink: { id in
                     try await history.copyLink(messageId: id)
+                },
+                mentionPeople: {
+                    let peers: [MobileDirectChatPeer]
+                    switch route.conversation {
+                    case let .topic(streamID, _):
+                        peers = try await auth.mobileMentionChannelPeople(owner: owner, generation: route.scopeID.generation, channelId: streamID.uuidString)
+                    case .direct, .directMention:
+                        peers = try await auth.loadDirectChatPeers(owner: owner, generation: route.scopeID.generation)
+                    }
+                    return peers.map { WorkspaceMentionPerson(id: $0.id, name: $0.displayName, email: $0.email) }
                 },
                 deleteMessage: { id in
                     do {
@@ -302,7 +320,7 @@ private extension WorkspaceMessageActionFailure {
         case .ActionUnconfirmed: .unconfirmed
         case .ActionBusy, .ActionFailed, .QueueWriteFailed: .failed
         case .InvalidChat, .InvalidTopic, .ConversationUnavailable, .SessionUnavailable,
-             .WorkerUnavailable, .Closed, .InvalidMessage, .ComposerUnavailable,
+             .WorkerUnavailable, .Closed, .InvalidMessage, .OpenQuoteCodeFence, .ComposerUnavailable,
              .MessageUnavailable, .EditUnavailable, .DeleteForbidden, .DraftDestinationChanged: .unavailable
         }
     }
@@ -313,6 +331,7 @@ private extension WorkspaceTextComposerFailure {
     init(mobile: MobileHistoryError) {
         self = switch mobile {
         case .InvalidMessage: .invalidMessage
+        case .OpenQuoteCodeFence: .openQuoteCodeFence
         case .MessageUnavailable: .quoteUnavailable
         case .DraftDestinationChanged: .draftDestinationChanged
         case .QueueWriteFailed: .queueWriteFailed

@@ -101,6 +101,9 @@ private struct WorkspaceHistoryContent: View {
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
     @State private var messageMenu: WorkspaceMessageMenuSelection?
+    @State private var fragmentRow: WorkspaceHistoryRow?
+    @State private var forwardingFragment = false
+    @State private var pendingFragmentForward: (id: String, body: String, fragment: String)?
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
@@ -135,6 +138,8 @@ private struct WorkspaceHistoryContent: View {
             showingFiles = false
             showingProtectedKeys = false
             forwardRequest = nil
+            pendingFragmentForward = nil
+            fragmentRow = nil
             clearSelection()
             deleteConfirmation = nil
             messageMenu = nil
@@ -151,6 +156,9 @@ private struct WorkspaceHistoryContent: View {
             clipboardActive = active
             clipboardEpoch = UUID()
             if !active {
+                pendingFragmentForward = nil
+                fragmentRow = nil
+                forwardRequest = nil
                 model.closeQuoteSource()
                 model.composer.clearProtectedInput()
                 keyRequestID = nil
@@ -347,6 +355,17 @@ private struct WorkspaceHistoryContent: View {
                 WorkspaceHistoryFilesScreen(route: model.routeForFiles, source: source)
             }
         }
+        .sheet(item: $fragmentRow, onDismiss: finishFragmentForward) { row in
+            WorkspaceQuoteFragmentPicker(text: row.body, forwarding: forwardingFragment) { fragment in
+                guard appeared, activeTab, scenePhase == .active else { return }
+                if forwardingFragment {
+                    pendingFragmentForward = (row.id, row.body, fragment)
+                    fragmentRow = nil
+                } else {
+                    model.replyFragment(to: row, fragment: fragment)
+                }
+            }
+        }
         .sheet(isPresented: $showingReactionPicker, onDismiss: { reactionPickerActions = nil }) {
             WorkspaceReactionPicker { emoji in
                 if let request = reactionPickerActions?.toggle(emoji) { perform(request) }
@@ -435,6 +454,17 @@ private struct WorkspaceHistoryContent: View {
         .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
     }
 
+    /// Открывает адресата после закрытия выделения, если исходная строка ещё доступна.
+    private func finishFragmentForward() {
+        defer { pendingFragmentForward = nil }
+        guard let pending = pendingFragmentForward, appeared, activeTab, scenePhase == .active,
+              let row = model.rows.first(where: { $0.id == pending.id && $0.body == pending.body }),
+              !pending.fragment.isEmpty, row.body.contains(pending.fragment),
+              var request = model.forwardRequest(for: [row.id]), request.source.sendFragment != nil else { return }
+        request.fragment = pending.fragment
+        forwardRequest = request
+    }
+
     /// Проверяет права для текущего набора сообщений на активном экране.
     private var forwardAvailable: Bool {
         guard let request = forwardRequest, appeared, activeTab, scenePhase == .active else { return false }
@@ -520,10 +550,12 @@ private struct WorkspaceHistoryContent: View {
                 WorkspaceHistoryTimeline(
                     rows: activeTab && scenePhase == .active ? model.displayRows : model.rows.filter { $0.protection == .plain },
                     position: model.firstUnreadPosition,
+                    quoteJump: model.quoteJump,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
                     canLoadOlder: model.status == .ready && command == nil,
                     loadOlder: model.loadOlder,
+                    reactionNames: { row, emoji, publish in await model.reactionNames(rowID: row, emojiID: emoji, publish: publish) },
                     actions: model.actions(for:),
                     authorName: { id in
                         switch model.routeForFiles.conversation {
@@ -538,7 +570,12 @@ private struct WorkspaceHistoryContent: View {
                               model.actions(for: row) == actions else { return }
                         messageMenu = WorkspaceMessageMenuSelection(
                             row: row, actions: actions, bubbleFrame: frame, preview: preview,
-                            showsTail: showsTail, reply: reply, forward: forward
+                            showsTail: showsTail, reply: reply,
+                            fragment: reply == nil ? nil : { forwardingFragment = false; fragmentRow = row },
+                            forwardFragment: model.canForward(row.id) && !row.body.isEmpty
+                                && model.forwardRequest(for: [row.id])?.source.sendFragment != nil
+                                ? { forwardingFragment = true; fragmentRow = row } : nil,
+                            forward: forward
                         )
                     },
                     openQuote: openQuote,
@@ -844,10 +881,12 @@ private struct WorkspaceTopicHistoryHeader: View {
 private struct WorkspaceHistoryTimeline: View {
     let rows: [WorkspaceHistoryRow]
     let position: WorkspaceFirstUnreadPosition?
+    let quoteJump: WorkspaceQuoteJump?
     let older: WorkspaceHistorySnapshot.Older
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
     let loadOlder: () -> Void
+    let reactionNames: (String, String, @MainActor (String, String) -> Void) async -> Void
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let authorName: (String) -> String?
     let pendingActions: Set<WorkspaceMessageActions.Request>
@@ -871,6 +910,8 @@ private struct WorkspaceHistoryTimeline: View {
     let reportVisibility: (Set<String>) -> Void
     let reportScroll: (CGFloat) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var highlightedID: String?
     @Namespace private var viewport
     @State private var frames: [String: CGRect] = [:]
     @State private var framesFirstID: String?
@@ -899,6 +940,7 @@ private struct WorkspaceHistoryTimeline: View {
                             showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
+                            reactionNames: { emoji, publish in await reactionNames(row.id, emoji, publish) },
                             pendingActions: pendingActions,
                             perform: perform,
                             openMessageMenu: { frame, showsTail, preview in
@@ -926,6 +968,14 @@ private struct WorkspaceHistoryTimeline: View {
                             thumbnailEnabled: visibleIDs.contains(row.id),
                             openAttachment: openAttachment
                             )
+                            .overlay {
+                                if highlightedID == row.id {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(WorkspaceColors.Chat.accent.opacity(0.20))
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
                             .allowsHitTesting(selectedMessages == nil)
                             .padding(.leading, incoming ? 36 : 0)
                         }
@@ -954,6 +1004,30 @@ private struct WorkspaceHistoryTimeline: View {
                 if let position {
                     await Task.yield()
                     scroll.scrollTo(position.messageID, anchor: .center)
+                }
+            }
+            .task(id: quoteJump.map { jump in
+                "\(jump.token)-\(rows.contains { $0.id == jump.messageID })"
+            }) {
+                highlightedID = nil
+                guard let quoteJump else { return }
+                await Task.yield()
+                guard !Task.isCancelled, rows.contains(where: { $0.id == quoteJump.messageID }) else { return }
+                if quoteJump.shouldScroll {
+                    scroll.scrollTo(quoteJump.messageID, anchor: .center)
+                }
+                if reduceMotion {
+                    highlightedID = quoteJump.messageID
+                } else {
+                    withAnimation(.easeIn(duration: 0.15)) { highlightedID = quoteJump.messageID }
+                }
+                do {
+                    try await Task.sleep(for: .seconds(1.2))
+                } catch { return }
+                if reduceMotion {
+                    highlightedID = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.25)) { highlightedID = nil }
                 }
             }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
@@ -1063,6 +1137,7 @@ private struct WorkspaceHistoryBubble: View {
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
+    let reactionNames: (String, @MainActor (String, String) -> Void) async -> Void
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (CGRect, Bool, AnyView) -> Void
@@ -1097,7 +1172,7 @@ private struct WorkspaceHistoryBubble: View {
                 bubble()
             }
             if let actions, !actions.reactions.isEmpty {
-                WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform)
+                WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform, loadNames: reactionNames)
                     .padding(.top, 4)
             }
         }
@@ -1388,6 +1463,8 @@ private struct WorkspaceMessageMenuSelection: Identifiable {
     let preview: AnyView
     let showsTail: Bool
     let reply: (() -> Void)?
+    let fragment: (() -> Void)?
+    let forwardFragment: (() -> Void)?
     let forward: (() -> Void)?
 }
 
@@ -1415,7 +1492,8 @@ private struct WorkspaceMessageActionsOverlay: View {
 
     private var rowCount: Int {
         [selection.reply != nil, selection.actions.editRequest != nil, copyText != nil, selection.actions.canCopyLink,
-         selection.forward != nil, selection.actions.deleteRequest != nil].filter { $0 }.count + 1
+         selection.forward != nil, selection.forwardFragment != nil, selection.fragment != nil,
+         selection.actions.deleteRequest != nil].filter { $0 }.count + 1
     }
 
     private var menuHeight: CGFloat { (hasReactions ? 44 : 0) + CGFloat(rowCount) * menuRowHeight }
@@ -1480,6 +1558,9 @@ private struct WorkspaceMessageActionsOverlay: View {
             if let reply = selection.reply {
                 row("Reply with quote", icon: "arrowshape.turn.up.left", id: "workspace.history.reply", action: reply)
             }
+            if let fragment = selection.fragment {
+                row("Quote selected text", icon: "text.quote", id: "workspace.history.quote-fragment", action: fragment)
+            }
             if let request = selection.actions.editRequest {
                 row("Edit", icon: "pencil", id: "workspace.history.edit") { perform(request) }
                     .disabled(pending.contains(request))
@@ -1492,6 +1573,9 @@ private struct WorkspaceMessageActionsOverlay: View {
             if selection.actions.canCopyLink {
                 let request = WorkspaceMessageActions.Request(target: selection.actions.target, action: .copyLink)
                 row("Copy link", icon: "link", id: "workspace.history.copy-link") { perform(request) }
+            }
+            if let forwardFragment = selection.forwardFragment {
+                row("Forward selected text", icon: "text.quote", id: "workspace.history.forward-fragment", action: forwardFragment)
             }
             if let forward = selection.forward {
                 row("Forward", icon: "arrowshape.turn.up.right", id: "workspace.history.forward", action: forward)
@@ -1890,5 +1974,69 @@ private struct WorkspaceProtectedKeysScreen: View {
     private func run(_ action: WorkspaceProtectedChatAction) {
         confirmation = nil
         Task { await model.performProtected(action) }
+    }
+}
+
+
+/// Позволяет выделить точный фрагмент обычного сообщения.
+private struct WorkspaceQuoteFragmentPicker: View {
+    let text: String
+    var forwarding = false
+    let choose: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var selection = NSRange(location: 0, length: 0)
+
+    var body: some View {
+        NavigationStack {
+            WorkspaceQuoteSelectionText(text: text, selection: $selection)
+                .padding()
+                .navigationTitle(forwarding ? "Forward selected text" : "Quote selected text")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button(forwarding ? "Forward" : "Quote") {
+                            let value = text as NSString
+                            guard NSMaxRange(selection) <= value.length else { return }
+                            choose(value.substring(with: selection))
+                            dismiss()
+                        }.disabled(selection.length == 0)
+                    }
+                }
+        }
+    }
+}
+
+/// Системное выделение текста без изменения оригинала.
+private struct WorkspaceQuoteSelectionText: UIViewRepresentable {
+    let text: String
+    @Binding var selection: NSRange
+
+    /// Создаёт доступное для выделения поле.
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isSelectable = true
+        view.font = .preferredFont(forTextStyle: .body)
+        view.text = text
+        view.delegate = context.coordinator
+        return view
+    }
+
+    /// Обновляет привязку выделения.
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    /// Передаёт изменения выделения в экран.
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Получает изменения системного выделения.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: WorkspaceQuoteSelectionText
+        /// Связывает делегат с текущим экраном.
+        init(_ parent: WorkspaceQuoteSelectionText) { self.parent = parent }
+        /// Передаёт диапазон в экран.
+        func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
     }
 }

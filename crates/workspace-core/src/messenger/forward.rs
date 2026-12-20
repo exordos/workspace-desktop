@@ -270,6 +270,7 @@ pub enum ProtectedForwardError {
 /// Выбирает допустимое тело снимка для старого маршрута фрагментов или меню сообщения.
 #[derive(Clone, Copy)]
 enum ForwardContent<'a> {
+    PlainFragment(&'a str),   // Только открытый фрагмент обычного сообщения.
     Protected,                // Полный снимок с защищёнными ссылками оригинала.
     Message(Option<&'a str>), // None пересылает полный снимок, Some — открытый фрагмент.
 }
@@ -291,9 +292,19 @@ fn forward_snapshot<'a>(
         return Err(ProtectedForwardError::InvalidSource);
     }
     if contains_protected_snapshot(stored, MAX_FORWARD_DEPTH - 1) {
-        return Ok((stored, false));
+        return if matches!(content, ForwardContent::PlainFragment(_)) {
+            Err(ProtectedForwardError::InvalidSource)
+        } else {
+            Ok((stored, false))
+        };
     }
     match content {
+        ForwardContent::PlainFragment(fragment)
+            if !fragment.is_empty() && stored.contains(fragment) =>
+        {
+            Ok((fragment, true))
+        }
+        ForwardContent::PlainFragment(_) => Err(ProtectedForwardError::InvalidSource),
         ForwardContent::Protected => Err(ProtectedForwardError::InvalidSource),
         ForwardContent::Message(None) => Ok((stored, false)),
         ForwardContent::Message(Some(fragment))
@@ -343,6 +354,27 @@ impl MessengerSource {
             std::slice::from_ref(origin),
             target,
             ForwardContent::Message(fragment),
+        )
+        .await
+    }
+
+    /// Пересылает выделение только из открытого обычного сообщения.
+    pub async fn prepare_plain_message_fragment_forward(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        origin: &ForwardOrigin,
+        target: HistoryScope,
+        fragment: &str,
+    ) -> Result<PreparedSend, ProtectedForwardError> {
+        self.prepare_forward_content(
+            sync,
+            owner,
+            generation,
+            std::slice::from_ref(origin),
+            target,
+            ForwardContent::PlainFragment(fragment),
         )
         .await
     }

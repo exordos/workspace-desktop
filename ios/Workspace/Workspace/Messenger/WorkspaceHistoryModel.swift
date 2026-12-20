@@ -163,6 +163,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var forward: WorkspaceForwardSource? = nil
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
+    var openQuotePosition: (@Sendable (String, String) async throws -> String?)? = nil
     var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
@@ -176,6 +177,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var copyLink: @Sendable (String) async throws -> String = { _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
+    var mentionPeople: (@Sendable () async throws -> [WorkspaceMentionPerson])? = nil
     var deleteMessage: @Sendable (String) async throws -> Void = { _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -219,6 +221,13 @@ enum WorkspaceProtectedChatAction: Equatable {
     case rotate(String)
     case remove(String)
     case requestCurrent
+}
+
+/// Пользователь текущего проекта для подсказки редактора.
+struct WorkspaceMentionPerson: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let email: String?
 }
 
 /// Источник привязывается к маршруту при создании экрана.
@@ -268,8 +277,19 @@ final class WorkspaceHistoryModel {
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
     private(set) var firstUnreadMessage: String?
+    /// Читает каталог только для доступного открытого разговора.
+    func mentionPeople() async throws -> [WorkspaceMentionPerson] {
+        guard status == .ready, !protectedAvailable, let load = subscription?.mentionPeople else {
+            throw WorkspaceTextComposerFailure.unavailable
+        }
+        let people = try await load()
+        guard status == .ready, !protectedAvailable else { throw WorkspaceTextComposerFailure.unavailable }
+        return people
+    }
+
     var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
     private var replyTopic: String?
+    private(set) var quoteJump: WorkspaceQuoteJump?
     private var quoteSourceRequest: UUID?
     private(set) var openedQuote: WorkspaceHistoryRow?
     private(set) var failedToOpenQuote = false
@@ -523,6 +543,25 @@ final class WorkspaceHistoryModel {
     /// Закрывает сообщение о результате поиска.
     func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
+    /// Читает имена только для полного состава текущей реакции активной истории.
+    func reactionNames(rowID: String, emojiID: String, publish: @MainActor (String, String) -> Void) async {
+        guard let observation = currentObservation, accepts(observation), let subscription else { return }
+        func currentUsers() -> [String]? {
+            guard status == .ready, accepts(observation),
+                  let row = rows.first(where: { $0.id == rowID }) else { return nil }
+            return row.reactions.first(where: { $0.id == emojiID })?.completeUsers
+        }
+        guard let users = currentUsers() else { return }
+        for id in users {
+            guard !Task.isCancelled, currentUsers() == users else { return }
+            let name: String?
+            if let cached = participantNames[id] { name = cached }
+            else { name = await subscription.reactionParticipantName(id) }
+            guard !Task.isCancelled, currentUsers() == users else { return }
+            if let name { publish(id, name) }
+        }
+    }
+
     /// Передаёт текст ядру через активную подписку на точный маршрут.
     func sendText(_ markdown: String) async throws -> String {
         guard let subscription, let observation = currentObservation, accepts(observation),
@@ -674,7 +713,19 @@ final class WorkspaceHistoryModel {
     /// Повторно проверяет строку из меню после возможной смены окна истории.
     func reply(to row: WorkspaceHistoryRow) {
         guard let current = rows.first(where: { $0.id == row.id }), canReply(to: current) else { return }
-        composer.selectReply(current.id)
+        if composer.replySource != nil {
+            composer.addQuote(current.id)
+        } else {
+            composer.selectReply(current.id)
+        }
+    }
+
+    /// Добавляет выделение только из актуального обычного сообщения.
+    func replyFragment(to row: WorkspaceHistoryRow, fragment: String) {
+        guard let current = rows.first(where: { $0.id == row.id }), canReply(to: current),
+              !fragment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              current.body.contains(fragment) else { return }
+        composer.addQuote(current.id, fragment: fragment)
     }
 
     /// Берёт предпросмотр из самого свежего видимого снимка.
@@ -696,6 +747,23 @@ final class WorkspaceHistoryModel {
             guard accepts(observation), status == .ready, quoteSourceRequest == request,
                   row.id == source else { return }
             if liveOriginal != nil, !rows.contains(where: { $0.id == source && $0.body == row.body }) { return }
+            // Прокручиваем только к проверенному оригиналу в той же теме видимого окна.
+            if let quotedID,
+               let quoted = rows.first(where: { $0.id == quotedID }),
+               let original = rows.first(where: { $0.id == source && $0.body == row.body }),
+               original.replyTopic != nil, original.replyTopic == quoted.replyTopic {
+                quoteJump = WorkspaceQuoteJump(messageID: source)
+                return
+            }
+            if let quotedID, let position = subscription?.openQuotePosition,
+               firstUnreadPosition == nil {
+                if let _ = try? await position(source, quotedID) {
+                    guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
+                    quoteJump = WorkspaceQuoteJump(messageID: source, shouldScroll: false)
+                    return
+                }
+                guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
+            }
             openedQuote = row
         } catch {
             if accepts(observation), status == .ready, quoteSourceRequest == request {
@@ -707,6 +775,7 @@ final class WorkspaceHistoryModel {
     /// Закрывает показ оригинала и отзывает незавершённый запрос.
     func closeQuoteSource() {
         quoteSourceRequest = nil
+        quoteJump = nil
         openedQuote = nil
         failedToOpenQuote = false
     }
@@ -919,4 +988,12 @@ final class WorkspaceHistoryModel {
             older = update.older
         }
     }
+}
+
+
+/// Одно подтверждённое перемещение к оригиналу цитаты.
+struct WorkspaceQuoteJump: Equatable {
+    let token = UUID() // Отличает повторное нажатие по той же цитате.
+    let messageID: String // UUID оригинала в текущем окне.
+    var shouldScroll = true // Загруженное окно уже имеет собственную позицию прокрутки.
 }

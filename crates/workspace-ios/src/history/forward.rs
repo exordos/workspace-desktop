@@ -178,6 +178,46 @@ impl MobileHistorySubscription {
         chat_id: String,
         topic_id: Option<String>,
     ) -> Result<(), MobileHistoryError> {
+        self.forward_messages(vec![message_id], chat_id, topic_id)
+            .await
+    }
+
+    /// Проверяет все выбранные строки и ставит их в одну запись очереди.
+    pub async fn forward_messages(
+        &self,
+        message_ids: Vec<String>,
+        chat_id: String,
+        topic_id: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
+        self.forward_selection(message_ids, chat_id, topic_id, None)
+            .await
+    }
+
+    /// Пересылает выделенный фрагмент одного подтверждённого сообщения.
+    pub async fn forward_fragment(
+        &self,
+        message_id: String,
+        fragment: String,
+        chat_id: String,
+        topic_id: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
+        if fragment.trim().is_empty() {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
+        self.forward_selection(vec![message_id], chat_id, topic_id, Some(fragment))
+            .await
+    }
+}
+
+impl MobileHistorySubscription {
+    /// Проверяет общий маршрут пересылки и передаёт выделение ядру при его наличии.
+    async fn forward_selection(
+        &self,
+        message_ids: Vec<String>,
+        chat_id: String,
+        topic_id: Option<String>,
+        fragment: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
         let permit = self
             .forwarding
             .clone()
@@ -196,43 +236,62 @@ impl MobileHistorySubscription {
                 .map_err(|_| MobileHistoryError::InvalidChat)?,
             topic_id,
         };
-        let message_uuid: Uuid = message_id
-            .parse()
-            .map_err(|_| MobileHistoryError::MessageUnavailable)?;
-        let (topic, author_id) = self
-            .snapshots
-            .borrow()
-            .rows
-            .iter()
-            .find(|row| row.id == message_id && row.delivery == MobileHistoryDelivery::Confirmed)
-            .and_then(|row| {
-                Some((
-                    row.forward_topic.as_deref()?.parse().ok()?,
-                    row.forward_author
-                        .as_deref()
-                        .and_then(|id| id.parse::<Uuid>().ok()),
-                ))
-            })
-            .ok_or(MobileHistoryError::MessageUnavailable)?;
+        if message_ids.is_empty() {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
         let address = self.address.clone();
         let original_chat = chats.iter().find(|chat| chat.id == address.scope.stream_id);
-        let peer_label = author_id.and_then(|author| {
-            chats
-                .iter()
-                .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(author))
-                .map(|chat| chat.name.clone())
-        });
-        let mut origin = ForwardOrigin {
-            scope: HistoryScope {
-                stream_id: address.scope.stream_id,
-                topic_id: Some(topic),
-            },
-            message_id: message_uuid,
-            author: peer_label.unwrap_or_default(),
-            chat: original_chat
-                .map(|chat| chat.name.clone())
-                .unwrap_or_default(),
-        };
+        let mut origins = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        {
+            let snapshot = self.snapshots.borrow();
+            for message_id in message_ids {
+                let message_uuid: Uuid = message_id
+                    .parse()
+                    .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                if !seen.insert(message_uuid) {
+                    return Err(MobileHistoryError::MessageUnavailable);
+                }
+                let row = snapshot
+                    .rows
+                    .iter()
+                    .find(|row| {
+                        row.id == message_id && row.delivery == MobileHistoryDelivery::Confirmed
+                    })
+                    .ok_or(MobileHistoryError::MessageUnavailable)?;
+                let topic = row
+                    .forward_topic
+                    .as_deref()
+                    .and_then(|id| id.parse().ok())
+                    .ok_or(MobileHistoryError::MessageUnavailable)?;
+                let author_id = row
+                    .forward_author
+                    .as_deref()
+                    .and_then(|id| id.parse::<Uuid>().ok());
+                let author = author_id
+                    .and_then(|id| {
+                        chats
+                            .iter()
+                            .find(|chat| chat.direct && chat.metadata.direct_peer_id == Some(id))
+                            .map(|chat| chat.name.clone())
+                    })
+                    .unwrap_or_default();
+                origins.push((
+                    ForwardOrigin {
+                        scope: HistoryScope {
+                            stream_id: address.scope.stream_id,
+                            topic_id: Some(topic),
+                        },
+                        message_id: message_uuid,
+                        author,
+                        chat: original_chat
+                            .map(|chat| chat.name.clone())
+                            .unwrap_or_default(),
+                    },
+                    author_id,
+                ));
+            }
+        }
         self.check_forward_access()?;
         let services = self.services.clone();
         let worker = services
@@ -244,43 +303,63 @@ impl MobileHistorySubscription {
                 // Допуск живёт вместе с задачей Rust, даже если Swift отменил ожидание результата.
                 let _permit = permit;
                 // После явного подтверждения команда принадлежит исходному входу, а не листу.
-                if origin.author.is_empty()
-                    && let Some(author_id) = author_id
-                    && let Ok(directory) = services
-                        .source
-                        .sidebar_directory(&services.sync, &address.owner, address.generation)
-                        .await
-                    && let Some((_, author)) =
-                        directory.into_iter().find(|(id, _)| *id == author_id)
-                {
-                    origin.author = author.display_name;
-                }
-                services
+                let directory = services
                     .source
-                    .prepare_messages_forward(
-                        &services.sync,
-                        &address.owner,
-                        address.generation,
-                        &[origin],
-                        target,
-                    )
+                    .sidebar_directory(&services.sync, &address.owner, address.generation)
                     .await
-                    .map(|_| ())
-                    .map_err(|_| {
-                        log::debug!("mobile_history event=forward_preparation_failed");
-                        MobileHistoryError::ActionFailed
+                    .unwrap_or_default();
+                let origins: Vec<_> = origins
+                    .into_iter()
+                    .map(|(mut origin, author_id)| {
+                        if origin.author.is_empty() {
+                            if let Some((_, author)) =
+                                directory.iter().find(|(id, _)| Some(*id) == author_id)
+                            {
+                                origin.author = author.display_name.clone();
+                            }
+                        }
+                        origin
                     })
+                    .collect();
+                let result = if let Some(fragment) = fragment.as_deref() {
+                    services
+                        .source
+                        .prepare_plain_message_fragment_forward(
+                            &services.sync,
+                            &address.owner,
+                            address.generation,
+                            &origins[0],
+                            target,
+                            fragment,
+                        )
+                        .await
+                } else {
+                    services
+                        .source
+                        .prepare_messages_forward(
+                            &services.sync,
+                            &address.owner,
+                            address.generation,
+                            &origins,
+                            target,
+                        )
+                        .await
+                };
+                result.map(|_| ()).map_err(|_| {
+                    log::debug!("mobile_history event=forward_preparation_failed");
+                    MobileHistoryError::ActionFailed
+                })
             })
             .await
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
         result?;
-        // Подтверждение уже записано. Поздний результат не принадлежит сменившемуся экрану.
+        // После записи смена экрана или входа не отменяет отправленную команду.
         if *self.close.borrow() {
-            return Err(MobileHistoryError::Closed);
+            return Err(MobileHistoryError::ActionUnconfirmed);
         }
         self.address
             .confirmed(&self.auth, || ())
-            .ok_or(MobileHistoryError::SessionUnavailable)
+            .ok_or(MobileHistoryError::ActionUnconfirmed)
     }
 }
 

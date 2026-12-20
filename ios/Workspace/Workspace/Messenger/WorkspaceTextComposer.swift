@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// Многострочное поле с системной клавиатурой для отправки текста.
 struct WorkspaceTextComposer: View {
@@ -17,8 +18,27 @@ struct WorkspaceTextComposer: View {
     var history: WorkspaceHistoryModel? = nil
     var openQuote: ((String) -> Void)? = nil
 
-    @FocusState private var isEditing: Bool
+    @State private var isEditing = false
     @State private var showingEmoji = false
+    @State private var selection = NSRange(location: 0, length: 0)
+    @State private var people: [WorkspaceMentionPerson] = []
+    @State private var peopleRoute: WorkspaceHistoryRoute?
+
+    private struct MentionContext: Hashable {
+        let route: WorkspaceHistoryRoute?
+        let edit: WorkspaceMessageActionTarget?
+        let query: String?
+        let eligible: Bool
+    }
+
+    private var mentionContext: MentionContext {
+        .init(route: history?.routeForFiles, edit: history?.editMode?.target,
+              query: mentionQuery?.text,
+              eligible: isEditing && !isFieldDisabled && !model.isSubmitting &&
+                  model.availability == .ready && history?.status == .ready && history?.protectedAvailable == false)
+    }
+    @State private var showingFormat = false
+    @State private var showingPreview = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.verticalInset) {
@@ -52,6 +72,23 @@ struct WorkspaceTextComposer: View {
             }
 
             if history?.editMode == nil, model.replySource != nil {
+                if model.quoteTabs.count > 1 {
+                    ScrollView(.horizontal) {
+                        HStack {
+                            ForEach(Array(model.quoteTabs.enumerated()), id: \.element.id) { index, tab in
+                                HStack(spacing: 0) {
+                                    Button { model.selectQuote(tab.id) } label: {
+                                        Text(index + 1, format: .number).padding(8)
+                                    }
+                                    Button { model.removeQuote(tab.id) } label: {
+                                        Image(systemName: "xmark").font(.caption).padding(8)
+                                    }.accessibilityLabel("Remove quote")
+                                }
+                                .background(model.activeQuote == tab.id ? WorkspaceColors.accent.opacity(0.25) : .clear, in: Capsule())
+                            }
+                        }
+                    }
+                }
                 quotePreview
             }
             if let attachment {
@@ -85,7 +122,16 @@ struct WorkspaceTextComposer: View {
         .onChange(of: model.replySelection) { _, _ in
             if model.availability == .ready { isEditing = true }
         }
+        .onChange(of: history?.routeForFiles) { _, _ in
+            people = []
+            peopleRoute = nil
+            selection = NSRange(location: (text() as NSString).length, length: 0)
+        }
+        .onChange(of: model.replySelection) { _, _ in
+            selection = NSRange(location: (text() as NSString).length, length: 0)
+        }
         .onChange(of: history?.editMode?.target) { _, target in
+            selection = NSRange(location: (text() as NSString).length, length: 0)
             if target != nil { isEditing = true }
         }
     }
@@ -105,7 +151,7 @@ struct WorkspaceTextComposer: View {
                     Text(row?.direction == .outgoing ? "Replying to yourself" : "Replying to a message")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(WorkspaceColors.accent)
-                    Text(verbatim: row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
+                    Text(verbatim: model.quoteTabs.first(where: { $0.id == model.activeQuote })?.fragment ?? row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
                         .font(.footnote)
                         .foregroundStyle(WorkspaceColors.secondaryText)
                         .lineLimit(1)
@@ -115,7 +161,8 @@ struct WorkspaceTextComposer: View {
             .buttonStyle(.plain)
             .disabled(model.availability != .ready)
             Button {
-                model.selectReply(nil)
+                if let active = model.activeQuote { model.removeQuote(active) }
+                else { model.selectReply(nil) }
             } label: {
                 Image(systemName: "xmark")
                     .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
@@ -136,22 +183,89 @@ struct WorkspaceTextComposer: View {
                 .padding(.bottom, 2)
                 .disabled(model.isSubmitting)
         }
-        TextField(
-            history?.editMode == nil ? LocalizedStringKey("Message") : LocalizedStringKey("Edit message"),
-            text: Binding(get: { text() }, set: { updateText($0) }),
-            prompt: history?.editMode == nil ? Text("Message…") : Text("Edit message…"),
-            axis: .vertical
-        )
-        .font(.body)
-        .foregroundStyle(WorkspaceColors.primaryText)
-        .lineLimit(1...5)
-        .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
-        .padding(.trailing, 0)
-        .padding(.vertical, 12)
-        .frame(minHeight: Metrics.fieldMinHeight)
-        .focused($isEditing)
-        .disabled(isFieldDisabled)
-        .accessibilityIdentifier(history?.editMode == nil ? "workspace.composer.message" : "workspace.composer.edit")
+        VStack(alignment: .leading, spacing: 4) {
+            if showingFormat {
+                HStack(spacing: 12) {
+                    formatButton("Bold", symbol: "bold", marker: "**")
+                    formatButton("Italic", symbol: "italic", marker: "_")
+                    formatButton("Strikethrough", symbol: "strikethrough", marker: "~~")
+                    formatButton("Code", symbol: "chevron.left.forwardslash.chevron.right", marker: "`")
+                    Button { showingPreview.toggle() } label: { Image(systemName: "eye") }
+                        .accessibilityLabel("Markdown preview")
+                        .accessibilityIdentifier("workspace.composer.preview")
+                }
+                .buttonStyle(.borderless)
+                .disabled(isFieldDisabled || model.isSubmitting)
+            }
+            if showingPreview {
+                Text(previewText)
+                    .font(.body)
+                    .foregroundStyle(WorkspaceColors.primaryText)
+                    .environment(\.openURL, OpenURLAction { _ in .discarded })
+                    .accessibilityIdentifier("workspace.composer.markdown-preview")
+            }
+            if let query = mentionQuery, mentionContext.eligible, peopleRoute == mentionContext.route {
+                ForEach(people.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) || ($0.email?.localizedCaseInsensitiveContains(query.text) ?? false) }.prefix(5)) { person in
+                    Button {
+                        guard let link = mobileUserMention(name: person.name, userId: person.id) else { return }
+                        replace(query.range, with: link + " ")
+                    } label: {
+                        Text(verbatim: person.name).frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("workspace.composer.mention-" + person.id)
+                }
+            }
+            ZStack(alignment: .topLeading) {
+                if text().isEmpty {
+                    Text(history?.editMode == nil ? "Message…" : "Edit message…")
+                        .font(.body)
+                        .foregroundStyle(WorkspaceColors.secondaryText)
+                        .padding(.top, 12)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+                WorkspaceComposerEditor(text: Binding(get: { text() }, set: { updateText($0) }),
+                                    selection: $selection,
+                                    focused: Binding(get: { isEditing }, set: { isEditing = $0 }),
+                                    disabled: isFieldDisabled,
+                                    editing: history?.editMode != nil)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: Metrics.fieldMinHeight)
+            .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
+        }
+        .task(id: mentionContext) {
+            let context = mentionContext
+            guard context.eligible else {
+                people = []
+                peopleRoute = nil
+                return
+            }
+            guard context.query != nil, let route = context.route,
+                  let history, peopleRoute != route else { return }
+            let results = try? await history.mentionPeople()
+            guard !Task.isCancelled, mentionContext == context, history.routeForFiles == route,
+                  history.status == .ready, !history.protectedAvailable,
+                  model.availability == .ready, !model.isSubmitting else { return }
+            if let results {
+                people = results
+                peopleRoute = route
+            }
+        }
+
+        Button {
+            showingFormat.toggle()
+            if !showingFormat { showingPreview = false }
+        } label: {
+            Image(systemName: "textformat")
+                .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .disabled(isFieldDisabled || model.isSubmitting)
+        .accessibilityLabel("Formatting")
+        .accessibilityIdentifier("workspace.composer.format")
 
         Button { showingEmoji = true } label: {
             Image(systemName: "face.smiling")
@@ -195,6 +309,41 @@ struct WorkspaceTextComposer: View {
         } else {
             model.edit(text)
         }
+    }
+
+    /// Разбирает Markdown для локального просмотра без переходов по ссылкам.
+    private var previewText: AttributedString {
+        (try? AttributedString(markdown: text(), options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+            ?? AttributedString(text())
+    }
+
+    /// Оборачивает выделение в Markdown и оставляет курсор внутри пустого оформления.
+    private func format(_ marker: String) {
+        guard let result = WorkspaceComposerTextRanges.formatted(text(), selection: selection, marker: marker) else { return }
+        updateText(result.text)
+        selection = result.selection
+    }
+
+    /// Даёт каждому действию панели доступное имя и идентификатор.
+    private func formatButton(_ title: LocalizedStringKey, symbol: String, marker: String) -> some View {
+        Button { format(marker) } label: {
+            Image(systemName: symbol).frame(minWidth: 32, minHeight: 44)
+        }
+        .accessibilityLabel(title)
+        .accessibilityIdentifier("workspace.composer.format-" + symbol)
+    }
+
+    /// Находит запрос перед курсором в координатах UTF-16 системного редактора.
+    private var mentionQuery: (text: String, range: NSRange)? {
+        WorkspaceComposerTextRanges.mention(text(), selection: selection)
+    }
+
+    /// Заменяет выделение без пересчёта индексов Unicode в байты.
+    private func replace(_ range: NSRange, with replacement: String) {
+        let value = text() as NSString
+        guard NSMaxRange(range) <= value.length else { return }
+        updateText(value.replacingCharacters(in: range, with: replacement))
+        selection = NSRange(location: range.location + (replacement as NSString).length, length: 0)
     }
 
     private var actionButton: some View {
@@ -299,5 +448,73 @@ private struct WorkspaceTextComposerPreview: View {
         Color.clear.safeAreaInset(edge: .bottom, spacing: 0) {
             WorkspaceTextComposer(model: model, sendText: { _ in UUID().uuidString })
         }
+    }
+}
+
+/// Системный редактор передаёт выделение в UTF-16 и сохраняет фокус клавиатуры.
+private struct WorkspaceComposerEditor: UIViewRepresentable {
+    @Binding var text: String
+    @Binding var selection: NSRange
+    @Binding var focused: Bool
+    var disabled: Bool
+    var editing: Bool
+
+    /// Создаёт многострочное поле с системной клавиатурой.
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.delegate = context.coordinator
+        view.backgroundColor = .clear
+        view.font = .preferredFont(forTextStyle: .body)
+        view.adjustsFontForContentSizeCategory = true
+        view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
+        view.textContainer.lineFragmentPadding = 0
+        view.accessibilityIdentifier = editing ? "workspace.composer.edit" : "workspace.composer.message"
+        view.accessibilityLabel = String(localized: editing ? "Edit message" : "Message")
+        return view
+    }
+
+    /// Синхронизирует внешние изменения черновика и курсора.
+    func updateUIView(_ view: UITextView, context: Context) {
+        context.coordinator.parent = self
+        if view.text != text { view.text = text }
+        if view.selectedRange != selection, NSMaxRange(selection) <= (view.text as NSString).length {
+            view.selectedRange = selection
+        }
+        view.isEditable = !disabled
+        if focused && !view.isFirstResponder && !disabled { view.becomeFirstResponder() }
+        if !focused && view.isFirstResponder { view.resignFirstResponder() }
+    }
+
+    /// Ограничивает высоту поля, оставляя длинный текст прокручиваемым.
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        let font = uiView.font ?? .preferredFont(forTextStyle: .body)
+        let insets = uiView.textContainerInset
+        let singleLine = ceil(font.lineHeight + insets.top + insets.bottom)
+        let maximum = ceil(font.lineHeight * 5 + insets.top + insets.bottom)
+        guard !text.isEmpty else { return CGSize(width: width, height: singleLine) }
+        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: min(maximum, max(singleLine, ceil(measured))))
+    }
+
+    /// Связывает события UIKit с черновиком SwiftUI.
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    /// Передаёт изменения текста, выделения и фокуса.
+    final class Coordinator: NSObject, UITextViewDelegate {
+        var parent: WorkspaceComposerEditor
+        /// Сохраняет текущую привязку редактора.
+        init(_ parent: WorkspaceComposerEditor) { self.parent = parent }
+        /// Обновляет черновик после ввода.
+        func textViewDidChange(_ textView: UITextView) {
+            parent.text = textView.text
+            parent.selection = textView.selectedRange
+        }
+        /// Передаёт диапазон в единицах UTF-16.
+        func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
+        /// Сообщает о появлении клавиатуры.
+        func textViewDidBeginEditing(_ textView: UITextView) { parent.focused = true }
+        /// Сообщает о закрытии клавиатуры.
+        func textViewDidEndEditing(_ textView: UITextView) { parent.focused = false }
     }
 }

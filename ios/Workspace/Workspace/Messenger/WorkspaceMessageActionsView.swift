@@ -5,6 +5,21 @@ struct WorkspaceMessageReactionChips: View {
     let actions: WorkspaceMessageActions
     let pending: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
+    let loadNames: (String, @MainActor (String, String) -> Void) async -> Void
+    @State private var names: [String: String] = [:]
+    @State private var selectedReaction: String?
+
+    /// Возвращает участников только для полного списка с подтверждёнными именами.
+    private func participants(_ reaction: WorkspaceMessageReaction) -> [String]? {
+        guard let users = reaction.completeUsers else { return nil }
+        return users
+    }
+
+    /// Находит актуальную реакцию для открытого списка.
+    private var selectedParticipants: [String]? {
+        guard let reaction = actions.reactions.first(where: { $0.id == selectedReaction }) else { return nil }
+        return participants(reaction)
+    }
 
     var body: some View {
         if !actions.reactions.isEmpty {
@@ -15,6 +30,38 @@ struct WorkspaceMessageReactionChips: View {
                     .scrollIndicators(.hidden)
             }
         }
+        Color.clear.frame(width: 0, height: 0)
+            .onChange(of: selectedParticipants) { _, users in
+                if users == nil { selectedReaction = nil }
+            }
+            .sheet(isPresented: Binding(
+                get: { selectedParticipants != nil && selectedReaction != nil },
+                set: { if !$0 { selectedReaction = nil } }
+            )) {
+                NavigationStack {
+                    List(selectedParticipants ?? [], id: \.self) { id in
+                        HStack {
+                            WorkspaceCatalogAvatar(title: names[id] ?? String(localized: "Unknown member"), userID: id, initialsSize: 14)
+                                .frame(width: 36, height: 36)
+                            Text(verbatim: names[id] ?? String(localized: "Unknown member"))
+                        }
+                    }
+                    .navigationTitle("Reaction participants")
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { selectedReaction = nil }
+                        }
+                    }
+                }
+                .task(id: selectedParticipants) {
+                    names = [:]
+                    guard let selectedReaction else { return }
+                    await loadNames(selectedReaction) { id, name in
+                        guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
+                        names[id] = name
+                    }
+                }
+            }
     }
 
     /// Укладывает компактные чипы в ряд, который при необходимости можно прокрутить.
@@ -31,8 +78,7 @@ struct WorkspaceMessageReactionChips: View {
     private func chip(_ reaction: WorkspaceMessageReaction) -> some View {
         let label = HStack(spacing: 4) {
             Text(reaction.emoji.glyph)
-            if let users = reaction.users, (1...5).contains(users.count),
-               users.count == reaction.count, Set(users).count == users.count,
+            if let users = participants(reaction), (1...5).contains(users.count),
                users.allSatisfy({ actions.participantNames[$0] != nil }) {
                 HStack(spacing: -3) {
                     ForEach(users, id: \.self) { id in
@@ -69,11 +115,34 @@ struct WorkspaceMessageReactionChips: View {
             .accessibilityValue(Text(reaction.accessibilityValue))
             .accessibilityHint(reaction.isOwn ? Text("Remove reaction") : Text("Add reaction"))
             .accessibilityAddTraits(reaction.isOwn ? .isSelected : [])
+            .modifier(ReactionParticipantsAction(available: participants(reaction) != nil) {
+                selectedReaction = reaction.id
+            })
         } else {
             label
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Text(reaction.emoji.name))
                 .accessibilityValue(Text(reaction.accessibilityValue))
+                .modifier(ReactionParticipantsAction(available: participants(reaction) != nil) {
+                    selectedReaction = reaction.id
+                })
+        }
+    }
+}
+
+/// Добавляет отдельное действие просмотра, сохраняя обычное нажатие на реакцию.
+private struct ReactionParticipantsAction: ViewModifier {
+    let available: Bool
+    let show: () -> Void
+
+    /// Показывает действие только при наличии полного списка.
+    func body(content: Content) -> some View {
+        if available {
+            content
+                .contextMenu { Button("Reaction participants", action: show) }
+                .accessibilityAction(named: Text("Reaction participants"), show)
+        } else {
+            content
         }
     }
 }

@@ -311,6 +311,8 @@ pub enum PrepareSendError {
     IdCollision, // Случайный UUID уже занят: исходная запись осталась без изменений.
     #[error("a message must contain non-whitespace text up to 40000 Unicode code points")]
     InvalidText, // Пустой текст или превышение лимита Workspace.
+    #[error("close the code block before the next quote")]
+    OpenQuoteCodeFence, // Ограда ответа захватит следующую цитату.
     #[error("the forwarded message or its scope changed before queuing")]
     SourceChanged, // Исходная строка изменилась или отозван доступ к чату.
 }
@@ -330,6 +332,11 @@ enum SendPermit<'a> {
         ComposerDraftMatch<'a>,
         &'a crate::messenger::quote::PlainReplySource,
     ), // Исходная строка и её ревизия.
+    Replies(
+        &'a DraftAccess,
+        Option<&'a DraftReplies>,
+        &'a [crate::messenger::quote::PlainReplySource],
+    ), // Проверенные источники цитат.
     Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
 }
 
@@ -1450,28 +1457,60 @@ impl Sync {
         markdown: String,
         source: Option<Uuid>,
     ) -> Result<DraftVersion, SyncError> {
+        let replies = source.map(|message_id| {
+            let active = Uuid::new_v4();
+            DraftReplies {
+                active,
+                tabs: vec![DraftReply {
+                    id: active,
+                    message_id,
+                    fragment: None,
+                    answer: markdown.clone(),
+                    creation: 0,
+                }],
+            }
+        });
+        self.save_current_reply_draft(target, previous, markdown, replies)
+    }
+
+    /// Сохраняет вкладки обычных цитат с их стабильными идентификаторами.
+    pub fn save_current_reply_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+        replies: Option<DraftReplies>,
+    ) -> Result<DraftVersion, SyncError> {
         let (target, access) = target.parts();
         let (owner, generation, _) = target.address();
         if !target.literal_markers_allowed() && has_protected_draft(&markdown) {
             return Err(StorageError::InvalidDraftRecord.into());
         }
-        if source.is_some_and(|source| source.is_nil() || target.literal_markers_allowed()) {
+        if replies.as_ref().is_some_and(|replies| {
+            target.literal_markers_allowed()
+                || replies.tabs.is_empty()
+                || !replies.tabs.iter().any(|tab| tab.id == replies.active)
+                || replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != replies.tabs.len()
+                || replies.tabs.iter().any(|tab| {
+                    tab.id.is_nil()
+                        || tab.message_id.is_nil()
+                        || tab
+                            .fragment
+                            .as_ref()
+                            .is_some_and(|text| text.trim().is_empty())
+                        || has_protected_draft(&tab.answer)
+                })
+        }) {
             return Err(StorageError::InvalidDraftRecord.into());
         }
         let snapshot = |id, version| {
-            let replies = source.map(|message_id| {
-                let active = Uuid::new_v4();
-                DraftReplies {
-                    active,
-                    tabs: vec![DraftReply {
-                        id: active,
-                        message_id,
-                        fragment: None,
-                        answer: markdown.clone(),
-                        creation: 0,
-                    }],
-                }
-            });
+            let replies = replies.clone();
             PlaintextDraft {
                 id,
                 version,
@@ -1557,6 +1596,7 @@ impl Sync {
             Some(SendPermit::Plain(
                 access,
                 ComposerDraftMatch {
+                    replies: None,
                     text: draft.map_or("", |(_, text)| text),
                     source: None,
                 },
@@ -1576,7 +1616,8 @@ impl Sync {
         let (target, access) = target.parts();
         let (owner, generation, scope) = target.address();
         let original = &source.original;
-        if original.stream_id != scope.stream_id
+        if source.fragment.is_some()
+            || original.stream_id != scope.stream_id
             || original.topic_id != scope.topic_id
             || !source.belongs_to(owner, generation)
         {
@@ -1600,10 +1641,110 @@ impl Sync {
             Some(SendPermit::Reply(
                 access,
                 ComposerDraftMatch {
+                    replies: None,
                     text: &answer,
                     source: Some(original.id),
                 },
                 source,
+            )),
+        )
+    }
+
+    /// Готовит ответ с несколькими проверенными цитатами в одной точной теме.
+    pub fn prepare_current_quoted_reply(
+        &self,
+        target: &CurrentPlainSendTarget,
+        answer: String,
+        sources: &[crate::messenger::quote::PlainReplySource],
+        authors: &[String],
+        draft: Option<(DraftVersion, &DraftReplies)>,
+    ) -> Result<PreparedSend, PrepareSendError> {
+        let (target, access) = target.parts();
+        let (owner, generation, scope) = target.address();
+        if sources.is_empty()
+            || sources.len() != authors.len()
+            || sources.iter().any(|source| {
+                !source.belongs_to(owner, generation)
+                    || source.original.stream_id != scope.stream_id
+                    || source.original.topic_id != scope.topic_id
+            })
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        if let Some((_, replies)) = draft
+            && (answer
+                != replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.answer.as_str())
+                    .filter(|text| !text.trim().is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+                || replies
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.id)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != replies.tabs.len()
+                || replies.tabs.len() != sources.len()
+                || replies.tabs.iter().zip(sources).any(|(tab, source)| {
+                    tab.message_id != source.original.id || tab.fragment != source.fragment
+                }))
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        // Незакрытая ограда поглотит ссылки следующих вкладок. Оставляем черновик для правки.
+        if draft.is_some_and(|(_, replies)| {
+            replies
+                .tabs
+                .iter()
+                .take(replies.tabs.len().saturating_sub(1))
+                .any(|tab| crate::messenger::quote::has_open_code_fence(tab.answer.trim()))
+        }) {
+            return Err(PrepareSendError::OpenQuoteCodeFence);
+        }
+        let mut blocks: Vec<String> = sources
+            .iter()
+            .zip(authors)
+            .enumerate()
+            .map(|(index, (source, author))| {
+                let mut block = crate::messenger::quote::reference(
+                    source.original.id,
+                    author,
+                    source.fragment.as_deref(),
+                );
+                if let Some((_, replies)) = draft {
+                    let text = replies.tabs[index].answer.trim();
+                    if !text.is_empty() {
+                        block.push_str("\n\n");
+                        block.push_str(text);
+                    }
+                }
+                block
+            })
+            .collect();
+        if draft.is_none() {
+            blocks.push(answer.clone());
+        }
+        let markdown = blocks.join("\n\n");
+        if target.literal_markers_allowed()
+            || answer.trim().is_empty()
+            || markdown.chars().count() > MAX_MESSAGE_CHARACTERS
+            || has_protected_draft(&answer)
+        {
+            return Err(PrepareSendError::InvalidText);
+        }
+        self.save_prepared_body(
+            owner,
+            generation,
+            scope,
+            PreparedSendBody::Markdown(markdown),
+            draft.map(|(version, _)| (access, version)),
+            Some(SendPermit::Replies(
+                access,
+                draft.map(|(_, replies)| replies),
+                sources,
             )),
         )
     }
@@ -1672,6 +1813,29 @@ impl Sync {
                             return Err(PrepareSendError::SourceChanged);
                         }
                         save(Some((access, expected)))
+                    }
+                    Some(SendPermit::Replies(access, replies, sources)) => {
+                        for source in sources {
+                            if !source.fence.still_matches(
+                                &self.storage,
+                                owner,
+                                &source.original,
+                            )? {
+                                return Err(PrepareSendError::SourceChanged);
+                            }
+                        }
+                        if let Some(replies) = replies {
+                            save(Some((
+                                access,
+                                ComposerDraftMatch {
+                                    text: "",
+                                    source: None,
+                                    replies: Some(replies),
+                                },
+                            )))
+                        } else {
+                            save(None)
+                        }
                     }
                     Some(SendPermit::Forward(permit)) => permit
                         .streams
