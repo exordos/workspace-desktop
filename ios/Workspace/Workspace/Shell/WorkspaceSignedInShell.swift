@@ -26,6 +26,8 @@ extension EnvironmentValues {
 
 /// Показывает доступные экраны в системной нижней навигации.
 struct WorkspaceSignedInShell<SectionRoot: View>: View {
+    private let initialSection: WorkspaceSignedInSection?
+    private let avatar: UIImage?
     private let scope: WorkspaceSignedInScope
     private let topicLinkID: UUID?
     private let takeTopicLink: (UUID) -> WorkspaceFolderChannelTopicSelection?
@@ -36,10 +38,14 @@ struct WorkspaceSignedInShell<SectionRoot: View>: View {
     init(
         scope: WorkspaceSignedInScope,
         sections: [WorkspaceSignedInSection],
+        avatar: UIImage? = nil,
+        initialSection: WorkspaceSignedInSection? = nil,
         topicLinkID: UUID? = nil,
         takeTopicLink: @escaping (UUID) -> WorkspaceFolderChannelTopicSelection? = { _ in nil },
         @ViewBuilder sectionRoot: @escaping (WorkspaceSignedInSection) -> SectionRoot
     ) {
+        self.initialSection = initialSection
+        self.avatar = avatar
         self.scope = scope
         self.topicLinkID = topicLinkID
         self.takeTopicLink = takeTopicLink
@@ -52,6 +58,8 @@ struct WorkspaceSignedInShell<SectionRoot: View>: View {
         WorkspaceSignedInTabs(
             scopeID: scope.id,
             sections: sections,
+            avatar: avatar,
+            initialSection: initialSection,
             topicLinkID: topicLinkID,
             takeTopicLink: takeTopicLink,
             sectionRoot: sectionRoot
@@ -62,6 +70,7 @@ struct WorkspaceSignedInShell<SectionRoot: View>: View {
 
 /// Хранит пути вкладок рядом с системной навигацией, которая их использует.
 private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
+    private let avatar: UIImage?
     private let scopeID: WorkspaceSignedInScope.ID
     private let topicLinkID: UUID?
     private let takeTopicLink: (UUID) -> WorkspaceFolderChannelTopicSelection?
@@ -73,16 +82,21 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
     init(
         scopeID: WorkspaceSignedInScope.ID,
         sections: [WorkspaceSignedInSection],
+        avatar: UIImage?,
+        initialSection: WorkspaceSignedInSection?,
         topicLinkID: UUID?,
         takeTopicLink: @escaping (UUID) -> WorkspaceFolderChannelTopicSelection?,
         sectionRoot: @escaping (WorkspaceSignedInSection) -> SectionRoot
     ) {
+        self.avatar = avatar
         self.scopeID = scopeID
         self.topicLinkID = topicLinkID
         self.takeTopicLink = takeTopicLink
         self.sections = sections
         self.sectionRoot = sectionRoot
-        _navigation = State(initialValue: .init(scopeID: scopeID, sections: sections))
+        var initial = WorkspaceSignedInNavigation(scopeID: scopeID, sections: sections)
+        if let initialSection { initial.select(initialSection) }
+        _navigation = State(initialValue: initial)
     }
 
     /// Синхронизирует пути с доступными корнями и рисует одну вкладку на раздел.
@@ -95,7 +109,15 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
                 .environment(\.workspaceHistoryTabActive, currentNavigation.selection == section)
                 .environment(\.workspaceSelectChannel, section == .messenger ? selectChannel : nil)
                 .tabItem {
-                    Label(section.title, systemImage: section.systemImage)
+                    Label {
+                        Text(section.title)
+                    } icon: {
+                        if section == .profile, let avatar, let icon = WorkspaceProfileAvatar.tabIcon(avatar) {
+                            icon
+                        } else {
+                            Image(systemName: section.systemImage)
+                        }
+                    }
                 }
                 .tag(Optional(section))
             }
@@ -145,55 +167,6 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
             var updated = currentNavigation
             updated.setPath(path, for: section)
             navigation = updated
-        }
-    }
-}
-
-/// Показывает выбранный проект и доступное действие выхода.
-struct WorkspaceProjectSummary: View {
-    @Environment(\.workspaceProfileSource) private var profileSource
-    let scope: WorkspaceSignedInScope
-    var onSignOut: (() -> Void)?
-    var onShowAccounts: (() -> Void)?
-
-    /// Отображает данные активной сессии в навигации раздела.
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(scope.projectName)
-                    .font(.headline)
-                Text(scope.id.owner.server)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityElement(children: .combine)
-            .padding(WorkspaceMetrics.Auth.horizontalInset)
-        }
-        .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle(Text("Current project"))
-        .toolbar {
-            if let onShowAccounts {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button(action: onShowAccounts) {
-                        Label("Organizations", systemImage: "building.2")
-                    }
-                }
-            }
-            if let profileSource, profileSource.scope == scope.id {
-                ToolbarItem(placement: .topBarTrailing) {
-                    NavigationLink {
-                        WorkspaceProfileScreen(source: profileSource, streamID: nil)
-                    } label: {
-                        Label("My profile", systemImage: "person.crop.circle")
-                    }
-                }
-            }
-            if let onSignOut {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Sign out", action: onSignOut)
-                }
-            }
         }
     }
 }

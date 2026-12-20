@@ -75,7 +75,7 @@ struct WorkspaceMailFixtureScreen: View {
             chatSource: .fixture(scopeID: scope.id),
             historySource: { .fixture(route: $0) },
             mailSource: source,
-            sections: [.mail, .project]
+            sections: [.mail, .profile]
         )
     }
 

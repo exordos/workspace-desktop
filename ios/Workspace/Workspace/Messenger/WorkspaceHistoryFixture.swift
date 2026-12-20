@@ -28,7 +28,7 @@ struct WorkspaceHistoryFixture: View {
                     bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles")
                 )
             },
-            sections: [.messenger, .project]
+            sections: [.messenger, .profile]
         )
     }
 }

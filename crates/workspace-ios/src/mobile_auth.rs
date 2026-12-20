@@ -12,7 +12,7 @@ use workspace_core::{
     auth::{Auth, LoginAttemptId},
     bootstrap,
     calendar::{CalendarClient, CalendarRange},
-    context::SessionGeneration,
+    context::{OwnerContext as CoreOwnerContext, SessionGeneration},
     mail::MailClient,
 };
 
@@ -37,6 +37,7 @@ use crate::{
 /// Авторизация мобильного приложения, которую оболочка открывает для системного профиля.
 #[derive(uniffi::Object)]
 pub struct MobileAuth {
+    cache_reset: Option<(std::path::PathBuf, Weak<workspace_core::storage::Storage>)>, // База и ссылка для ожидания закрытия перед очисткой.
     state: Arc<Mutex<Option<OpenAuth>>>, // None после закрытия профиля.
     pub(crate) topic_notification_locks: Arc<
         Mutex<
@@ -80,6 +81,7 @@ impl MobileAuth {
         history: Option<HistoryServices>,
     ) -> Self {
         Self {
+            cache_reset: None,
             topic_notification_locks: Arc::new(Mutex::new(std::collections::HashSet::new())),
             calendar_profile: Arc::new(()),
             #[cfg(test)]
@@ -198,8 +200,15 @@ impl MobileAuth {
         caches_path: String,
     ) -> Result<Arc<Self>, SessionError> {
         open_system_profile(&application_support_path, &caches_path).map(
-            |(auth, runtime, history)| {
-                Arc::new(Self::with_profile(auth, Some(runtime), Some(history)))
+            |(auth, runtime, history, storage)| {
+                let mut profile = Self::with_profile(auth, Some(runtime), Some(history));
+                profile.cache_reset = Some((
+                    std::path::Path::new(&application_support_path)
+                        .join("Workspace")
+                        .join("messenger.sqlite3"),
+                    Arc::downgrade(&storage),
+                ));
+                Arc::new(profile)
             },
         )
     }
@@ -811,6 +820,36 @@ impl MobileAuth {
         .ok_or(SessionError::WorkerUnavailable)?
     }
 
+    /// Останавливает профиль и очищает только восстанавливаемые данные после закрытия базы.
+    pub async fn clear_cache(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<(), SessionError> {
+        let owner: CoreOwnerContext = owner.into();
+        self.auth()
+            .ok_or(SessionError::Closed)?
+            .with_confirmed_generation(&owner, SessionGeneration(generation), || ())?;
+        let (path, storage) = self.cache_reset.clone().ok_or(SessionError::Storage)?;
+        self.close();
+        on_worker(move || {
+            // Незавершённые команды могут ещё держать синхронизацию и её базу.
+            for _ in 0..300 {
+                if storage.upgrade().is_none() {
+                    let db = workspace_core::storage::Storage::open(path)
+                        .map_err(|_| SessionError::Storage)?;
+                    return db
+                        .clear_owner_messenger_cache(&owner)
+                        .map_err(|_| SessionError::Storage);
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(SessionError::WorkerUnavailable)
+        })
+        .await
+        .ok_or(SessionError::WorkerUnavailable)?
+    }
+
     /// Закрывает подписки и отклоняет новые команды. Уже начатые операции завершаются в Auth.
     pub fn close(&self) {
         let state = self.state.lock().unwrap().take();
@@ -865,7 +904,15 @@ impl Drop for MobileAuth {
 fn open_system_profile(
     application_support_path: &str,
     caches_path: &str,
-) -> Result<(Auth, ProfileRuntime, HistoryServices), SessionError> {
+) -> Result<
+    (
+        Auth,
+        ProfileRuntime,
+        HistoryServices,
+        Arc<workspace_core::storage::Storage>,
+    ),
+    SessionError,
+> {
     use std::path::Path;
     use workspace_core::{
         auth::JsonAccountStore,
@@ -924,7 +971,7 @@ fn open_system_profile(
     let folders = source.folders(Arc::clone(&storage));
     let runtime = ProfileRuntime::start(
         auth.clone(),
-        source.catalog(storage),
+        source.catalog(Arc::clone(&storage)),
         realtime,
         Some((source.clone(), sync.clone(), encryption.clone())),
     )?;
@@ -941,6 +988,7 @@ fn open_system_profile(
             sync,
             folders,
         },
+        storage,
     ))
 }
 
@@ -949,7 +997,15 @@ fn open_system_profile(
 fn open_system_profile(
     _: &str,
     _: &str,
-) -> Result<(Auth, ProfileRuntime, HistoryServices), SessionError> {
+) -> Result<
+    (
+        Auth,
+        ProfileRuntime,
+        HistoryServices,
+        Arc<workspace_core::storage::Storage>,
+    ),
+    SessionError,
+> {
     Err(SessionError::Storage)
 }
 

@@ -295,6 +295,234 @@
           }
         }
       }
+    },
+    "Away": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отошёл" } } }
+    },
+    "Offline": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не в сети" } } }
+    },
+    "Do not disturb": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не беспокоить" } } }
+    },
+    "Mark me as away": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отметить меня отошедшим" } } }
+    },
+    "Messenger": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Мессенджер" } } }
+    },
+    "Mail": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Почта" } } }
+    },
+    "Calendar": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Календарь" } } }
+    },
+    "Account details": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Данные аккаунта" } } }
+    },
+    "Change profile photo": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Изменить фото профиля" } } }
+    },
+    "Choose emoji": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выбрать эмодзи" } } }
+    },
+    "Clear status": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Очистить статус" } } }
+    },
+    "Couldn’t change your profile photo": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось изменить фото профиля" } } }
+    },
+    "Couldn’t save your personal information": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить личные данные" } } }
+    },
+    "Couldn’t save your status": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить статус" } } }
+    },
+    "Current server": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Текущий сервер" } } }
+    },
+    "Diagnostics": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Диагностика" } } }
+    },
+    "Edit personal information": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Изменить личные данные" } } }
+    },
+    "OK": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "ОК" } } }
+    },
+    "Organizations": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Организации" } } }
+    },
+    "Personal information": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Личные данные" } } }
+    },
+    "Preferences": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Предпочтения" } } }
+    },
+    "Project": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Проект" } } }
+    },
+    "Registered": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Дата регистрации" } } }
+    },
+    "Remove profile photo": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить фото профиля" } } }
+    },
+    "Remove profile photo?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить фото профиля?" } } }
+    },
+    "Save status": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сохранить статус" } } }
+    },
+    "Share profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Поделиться профилем" } } }
+    },
+    "Sign out": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выйти" } } }
+    },
+    "Sign out of this organization?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выйти из этой организации?" } } }
+    },
+    "Status": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Статус" } } }
+    },
+    "Status…": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Статус…" } } }
+    },
+    "Try again": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Повторить" } } }
+    },
+    "Username": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Имя пользователя" } } }
+    },
+    "Rename folder": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Переименовать папку" } } }
+    },
+    "Delete folder": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить папку" } } }
+    },
+    "Delete folder?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить папку?" } } }
+    },
+    "Language and auto sign-out": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Язык и автовыход" } } }
+    },
+    "Theme, folders and chat density": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Тема, папки и плотность чатов" } } }
+    },
+    "Clear cache": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Очистить кэш" } } }
+    },
+    "Clear recoverable cache?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Очистить восстанавливаемый кэш?" } } }
+    },
+    "Messages will be loaded again. Drafts and accounts will be kept.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сообщения загрузятся заново. Черновики и аккаунты сохранятся." } } }
+    },
+    "Couldn’t clear the cache": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось очистить кэш" } } }
+    },
+    "12 hours": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "12 часов" } } }
+    },
+    "24 hours": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "24 часа" } } }
+    },
+    "3 days": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "3 дня" } } }
+    },
+    "6 hours": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "6 часов" } } }
+    },
+    "7 days": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "7 дней" } } }
+    },
+    "Accent color": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Цвет акцента" } } }
+    },
+    "App version": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Версия приложения" } } }
+    },
+    "Appearance": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Внешний вид" } } }
+    },
+    "Auto sign-out": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Автовыход" } } }
+    },
+    "Build": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сборка" } } }
+    },
+    "Cancel": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отмена" } } }
+    },
+    "Channel and topic order": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Порядок каналов и тем" } } }
+    },
+    "Chat list density": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Плотность списка чатов" } } }
+    },
+    "Compact": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Компактный" } } }
+    },
+    "Couldn’t change folder": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось изменить папку" } } }
+    },
+    "Create folder": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Создать папку" } } }
+    },
+    "Dark": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Тёмная" } } }
+    },
+    "Default": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "По умолчанию" } } }
+    },
+    "Folder layout": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вид папок" } } }
+    },
+    "Horizontal tabs": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Горизонтальные вкладки" } } }
+    },
+    "Inter": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Inter" } } }
+    },
+    "Language": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Язык" } } }
+    },
+    "Latest message": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Последнее сообщение" } } }
+    },
+    "Light": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Светлая" } } }
+    },
+    "My folders": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Мои папки" } } }
+    },
+    "Never": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Никогда" } } }
+    },
+    "Open-source licenses": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Лицензии открытого ПО" } } }
+    },
+    "Settings": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Настройки" } } }
+    },
+    "Standard": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Стандартный" } } }
+    },
+    "System": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Системная" } } }
+    },
+    "Theme": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Тема" } } }
+    },
+    "Time spent outside the app": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Время вне приложения" } } }
+    },
+    "Unread first": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сначала непрочитанные" } } }
+    },
+    "Vertical list": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вертикальный список" } } }
     }
   },
   "version": "1.0"

@@ -44,6 +44,12 @@ struct WorkspaceSessionRoot: View {
         )) {
             Button("OK", role: .cancel, action: session.clearSelectionError)
         }
+        .alert("Couldn’t clear the cache", isPresented: Binding(
+            get: { session.cacheClearFailed },
+            set: { if !$0 { session.clearCacheError() } }
+        )) {
+            Button("OK", role: .cancel, action: session.clearCacheError)
+        }
         .onOpenURL(perform: session.receiveTopicLink)
         .task(id: session.openRequest) { await session.run() }
     }
@@ -60,11 +66,15 @@ struct WorkspaceSessionRoot: View {
             folderSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             mailSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             calendarSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
-            sections: [.messenger, .calendar, .mail, .project],
+            profileSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
+            sections: [.messenger, .mail, .calendar, .profile],
             topicLinkID: session.topicLinks.requestID(for: scope.id),
             takeTopicLink: { id, folders in
                 session.takeTopicLink(id, scopeID: scope.id, presentationID: presentationID, folders: folders)
             },
+            onClearCache: session.canSignOut(from: scope.id) ? {
+                session.clearCache(from: scope.id, presentationID: presentationID)
+            } : nil,
             onSignOut: session.canSignOut(from: scope.id) ? {
                 session.signOut(from: scope.id, presentationID: presentationID)
             } : nil,
@@ -215,6 +225,11 @@ private final class WorkspaceSessionCoordinator {
     private var auth: MobileAuth?
     private var snapshots: [SessionSnapshot] = []
     private var restoreCommandFailed = false
+    private(set) var cacheClearFailed = false
+    private var clearingCache = false
+
+    /// Закрывает сообщение об ошибке очистки.
+    func clearCacheError() { cacheClearFailed = false }
     private var logoutTarget: SessionSnapshot?
     private var selection = WorkspaceAccountSelection()
     private var primaryFlowID = UUID()
@@ -448,7 +463,7 @@ private final class WorkspaceSessionCoordinator {
             isLoggingOut = false
             initialRestorePending = false
             updatePresentation()
-            openFailed = !Task.isCancelled
+            openFailed = !Task.isCancelled && !clearingCache
         } catch {
             guard !Task.isCancelled, request == openRequest else { return }
             openFailed = true
@@ -524,6 +539,26 @@ private final class WorkspaceSessionCoordinator {
     /// Скрывает выход, если снимок выбранного экрана больше не активен.
     func canSignOut(from id: WorkspaceSignedInScope.ID) -> Bool {
         !isLoggingOut && !hasPendingLogout && selection.logoutTarget(from: id) != nil
+    }
+
+    /// Останавливает показ сессии, очищает кэш и снова открывает профиль.
+    func clearCache(from id: WorkspaceSignedInScope.ID, presentationID: UUID) {
+        guard let auth, !clearingCache, !isLoggingOut else { return }
+        refresh(using: auth)
+        guard presentation.id == presentationID, let target = selection.logoutTarget(from: id) else { return }
+        clearingCache = true
+        isRestoring = true
+        Task {
+            do {
+                try await auth.clearCache(owner: target.owner, generation: target.generation)
+            } catch {
+                Self.log.error("Could not clear recoverable cache")
+                cacheClearFailed = true
+            }
+            clearingCache = false
+            openFailed = false
+            openRequest = UUID()
+        }
     }
 
     /// Передаёт выход только для владельца и поколения, показанных при нажатии.

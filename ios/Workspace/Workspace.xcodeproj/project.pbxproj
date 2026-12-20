@@ -41,6 +41,8 @@
 		AFB093DFE3D7440D98BBA94C /* WorkspaceAuthCoordinatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7D4762036A2F4F72B199D510 /* WorkspaceAuthCoordinatorTests.swift */; };
 		0E666ABFB1E74269B4803D83 /* WorkspaceSignedInNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = B63C3FB760D04C7293966339 /* WorkspaceSignedInNavigation.swift */; };
 		EF6B0CD30051489594E04976 /* WorkspaceSignedInShell.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C8308C1F9E94F68981FF8D5 /* WorkspaceSignedInShell.swift */; };
+		A11C0BFAAA00000000000201 /* WorkspaceOwnProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11C0BFAAA00000000000101 /* WorkspaceOwnProfileScreen.swift */; };
+		A11C0BFAAA00000000000202 /* WorkspaceProfilePreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = A11C0BFAAA00000000000102 /* WorkspaceProfilePreferences.swift */; };
 		6BEFF15837A24F48A89350FB /* WorkspaceAccountSwitcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00632D24B5354581A328EA63 /* WorkspaceAccountSwitcher.swift */; };
 		D372BA695B874F80A08B7CB9 /* WorkspaceAccountSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C93BFC499CE41498787D9EB /* WorkspaceAccountSelection.swift */; };
 		D9FBDB7F8B064D068534113C /* WorkspaceSignedInShellPreview.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80B83C92E611494791DFD724 /* WorkspaceSignedInShellPreview.swift */; };
@@ -143,6 +145,8 @@
 		7D4762036A2F4F72B199D510 /* WorkspaceAuthCoordinatorTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAuthCoordinatorTests.swift; sourceTree = "<group>"; };
 		B63C3FB760D04C7293966339 /* WorkspaceSignedInNavigation.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceSignedInNavigation.swift; sourceTree = "<group>"; };
 		8C8308C1F9E94F68981FF8D5 /* WorkspaceSignedInShell.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceSignedInShell.swift; sourceTree = "<group>"; };
+		A11C0BFAAA00000000000101 /* WorkspaceOwnProfileScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceOwnProfileScreen.swift; sourceTree = "<group>"; };
+		A11C0BFAAA00000000000102 /* WorkspaceProfilePreferences.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceProfilePreferences.swift; sourceTree = "<group>"; };
 		00632D24B5354581A328EA63 /* WorkspaceAccountSwitcher.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAccountSwitcher.swift; sourceTree = "<group>"; };
 		4C93BFC499CE41498787D9EB /* WorkspaceAccountSelection.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAccountSelection.swift; sourceTree = "<group>"; };
 		80B83C92E611494791DFD724 /* WorkspaceSignedInShellPreview.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceSignedInShellPreview.swift; sourceTree = "<group>"; };
@@ -346,6 +350,8 @@
 			children = (
 				B63C3FB760D04C7293966339 /* WorkspaceSignedInNavigation.swift */,
 				8C8308C1F9E94F68981FF8D5 /* WorkspaceSignedInShell.swift */,
+				A11C0BFAAA00000000000101 /* WorkspaceOwnProfileScreen.swift */,
+				A11C0BFAAA00000000000102 /* WorkspaceProfilePreferences.swift */,
 				1BAE69D2EA5F4F6395FFEC3F /* WorkspaceNotificationRoute.swift */,
 				00632D24B5354581A328EA63 /* WorkspaceAccountSwitcher.swift */,
 				4C93BFC499CE41498787D9EB /* WorkspaceAccountSelection.swift */,
@@ -597,6 +603,8 @@
 				5FE2ABD6304A73889F4A1DA7 /* WorkspaceTokensPreview.swift in Sources */,
 				0E666ABFB1E74269B4803D83 /* WorkspaceSignedInNavigation.swift in Sources */,
 				EF6B0CD30051489594E04976 /* WorkspaceSignedInShell.swift in Sources */,
+				A11C0BFAAA00000000000201 /* WorkspaceOwnProfileScreen.swift in Sources */,
+				A11C0BFAAA00000000000202 /* WorkspaceProfilePreferences.swift in Sources */,
 				6BEFF15837A24F48A89350FB /* WorkspaceAccountSwitcher.swift in Sources */,
 				D372BA695B874F80A08B7CB9 /* WorkspaceAccountSelection.swift in Sources */,
 				D9FBDB7F8B064D068534113C /* WorkspaceSignedInShellPreview.swift in Sources */,

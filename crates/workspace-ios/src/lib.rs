@@ -19,6 +19,7 @@ mod login_storage;
 mod mail;
 mod mobile_auth;
 mod organization;
+mod own_profile;
 mod profile;
 mod profile_runtime;
 mod session;
@@ -59,6 +60,7 @@ pub use mail::{
 };
 pub use mobile_auth::MobileAuth;
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
+pub use own_profile::{MobileOwnIdentity, MobileOwnProfile, MobileProfilePresence};
 pub use session::{SessionError, SessionSnapshot, SessionStatus, SessionSubscription};
 
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};

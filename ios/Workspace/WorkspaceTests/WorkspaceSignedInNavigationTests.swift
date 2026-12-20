@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class WorkspaceSignedInNavigationTests: XCTestCase {
-    private let sections: [WorkspaceSignedInSection] = [.messenger, .calendar, .mail, .project]
+    private let sections: [WorkspaceSignedInSection] = [.messenger, .calendar, .mail, .profile]
 
     /// После перехода в календарь мессенджер открывает тот же маршрут.
     func testReturningToMessengerPreservesItsPath() {
@@ -79,7 +79,7 @@ final class WorkspaceSignedInNavigationTests: XCTestCase {
         path.append("closed conversation")
         navigation.setPath(path, for: .messenger)
 
-        navigation = navigation.scoped(to: id, sections: [.calendar, .mail, .project])
+        navigation = navigation.scoped(to: id, sections: [.calendar, .mail, .profile])
         navigation.select(.messenger)
         XCTAssertEqual(navigation.selection, .calendar)
 

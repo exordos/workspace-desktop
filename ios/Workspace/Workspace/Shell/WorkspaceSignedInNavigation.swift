@@ -2,7 +2,7 @@ import SwiftUI
 
 /// Раздел оболочки. Клиент передаёт только разделы с доступным экраном.
 enum WorkspaceSignedInSection: Hashable {
-    case project
+    case profile
     case messenger
     case calendar
     case mail
@@ -10,7 +10,7 @@ enum WorkspaceSignedInSection: Hashable {
     /// Название вкладки для подписи и VoiceOver.
     var title: LocalizedStringKey {
         switch self {
-        case .project: "Project"
+        case .profile: "My profile"
         case .messenger: "Messenger"
         case .calendar: "Calendar"
         case .mail: "Mail"
@@ -20,7 +20,7 @@ enum WorkspaceSignedInSection: Hashable {
     /// Системная иконка вкладки.
     var systemImage: String {
         switch self {
-        case .project: "house"
+        case .profile: "person.crop.circle.fill"
         case .messenger: "bubble.left"
         case .calendar: "calendar"
         case .mail: "envelope"
