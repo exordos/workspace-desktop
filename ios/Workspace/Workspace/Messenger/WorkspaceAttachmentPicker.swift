@@ -21,8 +21,6 @@ struct WorkspaceAttachmentPicker: View {
         let presentedSelection = selection
         Menu {
             Button("Photo or video", systemImage: "photo.on.rectangle") {
-                guard let selection = model.beginSelection() else { return }
-                self.selection = selection
                 showPhotos = true
             }
             Button("Choose file", systemImage: "doc") {
@@ -43,18 +41,13 @@ struct WorkspaceAttachmentPicker: View {
         .accessibilityLabel("Attach file")
         .accessibilityIdentifier("workspace.composer.attach-file")
         .photosPicker(isPresented: $showPhotos, selection: $photos, matching: .any(of: [.images, .videos]))
-        .onChange(of: showPhotos) { _, shown in
-            guard !shown, let selection else { return }
-            Task { @MainActor in
-                // Photos обновляет выбор при закрытии окна. Даём привязке получить результат.
-                await Task.yield()
-                guard self.selection == selection, photos.isEmpty, photoTask == nil else { return }
-                model.cancelSelection(selection)
-                self.selection = nil
-            }
-        }
         .onChange(of: photos) { _, items in
-            guard !items.isEmpty, let selection else { return }
+            guard !items.isEmpty else { return }
+            guard let selection = model.beginSelection() else {
+                photos = []
+                return
+            }
+            self.selection = selection
             photoTask?.cancel()
             photoTask = Task { @MainActor in
                 var copies: [WorkspacePickedMedia] = []
