@@ -101,9 +101,24 @@ impl Api {
         });
         let runtime = project.map(|_| {
             let realtime = Runtime::new(sync.clone(), vec![]).unwrap();
-            ProfileRuntime::start(auth.clone(), source.catalog(storage.clone()), realtime).unwrap()
+            ProfileRuntime::start(
+                auth.clone(),
+                source.catalog(storage.clone()),
+                realtime,
+                None,
+            )
+            .unwrap()
         });
         let services = HistoryServices {
+            encryption: std::sync::Arc::new(
+                workspace_core::messenger::encryption::MessageEncryption::new(std::sync::Arc::new(
+                    workspace_core::messenger::encryption::store::StoredChatKeys::new(
+                        workspace_core::messenger::encryption::store::MemoryChatKeyRecords::default(
+                        ),
+                    ),
+                )),
+            ),
+            device_id: uuid::Uuid::new_v4(),
             read_executor: runtime.as_ref().map(|worker| worker.executor.clone()),
             previews: cache
                 .map(|path| Arc::new(preview_directory::PreviewDirectory::open(path).unwrap())),
@@ -670,6 +685,46 @@ async fn older_forbidden_clears_rows_without_checking_chat_again() {
             .await
             .is_none()
     );
+}
+
+/// Старый выход не отзывает защищённую активацию повторного входа.
+#[tokio::test]
+async fn stale_logout_preserves_new_protected_activation() {
+    let directory = tempfile::tempdir().unwrap();
+    let accounts = workspace_core::auth::JsonAccountStore::open(directory.path()).unwrap();
+    let auth = Auth::new(
+        Arc::new(crate::session::tests::TestIam::default()),
+        Arc::new(accounts),
+        Arc::new(crate::login_storage::LoginStorage::default()),
+    );
+    let (_, _, fixture) = Api::profile().await;
+    let (_, services) = fixture.direct_chat_services().unwrap();
+    let mobile = MobileAuth::with_profile(auth.clone(), None, Some(services.clone()));
+    let owner = sign_in(&auth, ALICE);
+    let old = generation(&auth, &owner);
+    mobile
+        .save_preferred_account(owner.clone().into(), old)
+        .unwrap();
+    auth.logout_generation(&owner, SessionGeneration(old))
+        .unwrap();
+
+    let current_owner = sign_in(&auth, ALICE);
+    let current = generation(&auth, &current_owner);
+    assert_ne!(old, current);
+    mobile
+        .save_preferred_account(current_owner.clone().into(), current)
+        .unwrap();
+    let (_, services) = mobile.direct_chat_services().unwrap();
+    let activation = services.encryption.current_activation().unwrap();
+
+    assert_eq!(
+        mobile.logout(owner.into(), old).await,
+        Err(crate::session::SessionError::SessionUnavailable)
+    );
+    assert!(services.encryption.is_active(&activation));
+
+    mobile.logout(current_owner.into(), current).await.unwrap();
+    assert!(!services.encryption.is_active(&activation));
 }
 
 /// Различает пропавший маркер и отзыв чата, отбрасывает запоздалый результат после выхода и close.
@@ -2108,4 +2163,147 @@ fn attachment_presentation_uses_only_issued_cards() {
         blocks[2].quote.as_ref().unwrap().fragment.as_deref(),
         Some("Two")
     );
+}
+
+/// Обрыв HTTPS при проверке защищённой темы восстанавливается на SourceReady в той же подписке.
+#[tokio::test]
+async fn protected_composer_recovers_after_destination_connection_drops() {
+    use workspace_core::messenger::encryption::GroupKey;
+
+    const KEY_ID: &str = "00000000-0000-0000-0000-000000000099";
+    use crate::session::tests::TestIam;
+    use workspace_core::auth::{IamClient, IamError, IamProject, IamToken};
+
+    struct FixtureIam {
+        server: String,
+        inner: TestIam,
+    }
+    impl IamClient for FixtureIam {
+        fn normalize_server(&self, _: &str) -> Result<String, IamError> {
+            Ok(self.server.clone())
+        }
+        fn login(
+            &self,
+            s: &str,
+            u: &str,
+            p: &str,
+            otp: Option<&str>,
+        ) -> Result<IamToken, IamError> {
+            self.inner.login(s, u, p, otp)
+        }
+        fn projects(&self, s: &str, t: &str) -> Result<Vec<IamProject>, IamError> {
+            self.inner.projects(s, t)
+        }
+        fn select_project(&self, s: &str, u: &str, p: &str) -> Result<IamToken, IamError> {
+            self.inner.select_project(s, u, p)
+        }
+        fn refresh(&self, s: &str, u: &str) -> Result<IamToken, IamError> {
+            self.inner.refresh(s, u)
+        }
+    }
+    let (api, original_auth, original, _, _) = Api::profile_for_project(None).await;
+    let server = sign_in(&original_auth, ALICE).server;
+    let directory = tempfile::tempdir().unwrap();
+    let accounts = workspace_core::auth::JsonAccountStore::open(directory.path()).unwrap();
+    let auth = Auth::new(
+        Arc::new(FixtureIam {
+            server,
+            inner: TestIam::default(),
+        }),
+        Arc::new(accounts),
+        Arc::new(crate::login_storage::LoginStorage::default()),
+    );
+    let (_, original_services) = original.direct_chat_services().unwrap();
+    let sync = Arc::new(CoreSync::new(
+        auth.clone(),
+        Arc::new(Storage::in_memory().unwrap()),
+    ));
+    let original = MobileAuth::with_profile(
+        auth.clone(),
+        None,
+        Some(HistoryServices {
+            sync: sync.clone(),
+            ..original_services
+        }),
+    );
+    let (_, mut services) = original.direct_chat_services().unwrap();
+    services.source = Arc::new(
+        MessengerSource::with_private_ca(CertificateDer::from_pem_slice(CA).unwrap().as_ref())
+            .unwrap()
+            .with_chat_encryption(services.encryption.clone(), services.device_id),
+    );
+    services.read_executor = Some(tokio::runtime::Handle::current());
+    let mobile = MobileAuth::with_profile(auth.clone(), None, Some(services.clone()));
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    mobile
+        .save_preferred_account(alice.clone().into(), current)
+        .unwrap();
+    let activation = services.encryption.current_activation().unwrap();
+    services
+        .encryption
+        .save_key(
+            &activation,
+            CHAT.parse().unwrap(),
+            KEY_ID.parse().unwrap(),
+            &GroupKey::from_bytes([7; 32]),
+        )
+        .unwrap();
+    let history = mobile
+        .open_direct_history(alice.clone().into(), current, CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    Api::reply(latest, "200 OK", None, "[]").await;
+    let stream = format!(
+        r#"{{"uuid":"{CHAT}","private":true,"is_archived":false,"direct_user_uuid":"{BORIS}","notification_mode":"all_messages","project_id":"project","user_uuid":"{ALICE}","default_topic_uuid":"{TOPIC}","source_name":"native","encryption":true,"current_encryption_key_uuid":"{KEY_ID}"}}"#
+    );
+    let plain = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+    Api::reply(plain, "200 OK", None, &stream).await;
+    let interrupted = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+    drop(interrupted);
+    composer_state(&history, |shot| {
+        shot.composer == MobileComposerAvailability::Unavailable
+    })
+    .await;
+
+    let cursor = Cursor {
+        epoch_generation: "protected-reconnect".into(),
+        epoch_version: 1,
+    };
+    sync.apply(
+        &alice,
+        SessionGeneration(current),
+        SOURCE_ID,
+        Event::SourceReady(cursor),
+    )
+    .unwrap();
+    let plain = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+    Api::reply(plain, "200 OK", None, &stream).await;
+    let encrypted = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+    Api::reply(encrypted, "200 OK", None, &stream).await;
+    let topic = api
+        .request(ALICE, &format!("/stream_topics/{TOPIC}"), None)
+        .await;
+    let body = format!(
+        r#"{{"uuid":"{TOPIC}","stream_uuid":"{CHAT}","project_id":"project","user_uuid":"{ALICE}","notification_mode":"default","is_done":false}}"#
+    );
+    Api::reply(topic, "200 OK", None, &body).await;
+    composer_state(&history, |shot| {
+        shot.composer == MobileComposerAvailability::EncryptedReady
+    })
+    .await;
+
+    let (sent, ()) = tokio::join!(
+        history.send_text("защищённый повтор".into()),
+        async {
+            let encrypted = api.request(ALICE, &format!("/streams/{CHAT}"), None).await;
+            Api::reply(encrypted, "200 OK", None, &stream).await;
+            let topic = api
+                .request(ALICE, &format!("/stream_topics/{TOPIC}"), None)
+                .await;
+            Api::reply(topic, "200 OK", None, &body).await;
+        }
+    );
+    assert!(sent.is_ok());
 }

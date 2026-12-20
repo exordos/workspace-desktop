@@ -166,6 +166,7 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         auth.clone(),
         source.catalog(storage.clone()),
         Runtime::new(sync.clone(), vec![]).unwrap(),
+        None,
     )
     .unwrap();
     let folders = source.folders(storage);
@@ -173,6 +174,15 @@ async fn subscriptions_follow_owner_generation_and_close_pending_reader() {
         auth.clone(),
         Some(worker),
         Some(HistoryServices {
+            encryption: std::sync::Arc::new(
+                workspace_core::messenger::encryption::MessageEncryption::new(std::sync::Arc::new(
+                    workspace_core::messenger::encryption::store::StoredChatKeys::new(
+                        workspace_core::messenger::encryption::store::MemoryChatKeyRecords::default(
+                        ),
+                    ),
+                )),
+            ),
+            device_id: uuid::Uuid::new_v4(),
             read_executor: None,
             previews: None,
             source,
@@ -455,4 +465,19 @@ fn projects_preview_author_and_safe_topic_color() {
     let result = project(&channel, &preview_chat);
     assert!(result.topics.is_empty());
     assert_eq!(result.author, None);
+}
+
+
+/// Передаёт UUID собеседника только для личного чата с известным сотрудником.
+#[test]
+fn avatar_peer_id_is_only_projected_for_direct_chats() {
+    let peer = Uuid::from_u128(100);
+    let mut direct = chat(DIRECT, true);
+    direct.metadata.direct_peer_id = Some(peer);
+    let mut channel = chat(CHANNEL, false);
+    channel.metadata.direct_peer_id = Some(peer);
+    assert_eq!(project_row(&FolderRow { chat: &direct, item: None }, None, "").peer_id, Some(peer.to_string()));
+    assert_eq!(project_row(&FolderRow { chat: &channel, item: None }, None, "").peer_id, None);
+    direct.metadata.direct_peer_id = None;
+    assert_eq!(project_row(&FolderRow { chat: &direct, item: None }, None, "").peer_id, None);
 }

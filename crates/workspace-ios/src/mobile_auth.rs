@@ -37,7 +37,7 @@ use crate::{
 /// Авторизация мобильного приложения, которую оболочка открывает для системного профиля.
 #[derive(uniffi::Object)]
 pub struct MobileAuth {
-    state: Mutex<Option<OpenAuth>>, // None после закрытия профиля.
+    state: Arc<Mutex<Option<OpenAuth>>>, // None после закрытия профиля.
     pub(crate) topic_notification_locks: Arc<
         Mutex<
             std::collections::HashSet<(
@@ -47,10 +47,10 @@ pub struct MobileAuth {
             )>,
         >,
     >, // Незавершённые изменения тем этого профиля.
-    calendar_profile: Arc<()>,      // Различает ссылки календаря разных экземпляров профиля.
+    calendar_profile: Arc<()>,           // Различает ссылки календаря разных экземпляров профиля.
     #[cfg(test)]
     calendar_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-календаря.
-    mail_profile: Arc<()>,          // Различает ссылки разных экземпляров профиля.
+    mail_profile: Arc<()>,               // Различает ссылки разных экземпляров профиля.
     #[cfg(test)]
     mail_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-сервера.
 }
@@ -87,7 +87,7 @@ impl MobileAuth {
             mail_profile: Arc::new(()),
             #[cfg(test)]
             mail_ca: None,
-            state: Mutex::new(Some(OpenAuth {
+            state: Arc::new(Mutex::new(Some(OpenAuth {
                 auth,
                 subscriptions: Vec::new(),
                 runtime,
@@ -95,8 +95,50 @@ impl MobileAuth {
                 history_subscriptions: Vec::new(),
                 chat_subscriptions: Vec::new(),
                 folder_subscriptions: Vec::new(),
-            })),
+            }))),
         }
+    }
+
+    /// Возвращает сервисы только для выбранного и подтверждённого входа.
+    pub(crate) fn selected_encrypted_services(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<
+        (
+            HistoryServices,
+            workspace_core::messenger::encryption::EncryptionActivation,
+        ),
+        crate::MobileDirectChatError,
+    > {
+        let state = self.state.lock().unwrap();
+        let profile = state
+            .as_ref()
+            .ok_or(crate::MobileDirectChatError::StaleSession)?;
+        let services = profile
+            .history
+            .clone()
+            .ok_or(crate::MobileDirectChatError::Unavailable)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        if profile.auth.preferred_account().ok().flatten().as_ref() != Some(&owner.account_id) {
+            return Err(crate::MobileDirectChatError::StaleSession);
+        }
+        let generation = SessionGeneration(generation);
+        let activation = profile
+            .auth
+            .with_confirmed_generation(&owner, generation, || {
+                services.encryption.select_session(Some(
+                    workspace_core::messenger::encryption::EncryptionSession {
+                        owner: owner.clone(),
+                        generation,
+                        device_id: services.device_id,
+                    },
+                ))
+            })
+            .ok()
+            .flatten()
+            .ok_or(crate::MobileDirectChatError::StaleSession)?;
+        Ok((services, activation))
     }
 
     /// Передаёт сервисы профиля для поиска и открытия личного чата.
@@ -118,6 +160,37 @@ impl MobileAuth {
 
 #[uniffi::export]
 impl MobileAuth {
+    /// Возвращает незавершённые создания защищённых каналов выбранного входа.
+    pub async fn pending_encrypted_channels(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Vec<crate::MobilePendingEncryptedChannel>, crate::MobileDirectChatError> {
+        crate::encrypted_creation::pending(self, owner, generation).await
+    }
+
+    /// Сохраняет намерение создания до отправки на сервер.
+    pub async fn stage_encrypted_channel(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        name: String,
+        description: String,
+        members: Vec<String>,
+    ) -> Result<String, crate::MobileDirectChatError> {
+        crate::encrypted_creation::stage(self, owner, generation, name, description, members).await
+    }
+
+    /// Продолжает сохранённое создание с тем же UUID.
+    pub async fn create_staged_encrypted_channel(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        operation_id: String,
+    ) -> Result<crate::MobileCreatedChannel, crate::MobileDirectChatError> {
+        crate::encrypted_creation::create(self, owner, generation, operation_id).await
+    }
+
     /// Подключает системные каталоги данных и кэша iOS. Записи аккаунтов читает restore.
     #[uniffi::constructor]
     pub fn new(
@@ -204,8 +277,21 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<(), SessionError> {
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        Ok(auth.save_preferred_account(&owner.into(), SessionGeneration(generation))?)
+        let state = self.state.lock().unwrap();
+        let profile = state.as_ref().ok_or(SessionError::Closed)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        profile.auth.save_preferred_account(&owner, generation)?;
+        if let Some(history) = &profile.history {
+            history.encryption.select_session(Some(
+                workspace_core::messenger::encryption::EncryptionSession {
+                    owner,
+                    generation,
+                    device_id: history.device_id,
+                },
+            ));
+        }
+        Ok(())
     }
 
     /// После выхода заполняет пустой выбор активным входом и возвращает итоговый ID.
@@ -214,9 +300,22 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<String, SessionError> {
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        let account_id =
-            auth.save_fallback_account(&owner.into(), SessionGeneration(generation))?;
+        let state = self.state.lock().unwrap();
+        let profile = state.as_ref().ok_or(SessionError::Closed)?;
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let account_id = profile.auth.save_fallback_account(&owner, generation)?;
+        if account_id == owner.account_id
+            && let Some(history) = &profile.history
+        {
+            history.encryption.select_session(Some(
+                workspace_core::messenger::encryption::EncryptionSession {
+                    owner,
+                    generation,
+                    device_id: history.device_id,
+                },
+            ));
+        }
         Ok(account_id.0)
     }
 
@@ -678,17 +777,47 @@ impl MobileAuth {
 
     /// Завершает указанное поколение. При LogoutPending повторите со свежим снимком SigningOut.
     pub async fn logout(&self, owner: OwnerContext, generation: u64) -> Result<(), SessionError> {
-        let auth = self.auth().ok_or(SessionError::Closed)?;
-        on_worker(move || auth.logout_generation(&owner.into(), SessionGeneration(generation)))
-            .await
-            .ok_or(SessionError::WorkerUnavailable)?
-            .map_err(Into::into)
+        let owner: workspace_core::context::OwnerContext = owner.into();
+        let generation = SessionGeneration(generation);
+        let state = self.state.clone();
+        on_worker(move || {
+            // Выбор нового входа и выход используют одну блокировку профиля.
+            let state = state.lock().unwrap();
+            let profile = state.as_ref().ok_or(SessionError::Closed)?;
+            if let Some(history) = &profile.history {
+                // Проверяем вход под блокировкой Auth и отзываем только его выбор.
+                // При повторе SigningOut прежняя активация уже отозвана.
+                let _ = profile
+                    .auth
+                    .with_confirmed_generation(&owner, generation, || {
+                        if history
+                            .encryption
+                            .current_activation()
+                            .is_some_and(|activation| {
+                                let session = activation.session();
+                                session.owner == owner && session.generation == generation
+                            })
+                        {
+                            history.encryption.select_session(None);
+                        }
+                    });
+            }
+            profile
+                .auth
+                .logout_generation(&owner, generation)
+                .map_err(Into::into)
+        })
+        .await
+        .ok_or(SessionError::WorkerUnavailable)?
     }
 
     /// Закрывает подписки и отклоняет новые команды. Уже начатые операции завершаются в Auth.
     pub fn close(&self) {
         let state = self.state.lock().unwrap().take();
         if let Some(state) = state {
+            if let Some(history) = &state.history {
+                history.encryption.select_session(None);
+            }
             for subscription in state
                 .history_subscriptions
                 .into_iter()
@@ -765,7 +894,15 @@ fn open_system_profile(
     let accounts = JsonAccountStore::open(&profile).map_err(|_| SessionError::Storage)?;
     let storage =
         Storage::open(profile.join("messenger.sqlite3")).map_err(|_| SessionError::Storage)?;
-    let source = MessengerSource::new().map_err(|_| SessionError::WorkerUnavailable)?;
+    let device_id = crate::chat_keys::device_id(&profile).map_err(|_| SessionError::Storage)?;
+    let encryption = Arc::new(
+        workspace_core::messenger::encryption::MessageEncryption::new(Arc::new(
+            crate::chat_keys::keychain(),
+        )),
+    );
+    let source = MessengerSource::new()
+        .map_err(|_| SessionError::WorkerUnavailable)?
+        .with_chat_encryption(encryption.clone(), device_id);
     let auth = Auth::new(
         Arc::new(WorkspaceIamHttp::new()),
         Arc::new(accounts),
@@ -785,13 +922,20 @@ fn open_system_profile(
     let realtime = Runtime::new(sync.clone(), vec![source.clone()])
         .map_err(|_| SessionError::WorkerUnavailable)?;
     let folders = source.folders(Arc::clone(&storage));
-    let runtime = ProfileRuntime::start(auth.clone(), source.catalog(storage), realtime)?;
+    let runtime = ProfileRuntime::start(
+        auth.clone(),
+        source.catalog(storage),
+        realtime,
+        Some((source.clone(), sync.clone(), encryption.clone())),
+    )?;
     let read_executor = Some(runtime.executor.clone());
     Ok((
         auth,
         runtime,
         HistoryServices {
             read_executor,
+            encryption,
+            device_id,
             previews: Some(Arc::new(previews)),
             source,
             sync,

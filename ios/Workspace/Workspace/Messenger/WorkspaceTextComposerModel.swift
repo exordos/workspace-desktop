@@ -5,6 +5,10 @@ enum WorkspaceTextComposerAvailability: Equatable {
     case checking
     case ready
     case unavailable
+    case encryptedReady
+    case encryptedLocked
+
+    var canType: Bool { self == .ready || self == .encryptedReady }
 }
 
 enum WorkspaceTextComposerFailure: Error, Equatable {
@@ -117,7 +121,7 @@ final class WorkspaceTextComposerModel {
 
     /// Готовый файл разрешает поставить сообщение в очередь с пустой подписью.
     func canSubmit(includesAttachment: Bool) -> Bool {
-        availability == .ready && (hasMessage || includesAttachment) && !isSubmitting
+        availability.canType && (hasMessage || includesAttachment) && !isSubmitting
             && failure != .invalidMessage && !hasDraftWriteFailure && pendingSave == nil
     }
 
@@ -125,6 +129,24 @@ final class WorkspaceTextComposerModel {
         guard !isInvalidated else { return }
         let previousAvailability = requestedAvailability
         requestedAvailability = availability
+        if availability == .encryptedReady || availability == .encryptedLocked {
+            if previousAvailability != availability {
+                restore = nil
+                restoredFor = nil
+                pendingSave = nil
+                storedVersion = nil
+                replySource = nil
+                draft = ""
+                hasUnsavedEdit = false
+                hasDraftWriteFailure = false
+            }
+            self.availability = availability
+            return
+        }
+        if previousAvailability == .encryptedReady || previousAvailability == .encryptedLocked {
+            draft = ""
+            revision = UUID()
+        }
         if let draftSource, availability != .checking, restoredFor != availability {
             if previousAvailability == availability, restore != nil { return }
             self.availability = availability == .ready ? .checking : availability
@@ -184,6 +206,15 @@ final class WorkspaceTextComposerModel {
         draftChanged()
     }
 
+    /// Убирает защищённый ввод при уходе с экрана или в фон.
+    func clearProtectedInput() {
+        guard availability == .encryptedReady || availability == .encryptedLocked else { return }
+        draft = ""
+        replySource = nil
+        revision = UUID()
+        activeSubmission = nil
+    }
+
     /// Обновляет версию при смене текста или источника ответа.
     private func draftChanged() {
         revision = UUID()
@@ -239,7 +270,9 @@ final class WorkspaceTextComposerModel {
         }
 
         do {
-            if let sendDraft {
+            if availability == .encryptedReady {
+                _ = try await sendText(markdown)
+            } else if let sendDraft {
                 _ = try await sendDraft(markdown, submittedVersion, submittedReply)
             } else if let draftSource {
                 _ = try await draftSource.send(markdown, submittedVersion, submittedReply)

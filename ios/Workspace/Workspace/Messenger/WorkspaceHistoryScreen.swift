@@ -30,6 +30,10 @@ private struct WorkspaceHistoryContent: View {
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
+    @State private var showingProtectedKeys = false
+    @State private var keyRequestID: String?
+    @State private var keyCanGrant = false
+    @State private var keyCanReject = false
     @State private var positionTask: Task<Void, Never>?
     @State private var positioning = false
     @State private var viewportRevision = UUID()
@@ -43,10 +47,71 @@ private struct WorkspaceHistoryContent: View {
         let attempt = model.attempt
         let command = model.command
 
+        timelineWithPresentations
+        .onAppear { appeared = true }
+        .onDisappear {
+            model.closeQuoteSource()
+            showingFiles = false
+            showingProtectedKeys = false
+            forwardRequest = nil
+            deleteConfirmation = nil
+            messageMenu = nil
+            reactionPickerActions = nil
+            showingReactionPicker = false
+            appeared = false
+            clipboardActive = false
+            clipboardEpoch = UUID()
+            visibleIDs = []
+            model.reportVisibleRows(nil)
+        }
+        .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
+            clipboardActive = active
+            clipboardEpoch = UUID()
+            if !active {
+                model.closeQuoteSource()
+                model.composer.clearProtectedInput()
+                keyRequestID = nil
+                showingFiles = false
+                showingProtectedKeys = false
+                messageMenu = nil
+            }
+        }
+        .onChange(of: model.protectedAvailable) { _, available in
+            if !available { showingProtectedKeys = false }
+        }
+        .onChange(of: model.status) { _, status in
+            if status != .ready { showingFiles = false; showingProtectedKeys = false; messageMenu = nil }
+        }
+        .onChange(of: deleteConfirmationAvailable) { _, available in
+            if !available { deleteConfirmation = nil }
+        }
+        .onChange(of: model.firstUnreadPosition) { _, position in
+            positionFirstUnread(position)
+        }
+        .onChange(of: readableRows, initial: true) { _, ids in
+            model.reportVisibleRows(ids)
+        }
+        .task(id: attempt) { await model.observe(attempt: attempt) }
+        .task(id: command) { await runCommand() }
+        .task(id: model.protectedAvailable) {
+            if model.protectedAvailable { await model.loadProtectedInfo() }
+        }
+    }
+
+    /// Подключает окна и диалоги к истории.
+    private var timelineWithPresentations: some View {
         timelineContent
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
+            if model.protectedAvailable {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { showingProtectedKeys = true } label: {
+                        Label("Encryption key", systemImage: "lock.shield")
+                    }
+                    .disabled(!activeTab || model.status != .ready)
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button { Task { await model.openFirstUnread() } } label: {
                     Label("First unread message", systemImage: "envelope.badge")
@@ -63,6 +128,9 @@ private struct WorkspaceHistoryContent: View {
             set: { if !$0 { model.dismissFirstUnreadMessage() } }
         )) { Button("OK", role: .cancel) { model.dismissFirstUnreadMessage() } } message: {
             Text(verbatim: model.firstUnreadMessage ?? "")
+        }
+        .sheet(isPresented: $showingProtectedKeys) {
+            WorkspaceProtectedKeysScreen(model: model)
         }
         .sheet(isPresented: $showingFiles) {
             if let source = model.files {
@@ -124,6 +192,9 @@ private struct WorkspaceHistoryContent: View {
         } message: { _ in
             Text("This deletes the message for everyone. It can’t be undone.")
         }
+        .confirmationDialog("Key request", isPresented: keyRequestPresented, titleVisibility: .visible) {
+            keyRequestActions
+        }
         .sheet(item: $forwardRequest) { request in
             WorkspaceForwardPicker(request: request, isCurrent: {
                 forwardRequest?.id == request.id && appeared && activeTab && model.canForward(request.messageID)
@@ -135,40 +206,38 @@ private struct WorkspaceHistoryContent: View {
             if allowed == false { forwardRequest = nil }
         }
         .modifier(WorkspaceReceivedAttachmentPreviewPresentation(model: model.receivedAttachmentPreview))
-        .onAppear { appeared = true }
-        .onDisappear {
-            model.closeQuoteSource()
-            showingFiles = false
-            forwardRequest = nil
-            deleteConfirmation = nil
-            messageMenu = nil
-            reactionPickerActions = nil
-            showingReactionPicker = false
-            appeared = false
-            clipboardActive = false
-            clipboardEpoch = UUID()
-            visibleIDs = []
-            model.reportVisibleRows(nil)
+    }
+
+    private var keyRequestPresented: Binding<Bool> {
+        Binding(get: { keyRequestID != nil }, set: { if !$0 { keyRequestID = nil } })
+    }
+
+    @ViewBuilder private var keyRequestActions: some View {
+        if let id = keyRequestID {
+            if keyCanGrant {
+                Button("Grant access") { Task { await model.respondKey(id, grant: true) } }
+            }
+            if keyCanReject {
+                Button("Reject", role: .destructive) { Task { await model.respondKey(id, grant: false) } }
+            }
         }
-        .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
-            clipboardActive = active
-            clipboardEpoch = UUID()
-            if !active { model.closeQuoteSource(); showingFiles = false; messageMenu = nil }
+        Button("Cancel", role: .cancel) {}
+    }
+
+    /// Выполняет действие с ключом только на активном экране.
+    private func performKeyAction(_ row: WorkspaceHistoryRow) {
+        guard appeared, activeTab, scenePhase == .active else { return }
+        if row.protection == .locked {
+            Task { await model.requestKey(row.id) }
+        } else if row.protection == .keyRequest {
+            Task {
+                let (grant, reject) = await model.keyCapabilities(row.id)
+                guard appeared, activeTab, scenePhase == .active, grant || reject else { return }
+                keyCanGrant = grant
+                keyCanReject = reject
+                keyRequestID = row.id
+            }
         }
-        .onChange(of: model.status) { _, status in
-            if status != .ready { showingFiles = false; messageMenu = nil }
-        }
-        .onChange(of: deleteConfirmationAvailable) { _, available in
-            if !available { deleteConfirmation = nil }
-        }
-        .onChange(of: model.firstUnreadPosition) { _, position in
-            positionFirstUnread(position)
-        }
-        .onChange(of: readableRows, initial: true) { _, ids in
-            model.reportVisibleRows(ids)
-        }
-        .task(id: attempt) { await model.observe(attempt: attempt) }
-        .task(id: command) { await runCommand() }
     }
 
     /// Показывает историю и состояние загрузки сообщений.
@@ -186,7 +255,7 @@ private struct WorkspaceHistoryContent: View {
                     WorkspaceScreenStatus(state: status)
                 }
                 WorkspaceHistoryTimeline(
-                    rows: model.rows,
+                    rows: activeTab && scenePhase == .active ? model.displayRows : model.rows.filter { $0.protection == .plain },
                     position: model.firstUnreadPosition,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
@@ -204,6 +273,7 @@ private struct WorkspaceHistoryContent: View {
                         )
                     },
                     openQuote: openQuote,
+                    keyAction: performKeyAction,
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -375,6 +445,7 @@ private struct WorkspaceHistoryTimeline: View {
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
+    let keyAction: (WorkspaceHistoryRow) -> Void
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
@@ -420,6 +491,7 @@ private struct WorkspaceHistoryTimeline: View {
                             reply: canReply(row) ? { reply(row) } : nil,
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
+                            keyAction: { keyAction(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
                                     original.replyTopic != nil && original.replyTopic == row.replyTopic ? original : nil
@@ -551,6 +623,7 @@ private struct WorkspaceHistoryBubble: View {
     let reply: (() -> Void)?
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
+    let keyAction: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
@@ -647,14 +720,13 @@ private struct WorkspaceHistoryBubble: View {
             if showsTail {
                 WorkspaceHistoryBubbleTail(outgoing: outgoing)
                     .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
-                    .frame(width: 8, height: 12)
-                    .offset(x: outgoing ? 7.42 : -7.42, y: 12)
+                    .frame(width: WorkspaceHistoryBubbleTail.width, height: WorkspaceHistoryBubbleTail.height)
+                    .offset(x: outgoing ? WorkspaceHistoryBubbleTail.overlap : WorkspaceHistoryBubbleTail.width - 2 * WorkspaceHistoryBubbleTail.overlap)
                     .allowsHitTesting(false)
             }
         }
-        .padding(.bottom, showsTail ? 12 : 0)
-        .padding(.leading, showsTail && !outgoing ? 8 : 0)
-        .padding(.trailing, showsTail && outgoing ? 8 : 0)
+        .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
@@ -675,7 +747,40 @@ private struct WorkspaceHistoryBubble: View {
 
     /// Отображает переданный моделью текст напрямую.
     @ViewBuilder private var message: some View {
-        if let blocks = row.quoteBlocks {
+        if row.protection == .locked {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Protected message")
+                if row.keyRequestState == .requested {
+                    Text("Key requested").foregroundStyle(.secondary)
+                } else if row.keyRequestState == .sending {
+                    ProgressView()
+                } else {
+                    if row.keyRequestState == .rejected {
+                        Text("Key request rejected").foregroundStyle(.secondary)
+                    }
+                    Button("Request key", action: keyAction)
+                }
+            }
+            .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyRequest {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Key request from \(row.body)")
+                Button("Review request", action: keyAction)
+            }
+            .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyRequested {
+            Label("Key requested", systemImage: "key")
+                .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyGranted {
+            Label("Key granted", systemImage: "key.fill")
+                .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyRejected {
+            Label("Key request rejected", systemImage: "key.slash")
+                .font(WorkspaceType.messageBody)
+        } else if row.protection == .keyAnnounced {
+            Label("New encryption key", systemImage: "key.fill")
+                .font(WorkspaceType.messageBody)
+        } else if let blocks = row.quoteBlocks {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
                     switch block {
@@ -962,6 +1067,13 @@ private struct WorkspaceMessageMenuButtonStyle: ButtonStyle {
 
 /// Рисует небольшой хвост пузыря по вектору из мобильного макета.
 private struct WorkspaceHistoryBubbleTail: Shape {
+    /// Ширина хвоста в точках.
+    static let width: CGFloat = 8
+    /// Высота хвоста в точках.
+    static let height: CGFloat = 12
+    /// Насколько хвост заходит внутрь пузыря.
+    static let overlap: CGFloat = 7.42
+
     let outgoing: Bool
 
     /// Строит зеркальный контур хвоста размером 8×12 pt.
@@ -1001,10 +1113,10 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
             return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: rect)
         }
         let bodyRect = CGRect(
-            x: outgoing ? 0 : 8,
+            x: outgoing ? 0 : WorkspaceHistoryBubbleTail.width,
             y: 0,
-            width: rect.width - 8,
-            height: rect.height - 12
+            width: rect.width - WorkspaceHistoryBubbleTail.width,
+            height: rect.height
         )
         var path = UnevenRoundedRectangle(
             topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
@@ -1013,10 +1125,10 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
             topTrailingRadius: WorkspaceMetrics.Chat.cornerRadius
         ).path(in: bodyRect)
         path.addPath(WorkspaceHistoryBubbleTail(outgoing: outgoing).path(in: CGRect(
-            x: outgoing ? bodyRect.maxX : 0,
-            y: bodyRect.maxY,
-            width: 8,
-            height: 12
+            x: outgoing ? bodyRect.maxX + WorkspaceHistoryBubbleTail.overlap - WorkspaceHistoryBubbleTail.width : bodyRect.minX + WorkspaceHistoryBubbleTail.width - 2 * WorkspaceHistoryBubbleTail.overlap,
+            y: bodyRect.maxY - WorkspaceHistoryBubbleTail.height,
+            width: WorkspaceHistoryBubbleTail.width,
+            height: WorkspaceHistoryBubbleTail.height
         )))
         return path
     }
@@ -1111,4 +1223,141 @@ private struct WorkspaceHistoryFilesScreen: View {
 private extension MobileFileGalleryItem {
     /// Два сообщения могут содержать один и тот же файл.
     var galleryID: String { messageId + ":" + fileId }
+}
+
+/// Показывает ключи и запросы, которые Core подтвердил для текущего канала.
+private struct WorkspaceProtectedKeysScreen: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: WorkspaceHistoryModel
+    @State private var confirmation: WorkspaceProtectedChatAction?
+
+    /// Отображает состояние панели и закрывает её системной кнопкой.
+    var body: some View {
+        NavigationStack {
+            List {
+                if let info = model.protectedInfo {
+                    Section("Current key") {
+                        HStack {
+                            Text(verbatim: info.currentKeyId).font(.footnote.monospaced())
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = info.currentKeyId
+                            } label: {
+                                Label("Copy key ID", systemImage: "doc.on.doc")
+                                    .labelStyle(.iconOnly)
+                            }
+                        }
+                        if info.canRotate {
+                            Button("Rotate key") { confirmation = .rotate(info.currentKeyId) }
+                        }
+                        if !info.keys.contains(where: { $0.current }) {
+                            Button("Request current key") { run(.requestCurrent) }
+                        }
+                    }
+                    requests(info)
+                    Section {
+                        ForEach(info.keys, id: \.id) { key in
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: key.id).font(.footnote.monospaced())
+                                if key.current { Text("Current key").font(.caption) }
+                                if let date = key.addedAtMs {
+                                    Text(Date(timeIntervalSince1970: Double(date) / 1000), style: .date)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Button("Delete local key", role: .destructive) {
+                                    confirmation = .remove(key.id)
+                                }
+                                .font(.footnote)
+                            }
+                        }
+                    } header: {
+                        Text("Local keys")
+                    }
+                } else if model.protectedInfoFailed {
+                    Text("Couldn’t load encryption keys.")
+                    Button("Try again") { Task { await model.loadProtectedInfo() } }
+                } else {
+                    ProgressView()
+                }
+            }
+            .disabled(model.protectedBusy)
+            .overlay { if model.protectedBusy { ProgressView() } }
+            .navigationTitle("Encryption key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
+            }
+            .confirmationDialog("Confirm key action", isPresented: Binding(
+                get: { confirmation != nil },
+                set: { if !$0 { confirmation = nil } }
+            ), titleVisibility: .visible) {
+                if let confirmation {
+                    switch confirmation {
+                    case .rotate:
+                        Button("Rotate key") { run(confirmation) }
+                    case .remove:
+                        Button("Delete local key", role: .destructive) { run(confirmation) }
+                    default: EmptyView()
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                if case .rotate = confirmation {
+                    Text("Participants may need to request the new key.")
+                } else {
+                    Text("This key will be removed from this device.")
+                }
+            }
+            .alert("Couldn’t confirm key action", isPresented: Binding(
+                get: { model.protectedFailed },
+                set: { if !$0 { model.dismissProtectedFailure() } }
+            )) {
+                Button("OK", role: .cancel) { model.dismissProtectedFailure() }
+            }
+            .task(id: model.rows.last?.id) { await model.loadProtectedInfo() }
+        }
+    }
+
+    /// Показывает проверенные запросы устройств и разрешённые ответы.
+    private func requests(_ info: MobileProtectedChatInfo) -> some View {
+        let pending = info.requests.filter { $0.status == .pending }
+        let rejected = info.requests.filter { $0.status == .rejected }
+        let grant = pending.filter(\.canGrant).map(\.id)
+        return Section {
+            DisclosureGroup("Incoming requests (\(pending.count))") {
+                ForEach(pending, id: \.id) { request in
+                    HStack {
+                        VStack(alignment: .leading) {
+                            Text(verbatim: request.deviceName)
+                            Text(verbatim: request.authorId).font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if request.canGrant {
+                            Button { run(.respond([request.id], grant: true)) } label: {
+                                Label("Grant access", systemImage: "checkmark")
+                            }.labelStyle(.iconOnly)
+                        }
+                        if request.canReject {
+                            Button { run(.respond([request.id], grant: false)) } label: {
+                                Label("Reject", systemImage: "xmark")
+                            }.labelStyle(.iconOnly)
+                        }
+                    }
+                    .buttonStyle(.borderless)
+                }
+                if !grant.isEmpty {
+                    Button("Grant all requests") { run(.respond(grant, grant: true)) }
+                }
+            }
+            DisclosureGroup("Rejected requests (\(rejected.count))") {
+                ForEach(rejected, id: \.id) { request in Text(verbatim: request.deviceName) }
+            }
+        }
+    }
+
+    /// Передаёт действие модели, которая повторно проверяет текущий снимок.
+    private func run(_ action: WorkspaceProtectedChatAction) {
+        confirmation = nil
+        Task { await model.performProtected(action) }
+    }
 }

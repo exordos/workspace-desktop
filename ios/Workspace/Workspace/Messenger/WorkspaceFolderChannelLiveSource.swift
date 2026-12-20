@@ -106,6 +106,7 @@ private extension WorkspaceFolderChannelRow {
             var chat = WorkspaceChatListRow(
                 id: mobile.id, title: mobile.title, preview: mobile.preview, lastMessageAt: date
             )
+            chat.peerID = mobile.peerId
             chat.defaultTopicID = mobile.defaultTopicId.flatMap(UUID.init(uuidString:))
             chat.peerUsername = mobile.peerUsername
             chat.peerEmail = mobile.peerEmail

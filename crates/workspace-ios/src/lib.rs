@@ -1,9 +1,13 @@
 //! Связывает мобильные приложения с общим ядром. Здесь проверка адреса, вход, список чатов и личная переписка через UniFFI.
 
 mod activity;
+mod avatar;
 mod calendar;
 mod catalog;
+#[cfg(target_os = "ios")]
+mod chat_keys;
 mod direct_chat;
+mod encrypted_creation;
 mod folders;
 mod history;
 mod incoming_links;
@@ -18,6 +22,7 @@ mod organization;
 mod profile_runtime;
 mod session;
 
+pub use avatar::{MobileAvatar, MobileAvatarSubscription};
 pub use activity::{MobileMention, MobileMentionError, MobileMentionPage};
 pub use calendar::{
     MobileCalendarError, MobileCalendarEvent, MobileCalendarEventRef, MobileCalendarRow,
@@ -25,10 +30,14 @@ pub use calendar::{
 pub use catalog::{
     MobileChatList, MobileChatListStatus, MobileChatListSubscription, MobileChatRow,
 };
-pub use direct_chat::{MobileDirectChatError, MobileDirectChatPeer};
+pub use direct_chat::{MobileCreatedChannel, MobileDirectChatError, MobileDirectChatPeer};
+pub use encrypted_creation::MobilePendingEncryptedChannel;
 pub use folders::{
     MobileFolder, MobileFolderRow, MobileFolderRowKind, MobileFolderSnapshot, MobileFolderStatus,
     MobileFolderSubscription, MobileFolderTopic, MobileTopicNotificationMode,
+};
+pub use history::protected_chat::{
+    MobileChatKey, MobileChatKeyRequest, MobileChatKeyRequestStatus, MobileProtectedChatInfo,
 };
 pub use history::{
     MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
@@ -36,9 +45,10 @@ pub use history::{
     MobileFileGalleryPage, MobileForwardCard, MobileForwardChat, MobileForwardTopic,
     MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder,
     MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription,
-    MobileMessageReaction, MobileQuoteHeader, MobileReactionToggle, MobileReceivedAttachment,
-    MobileReceivedAttachmentError, MobileReceivedAttachmentKind, MobileReceivedAttachmentLease,
-    MobileTextDraft, MobileTextDraftVersion, mobile_attachment_max_bytes,
+    MobileKeyCapabilities, MobileMessageProtection, MobileMessageReaction, MobileQuoteHeader,
+    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
+    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, MobileTextDraft,
+    MobileTextDraftVersion, mobile_attachment_max_bytes,
 };
 pub use incoming_links::MobileWorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};

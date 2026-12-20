@@ -61,10 +61,23 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
         case rejected
     }
 
+    enum Protection: Equatable, Sendable {
+        case plain, locked, decrypted, keyRequest, keyRequested, keyGranted, keyRejected, keyAnnounced
+    }
+
     let id: String
     let body: String
     let sentAt: Date?
     let direction: Direction
+    var protection: Protection = .plain
+    enum KeyRequestState: Equatable, Sendable {
+        case none, sending, requested, rejected
+    }
+
+    var protectionKeyID: String? = nil
+    var protectionTopicID: String? = nil
+    var keyRequestID: String? = nil
+    var keyRequestState: KeyRequestState = .none
     var authorID: String? = nil
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
@@ -83,7 +96,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
 
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.
     func actions(in route: WorkspaceHistoryRoute, enabled: Bool) -> WorkspaceMessageActions? {
-        guard delivery == .confirmed else { return nil }
+        guard delivery == .confirmed, protection == .plain else { return nil }
         return .init(
             target: .init(route: route, messageID: id),
             reactions: reactions,
@@ -116,6 +129,7 @@ struct WorkspaceHistorySnapshot: Sendable {
     let older: Older
     let composer: WorkspaceTextComposerAvailability
     let rows: [WorkspaceHistoryRow]
+    var protectedChat = false
     var replyTopic: String? = nil
     var firstUnreadPosition: WorkspaceFirstUnreadPosition? = nil
 }
@@ -133,6 +147,10 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
+    var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
+    var respondKey: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
+    var protectedChat: WorkspaceProtectedChatSource? = nil
     var textDraft: WorkspaceTextDraftSource? = nil
     var reportVisibleRows: @Sendable ([String]?) -> Void = { _ in }
     var openFirstUnread: (@Sendable () async throws -> String?)? = nil
@@ -178,6 +196,23 @@ enum WorkspaceMessageActionFailure: Error, Equatable {
         case .deleteFailed: String(localized: "Couldn’t delete the message. Open its menu to try again.")
         }
     }
+}
+
+/// Команды ключей принадлежат той же подписке истории.
+struct WorkspaceProtectedChatSource: Sendable {
+    let info: @Sendable () async throws -> MobileProtectedChatInfo
+    let respond: @Sendable ([String], Bool) async throws -> [Bool]
+    let rotate: @Sendable (String) async throws -> Void
+    let remove: @Sendable (String) async throws -> Void
+    let requestCurrent: @Sendable () async throws -> Void
+}
+
+/// Действие панели хранит идентификаторы, показанные пользователю.
+enum WorkspaceProtectedChatAction: Equatable {
+    case respond([String], grant: Bool)
+    case rotate(String)
+    case remove(String)
+    case requestCurrent
 }
 
 /// Источник привязывается к маршруту при создании экрана.
@@ -226,6 +261,13 @@ final class WorkspaceHistoryModel {
     private(set) var pendingActions: Set<WorkspaceMessageActions.Request> = []
     private(set) var editMode: WorkspaceMessageEditMode?
     private(set) var actionFailure: WorkspaceMessageActionFailure?
+    private(set) var protectedAvailable = false
+    private(set) var protectedInfo: MobileProtectedChatInfo?
+    private(set) var protectedInfoFailed = false
+    private var requestingKeys: Set<String> = []
+    private(set) var protectedBusy = false
+    private var protectedRevision = UUID()
+    private(set) var protectedFailed = false
     @ObservationIgnored private var editUpdatedAt: String?
 
     /// Начинает с загрузки для указанного чата.
@@ -247,6 +289,12 @@ final class WorkspaceHistoryModel {
         files = nil
         subscription?.close()
         subscription = nil
+        protectedAvailable = false
+        requestingKeys = []
+        protectedInfo = nil
+        protectedInfoFailed = false
+        protectedBusy = false
+        protectedFailed = false
         command = nil
         resetActions()
         status = .loading
@@ -362,7 +410,7 @@ final class WorkspaceHistoryModel {
     /// Передаёт текст ядру через активную подписку на точный маршрут.
     func sendText(_ markdown: String) async throws -> String {
         guard let subscription, let observation = currentObservation, accepts(observation),
-              composer.availability == .ready else { throw WorkspaceTextComposerFailure.unavailable }
+              composer.availability.canType else { throw WorkspaceTextComposerFailure.unavailable }
         return try await subscription.sendText(markdown)
     }
 
@@ -371,11 +419,123 @@ final class WorkspaceHistoryModel {
         row.actions(in: route, enabled: status == .ready)
     }
 
+    /// Проверяет, доступна ли панель ключей для текущей истории.
+    func loadProtectedInfo() async {
+        guard status == .ready, let source = subscription?.protectedChat,
+              let observation = currentObservation, accepts(observation), !protectedBusy else { return }
+        protectedRevision = UUID()
+        let revision = protectedRevision
+        protectedInfoFailed = false
+        let info = try? await source.info()
+        guard accepts(observation), status == .ready, !protectedBusy, revision == protectedRevision else { return }
+        protectedInfo = info
+        protectedInfoFailed = info == nil
+    }
+
+    /// Выполняет только действие, разрешённое последним снимком текущего входа.
+    func performProtected(_ action: WorkspaceProtectedChatAction) async {
+        guard status == .ready, let info = protectedInfo, let source = subscription?.protectedChat,
+              let observation = currentObservation, accepts(observation), !protectedBusy else { return }
+        switch action {
+        case let .respond(ids, grant):
+            guard !ids.isEmpty, ids.allSatisfy({ id in
+                info.requests.contains { $0.id == id && (grant ? $0.canGrant : $0.canReject) }
+            }) else { return }
+        case let .rotate(id):
+            guard info.canRotate, info.currentKeyId == id else { return }
+        case let .remove(id):
+            guard info.keys.contains(where: { $0.id == id }) else { return }
+        case .requestCurrent:
+            guard !info.keys.contains(where: { $0.current }) else { return }
+        }
+        protectedBusy = true
+        protectedRevision = UUID()
+        let revision = protectedRevision
+        defer {
+            if protectedRevision == revision { protectedBusy = false }
+        }
+        protectedFailed = false
+        var failed = false
+        do {
+            switch action {
+            case let .respond(ids, grant):
+                let results = try await source.respond(ids, grant)
+                failed = results.count != ids.count || results.contains(false)
+            case let .rotate(id): try await source.rotate(id)
+            case let .remove(id): try await source.remove(id)
+            case .requestCurrent: try await source.requestCurrent()
+            }
+        } catch { failed = true }
+        guard accepts(observation), status == .ready, revision == protectedRevision else { return }
+        let refreshed = try? await source.info()
+        guard accepts(observation), status == .ready, revision == protectedRevision else { return }
+        if let refreshed { protectedInfo = refreshed }
+        protectedFailed = failed || refreshed == nil
+        protectedBusy = false
+    }
+
+    /// Закрывает сообщение панели после подтверждения пользователем.
+    func dismissProtectedFailure() { protectedFailed = false }
+
+    /// Связывает запрос и ответ с точной темой и поколением защищённой строки.
+    var displayRows: [WorkspaceHistoryRow] {
+        rows.map { row in
+            guard row.protection == .locked else { return row }
+            var result = row
+            if requestingKeys.contains(row.id) {
+                result.keyRequestState = .sending
+            } else if let key = row.protectionKeyID, let topic = row.protectionTopicID,
+                      let request = rows.last(where: {
+                          $0.protection == .keyRequested && $0.protectionKeyID == key && $0.protectionTopicID == topic
+                      }), let requestID = request.keyRequestID {
+                let response = rows.last {
+                    $0.keyRequestID == requestID && ($0.protection == .keyRejected || $0.protection == .keyGranted)
+                }
+                if response?.protection == .keyRejected {
+                    result.keyRequestState = .rejected
+                } else if response == nil {
+                    result.keyRequestState = .requested
+                }
+            }
+            return result
+        }
+    }
+
+    /// Запрашивает ключ только для строки текущего экрана.
+    func requestKey(_ id: String) async {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .locked }),
+              let subscription, let observation = currentObservation, accepts(observation),
+              !requestingKeys.contains(id),
+              displayRows.contains(where: { $0.id == id && $0.keyRequestState != .requested }) else { return }
+        requestingKeys.insert(id)
+        defer { if currentObservation == observation { requestingKeys.remove(id) } }
+        do { try await subscription.requestKey(id) }
+        catch { if accepts(observation), status == .ready { actionFailure = .failed } }
+    }
+
+    /// Проверяет права на ответ через Core.
+    func keyCapabilities(_ id: String) async -> (Bool, Bool) {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .keyRequest }),
+              let subscription, let observation = currentObservation, accepts(observation) else { return (false, false) }
+        let capabilities = (try? await subscription.keyCapabilities(id)) ?? (false, false)
+        guard accepts(observation), status == .ready,
+              rows.contains(where: { $0.id == id && $0.protection == .keyRequest }) else { return (false, false) }
+        return capabilities
+    }
+
+    /// Отправляет выбранное пользователем решение через Core.
+    func respondKey(_ id: String, grant: Bool) async {
+        guard status == .ready, rows.contains(where: { $0.id == id && $0.protection == .keyRequest }),
+              let subscription else { return }
+        do { try await subscription.respondKey(id, grant) }
+        catch { actionFailure = .failed }
+    }
+
     /// Предлагает пересылку для актуальной подтверждённой строки.
     func canForward(_ id: String) -> Bool {
         guard status == .ready, subscription?.forward != nil,
               let observation = currentObservation, accepts(observation) else { return false }
-        return rows.contains { $0.id == id && $0.delivery == .confirmed && $0.forwardable }
+        return rows.contains { $0.id == id && $0.delivery == .confirmed && $0.protection == .plain && $0.forwardable }
     }
 
     /// Связывает лист со снимком строки и операциями той же подписки.
@@ -388,7 +548,7 @@ final class WorkspaceHistoryModel {
     func canReply(to row: WorkspaceHistoryRow) -> Bool {
         guard status == .ready, composer.availability == .ready, let replyTopic,
               let observation = currentObservation, accepts(observation) else { return false }
-        return row.delivery == .confirmed && row.replyTopic == replyTopic && editMode == nil
+        return row.delivery == .confirmed && row.protection == .plain && row.replyTopic == replyTopic && editMode == nil
             && !composer.isSubmitting && attachment?.hasPendingAttachment != true
     }
 
@@ -594,6 +754,15 @@ final class WorkspaceHistoryModel {
     /// Скрывает содержимое сразу при отзыве доступа, включая уже отрисованные строки.
     private func apply(_ update: WorkspaceHistorySnapshot) {
         status = update.status
+        protectedAvailable = status == .ready && update.protectedChat
+        if !protectedAvailable {
+            protectedRevision = UUID()
+            requestingKeys = []
+            protectedInfo = nil
+            protectedInfoFailed = false
+            protectedBusy = false
+            protectedFailed = false
+        }
         firstUnreadPosition = update.firstUnreadPosition
         let openedOriginalChanged = openedQuote.map { opened in
             rows.contains { $0.id == opened.id }

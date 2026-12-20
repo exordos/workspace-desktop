@@ -284,14 +284,20 @@ private struct WorkspaceSignedInCatalog: View {
         return WorkspaceHistoryScreen(route: route, title: selection.topicTitle, source: content.historySource(route))
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    VStack(spacing: 0) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(verbatim: selection.channelTitle)
-                            .font(WorkspaceType.label)
+                            .font(WorkspaceType.messengerListTitle)
                             .lineLimit(1)
-                        Text("# \(selection.topicTitle)")
-                            .font(WorkspaceType.caption)
-                            .foregroundStyle(WorkspaceColors.secondaryText)
-                            .lineLimit(1)
+                        HStack(spacing: 4) {
+                            Capsule()
+                                .fill(WorkspaceColors.Chat.accent)
+                                .frame(width: 3, height: 12)
+                                .accessibilityHidden(true)
+                            Text(verbatim: "# \(selection.topicTitle)")
+                                .font(WorkspaceType.messengerListCaption)
+                                .foregroundStyle(WorkspaceColors.secondaryText)
+                                .lineLimit(1)
+                        }
                     }
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)

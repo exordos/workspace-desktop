@@ -8777,12 +8777,15 @@ dependencies = [
  "log",
  "rustls",
  "security-framework",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tokio-rustls",
  "uniffi",
  "uuid",
  "workspace-core",
+ "zeroize",
 ]
 
 [[package]]

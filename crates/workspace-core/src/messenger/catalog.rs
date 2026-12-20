@@ -132,6 +132,25 @@ pub struct Catalog {
 pub(super) type RefreshGates = Mutex<HashMap<OwnerContext, Weak<tokio::sync::Mutex<()>>>>;
 
 impl MessengerSource {
+    /// Возвращает последнее подтверждённое каталогом шифрование для показа интерфейса.
+    /// Команды отдельно проверяют актуальный режим и права на сервере.
+    pub fn cached_chat_encryption(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        stream_id: Uuid,
+    ) -> Option<bool> {
+        sync.auth()
+            .with_active_generation(owner, generation, || sync.storage().chat_catalog(owner))
+            .ok()?
+            .ok()??
+            .into_iter()
+            .find(|chat| chat.id == stream_id)?
+            .metadata
+            .encrypted
+    }
+
     /// Читает доступные входу разговоры, отдельно выделяя архив.
     pub async fn new_chat_catalog(
         &self,

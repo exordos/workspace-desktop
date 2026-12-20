@@ -22,7 +22,7 @@
 
 ## Ревью
 
-При ревью изменений или отдельного этапа используй [Workspace Desktop Review](skills/workspace-desktop-review/SKILL.md). Если делегируешь ревью, передай субагенту путь к этому скиллу, задачу, критерии этапа и точный diff.
+При ревью изменений или отдельного этапа Desktop используй [Workspace Desktop Review](skills/workspace-desktop-review/SKILL.md), для iOS — [Workspace iOS Review](skills/workspace-ios-review/SKILL.md). Если делегируешь ревью, передай субагенту путь к соответствующему скиллу, задачу, критерии этапа и точный diff.
 
 Запускай `cargo check-architecture` из корня проверяемого checkout при изменениях в манифестах, Rust-коде на границе модулей или самом инструменте. Эту же команду используй в CI. [Правила проверки](docs/plans/roadmap/architecture-lint.md)
 

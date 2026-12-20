@@ -25,6 +25,30 @@ final class WorkspaceTextComposerTests: XCTestCase {
         XCTAssertFalse(model.canSubmit)
     }
 
+    func testProtectedInputNeverUsesPersistentDraftAndClearsOnLock() async {
+        let model = WorkspaceTextComposerModel(route: route())
+        model.bindDraftSource(.init(
+            load: { _ in XCTFail("Protected draft was loaded") },
+            save: { _, _, _ in XCTFail("Protected draft was saved") },
+            send: { _, _, _ in
+                XCTFail("Protected draft used ordinary send")
+                return ""
+            }
+        ))
+        model.updateAvailability(.encryptedReady)
+        model.edit("Protected text")
+        XCTAssertTrue(model.canSubmit)
+        await model.submit { text in
+            XCTAssertEqual(text, "Protected text")
+            return UUID().uuidString
+        }
+        XCTAssertEqual(model.draft, "")
+        model.edit("Another protected text")
+        model.updateAvailability(.encryptedLocked)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertFalse(model.canSubmit)
+    }
+
     func testSubmissionPreservesNewerRevisionEvenWhenTextMatches() async {
         let model = readyComposer()
         let input = "  First line\nSecond line"
