@@ -81,7 +81,7 @@ final class WorkspaceTextDraftIO: @unchecked Sendable {
     /// Читает вкладки после загрузки основной версии черновика.
     func loadQuotes() async throws -> MobileQuoteDraft? {
         try await withCheckedThrowingContinuation { continuation in
-            Self.queue.async { continuation.resume(with: Result { try self.history.readQuoteDraft() }) }
+            Self.queue.async { continuation.resume(with: Result { try self.history.readQuoteDraft(expected: self.version) }) }
         }
     }
 

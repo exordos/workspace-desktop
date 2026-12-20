@@ -255,13 +255,24 @@ impl TryFrom<MobileQuoteDraft> for workspace_core::storage::DraftReplies {
 #[uniffi::export]
 impl MobileHistorySubscription {
     /// Восстанавливает вкладки обычного мобильного черновика.
-    pub fn read_quote_draft(&self) -> Result<Option<MobileQuoteDraft>, MobileHistoryError> {
+    pub fn read_quote_draft(
+        &self,
+        expected: Option<MobileTextDraftVersion>,
+    ) -> Result<Option<MobileQuoteDraft>, MobileHistoryError> {
+        let expected = expected.map(TryInto::try_into).transpose()?;
         self.with_draft_target(|target| {
             let draft = self
                 .services
                 .sync
                 .read_current_text_draft(target)
                 .map_err(|_| MobileHistoryError::QueueWriteFailed)?;
+            if draft.as_ref().map(|draft| (draft.id, draft.version))
+                != expected.map(|version: workspace_core::storage::DraftVersion| {
+                    (version.id, version.version)
+                })
+            {
+                return Err(MobileHistoryError::QueueWriteFailed);
+            }
             Ok(draft
                 .and_then(|draft| draft.replies)
                 .map(|replies| MobileQuoteDraft {
