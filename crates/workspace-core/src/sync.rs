@@ -1692,6 +1692,16 @@ impl Sync {
         {
             return Err(PrepareSendError::SourceChanged);
         }
+        // Незакрытая ограда поглотит ссылки следующих вкладок. Оставляем черновик для правки.
+        if draft.is_some_and(|(_, replies)| {
+            replies
+                .tabs
+                .iter()
+                .take(replies.tabs.len().saturating_sub(1))
+                .any(|tab| crate::messenger::quote::has_open_code_fence(tab.answer.trim()))
+        }) {
+            return Err(PrepareSendError::InvalidText);
+        }
         let mut blocks: Vec<String> = sources
             .iter()
             .zip(authors)

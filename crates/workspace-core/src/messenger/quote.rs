@@ -498,6 +498,28 @@ fn fence(line: &str) -> Option<(u8, usize, bool)> {
     (count >= 3).then(|| (marker, count, stripped[count..].trim().is_empty()))
 }
 
+/// Обновляет состояние блока кода по тем же правилам, что и разбор цитат.
+fn advance_fence(code: &mut Option<(u8, usize)>, line: &str) -> bool {
+    let Some((marker, length, plain)) = fence(line) else {
+        return false;
+    };
+    match *code {
+        Some((active, size)) if plain && active == marker && length >= size => *code = None,
+        None => *code = Some((marker, length)),
+        _ => {}
+    }
+    true
+}
+
+/// Проверяет, не продолжится ли блок кода на следующую цитату.
+pub(crate) fn has_open_code_fence(markdown: &str) -> bool {
+    let mut code = None;
+    for line in markdown.lines() {
+        advance_fence(&mut code, line);
+    }
+    code.is_some()
+}
+
 /// Находит те же самостоятельные цитаты вместе с их точными позициями в исходном Markdown.
 fn quote_lines(markdown: &str) -> impl Iterator<Item = (Range<usize>, Reference)> + '_ {
     let mut result = Vec::new();
@@ -508,12 +530,8 @@ fn quote_lines(markdown: &str) -> impl Iterator<Item = (Range<usize>, Reference)
     while let Some(raw) = lines.next() {
         let line = raw.trim_end_matches(['\r', '\n']);
         let line_end = line_start + raw.len();
-        if let Some((marker, length, plain)) = fence(line) {
-            match code {
-                Some((active, size)) if plain && active == marker && length >= size => code = None,
-                None => code = Some((marker, length)),
-                _ => {}
-            }
+        if advance_fence(&mut code, line) {
+            // Строки ограды не содержат самостоятельных цитат.
         } else if code.is_none()
             && boundary
             && lines.peek().is_none_or(|next| next.trim().is_empty())
@@ -596,6 +614,39 @@ mod tests {
                 Block::Text("Ответ"),
             ]
         );
+    }
+
+    /// Незакрытая ограда скрывает следующую цитату, закрытая оставляет её видимой.
+    #[test]
+    fn checks_code_fences_between_quote_answers() {
+        let first = reference(Uuid::from_u128(1), "Автор", None);
+        let second = reference(Uuid::from_u128(2), "Автор", None);
+        for answer in ["```rust\nкод", "~~~~\n~~~", "   ````\n```"] {
+            let input = format!("{first}\n\n{answer}\n\n{second}");
+            assert!(has_open_code_fence(answer));
+            assert_eq!(
+                blocks(&input)
+                    .iter()
+                    .filter(|block| matches!(block, Block::Quote(_)))
+                    .count(),
+                1
+            );
+        }
+        for answer in [
+            "```rust\nкод\n```",
+            "~~~~\nкод\n~~~~~",
+            "   ````\n```\n   ````",
+        ] {
+            let input = format!("{first}\n\n{answer}\n\n{second}");
+            assert!(!has_open_code_fence(answer));
+            assert_eq!(
+                blocks(&input)
+                    .iter()
+                    .filter(|block| matches!(block, Block::Quote(_)))
+                    .count(),
+                2
+            );
+        }
     }
 
     /// Проверяет, что похожие строки в коде и ошибочные ссылки не порождают карточки.
