@@ -1,0 +1,42 @@
+{
+  "originHash" : "a7e97c3f4e07e6be2d9f1b883b1dc158b13fa7dcf755d9c97da011c8a31124b1",
+  "pins" : [
+    {
+      "identity" : "giphy-ios-sdk",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/Giphy/giphy-ios-sdk",
+      "state" : {
+        "revision" : "37f5b1ff6cf8bc4a78c0bc5eb1b814381bac9580",
+        "version" : "2.2.16"
+      }
+    },
+    {
+      "identity" : "jitsi-meet-ios-sdk-releases",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/jitsi/jitsi-meet-ios-sdk-releases.git",
+      "state" : {
+        "revision" : "b222261c430b4887a0524a37828e20006b57448d",
+        "version" : "13.4.1"
+      }
+    },
+    {
+      "identity" : "libwebp-xcode",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/SDWebImage/libwebp-Xcode",
+      "state" : {
+        "revision" : "2b5256c29ff4e20f2a0d5ee863b62b1a22144434",
+        "version" : "1.6.0"
+      }
+    },
+    {
+      "identity" : "webrtc",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/jitsi/webrtc",
+      "state" : {
+        "revision" : "623fcfe044d5037b3ecd92001c2ef80ca1d932d5",
+        "version" : "155.0.1"
+      }
+    }
+  ],
+  "version" : 3
+}

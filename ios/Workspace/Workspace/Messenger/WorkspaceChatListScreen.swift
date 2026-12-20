@@ -4,10 +4,13 @@ import SwiftUI
 struct WorkspaceChatDestination: Hashable {
     let route: WorkspaceHistoryRoute
     let title: String
+    var mentionID: String? = nil
+    var channelTitle: String? = nil
+    var topicColor: UInt32? = nil
 
     /// Создаёт общий экран истории для выбора из каталога или поиска сотрудника.
     func historyScreen(source: (WorkspaceHistoryRoute) -> WorkspaceHistorySource) -> some View {
-        WorkspaceHistoryScreen(route: route, title: title, source: source(route))
+        WorkspaceHistoryScreen(route: route, title: title, source: source(route), mentionID: mentionID, channelTitle: channelTitle, topicColor: topicColor)
             .toolbar(.hidden, for: .tabBar)
     }
 }

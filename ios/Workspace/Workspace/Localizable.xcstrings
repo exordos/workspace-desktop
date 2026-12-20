@@ -1,6 +1,117 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "You can connect to our public server:": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вы можете подключиться к нашему публичному серверу:" } } }
+    },
+    "Fills in the organization address": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Заполняет адрес организации" } } }
+    },
+    "About me": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "О себе" } } }
+    },
+    "Couldn’t load the profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось загрузить профиль" } } }
+    },
+    "Couldn’t save the profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить профиль" } } }
+    },
+    "Couldn’t delete the selected messages": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось удалить выбранные сообщения" } } }
+    },
+    "Delete selected messages?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить выбранные сообщения?" } } }
+    },
+    "Deselect message": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Снять выбор сообщения" } } }
+    },
+    "Edit profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Редактировать профиль" } } }
+    },
+    "Email": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Почта" } } }
+    },
+    "First name": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Имя" } } }
+    },
+    "Forward messages": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Переслать сообщения" } } }
+    },
+    "Insert emoji": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Добавить эмодзи" } } }
+    },
+    "Joined": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Дата регистрации" } } }
+    },
+    "Last name": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Фамилия" } } }
+    },
+    "Loading profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Загружаем профиль" } } }
+    },
+    "Mentioned message": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сообщение с упоминанием" } } }
+    },
+    "Mentioned message is unavailable": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сообщение с упоминанием недоступно" } } }
+    },
+    "My profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Мой профиль" } } }
+    },
+    "Online": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "В сети" } } }
+    },
+    "Opens the contact profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Открывает профиль собеседника" } } }
+    },
+    "Phone": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Телефон" } } }
+    },
+    "Profile": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Профиль" } } }
+    },
+    "Save": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сохранить" } } }
+    },
+    "Select": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выбрать" } } }
+    },
+    "Selected messages: %lld": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выбрано сообщений: %lld" } } }
+    },
+    "Select message": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выбрать сообщение" } } }
+    },
+    "This deletes the messages for everyone. It can’t be undone.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сообщения будут удалены у всех. Это действие нельзя отменить." } } }
+    },
+    "User ID": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "ID пользователя" } } }
+    },
+    "Camera and microphone access required": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Нужен доступ к камере и микрофону" } } }
+    },
+    "Incoming video call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Входящий видеозвонок" } } }
+    },
+    "Decline": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отклонить" } } }
+    },
+    "Accept": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Принять" } } }
+    },
+    "Video call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Видеозвонок" } } }
+    },
+    "Start video call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Начать видеозвонок" } } }
+    },
+    "Join call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Войти в звонок" } } }
+    },
+    "Couldn’t start the call. Try again.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось начать звонок. Попробуйте снова." } } }
+    },
     "Encryption key": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ключ шифрования" } } }
     },

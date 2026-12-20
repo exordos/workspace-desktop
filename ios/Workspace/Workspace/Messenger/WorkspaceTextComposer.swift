@@ -18,6 +18,7 @@ struct WorkspaceTextComposer: View {
     var openQuote: ((String) -> Void)? = nil
 
     @FocusState private var isEditing: Bool
+    @State private var showingEmoji = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: Metrics.verticalInset) {
@@ -57,10 +58,13 @@ struct WorkspaceTextComposer: View {
                 WorkspaceAttachmentDraftNotice(model: attachment)
             }
 
-            HStack(alignment: .bottom, spacing: 4) {
-                normalControls
+            HStack(alignment: .bottom, spacing: 6) {
+                HStack(alignment: .bottom, spacing: 3) {
+                    normalControls
+                }
+                .background(WorkspaceColors.background, in: .rect(cornerRadius: Metrics.cornerRadius))
+                if hasSendAction { actionButton.padding(.bottom, 2) }
             }
-            .background(WorkspaceColors.background, in: .rect(cornerRadius: Metrics.cornerRadius))
         }
         .padding(.horizontal, Metrics.horizontalInset)
         .padding(.vertical, Metrics.verticalInset)
@@ -68,6 +72,12 @@ struct WorkspaceTextComposer: View {
             WorkspaceColors.Chat.rowFill
                 .clipShape(.rect(topLeadingRadius: Metrics.cornerRadius, topTrailingRadius: Metrics.cornerRadius))
                 .ignoresSafeArea(edges: .bottom)
+        }
+        .sheet(isPresented: $showingEmoji) {
+            WorkspaceReactionPicker { emoji in
+                guard !isFieldDisabled, !model.isSubmitting else { return }
+                updateText(text() + emoji.glyph)
+            }
         }
         .onChange(of: model.availability) { _, value in
             if !value.canType, history?.editMode == nil { isEditing = false }
@@ -136,18 +146,22 @@ struct WorkspaceTextComposer: View {
         .foregroundStyle(WorkspaceColors.primaryText)
         .lineLimit(1...5)
         .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
-        .padding(.trailing, hasSendAction ? 0 : Metrics.horizontalInset)
+        .padding(.trailing, 0)
         .padding(.vertical, 12)
         .frame(minHeight: Metrics.fieldMinHeight)
         .focused($isEditing)
         .disabled(isFieldDisabled)
         .accessibilityIdentifier(history?.editMode == nil ? "workspace.composer.message" : "workspace.composer.edit")
 
-        if hasSendAction {
-            actionButton
-                .padding(.trailing, 2)
-                .padding(.bottom, 2)
+        Button { showingEmoji = true } label: {
+            Image(systemName: "face.smiling")
+                .foregroundStyle(WorkspaceColors.secondaryText)
+                .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+                .contentShape(.rect)
         }
+        .buttonStyle(.plain)
+        .disabled(isFieldDisabled || model.isSubmitting)
+        .accessibilityLabel("Insert emoji")
     }
 
     /// Скрепка относится только к обычному черновику разрешённого разговора.

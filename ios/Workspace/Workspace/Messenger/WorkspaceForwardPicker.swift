@@ -9,7 +9,7 @@ struct WorkspaceForwardSource: Sendable {
 /// Исходная строка и операции текущего открытия листа.
 struct WorkspaceForwardRequest: Identifiable {
     let id = UUID()
-    let messageID: String
+    let messageIDs: [String]
     let source: WorkspaceForwardSource
 }
 
@@ -23,6 +23,7 @@ struct WorkspaceForwardPicker: View {
     let request: WorkspaceForwardRequest
     let isCurrent: () -> Bool
     let dismiss: () -> Void
+    let onSent: () -> Void
 
     @State private var chats: [MobileForwardChat] = []
     @State private var query = ""
@@ -31,6 +32,8 @@ struct WorkspaceForwardPicker: View {
     @State private var loading = true
     @State private var loadFailed = false
     @State private var sendFailed = false
+    @State private var blockedDestination: Destination?
+    @State private var sentCount = 0
 
     var body: some View {
         NavigationStack {
@@ -64,7 +67,7 @@ struct WorkspaceForwardPicker: View {
             }
             .searchable(text: $query, prompt: "Find a conversation")
             .disabled(submission != nil)
-            .navigationTitle("Forward message")
+            .navigationTitle(request.messageIDs.count == 1 ? "Forward message" : "Forward messages")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -116,7 +119,7 @@ struct WorkspaceForwardPicker: View {
                 }
             }
         }
-        .disabled(submission != nil)
+        .disabled(submission != nil || blockedDestination != nil)
         .accessibilityAddTraits(selected == destination ? .isSelected : [])
     }
 
@@ -126,8 +129,8 @@ struct WorkspaceForwardPicker: View {
             if submission != nil {
                 ProgressView()
             } else {
-                Button("Forward") { submission = selected }
-                    .disabled(selected == nil)
+                Button("Forward") { submission = blockedDestination ?? selected }
+                    .disabled(selected == nil && blockedDestination == nil)
                     .accessibilityIdentifier("workspace.history.forward.confirm")
             }
         }
@@ -148,11 +151,17 @@ struct WorkspaceForwardPicker: View {
     private func send(_ destination: Destination) async {
         guard !Task.isCancelled, isCurrent() else { return }
         do {
-            try await request.source.send(request.messageID, destination.chatID, destination.topicID)
+            for id in request.messageIDs.dropFirst(sentCount) {
+                guard !Task.isCancelled, isCurrent() else { return }
+                try await request.source.send(id, destination.chatID, destination.topicID)
+                sentCount += 1
+            }
             guard !Task.isCancelled, isCurrent() else { return }
+            onSent()
             dismiss()
         } catch {
             guard !Task.isCancelled, isCurrent() else { return }
+            if sentCount > 0 { blockedDestination = destination }
             submission = nil
             sendFailed = true
         }

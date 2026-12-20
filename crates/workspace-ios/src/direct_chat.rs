@@ -353,7 +353,7 @@ impl MobileAuth {
 
 impl MobileAuth {
     /// Выполняет REST-команду в Rust и повторно сверяет открытый профиль и поколение.
-    async fn run_direct_chat<T, F>(
+    pub(crate) async fn run_direct_chat<T, F>(
         &self,
         owner: OwnerContext,
         generation: u64,

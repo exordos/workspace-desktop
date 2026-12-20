@@ -45,6 +45,10 @@ pub enum MobileReactionToggle {
 
 /// Действие над сообщением, ожидающее в рабочем потоке открытой истории.
 pub(super) enum MessageAction {
+    JoinCall {
+        message_id: String, // UUID приглашения из открытой истории.
+        reply: oneshot::Sender<Result<String, MobileHistoryError>>, // Проверенный адрес комнаты.
+    },
     CopyLink {
         message_id: String, // UUID подтверждённой строки.
         reply: oneshot::Sender<Result<String, MobileHistoryError>>, // Проверенный веб-адрес.
@@ -136,6 +140,27 @@ impl Worker {
     /// Выполняет одно действие и возвращает точный итог владельцу открытого окна.
     pub(super) async fn apply_message_action(&self, action: MessageAction) {
         match action {
+            MessageAction::JoinCall { message_id, reply } => {
+                let result = async {
+                    let (_, message) = self.message_action_target(&message_id)?;
+                    let call = self
+                        .services
+                        .source
+                        .confirm_plain_jitsi_join(
+                            &self.services.sync,
+                            &self.address.owner,
+                            self.address.generation,
+                            self.address.scope,
+                            &message,
+                        )
+                        .await
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                    call.with_url(|url| url.to_owned())
+                        .ok_or(MobileHistoryError::SessionUnavailable)
+                }
+                .await;
+                let _ = reply.send(result);
+            }
             MessageAction::CopyLink { message_id, reply } => {
                 let result = self.copy_link(&message_id);
                 let _ = reply.send(result);

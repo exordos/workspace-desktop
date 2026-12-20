@@ -566,7 +566,10 @@ enum Command {
     Older, // Загрузить предыдущую страницу текущего окна.
     Retry, // Повторить последнее действие после ошибки.
     FirstUnread(oneshot::Sender<Result<Option<String>, MobileHistoryError>>), // Найти подтверждённую непрочитанную строку.
-    OpenFirstUnread(oneshot::Sender<Result<Option<String>, MobileHistoryError>>), // Открыть проверенное окно по запросу экрана.
+    OpenPosition(
+        Option<Uuid>,
+        oneshot::Sender<Result<Option<String>, MobileHistoryError>>,
+    ), // Открыть сообщение по UUID или первое непрочитанное.
     ConfirmFirstUnread(u64, bool, oneshot::Sender<()>), // Экран подтвердил позицию или отменил переход.
 }
 
@@ -599,6 +602,7 @@ struct Reader {
 /// Подписка экрана на историю конкретного владельца, поколения и чата.
 #[derive(uniffi::Object)]
 pub struct MobileHistorySubscription {
+    video_settings: Arc<tokio::sync::OnceCell<workspace_core::messenger::calls::JitsiSettings>>, // Настройки Jitsi текущего окна.
     auth: Auth,                // Подтверждает актуальность снимка перед передачей.
     address: Arc<Address>,     // Неизменный адрес этой подписки.
     services: HistoryServices, // Сервисы исходного профиля для загрузки файла.
@@ -789,6 +793,7 @@ impl MobileHistorySubscription {
             })
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
         Ok(Self {
+            video_settings: Arc::new(tokio::sync::OnceCell::new()),
             auth: auth.clone(),
             address,
             services,
@@ -842,7 +847,7 @@ impl MobileHistorySubscription {
             }
             Command::Retry => snapshot.status == MobileHistoryStatus::Failed,
             Command::FirstUnread(_)
-            | Command::OpenFirstUnread(_)
+            | Command::OpenPosition(_, _)
             | Command::ConfirmFirstUnread(_, _, _) => false,
         };
         if allowed {
@@ -952,6 +957,31 @@ impl MobileHistorySubscription {
                 MobileHistoryError::ConversationUnavailable
             })
         })
+    }
+
+    /// Отправляет адрес цели действующей подписке и ждёт публикации позиции.
+    async fn open_position(&self, id: Option<Uuid>) -> Result<Option<String>, MobileHistoryError> {
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if !self.address.visible(&self.auth) {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let (reply, result) = oneshot::channel();
+        {
+            let commands = self.commands.lock().unwrap();
+            let commands = commands.as_ref().ok_or(MobileHistoryError::Closed)?;
+            commands
+                .try_send(Command::OpenPosition(id, reply))
+                .map_err(|error| match error {
+                    mpsc::error::TrySendError::Full(_) => MobileHistoryError::ActionBusy,
+                    mpsc::error::TrySendError::Closed(_) => MobileHistoryError::WorkerUnavailable,
+                })?;
+        }
+        result.await.unwrap_or(Err(MobileHistoryError::Closed))
     }
 }
 
@@ -1156,27 +1186,17 @@ impl MobileHistorySubscription {
 
     /// Открывает проверенное окно и публикует цель прокрутки вместе со строками.
     pub async fn open_first_unread(&self) -> Result<Option<String>, MobileHistoryError> {
-        if *self.close.borrow() {
-            return Err(MobileHistoryError::Closed);
-        }
-        self.address
-            .confirmed(&self.auth, || ())
-            .ok_or(MobileHistoryError::SessionUnavailable)?;
-        if !self.address.visible(&self.auth) {
-            return Err(MobileHistoryError::ConversationUnavailable);
-        }
-        let (reply, result) = oneshot::channel();
-        {
-            let commands = self.commands.lock().unwrap();
-            let commands = commands.as_ref().ok_or(MobileHistoryError::Closed)?;
-            commands
-                .try_send(Command::OpenFirstUnread(reply))
-                .map_err(|error| match error {
-                    mpsc::error::TrySendError::Full(_) => MobileHistoryError::ActionBusy,
-                    mpsc::error::TrySendError::Closed(_) => MobileHistoryError::WorkerUnavailable,
-                })?;
-        }
-        result.await.unwrap_or(Err(MobileHistoryError::Closed))
+        self.open_position(None).await
+    }
+
+    /// Открывает проверенное окно вокруг сообщения из списка упоминаний.
+    pub async fn open_mention_position(
+        &self,
+        message_id: String,
+    ) -> Result<Option<String>, MobileHistoryError> {
+        let id =
+            Uuid::parse_str(&message_id).map_err(|_| MobileHistoryError::MessageUnavailable)?;
+        self.open_position(Some(id)).await
     }
 
     /// Подтверждает установленную позицию; после этого экран должен передать новый видимый кадр.
@@ -1230,6 +1250,120 @@ impl MobileHistorySubscription {
         self.visible_rows.send_replace(
             message_ids.map(|ids| ids.into_iter().filter_map(|id| id.parse().ok()).collect()),
         );
+    }
+
+    /// Возвращает строки приглашений, распознанные по настройкам организации.
+    pub async fn video_call_ids(&self) -> Result<Vec<String>, MobileHistoryError> {
+        if self.address.scope.topic_id.is_some() || *self.close.borrow() {
+            return Ok(Vec::new());
+        }
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let services = self.services.clone();
+        let address = Arc::clone(&self.address);
+        let settings = Arc::clone(&self.video_settings);
+        executor
+            .spawn(async move {
+                settings
+                    .get_or_try_init(|| {
+                        services.source.jitsi_settings(
+                            &services.sync,
+                            &address.owner,
+                            address.generation,
+                        )
+                    })
+                    .await
+                    .map(|_| ())
+                    .map_err(|_| MobileHistoryError::ConversationUnavailable)
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)??;
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        let Some(settings) = self.video_settings.get() else {
+            return Ok(Vec::new());
+        };
+        Ok(self
+            .snapshots
+            .borrow()
+            .rows
+            .iter()
+            .filter(|row| {
+                row.delivery == MobileHistoryDelivery::Confirmed
+                    && row.protection == MobileMessageProtection::Plain
+                    && settings.recognize_invitation(&row.body).is_some()
+            })
+            .map(|row| row.id.clone())
+            .collect())
+    }
+
+    /// Проверяет приглашение из подтверждённой строки перед входом.
+    pub async fn join_video_call(&self, message_id: String) -> Result<String, MobileHistoryError> {
+        if self.address.scope.topic_id.is_some() {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        self.request_message_action(&message_id, |reply| MessageAction::JoinCall {
+            message_id: message_id.clone(),
+            reply,
+        })
+        .await
+    }
+
+    /// Отправляет приглашение личного звонка и возвращает подтверждённый адрес.
+    pub async fn start_video_call(&self) -> Result<String, MobileHistoryError> {
+        if *self.close.borrow()
+            || self.address.scope.topic_id.is_some()
+            || self.composer.lock().unwrap().encrypted_topic.is_some()
+        {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let services = self.services.clone();
+        let address = Arc::clone(&self.address);
+        let auth = self.auth.clone();
+        let result = executor
+            .spawn(async move {
+                let topic = services
+                    .source
+                    .resolve_direct_send(
+                        &services.sync,
+                        &address.owner,
+                        address.generation,
+                        address.scope.stream_id,
+                    )
+                    .await
+                    .map_err(|_| MobileHistoryError::ConversationUnavailable)?;
+                let call = services
+                    .source
+                    .send_jitsi_invitation(
+                        &services.sync,
+                        &address.owner,
+                        address.generation,
+                        address.scope,
+                        topic,
+                    )
+                    .await
+                    .map_err(|_| MobileHistoryError::QueueWriteFailed)?;
+                call.with_url(|url| url.to_owned())
+                    .ok_or(MobileHistoryError::SessionUnavailable)
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
+        if *self.close.borrow() || self.address.confirmed(&auth, || ()).is_none() {
+            return Err(MobileHistoryError::SessionUnavailable);
+        }
+        result
     }
 
     /// Фиксирует текст для проверенной темы. Возвращает публичный UUID после записи Core.
@@ -1606,11 +1740,17 @@ impl Worker {
                             let result = self.first_unread_anchor().await.map(|result| result.map(|(id, _, _)| id));
                             let _ = reply.send(result);
                         }
-                        Some(Command::OpenFirstUnread(reply)) => {
+                        Some(Command::OpenPosition(id, reply)) => {
                             let result = if self.first_unread_position.is_some() {
                                 Err(MobileHistoryError::ActionBusy)
                             } else if status == MobileHistoryStatus::Ready {
-                                self.first_unread_anchor().await
+                                if let Some(id) = id {
+                                    self.message_window(id).await.map(|result| {
+                                        result.map(|(window, media)| (id.to_string(), window, media))
+                                    })
+                                } else {
+                                    self.first_unread_anchor().await
+                                }
                             } else {
                                 Err(MobileHistoryError::MessageUnavailable)
                             }.map(|result| {
@@ -2215,50 +2355,10 @@ impl Worker {
                 return Err(MobileHistoryError::ConversationUnavailable);
             }
             let id = boundary.target.message_id;
-            let opening = if let Some(topic) = address.scope.topic_id {
-                services
-                    .source
-                    .open_topic_history_with_media(
-                        &services.sync,
-                        &address.owner,
-                        address.generation,
-                        address.scope.stream_id,
-                        topic,
-                        id,
-                    )
-                    .await
-            } else {
-                let target = NotificationTarget {
-                    context: address.owner.clone(),
-                    scope: address.scope,
-                    message_id: id.to_string(),
-                };
-                services
-                    .source
-                    .open_direct_history_with_media(&services.sync, &target, address.generation)
-                    .await
+            let Some((window, media_access)) = self.message_window(id).await? else {
+                continue;
             };
-            address
-                .confirmed(&self.auth, || ())
-                .ok_or(MobileHistoryError::SessionUnavailable)?;
-            if !address.visible(&self.auth) {
-                return Err(MobileHistoryError::ConversationUnavailable);
-            }
-            let (window, media_access) = match opening {
-                Ok(opening) => (opening.window, opening.media_access),
-                Err(OpenHistoryError::MessageMissing | OpenHistoryError::StaleWindow) => continue,
-                Err(_) => return Err(MobileHistoryError::ActionFailed),
-            };
-            let window = services
-                .sync
-                .refresh_history_window(
-                    &address.owner,
-                    address.generation,
-                    address.scope,
-                    window.id,
-                )
-                .map_err(|_| MobileHistoryError::ActionFailed)?;
-            if let Some(window) = window {
+            {
                 if window.messages.iter().any(|row| {
                     row.id == id
                         && row.topic_id == boundary.target.topic_id
@@ -2271,6 +2371,71 @@ impl Worker {
             }
         }
         Ok(None)
+    }
+
+    /// Загружает окно вокруг подтверждённого сообщения и повторно проверяет адрес.
+    async fn message_window(
+        &self,
+        id: Uuid,
+    ) -> Result<Option<(HistoryWindow, Option<MediaAccess>)>, MobileHistoryError> {
+        let address = &self.address;
+        let services = &self.services;
+        address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if !address.visible(&self.auth) {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let opening = if let Some(topic) = address.scope.topic_id {
+            services
+                .source
+                .open_topic_history_with_media(
+                    &services.sync,
+                    &address.owner,
+                    address.generation,
+                    address.scope.stream_id,
+                    topic,
+                    id,
+                )
+                .await
+        } else {
+            let target = NotificationTarget {
+                context: address.owner.clone(),
+                scope: address.scope,
+                message_id: id.to_string(),
+            };
+            services
+                .source
+                .open_direct_history_with_media(&services.sync, &target, address.generation)
+                .await
+        };
+        address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if !address.visible(&self.auth) {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let (window, media_access) = match opening {
+            Ok(opening) => (opening.window, opening.media_access),
+            Err(OpenHistoryError::MessageMissing | OpenHistoryError::StaleWindow) => {
+                return Ok(None);
+            }
+            Err(_) => return Err(MobileHistoryError::ActionFailed),
+        };
+        let window = services
+            .sync
+            .refresh_history_window(&address.owner, address.generation, address.scope, window.id)
+            .map_err(|_| MobileHistoryError::ActionFailed)?;
+        Ok(window
+            .filter(|window| {
+                window.messages.iter().any(|row| {
+                    row.id == id
+                        && address
+                            .expected_direct_topic
+                            .is_none_or(|topic| row.topic_id == topic)
+                })
+            })
+            .map(|window| (window, media_access)))
     }
 
     /// Выбирает сверку существующего окна или повтор первого открытия.

@@ -19,11 +19,12 @@ mod login_storage;
 mod mail;
 mod mobile_auth;
 mod organization;
+mod profile;
 mod profile_runtime;
 mod session;
 
-pub use avatar::{MobileAvatar, MobileAvatarSubscription};
 pub use activity::{MobileMention, MobileMentionError, MobileMentionPage};
+pub use avatar::{MobileAvatar, MobileAvatarSubscription};
 pub use calendar::{
     MobileCalendarError, MobileCalendarEvent, MobileCalendarEventRef, MobileCalendarRow,
 };

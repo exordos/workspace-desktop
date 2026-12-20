@@ -147,6 +147,9 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var videoCallIDs: (@Sendable () async throws -> [String])? = nil
+    var joinVideoCall: (@Sendable (String) async throws -> String)? = nil
+    var startVideoCall: (@Sendable () async throws -> String)? = nil
     var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var respondKey: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
@@ -154,6 +157,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var textDraft: WorkspaceTextDraftSource? = nil
     var reportVisibleRows: @Sendable ([String]?) -> Void = { _ in }
     var openFirstUnread: (@Sendable () async throws -> String?)? = nil
+    var openMentionPosition: (@Sendable (String) async throws -> String?)? = nil
     var confirmFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var forward: WorkspaceForwardSource? = nil
@@ -271,6 +275,39 @@ final class WorkspaceHistoryModel {
     @ObservationIgnored private var editUpdatedAt: String?
 
     /// Начинает с загрузки для указанного чата.
+    /// Открывает только приглашение, заново проверенное ядром.
+    func joinVideoCall(_ id: String) async throws -> URL {
+        guard supportsVideoCall, let join = subscription?.joinVideoCall,
+              let url = URL(string: try await join(id)), url.scheme == "https"
+        else { throw WorkspaceMessageActionFailure.unavailable }
+        return url
+    }
+
+    private(set) var videoCallIDs: Set<String> = []
+
+    /// Проверяет видимые приглашения по настройкам текущего входа.
+    func refreshVideoCalls() async {
+        guard supportsVideoCall, let observation = currentObservation,
+              let load = subscription?.videoCallIDs else { return }
+        let ids = try? await load()
+        guard !Task.isCancelled, accepts(observation) else { return }
+        videoCallIDs = Set(ids ?? [])
+    }
+
+    var supportsVideoCall: Bool {
+        guard case .direct = route.conversation else { return false }
+        return status == .ready && subscription?.startVideoCall != nil && !protectedAvailable
+    }
+
+    /// Отправляет приглашение для открытой лички.
+    func startVideoCall() async throws -> URL {
+        guard supportsVideoCall,
+              let start = subscription?.startVideoCall,
+              let url = URL(string: try await start()), url.scheme == "https"
+        else { throw WorkspaceMessageActionFailure.unavailable }
+        return url
+    }
+
     init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
         self.route = route
         self.source = source
@@ -300,6 +337,7 @@ final class WorkspaceHistoryModel {
         status = .loading
         older = .end
         rows = []
+        videoCallIDs = []
         composer.updateAvailability(.checking)
         composer.bindDraftSource(nil)
         attachment?.updateAvailability(false)
@@ -372,17 +410,40 @@ final class WorkspaceHistoryModel {
 
     /// Открывает проверенное ядром окно и сообщает, если непрочитанных нет.
     func openFirstUnread() async {
+        await openPosition(messageID: nil)
+    }
+
+    /// Открывает целевое сообщение из списка упоминаний в текущем разговоре.
+    func openMentionPosition(_ id: String) async {
+        await openPosition(messageID: id)
+    }
+
+    /// Использует одинаковую публикацию позиции для обоих переходов.
+    private func openPosition(messageID: String?) async {
         guard status == .ready, !findingFirstUnread, firstUnreadPosition == nil,
-              let subscription, let open = subscription.openFirstUnread,
+              let subscription,
               let observation = currentObservation, accepts(observation) else { return }
         findingFirstUnread = true
         firstUnreadMessage = nil
         defer { if currentObservation == observation { findingFirstUnread = false } }
         do {
-            let id = try await open()
-            if accepts(observation), id == nil { firstUnreadMessage = String(localized: "No unread messages") }
+            let id: String?
+            if let messageID {
+                id = try await subscription.openMentionPosition?(messageID)
+            } else {
+                id = try await subscription.openFirstUnread?()
+            }
+            if accepts(observation), id == nil {
+                firstUnreadMessage = messageID == nil
+                    ? String(localized: "No unread messages")
+                    : String(localized: "Mentioned message is unavailable")
+            }
         } catch {
-            if accepts(observation) { firstUnreadMessage = String(localized: "Couldn’t open unread messages") }
+            if accepts(observation) {
+                firstUnreadMessage = messageID == nil
+                    ? String(localized: "Couldn’t open unread messages")
+                    : String(localized: "Mentioned message is unavailable")
+            }
         }
     }
 
@@ -538,10 +599,10 @@ final class WorkspaceHistoryModel {
         return rows.contains { $0.id == id && $0.delivery == .confirmed && $0.protection == .plain && $0.forwardable }
     }
 
-    /// Связывает лист со снимком строки и операциями той же подписки.
-    func forwardRequest(for id: String) -> WorkspaceForwardRequest? {
-        guard canForward(id), let forward = subscription?.forward else { return nil }
-        return WorkspaceForwardRequest(messageID: id, source: forward)
+    /// Связывает лист с выбранными строками и операциями той же подписки.
+    func forwardRequest(for ids: [String]) -> WorkspaceForwardRequest? {
+        guard !ids.isEmpty, ids.allSatisfy(canForward), let forward = subscription?.forward else { return nil }
+        return WorkspaceForwardRequest(messageIDs: ids, source: forward)
     }
 
     /// Меню доступно для подтверждённой строки точной темы обычного редактора.

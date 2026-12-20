@@ -43,6 +43,24 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertEqual(model.status, .ready)
     }
 
+    func testMentionRequestsExactMessageOnlyInReadyHistory() async throws {
+        let requested = OSAllocatedUnfairLock(initialState: [String]())
+        let feed = HistoryTestFeed(openMentionPosition: { id in
+            requested.withLock { $0.append(id) }
+            return nil
+        })
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        await model.openMentionPosition("before-ready")
+        let observation = observe(model)
+        defer { observation.cancel() }
+        try await feed.waitUntilWaiting()
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .ready, rows: []))
+        try await feed.waitUntilWaiting()
+        await model.openMentionPosition("exact-mention")
+        XCTAssertEqual(requested.withLock { $0 }, ["exact-mention"])
+        XCTAssertNotNil(model.firstUnreadMessage)
+    }
+
     func testKeyRequestStateUsesExactKeyTopicAndRequest() async throws {
         let feed = HistoryTestFeed()
         let model = WorkspaceHistoryModel(route: route(), source: feed.source)
@@ -525,6 +543,7 @@ private struct HistoryTestFeed: Sendable {
     private let events = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
     private let requests = AsyncStream<Void>.makeStream()
     let commands: HistoryTestCommands
+    let openMentionPosition: (@Sendable (String) async throws -> String?)?
     let reportVisibleRows: @Sendable ([String]?) -> Void
     let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
     let receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource?
@@ -535,9 +554,11 @@ private struct HistoryTestFeed: Sendable {
         reportVisibleRows: @escaping @Sendable ([String]?) -> Void = { _ in },
         startUpload: WorkspaceAttachmentDraftModel.StartUpload? = nil,
         receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewSource? = nil,
-        protectedChat: WorkspaceProtectedChatSource? = nil
+        protectedChat: WorkspaceProtectedChatSource? = nil,
+        openMentionPosition: (@Sendable (String) async throws -> String?)? = nil
     ) {
         self.commands = commands
+        self.openMentionPosition = openMentionPosition
         self.reportVisibleRows = reportVisibleRows
         self.startUpload = startUpload
         self.receivedAttachmentPreview = receivedAttachmentPreview
@@ -561,6 +582,7 @@ private struct HistoryTestFeed: Sendable {
                 sendText: { await commands.sendText($0) },
                 protectedChat: protectedChat,
                 reportVisibleRows: reportVisibleRows,
+                openMentionPosition: openMentionPosition,
                 toggleReaction: { await commands.toggleReaction($0, $1) },
                 startAttachmentUpload: startUpload,
                 receivedAttachmentPreview: receivedAttachmentPreview,

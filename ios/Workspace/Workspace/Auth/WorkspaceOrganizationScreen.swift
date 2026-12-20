@@ -9,6 +9,12 @@ struct WorkspaceOrganizationScreen: View {
             let origin: String
         }
 
+        /// Публичная организация для штатной формы входа и добавления аккаунта.
+        static let publicService = Self(preconfigured: .init(
+            title: "Exordos Core Public",
+            origin: "https://workspace.exordos.com"
+        ))
+
         var preconfigured: Organization? = nil
     }
 
@@ -33,6 +39,7 @@ struct WorkspaceOrganizationScreen: View {
     @Binding var address: String
     let configuration: Configuration
     var state: State = .ready
+    let onFillAddress: (String) -> Void
     let onSelect: (String) -> Void
 
     @FocusState private var addressFocused: Bool
@@ -147,13 +154,14 @@ struct WorkspaceOrganizationScreen: View {
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: WorkspaceMetrics.Auth.rowSpacing) {
-                Text("You can also connect to this organization:")
+                Text("You can connect to our public server:")
                     .font(WorkspaceType.body)
                     .foregroundStyle(WorkspaceColors.primaryText)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Button {
-                    select(organization.origin)
+                    addressFocused = false
+                    onFillAddress(organization.origin)
                 } label: {
                     HStack(spacing: WorkspaceMetrics.Auth.rowSpacing) {
                         Image(systemName: "building.2.fill")
@@ -175,6 +183,8 @@ struct WorkspaceOrganizationScreen: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(state.isChecking)
+                .accessibilityHint("Fills in the organization address")
+                .accessibilityIdentifier("workspace.auth.default-organization")
             }
         }
     }
@@ -212,8 +222,10 @@ private struct WorkspaceOrganizationPreview: View {
             WorkspaceOrganizationScreen(
                 address: $address,
                 configuration: configuration,
-                state: state
-            ) { _ in }
+                state: state,
+                onFillAddress: { address = $0 },
+                onSelect: { _ in }
+            )
         }
     }
 }

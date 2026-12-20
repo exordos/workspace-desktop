@@ -34,6 +34,9 @@ extension WorkspaceHistorySource {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
                 },
+                videoCallIDs: { try await history.videoCallIds() },
+                joinVideoCall: { try await history.joinVideoCall(messageId: $0) },
+                startVideoCall: { try await history.startVideoCall() },
                 requestKey: { try await history.requestKey(messageId: $0) },
                 keyCapabilities: {
                     let capabilities = try await history.keyRequestCapabilities(messageId: $0)
@@ -60,6 +63,7 @@ extension WorkspaceHistorySource {
                 ),
                 reportVisibleRows: { history.reportVisibleRows(messageIds: $0) },
                 openFirstUnread: { try await history.openFirstUnread() },
+                openMentionPosition: { try await history.openMentionPosition(messageId: $0) },
                 confirmFirstUnread: { try await history.confirmFirstUnreadPosition(token: $0) },
                 cancelFirstUnread: { try await history.cancelFirstUnreadPosition(token: $0) },
                 forward: .init(
