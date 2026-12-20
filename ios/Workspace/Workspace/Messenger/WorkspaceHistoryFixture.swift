@@ -25,7 +25,8 @@ struct WorkspaceHistoryFixture: View {
                     initialFailure: ProcessInfo.processInfo.arguments.contains("--history-fixture-retry"),
                     attachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-attachments"),
                     receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment"),
-                    bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles")
+                    bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles"),
+                    delayedPages: ProcessInfo.processInfo.arguments.contains("--history-fixture-delayed-pages")
                 )
             },
             sections: [.messenger, .profile]
@@ -40,11 +41,12 @@ extension WorkspaceHistorySource {
         initialFailure: Bool = false,
         attachments: Bool = false,
         receivedAttachments: Bool = false,
-        bubbles: Bool = false
+        bubbles: Bool = false,
+        delayedPages: Bool = false
     ) -> Self {
         let policy: WorkspaceAttachmentPolicy? = attachments ? .init(maxBytes: 25 * 1024 * 1024) : nil
         return Self(attachmentPolicy: policy) {
-            let fixture = HistoryFixtureFeed(route: route, receivedAttachments: receivedAttachments, bubbles: bubbles)
+            let fixture = HistoryFixtureFeed(route: route, receivedAttachments: receivedAttachments, bubbles: bubbles, delayedPages: delayedPages)
             await fixture.start(failed: initialFailure)
             let startUpload: WorkspaceAttachmentDraftModel.StartUpload?
             if attachments {
@@ -213,19 +215,24 @@ private actor HistoryFixtureFeed {
     private let route: WorkspaceHistoryRoute
     private let receivedAttachments: Bool
     private let bubbles: Bool
-    private var hasOlderPage = true
+    private let delayedPages: Bool
+    private var firstNumber: Int
+    private var loadingOlder = false
+    private var hasOlderPage: Bool { firstNumber > 1 }
     private var position: WorkspaceFirstUnreadPosition?
-    private var previousPage = true
+    private var previousFirstNumber = 1
     private var status: WorkspaceHistorySnapshot.Status = .loading
     private var outgoing: [WorkspaceHistoryRow] = []
     private var changedRows: [String: WorkspaceHistoryRow] = [:]
     private var deletedIDs: Set<String> = []
     private var visibleRows: [WorkspaceHistoryRow] = []
 
-    init(route: WorkspaceHistoryRoute, receivedAttachments: Bool, bubbles: Bool) {
+    init(route: WorkspaceHistoryRoute, receivedAttachments: Bool, bubbles: Bool, delayedPages: Bool) {
         self.route = route
         self.receivedAttachments = receivedAttachments
         self.bubbles = bubbles
+        self.delayedPages = delayedPages
+        self.firstNumber = delayedPages ? 61 : 21
     }
 
     /// Отдаёт временную копию только для ссылки из текущего снимка фикстуры.
@@ -274,8 +281,15 @@ private actor HistoryFixtureFeed {
     }
 
     /// Добавляет ранние сообщения в начало окна.
-    func loadOlder() {
-        hasOlderPage = false
+    func loadOlder() async {
+        guard hasOlderPage, !loadingOlder else { return }
+        loadingOlder = true
+        if delayedPages {
+            publish(status: .ready)
+            try? await Task.sleep(for: .seconds(1))
+        }
+        firstNumber = max(1, firstNumber - 20)
+        loadingOlder = false
         publish(status: .ready)
     }
 
@@ -387,8 +401,8 @@ private actor HistoryFixtureFeed {
               visibleRows.contains(where: { $0.id == quoted }) else {
             throw WorkspaceMessageActionFailure.unavailable
         }
-        previousPage = hasOlderPage
-        hasOlderPage = false
+        previousFirstNumber = firstNumber
+        firstNumber = 1
         position = .init(token: 1, messageID: id)
         publish(status: status)
         return id
@@ -397,7 +411,7 @@ private actor HistoryFixtureFeed {
     /// Подтверждает переход или возвращает прежнее окно.
     func finishPosition(_ token: UInt64, cancel: Bool) {
         guard position?.token == token else { return }
-        if cancel { hasOlderPage = previousPage }
+        if cancel { firstNumber = previousFirstNumber }
         position = nil
         publish(status: status)
     }
@@ -492,7 +506,7 @@ private actor HistoryFixtureFeed {
         case .topic: true
         }
         let hasMessages = populatedRoute && status == .ready
-        let rows: [WorkspaceHistoryRow] = hasMessages ? ((hasOlderPage ? 21 : 1)...40).map { number in
+        let rows: [WorkspaceHistoryRow] = hasMessages ? (firstNumber...(delayedPages ? 80 : 40)).map { number in
             let body = switch number {
             case 39: "I’ll send the review notes here."
             case 40: "The build is ready for review."
@@ -525,9 +539,10 @@ private actor HistoryFixtureFeed {
         feed.continuation.yield(.init(
             route: route,
             status: status,
-            older: hasMessages && hasOlderPage ? .available : .end,
+            older: hasMessages && hasOlderPage ? (loadingOlder ? .loading : .available) : .end,
             composer: status == .ready ? .ready : .checking,
             rows: visibleRows,
+            olderRevision: UInt64(firstNumber),
             replyTopic: bubbles ? "fixture-topic" : nil,
             firstUnreadPosition: position
         ))

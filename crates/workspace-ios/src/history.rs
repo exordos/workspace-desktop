@@ -424,6 +424,7 @@ pub struct MobileHistorySnapshot {
     pub composer: MobileComposerAvailability, // Разрешение Core на обычную отправку.
     pub protected_chat: Option<bool>, // Последний режим из каталога, только для показа панели.
     pub older: MobileHistoryOlder, // Доступность предыдущей страницы.
+    pub older_revision: u64, // Непрозрачный отпечаток края предыдущей страницы.
     pub quick_reactions: Vec<String>, // Рейтинг реакций текущего входа.
     pub rows: Vec<MobileHistoryRow>, // Видимые сообщения в порядке от старых к новым.
     pub first_unread_position: Option<MobileFirstUnreadPosition>, // Цель прокрутки до подтверждения экраном.
@@ -557,6 +558,17 @@ impl Address {
                 MobileHistoryOlder::Available
             } else {
                 MobileHistoryOlder::End
+            },
+            older_revision: {
+                use std::hash::{Hash, Hasher};
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                window.map(|window| window.id).hash(&mut hash);
+                if let Some(window) = window {
+                    if let HistoryEdge::More(marker) = &window.older {
+                        marker.hash(&mut hash);
+                    }
+                }
+                hash.finish()
             },
             rows,
             first_unread_position: None,
