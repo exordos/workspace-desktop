@@ -54,7 +54,7 @@ struct WorkspaceCalendarFixtureScreen: View {
             if section == .calendar {
                 WorkspaceCalendarScreen(scopeID: scope.id, source: source, initialDate: date, calendar: calendar)
             } else {
-                WorkspaceProfileScreen(scope: scope, model: WorkspaceProfileModel(source: nil))
+                WorkspaceOwnProfileScreen(scope: scope, model: WorkspaceProfileModel(source: nil))
             }
         }
     }
