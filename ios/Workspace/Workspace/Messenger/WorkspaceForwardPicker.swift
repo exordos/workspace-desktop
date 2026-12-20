@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspaceForwardSource: Sendable {
     let load: @Sendable () throws -> [MobileForwardChat]
     let send: @Sendable ([String], String, String?) async throws -> Void
+    var sendFragment: (@Sendable (String, String, String, String?) async throws -> Void)? = nil
 }
 
 /// Исходная строка и операции текущего открытия листа.
@@ -11,6 +12,7 @@ struct WorkspaceForwardRequest: Identifiable {
     let id = UUID()
     let messageIDs: [String]
     let source: WorkspaceForwardSource
+    var fragment: String? = nil
 }
 
 /// Выбор существующей лички или темы, затем явное подтверждение пересылки.
@@ -150,7 +152,14 @@ struct WorkspaceForwardPicker: View {
     private func send(_ destination: Destination) async {
         guard !Task.isCancelled, isCurrent() else { return }
         do {
-            try await request.source.send(request.messageIDs, destination.chatID, destination.topicID)
+            if let fragment = request.fragment, let id = request.messageIDs.first,
+               let sendFragment = request.source.sendFragment {
+                try await sendFragment(id, fragment, destination.chatID, destination.topicID)
+            } else if request.fragment == nil {
+                try await request.source.send(request.messageIDs, destination.chatID, destination.topicID)
+            } else {
+                throw WorkspaceMessageActionFailure.unavailable
+            }
             guard !Task.isCancelled, isCurrent() else { return }
             onSent()
             dismiss()

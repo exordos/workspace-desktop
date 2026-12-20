@@ -102,6 +102,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
     @State private var messageMenu: WorkspaceMessageMenuSelection?
     @State private var fragmentRow: WorkspaceHistoryRow?
+    @State private var forwardingFragment = false
     @State private var reactionPickerActions: WorkspaceMessageActions?
     @State private var showingReactionPicker = false
     @State private var showingFiles = false
@@ -349,9 +350,19 @@ private struct WorkspaceHistoryContent: View {
             }
         }
         .sheet(item: $fragmentRow) { row in
-            WorkspaceQuoteFragmentPicker(text: row.body) { fragment in
+            WorkspaceQuoteFragmentPicker(text: row.body, forwarding: forwardingFragment) { fragment in
                 guard appeared, activeTab, scenePhase == .active else { return }
-                model.replyFragment(to: row, fragment: fragment)
+                if forwardingFragment {
+                    guard var request = model.forwardRequest(for: [row.id]), request.source.sendFragment != nil else { return }
+                    request.fragment = fragment
+                    fragmentRow = nil
+                    Task { @MainActor in
+                        await Task.yield()
+                        forwardRequest = request
+                    }
+                } else {
+                    model.replyFragment(to: row, fragment: fragment)
+                }
             }
         }
         .sheet(isPresented: $showingReactionPicker, onDismiss: { reactionPickerActions = nil }) {
@@ -548,7 +559,11 @@ private struct WorkspaceHistoryContent: View {
                         messageMenu = WorkspaceMessageMenuSelection(
                             row: row, actions: actions, bubbleFrame: frame, preview: preview,
                             showsTail: showsTail, reply: reply,
-                            fragment: reply == nil ? nil : { fragmentRow = row }, forward: forward
+                            fragment: reply == nil ? nil : { forwardingFragment = false; fragmentRow = row },
+                            forwardFragment: model.canForward(row.id) && !row.body.isEmpty
+                                && model.forwardRequest(for: [row.id])?.source.sendFragment != nil
+                                ? { forwardingFragment = true; fragmentRow = row } : nil,
+                            forward: forward
                         )
                     },
                     openQuote: openQuote,
@@ -1437,6 +1452,7 @@ private struct WorkspaceMessageMenuSelection: Identifiable {
     let showsTail: Bool
     let reply: (() -> Void)?
     let fragment: (() -> Void)?
+    let forwardFragment: (() -> Void)?
     let forward: (() -> Void)?
 }
 
@@ -1464,7 +1480,8 @@ private struct WorkspaceMessageActionsOverlay: View {
 
     private var rowCount: Int {
         [selection.reply != nil, selection.actions.editRequest != nil, copyText != nil, selection.actions.canCopyLink,
-         selection.forward != nil, selection.actions.deleteRequest != nil].filter { $0 }.count + 1
+         selection.forward != nil, selection.forwardFragment != nil, selection.fragment != nil,
+         selection.actions.deleteRequest != nil].filter { $0 }.count + 1
     }
 
     private var menuHeight: CGFloat { (hasReactions ? 44 : 0) + CGFloat(rowCount) * menuRowHeight }
@@ -1544,6 +1561,9 @@ private struct WorkspaceMessageActionsOverlay: View {
             if selection.actions.canCopyLink {
                 let request = WorkspaceMessageActions.Request(target: selection.actions.target, action: .copyLink)
                 row("Copy link", icon: "link", id: "workspace.history.copy-link") { perform(request) }
+            }
+            if let forwardFragment = selection.forwardFragment {
+                row("Forward selected text", icon: "text.quote", id: "workspace.history.forward-fragment", action: forwardFragment)
             }
             if let forward = selection.forward {
                 row("Forward", icon: "arrowshape.turn.up.right", id: "workspace.history.forward", action: forward)
@@ -1949,6 +1969,7 @@ private struct WorkspaceProtectedKeysScreen: View {
 /// Позволяет выделить точный фрагмент обычного сообщения.
 private struct WorkspaceQuoteFragmentPicker: View {
     let text: String
+    var forwarding = false
     let choose: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var selection = NSRange(location: 0, length: 0)
@@ -1957,12 +1978,12 @@ private struct WorkspaceQuoteFragmentPicker: View {
         NavigationStack {
             WorkspaceQuoteSelectionText(text: text, selection: $selection)
                 .padding()
-                .navigationTitle("Quote selected text")
+                .navigationTitle(forwarding ? "Forward selected text" : "Quote selected text")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Quote") {
+                        Button(forwarding ? "Forward" : "Quote") {
                             let value = text as NSString
                             guard NSMaxRange(selection) <= value.length else { return }
                             choose(value.substring(with: selection))

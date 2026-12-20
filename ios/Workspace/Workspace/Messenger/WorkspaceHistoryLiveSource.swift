@@ -71,7 +71,8 @@ extension WorkspaceHistorySource {
                 cancelFirstUnread: { try await history.cancelFirstUnreadPosition(token: $0) },
                 forward: .init(
                     load: { try history.forwardChats() },
-                    send: { try await history.forwardMessages(messageIds: $0, chatId: $1, topicId: $2) }
+                    send: { try await history.forwardMessages(messageIds: $0, chatId: $1, topicId: $2) },
+                    sendFragment: { try await history.forwardFragment(messageId: $0, fragment: $1, chatId: $2, topicId: $3) }
                 ),
                 openQuoteSource: { id, quotedID in
                     .init(mobile: try await history.openQuoteSource(sourceId: id, quotedId: quotedID))

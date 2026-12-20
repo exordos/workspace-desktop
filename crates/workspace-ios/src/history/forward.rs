@@ -189,6 +189,35 @@ impl MobileHistorySubscription {
         chat_id: String,
         topic_id: Option<String>,
     ) -> Result<(), MobileHistoryError> {
+        self.forward_selection(message_ids, chat_id, topic_id, None)
+            .await
+    }
+
+    /// Пересылает выделенный фрагмент одного подтверждённого сообщения.
+    pub async fn forward_fragment(
+        &self,
+        message_id: String,
+        fragment: String,
+        chat_id: String,
+        topic_id: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
+        if fragment.trim().is_empty() {
+            return Err(MobileHistoryError::MessageUnavailable);
+        }
+        self.forward_selection(vec![message_id], chat_id, topic_id, Some(fragment))
+            .await
+    }
+}
+
+impl MobileHistorySubscription {
+    /// Проверяет общий маршрут пересылки и передаёт выделение ядру при его наличии.
+    async fn forward_selection(
+        &self,
+        message_ids: Vec<String>,
+        chat_id: String,
+        topic_id: Option<String>,
+        fragment: Option<String>,
+    ) -> Result<(), MobileHistoryError> {
         let permit = self
             .forwarding
             .clone()
@@ -292,21 +321,34 @@ impl MobileHistorySubscription {
                         origin
                     })
                     .collect();
-                services
-                    .source
-                    .prepare_messages_forward(
-                        &services.sync,
-                        &address.owner,
-                        address.generation,
-                        &origins,
-                        target,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| {
-                        log::debug!("mobile_history event=forward_preparation_failed");
-                        MobileHistoryError::ActionFailed
-                    })
+                let result = if let Some(fragment) = fragment.as_deref() {
+                    services
+                        .source
+                        .prepare_plain_message_fragment_forward(
+                            &services.sync,
+                            &address.owner,
+                            address.generation,
+                            &origins[0],
+                            target,
+                            fragment,
+                        )
+                        .await
+                } else {
+                    services
+                        .source
+                        .prepare_messages_forward(
+                            &services.sync,
+                            &address.owner,
+                            address.generation,
+                            &origins,
+                            target,
+                        )
+                        .await
+                };
+                result.map(|_| ()).map_err(|_| {
+                    log::debug!("mobile_history event=forward_preparation_failed");
+                    MobileHistoryError::ActionFailed
+                })
             })
             .await
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
