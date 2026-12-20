@@ -409,12 +409,6 @@ final class WorkspaceHistoryModel {
     /// Передаёт только непрочитанные строки актуального снимка или отзывает отчёт.
     func reportVisibleRows(_ visible: Set<String>?) {
         guard let subscription, let observation = currentObservation, accepts(observation) else { return }
-        if participantVisible != (visible ?? []) {
-            participantVisible = visible ?? []
-            participantTask?.cancel()
-            participantTask = nil
-            loadVisibleParticipants()
-        }
         guard let visible, status == .ready else {
             subscription.reportVisibleRows(nil)
             return
@@ -423,6 +417,17 @@ final class WorkspaceHistoryModel {
             row.delivery == .confirmed && row.unread && visible.contains(row.id) ? row.id : nil
         }
         subscription.reportVisibleRows(ids)
+    }
+
+    /// Передаёт видимые строки для загрузки участников независимо от отметки чтения.
+    func reportReactionVisibility(_ visible: Set<String>?) {
+        guard let observation = currentObservation, accepts(observation) else { return }
+        let ids = status == .ready ? (visible ?? []) : []
+        guard participantVisible != ids else { return }
+        participantVisible = ids
+        participantTask?.cancel()
+        participantTask = nil
+        loadVisibleParticipants()
     }
 
     /// Загружает имена только для видимых полных групп, по одному запросу.

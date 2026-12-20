@@ -145,6 +145,7 @@ private struct WorkspaceHistoryContent: View {
             clipboardEpoch = UUID()
             visibleIDs = []
             model.reportVisibleRows(nil)
+            model.reportReactionVisibility(nil)
         }
         .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
             clipboardActive = active
@@ -175,6 +176,9 @@ private struct WorkspaceHistoryContent: View {
         }
         .onChange(of: model.firstUnreadPosition) { _, position in
             positionFirstUnread(position)
+        }
+        .onChange(of: reactionVisibleRows, initial: true) { _, ids in
+            model.reportReactionVisibility(ids)
         }
         .onChange(of: readableRows, initial: true) { _, ids in
             model.reportVisibleRows(ids)
@@ -636,11 +640,17 @@ private struct WorkspaceHistoryContent: View {
         Task { await model.openQuoteSource(id, quotedID: quotedID) }
     }
 
-    /// Берёт видимый кадр только у активного экрана без открытого превью.
-    private var readableRows: Set<String>? {
+    /// Берёт видимые строки активного экрана без открытого превью.
+    private var reactionVisibleRows: Set<String>? {
         guard !positioning, !requestingMention, (mentionID == nil || openedMention), appeared, activeTab, scenePhase == .active, model.status == .ready,
               model.receivedAttachmentPreview?.presentation == nil, model.openedQuote == nil else { return nil }
-        return Set(model.rows.filter { $0.unread && visibleIDs.contains($0.id) }.map(\.id))
+        return visibleIDs
+    }
+
+    /// Отмечает прочитанными только видимые непрочитанные строки.
+    private var readableRows: Set<String>? {
+        guard let visible = reactionVisibleRows else { return nil }
+        return Set(model.rows.filter { $0.unread && visible.contains($0.id) }.map(\.id))
     }
 
     /// Закрывает системное подтверждение, если сообщение или экран уже недоступны.
