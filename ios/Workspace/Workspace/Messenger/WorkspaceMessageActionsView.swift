@@ -5,7 +5,7 @@ struct WorkspaceMessageReactionChips: View {
     let actions: WorkspaceMessageActions
     let pending: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
-    let loadNames: (String) async -> [String: String]
+    let loadNames: (String, @MainActor (String, String) -> Void) async -> Void
     @State private var names: [String: String] = [:]
     @State private var selectedReaction: String?
 
@@ -56,8 +56,10 @@ struct WorkspaceMessageReactionChips: View {
                 .task(id: selectedParticipants) {
                     names = [:]
                     guard let selectedReaction else { return }
-                    let result = await loadNames(selectedReaction)
-                    if !Task.isCancelled { names = result }
+                    await loadNames(selectedReaction) { id, name in
+                        guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
+                        names[id] = name
+                    }
                 }
             }
     }

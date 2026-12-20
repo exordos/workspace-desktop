@@ -544,22 +544,22 @@ final class WorkspaceHistoryModel {
     func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
     /// Читает имена только для полного состава текущей реакции активной истории.
-    func reactionNames(rowID: String, emojiID: String) async -> [String: String] {
-        guard let observation = currentObservation, accepts(observation), let subscription else { return [:] }
+    func reactionNames(rowID: String, emojiID: String, publish: @MainActor (String, String) -> Void) async {
+        guard let observation = currentObservation, accepts(observation), let subscription else { return }
         func currentUsers() -> [String]? {
             guard status == .ready, accepts(observation),
                   let row = rows.first(where: { $0.id == rowID }) else { return nil }
             return row.reactions.first(where: { $0.id == emojiID })?.completeUsers
         }
-        guard let users = currentUsers() else { return [:] }
-        var names: [String: String] = [:]
+        guard let users = currentUsers() else { return }
         for id in users {
-            guard !Task.isCancelled, currentUsers() == users else { return [:] }
-            if let name = participantNames[id] { names[id] = name }
-            else if let name = await subscription.reactionParticipantName(id) { names[id] = name }
+            guard !Task.isCancelled, currentUsers() == users else { return }
+            let name: String?
+            if let cached = participantNames[id] { name = cached }
+            else { name = await subscription.reactionParticipantName(id) }
+            guard !Task.isCancelled, currentUsers() == users else { return }
+            if let name { publish(id, name) }
         }
-        guard !Task.isCancelled, currentUsers() == users else { return [:] }
-        return names
     }
 
     /// Передаёт текст ядру через активную подписку на точный маршрут.
