@@ -633,6 +633,7 @@ private struct WorkspaceChannelCatalogScreen: View {
 
 /// Показывает сведения обычного канала и выполняет разрешённые действия.
 struct WorkspaceChannelDetailsScreen: View {
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
     let source: WorkspaceDirectChatSource
     let channel: WorkspaceCatalogChannel
@@ -744,6 +745,9 @@ struct WorkspaceChannelDetailsScreen: View {
             Button("Remove", role: .destructive) {
                 Task { await change { guard let remove = source.removeChannelMember else { throw MobileDirectChatError.Unavailable }; try await remove(channel.id, member.bindingId) } }
             }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && !busy { attempt = UUID() }
         }
         .task(id: attempt) { await load() }
         .onDisappear { active = false }

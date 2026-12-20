@@ -1,6 +1,9 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Unknown member": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Неизвестный участник" } } }
+    },
     "All messages": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Все сообщения" } } }
     },
