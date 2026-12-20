@@ -67,6 +67,9 @@ extension WorkspaceHistorySource {
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
                 openQuoteSource: openQuote,
+                reactionParticipantName: { id in
+                    ["fixture-peer-a": "Alex Morgan", "fixture-peer-b": "Taylor Chen"][id]
+                },
                 toggleReaction: { try await fixture.toggleReaction(id: $0, emojiID: $1) },
                 startAttachmentUpload: startUpload,
                 receivedAttachmentPreview: (receivedAttachments || bubbles) ? .init(acquire: { target in
@@ -264,7 +267,10 @@ private actor HistoryFixtureFeed {
         let photo = WorkspaceReceivedAttachment(id: "fixture-photo", displayName: "Landscape.png", kind: .image, contentType: "image/png")
         var result: [WorkspaceHistoryRow] = [
             .init(id: "bubble-short", body: "Hello!", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
-                  reactions: [.init(emoji: .init(serverID: "heart"), count: 4, isOwn: true)]),
+                  reactions: [
+                      .init(emoji: .init(serverID: "heart"), count: 2, isOwn: true, users: ["fixture-peer-a", "fixture-peer-b"]),
+                      .init(emoji: .init(serverID: "thumbs_up"), count: 4, isOwn: false)
+                  ]),
             .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed),
             .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
             .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
