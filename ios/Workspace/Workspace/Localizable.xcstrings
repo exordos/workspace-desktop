@@ -1,6 +1,9 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Channel details are unavailable for this conversation.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сведения канала недоступны для этого разговора." } } }
+    },
     "Unknown member": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Неизвестный участник" } } }
     },

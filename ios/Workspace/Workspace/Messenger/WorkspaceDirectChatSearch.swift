@@ -670,8 +670,12 @@ struct WorkspaceChannelDetailsScreen: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     if let failure {
-                        Text(failure == .StaleSession ? "This session is no longer available" : "Couldn’t load channel details. Try again.")
-                        if failure != .StaleSession { Button("Try again") { attempt = UUID() } }
+                        if failure == .Rejected {
+                            Text("Channel details are unavailable for this conversation.")
+                        } else {
+                            Text(failure == .StaleSession ? "This session is no longer available" : "Couldn’t load channel details. Try again.")
+                            if failure != .StaleSession { Button("Try again") { attempt = UUID() } }
+                        }
                     }
                     if let details {
                         HStack(alignment: .top, spacing: 12) {

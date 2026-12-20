@@ -62,7 +62,10 @@ private actor FixtureChannelDetails {
     /// Создаёт источник без сетевых запросов для штатного экрана темы.
     nonisolated func source(scopeID: WorkspaceSignedInScope.ID) -> WorkspaceDirectChatSource {
         .init(
-            scopeID: scopeID, load: { [] }, open: { _ in "" },
+            scopeID: scopeID, load: {
+                [.init(id: "invite", name: "Jamie Lee", email: nil)]
+            }, open: { _ in "" },
+            addChannelMember: { _, id in await self.add(id) },
             channelDetails: { _ in await self.details() },
             setChannelNotifications: { _, mode in await self.set(mode) },
             removeChannelMember: { _, id in await self.remove(id) },
@@ -73,11 +76,17 @@ private actor FixtureChannelDetails {
     /// Возвращает текущий снимок для повторного открытия экрана.
     private func details() -> MobileChannelDetails {
         .init(name: "Workspace", description: "Design and development", notificationMode: mode,
-              canAddMembers: false, members: members)
+              canAddMembers: true, members: members)
     }
 
     /// Сохраняет выбранный режим между открытиями.
     private func set(_ mode: MobileChannelNotificationMode) { self.mode = mode }
+
+    /// Добавляет выбранного сотрудника в снимок фикстуры.
+    private func add(_ id: String) {
+        guard !members.contains(where: { $0.bindingId == id }) else { return }
+        members.append(.init(bindingId: id, name: "Jamie Lee", role: "Member", isSelf: false, canRemove: true))
+    }
 
     /// Удаляет выбранного участника из фикстуры.
     private func remove(_ id: String) { members.removeAll { $0.bindingId == id } }
