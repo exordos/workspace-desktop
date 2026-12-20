@@ -142,6 +142,7 @@ private struct WorkspaceSingleAttachmentNotice: View {
                 WorkspaceAttachmentDraftRow(
                     filename: draft.filename,
                     fileURL: draft.fileURL,
+                    contentType: draft.contentType,
                     removalDisabled: parentQueueing || model.isQueueing,
                     remove: remove
                 )
@@ -188,6 +189,7 @@ private struct WorkspaceSingleAttachmentNotice: View {
 private struct WorkspaceAttachmentDraftRow: View {
     let filename: String
     var fileURL: URL? = nil
+    var contentType: String? = nil
     var removalDisabled = false
     @State private var thumbnail: UIImage?
     let remove: () -> Void
@@ -223,17 +225,15 @@ private struct WorkspaceAttachmentDraftRow: View {
         }
         .task(id: fileURL) {
             thumbnail = nil
-            guard let fileURL, let type = UTType(filenameExtension: fileURL.pathExtension) else { return }
+            guard let fileURL, let contentType, let type = UTType(mimeType: contentType) else { return }
             if type.conforms(to: .movie) {
-                let generator = AVAssetImageGenerator(asset: AVURLAsset(url: fileURL))
-                generator.appliesPreferredTrackTransform = true
-                generator.maximumSize = CGSize(width: 160, height: 160)
-                let frame = Task { try? await generator.image(at: .zero).image }
+                let generator = WorkspaceDraftFrameGenerator(url: fileURL)
+                let frame = Task { try? await generator.image() }
                 let image = await withTaskCancellationHandler {
                     await frame.value
                 } onCancel: {
                     frame.cancel()
-                    generator.cancelAllCGImageGeneration()
+                    generator.cancel()
                 }
                 if !Task.isCancelled { thumbnail = image.map { UIImage(cgImage: $0) } }
             } else if type.conforms(to: .image) {
@@ -286,7 +286,10 @@ final class WorkspacePickedMedia: Transferable, Sendable {
 
     /// Передаёт предел Core обработчику файла на время одного импорта.
     @MainActor static func load(_ item: PhotosPickerItem, limit maxBytes: UInt64) async throws -> WorkspacePickedMedia {
-        guard !loading else { throw WorkspaceAttachmentDraftFailure.unreadable }
+        while loading {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        try Task.checkCancellation()
         loading = true
         limit.withLock { $0 = maxBytes }
         defer {
@@ -326,4 +329,26 @@ final class WorkspacePickedMedia: Transferable, Sendable {
         }
     }
 
+}
+
+/// Передаёт отмену генератору кадра из обработчика отмены задачи.
+private final class WorkspaceDraftFrameGenerator: @unchecked Sendable {
+    private let generator: AVAssetImageGenerator
+
+    /// Настраивает небольшой кадр с учётом поворота видео.
+    init(url: URL) {
+        generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 160, height: 160)
+    }
+
+    /// Получает первый кадр видео.
+    func image() async throws -> CGImage {
+        try await generator.image(at: .zero).image
+    }
+
+    /// Останавливает извлечение при закрытии карточки.
+    func cancel() {
+        generator.cancelAllCGImageGeneration()
+    }
 }
