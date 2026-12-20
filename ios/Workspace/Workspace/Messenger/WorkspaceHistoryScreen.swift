@@ -1111,7 +1111,7 @@ private struct WorkspaceHistoryBubble: View {
                 attachmentRows(preview: preview)
             }
             Group {
-                if row.quoteBlocks != nil {
+                if row.quoteBlocks != nil || row.receivedAttachments.contains(where: { $0.kind == .image || $0.kind == .video }) {
                     VStack(alignment: .leading, spacing: 4) {
                         message
                         metadata.frame(maxWidth: .infinity, alignment: .trailing)
@@ -1171,18 +1171,60 @@ private struct WorkspaceHistoryBubble: View {
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
-    /// Показывает вложения в порядке, заданном типом сообщения.
-    private func attachmentRows(preview: Bool) -> some View {
-        ForEach(row.receivedAttachments) { attachment in
-            WorkspaceReceivedAttachmentRow(
-                attachment: attachment,
-                target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
-                source: preview ? nil : attachmentSource,
-                enabled: canOpenAttachment && row.delivery == .confirmed,
-                thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed
-            ) {
-                openAttachment(attachment, row)
+    /// Размещает медиа сеткой, сохраняя карточки остальных файлов.
+    @ViewBuilder private func attachmentRows(preview: Bool) -> some View {
+        let media = row.receivedAttachments.filter { $0.kind == .image || $0.kind == .video }
+        let files = row.receivedAttachments.filter { $0.kind != .image && $0.kind != .video }
+        if !media.isEmpty {
+            VStack(spacing: 4) {
+                ForEach(Array(mediaRows(media).enumerated()), id: \.offset) { _, items in
+                    HStack(alignment: .top, spacing: 4) {
+                        ForEach(items) { attachment in
+                            attachmentRow(attachment, preview: preview, ratio: items.count == 1 ? 304 / 197 : items.count == 2 ? 1.5 : 98.6667 / 100)
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                }
             }
+            .frame(maxWidth: 304)
+            .padding(.horizontal, -8)
+            .padding(.top, row.quote == nil && row.quoteBlocks == nil && row.forwardCard == nil ? -8 : 0)
+            .padding(.bottom, 4)
+        }
+        ForEach(files) { attachment in
+            attachmentRow(attachment, preview: preview, ratio: 1)
+        }
+    }
+
+    /// Выбирает число карточек в ряду по мобильной сетке.
+    private func mediaRows(_ media: [WorkspaceReceivedAttachment]) -> [[WorkspaceReceivedAttachment]] {
+        let patterns: [Int: [Int]] = [
+            1: [1], 2: [2], 3: [3], 4: [2, 2], 5: [2, 3], 6: [3, 3],
+            7: [2, 3, 2], 8: [3, 2, 3], 9: [3, 3, 3], 10: [3, 2, 3, 2]
+        ]
+        var result: [[WorkspaceReceivedAttachment]] = []
+        var offset = 0
+        while offset < media.count {
+            let count = min(10, media.count - offset)
+            for size in patterns[count] ?? [] {
+                result.append(Array(media[offset..<(offset + size)]))
+                offset += size
+            }
+        }
+        return result
+    }
+
+    /// Связывает карточку с разрешённым просмотром текущей строки.
+    private func attachmentRow(_ attachment: WorkspaceReceivedAttachment, preview: Bool, ratio: CGFloat) -> some View {
+        WorkspaceReceivedAttachmentRow(
+            attachment: attachment,
+            target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
+            source: preview ? nil : attachmentSource,
+            enabled: canOpenAttachment && row.delivery == .confirmed,
+            thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed,
+            mediaRatio: ratio
+        ) {
+            openAttachment(attachment, row)
         }
     }
 
