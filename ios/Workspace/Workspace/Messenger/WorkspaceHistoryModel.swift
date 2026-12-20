@@ -270,6 +270,7 @@ final class WorkspaceHistoryModel {
     private(set) var firstUnreadMessage: String?
     var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
     private var replyTopic: String?
+    private(set) var quoteJump: WorkspaceQuoteJump?
     private var quoteSourceRequest: UUID?
     private(set) var openedQuote: WorkspaceHistoryRow?
     private(set) var failedToOpenQuote = false
@@ -696,6 +697,14 @@ final class WorkspaceHistoryModel {
             guard accepts(observation), status == .ready, quoteSourceRequest == request,
                   row.id == source else { return }
             if liveOriginal != nil, !rows.contains(where: { $0.id == source && $0.body == row.body }) { return }
+            // Прокручиваем только к проверенному оригиналу в той же теме видимого окна.
+            if let quotedID,
+               let quoted = rows.first(where: { $0.id == quotedID }),
+               let original = rows.first(where: { $0.id == source && $0.body == row.body }),
+               original.replyTopic != nil, original.replyTopic == quoted.replyTopic {
+                quoteJump = WorkspaceQuoteJump(messageID: source)
+                return
+            }
             openedQuote = row
         } catch {
             if accepts(observation), status == .ready, quoteSourceRequest == request {
@@ -707,6 +716,7 @@ final class WorkspaceHistoryModel {
     /// Закрывает показ оригинала и отзывает незавершённый запрос.
     func closeQuoteSource() {
         quoteSourceRequest = nil
+        quoteJump = nil
         openedQuote = nil
         failedToOpenQuote = false
     }
@@ -919,4 +929,11 @@ final class WorkspaceHistoryModel {
             older = update.older
         }
     }
+}
+
+
+/// Одно подтверждённое перемещение к оригиналу цитаты.
+struct WorkspaceQuoteJump: Equatable {
+    let token = UUID() // Отличает повторное нажатие по той же цитате.
+    let messageID: String // UUID оригинала в текущем окне.
 }

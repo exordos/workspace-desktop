@@ -520,6 +520,7 @@ private struct WorkspaceHistoryContent: View {
                 WorkspaceHistoryTimeline(
                     rows: activeTab && scenePhase == .active ? model.displayRows : model.rows.filter { $0.protection == .plain },
                     position: model.firstUnreadPosition,
+                    quoteJump: model.quoteJump,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
                     canLoadOlder: model.status == .ready && command == nil,
@@ -844,6 +845,7 @@ private struct WorkspaceTopicHistoryHeader: View {
 private struct WorkspaceHistoryTimeline: View {
     let rows: [WorkspaceHistoryRow]
     let position: WorkspaceFirstUnreadPosition?
+    let quoteJump: WorkspaceQuoteJump?
     let older: WorkspaceHistorySnapshot.Older
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
@@ -955,6 +957,12 @@ private struct WorkspaceHistoryTimeline: View {
                     await Task.yield()
                     scroll.scrollTo(position.messageID, anchor: .center)
                 }
+            }
+            .task(id: quoteJump?.token) {
+                guard let quoteJump else { return }
+                await Task.yield()
+                guard !Task.isCancelled, rows.contains(where: { $0.id == quoteJump.messageID }) else { return }
+                scroll.scrollTo(quoteJump.messageID, anchor: .center)
             }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
                 if framesFirstID == nil { framesFirstID = rows.first?.id }
