@@ -935,7 +935,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if framesFirstID == rows.first?.id { frames = latest }
                 let relevant = latest.filter { id, _ in
                     guard let row = byID[id] else { return false }
-                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty
+                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty
                 }
                 reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
             }
