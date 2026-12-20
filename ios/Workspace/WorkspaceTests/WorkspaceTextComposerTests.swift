@@ -189,6 +189,17 @@ final class WorkspaceTextComposerTests: XCTestCase {
         XCTAssertFalse(model.canSubmit)
     }
 
+    func testSelectingActiveQuotePreservesCurrentText() {
+        let model = readyComposer()
+        model.addQuote("first", fragment: "part")
+        model.edit("Current answer")
+        model.selectQuote(model.quoteTabs[0].id)
+        XCTAssertEqual(model.draft, "Current answer")
+        model.addQuote("second")
+        model.selectQuote(model.quoteTabs[0].id)
+        XCTAssertEqual(model.draft, "Current answer")
+    }
+
     private func readyComposer() -> WorkspaceTextComposerModel {
         let model = WorkspaceTextComposerModel(route: route())
         model.updateAvailability(.ready)

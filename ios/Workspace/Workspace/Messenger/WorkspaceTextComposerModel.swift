@@ -295,7 +295,8 @@ final class WorkspaceTextComposerModel {
 
     /// Переключает ввод между вкладками цитат.
     func selectQuote(_ id: String) {
-        guard !isSubmitting, let next = quoteTabs.first(where: { $0.id == id }) else { return }
+        guard !isSubmitting, id != activeQuote,
+              let next = quoteTabs.first(where: { $0.id == id }) else { return }
         updateActiveQuote()
         activeQuote = id
         replySource = next.messageId
