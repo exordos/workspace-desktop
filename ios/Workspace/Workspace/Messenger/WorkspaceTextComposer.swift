@@ -213,7 +213,8 @@ struct WorkspaceTextComposer: View {
                                     disabled: isFieldDisabled,
                                     editing: history?.editMode != nil)
             }
-            .frame(minHeight: Metrics.fieldMinHeight, maxHeight: 140)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: Metrics.fieldMinHeight)
             .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
         }
         .task(id: mentionContext) {
@@ -469,8 +470,13 @@ private struct WorkspaceComposerEditor: UIViewRepresentable {
     /// Ограничивает высоту поля, оставляя длинный текст прокручиваемым.
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
         guard let width = proposal.width else { return nil }
-        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
-        return CGSize(width: width, height: min(140, max(48, size.height)))
+        let font = uiView.font ?? .preferredFont(forTextStyle: .body)
+        let insets = uiView.textContainerInset
+        let singleLine = ceil(font.lineHeight + insets.top + insets.bottom)
+        let maximum = ceil(font.lineHeight * 5 + insets.top + insets.bottom)
+        guard !text.isEmpty else { return CGSize(width: width, height: singleLine) }
+        let measured = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        return CGSize(width: width, height: min(maximum, max(singleLine, ceil(measured))))
     }
 
     /// Связывает события UIKit с черновиком SwiftUI.
