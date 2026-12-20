@@ -1610,14 +1610,30 @@ mod tests {
         let mut second = first.clone();
         second.project_id = "other".into();
         for owner in [&first, &second] {
-            apply_message(&storage, owner, crate::messenger::SOURCE_ID,
-                cursor("epoch", 1), message("message", "Текст")).unwrap();
+            apply_message(
+                &storage,
+                owner,
+                crate::messenger::SOURCE_ID,
+                cursor("epoch", 1),
+                message("message", "Текст"),
+            )
+            .unwrap();
         }
         storage.clear_owner_messenger_cache(&first).unwrap();
         assert!(storage.message(&first, "message").unwrap().is_none());
-        assert!(storage.cursor(&first, crate::messenger::SOURCE_ID).unwrap().is_none());
+        assert!(
+            storage
+                .cursor(&first, crate::messenger::SOURCE_ID)
+                .unwrap()
+                .is_none()
+        );
         assert!(storage.message(&second, "message").unwrap().is_some());
-        assert!(storage.cursor(&second, crate::messenger::SOURCE_ID).unwrap().is_some());
+        assert!(
+            storage
+                .cursor(&second, crate::messenger::SOURCE_ID)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Собирает тестовую позицию из метки и номера события.
