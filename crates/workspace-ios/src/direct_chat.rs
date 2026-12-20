@@ -300,23 +300,35 @@ impl MobileAuth {
         channel_id: String,
     ) -> Result<Vec<MobileDirectChatPeer>, MobileDirectChatError> {
         let id = Uuid::parse_str(&channel_id).map_err(|_| MobileDirectChatError::Rejected)?;
-        self.run_direct_chat(owner, generation, move |services, owner, generation| async move {
-            let details = services.source.sidebar_details(&services.sync, &owner, generation, id).await?;
-            let SidebarDetails::Channel(channel) = details.as_ref() else {
-                return Err(MobileDirectChatError::Rejected);
-            };
-            if channel.direct_peer.is_some() || channel.encrypted {
-                return Err(MobileDirectChatError::Rejected);
-            }
-            Ok(channel.members.iter().filter_map(|member| {
-                let profile = member.profile.as_ref()?;
-                Some(MobileDirectChatPeer {
-                    id: member.user_id.to_string(),
-                    display_name: profile.display_name.clone(),
-                    email: profile.email.clone(),
-                })
-            }).collect())
-        }).await
+        self.run_direct_chat(
+            owner,
+            generation,
+            move |services, owner, generation| async move {
+                let details = services
+                    .source
+                    .sidebar_details(&services.sync, &owner, generation, id)
+                    .await?;
+                let SidebarDetails::Channel(channel) = details.as_ref() else {
+                    return Err(MobileDirectChatError::Rejected);
+                };
+                if channel.direct_peer.is_some() || channel.encrypted {
+                    return Err(MobileDirectChatError::Rejected);
+                }
+                Ok(channel
+                    .members
+                    .iter()
+                    .filter_map(|member| {
+                        let profile = member.profile.as_ref()?;
+                        Some(MobileDirectChatPeer {
+                            id: member.user_id.to_string(),
+                            display_name: profile.display_name.clone(),
+                            email: profile.email.clone(),
+                        })
+                    })
+                    .collect())
+            },
+        )
+        .await
     }
 
     /// Читает сведения обычного канала в текущей сессии.
