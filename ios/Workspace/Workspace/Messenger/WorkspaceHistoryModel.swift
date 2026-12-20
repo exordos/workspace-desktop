@@ -263,6 +263,7 @@ final class WorkspaceHistoryModel {
     private var participantRevision = 0
     private var participantTask: Task<Void, Never>?
     private var participantVisible: Set<String> = []
+    private var authorRows: Set<String> = []
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
@@ -332,6 +333,7 @@ final class WorkspaceHistoryModel {
         participantTask?.cancel()
         participantTask = nil
         participantVisible = []
+        authorRows = []
         participantNames = [:]
         currentObservation = observation
         closeQuoteSource()
@@ -423,11 +425,13 @@ final class WorkspaceHistoryModel {
     }
 
     /// Передаёт видимые строки для загрузки участников независимо от отметки чтения.
-    func reportReactionVisibility(_ visible: Set<String>?) {
+    func reportReactionVisibility(_ visible: Set<String>?, authorRows: Set<String> = []) {
         guard let observation = currentObservation, accepts(observation) else { return }
         let ids = status == .ready ? (visible ?? []) : []
-        guard participantVisible != ids else { return }
+        let authors = status == .ready ? authorRows.intersection(ids) : []
+        guard participantVisible != ids || self.authorRows != authors else { return }
         participantVisible = ids
+        self.authorRows = authors
         participantTask?.cancel()
         participantTask = nil
         loadVisibleParticipants()
@@ -438,7 +442,8 @@ final class WorkspaceHistoryModel {
         guard status == .ready, participantTask == nil,
               let observation = currentObservation, let subscription else { return }
         let ids = Set(rows.filter { participantVisible.contains($0.id) }.flatMap { row in
-            row.reactions.flatMap { reaction -> [String] in
+            let author = authorRows.contains(row.id) ? row.authorID.map { [$0] } ?? [] : []
+            return author + row.reactions.flatMap { reaction -> [String] in
                 guard let users = reaction.users, (1...5).contains(users.count),
                       users.count == reaction.count, Set(users).count == users.count else { return [] }
                 return users

@@ -137,6 +137,10 @@ struct WorkspaceCatalogAvatar: View {
                         .resizable()
                         .scaledToFill()
                         .clipShape(Circle())
+                } else if initials.isEmpty {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: initialsSize ?? 14))
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                 } else {
                     Text(verbatim: initials)
                         .font(initialsSize.map { .system(size: $0, weight: .semibold) } ?? WorkspaceType.label)

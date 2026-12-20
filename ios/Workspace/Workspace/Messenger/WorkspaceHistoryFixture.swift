@@ -380,7 +380,7 @@ private actor HistoryFixtureFeed {
         } : []
         let samples = hasMessages && bubbles ? Self.bubbleSamples : []
         let videoRows: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-received-video")
-            ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, delivery: .confirmed, receivedAttachments: [Self.video])]
+            ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed, receivedAttachments: [Self.video])]
             : []
         visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
         feed.continuation.yield(.init(

@@ -178,7 +178,10 @@ private struct WorkspaceHistoryContent: View {
             positionFirstUnread(position)
         }
         .onChange(of: reactionVisibleRows, initial: true) { _, ids in
-            model.reportReactionVisibility(ids)
+            model.reportReactionVisibility(ids, authorRows: avatarAuthorRows)
+        }
+        .onChange(of: avatarAuthorRows) { _, ids in
+            model.reportReactionVisibility(reactionVisibleRows, authorRows: ids)
         }
         .onChange(of: readableRows, initial: true) { _, ids in
             model.reportVisibleRows(ids)
@@ -653,6 +656,18 @@ private struct WorkspaceHistoryContent: View {
         return visibleIDs
     }
 
+    /// Выбирает последние видимые входящие строки групп канала для загрузки имени.
+    private var avatarAuthorRows: Set<String> {
+        guard case .topic = model.routeForFiles.conversation, let visible = reactionVisibleRows else { return [] }
+        let rows = model.displayRows
+        return Set(rows.indices.compactMap { index in
+            let row = rows[index]
+            guard row.direction == .incoming, row.authorID != nil, visible.contains(row.id) else { return nil }
+            if index + 1 < rows.count, WorkspaceHistoryTimeline.sharesMessageGroup(row, rows[index + 1]) { return nil }
+            return row.id
+        })
+    }
+
     /// Отмечает прочитанными только видимые непрочитанные строки.
     private var readableRows: Set<String>? {
         guard let visible = reactionVisibleRows else { return nil }
@@ -1003,7 +1018,7 @@ private struct WorkspaceHistoryTimeline: View {
     }
 
     /// Группирует только соседние сообщения с известным автором в один день.
-    private static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
+    fileprivate static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
         guard first.direction == next.direction,
               let authorID = first.authorID, authorID == next.authorID,
               let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
@@ -1161,8 +1176,8 @@ private struct WorkspaceHistoryBubble: View {
         .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .overlay(alignment: .bottomLeading) {
-            if !preview, !outgoing, showsTail, let id = row.authorID {
-                WorkspaceCatalogAvatar(title: authorName ?? "?", userID: id, initialsSize: 11)
+            if !preview, !outgoing, showsTail {
+                WorkspaceCatalogAvatar(title: authorName ?? "", userID: row.authorID, initialsSize: 11)
                     .frame(width: 30, height: 30)
                     .offset(x: -36)
                     .allowsHitTesting(false)

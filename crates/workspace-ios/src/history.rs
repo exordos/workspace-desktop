@@ -994,12 +994,14 @@ impl MobileHistorySubscription {
         let id = user_id.parse::<Uuid>().ok()?;
         if *self.close.borrow()
             || !self.snapshots.borrow().rows.iter().any(|row| {
-                row.reactions.iter().any(|reaction| {
-                    reaction
-                        .users
-                        .as_ref()
-                        .is_some_and(|users| users.contains(&user_id))
-                })
+                row.forward_author.as_ref() == Some(&user_id)
+                    && row.direction == MobileHistoryDirection::Incoming
+                    || row.reactions.iter().any(|reaction| {
+                        reaction
+                            .users
+                            .as_ref()
+                            .is_some_and(|users| users.contains(&user_id))
+                    })
             })
         {
             return None;
