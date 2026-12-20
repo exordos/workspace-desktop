@@ -271,7 +271,14 @@ fn queued_composer_text_preserves_another_draft_in_same_scope() {
                 &owner,
                 &message(id, text),
                 Some((&access, version)),
-                Some((&access, super::ComposerDraftMatch { text, source: None })),
+                Some((
+                    &access,
+                    super::ComposerDraftMatch {
+                        text,
+                        source: None,
+                        replies: None,
+                    },
+                )),
             )
             .unwrap();
     };
@@ -333,6 +340,7 @@ fn queued_mobile_reply_consumes_only_matching_draft_snapshot() {
                 Some((
                     &access,
                     super::ComposerDraftMatch {
+                        replies: None,
                         text: answer,
                         source,
                     },

@@ -604,14 +604,15 @@ pub fn single_whole_reply(draft: &PlaintextDraft) -> Option<&DraftReply> {
 
 /// Пропускает сложные записи Desktop и принимает один ответ, записанный iOS.
 pub(crate) fn is_mobile_draft(draft: &PlaintextDraft, composer_text: bool) -> bool {
-    is_text_draft(draft, composer_text) || (composer_text && single_whole_reply(draft).is_some())
+    is_text_draft(draft, composer_text) || (composer_text && draft.replies.is_some())
 }
 
 /// Снимок для проверки версии локального поля в транзакции постановки в очередь.
 #[derive(Clone, Copy)]
 pub(crate) struct ComposerDraftMatch<'a> {
-    pub text: &'a str,        // Исходный ввод с пробелами и переносами.
-    pub source: Option<Uuid>, // UUID оригинала, если отправляется ответ.
+    pub text: &'a str,                     // Исходный ввод с пробелами и переносами.
+    pub source: Option<Uuid>,              // UUID оригинала, если отправляется ответ.
+    pub replies: Option<&'a DraftReplies>, // Точный снимок вкладок для сложного ответа.
 }
 
 /// Очищает именно принятый текст обычного редактора, если запись всё ещё совпадает.
@@ -667,13 +668,18 @@ pub(super) fn consume_composer(
             .transpose()
             .map_err(|_| StorageError::InvalidDraftRecord)?,
     };
-    let matches = match expected.source {
-        Some(id) => {
-            composer_text
-                && single_whole_reply(&draft)
-                    .is_some_and(|reply| reply.message_id == id && reply.answer == expected.text)
+    let matches = if let Some(replies) = expected.replies {
+        composer_text && draft.markdown.is_empty() && draft.replies.as_ref() == Some(replies)
+    } else {
+        match expected.source {
+            Some(id) => {
+                composer_text
+                    && single_whole_reply(&draft).is_some_and(|reply| {
+                        reply.message_id == id && reply.answer == expected.text
+                    })
+            }
+            None => draft.markdown == expected.text && is_text_draft(&draft, composer_text),
         }
-        None => draft.markdown == expected.text && is_text_draft(&draft, composer_text),
     };
     if matches {
         transaction.execute(

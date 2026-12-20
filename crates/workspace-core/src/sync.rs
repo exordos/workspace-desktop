@@ -330,7 +330,11 @@ enum SendPermit<'a> {
         ComposerDraftMatch<'a>,
         &'a crate::messenger::quote::PlainReplySource,
     ), // Исходная строка и её ревизия.
-    Replies(&'a [crate::messenger::quote::PlainReplySource]), // Проверенные источники цитат.
+    Replies(
+        &'a DraftAccess,
+        Option<&'a DraftReplies>,
+        &'a [crate::messenger::quote::PlainReplySource],
+    ), // Проверенные источники цитат.
     Forward(ForwardPermit<'a>), // Ревизии исходных сообщений и назначения пересылки.
 }
 
@@ -1451,28 +1455,53 @@ impl Sync {
         markdown: String,
         source: Option<Uuid>,
     ) -> Result<DraftVersion, SyncError> {
+        let replies = source.map(|message_id| {
+            let active = Uuid::new_v4();
+            DraftReplies {
+                active,
+                tabs: vec![DraftReply {
+                    id: active,
+                    message_id,
+                    fragment: None,
+                    answer: markdown.clone(),
+                    creation: 0,
+                }],
+            }
+        });
+        self.save_current_reply_draft(target, previous, markdown, replies)
+    }
+
+    /// Сохраняет вкладки обычных цитат с их стабильными идентификаторами.
+    pub fn save_current_reply_draft(
+        &self,
+        target: &CurrentPlainSendTarget,
+        previous: Option<DraftVersion>,
+        markdown: String,
+        replies: Option<DraftReplies>,
+    ) -> Result<DraftVersion, SyncError> {
         let (target, access) = target.parts();
         let (owner, generation, _) = target.address();
         if !target.literal_markers_allowed() && has_protected_draft(&markdown) {
             return Err(StorageError::InvalidDraftRecord.into());
         }
-        if source.is_some_and(|source| source.is_nil() || target.literal_markers_allowed()) {
+        if replies.as_ref().is_some_and(|replies| {
+            target.literal_markers_allowed()
+                || replies.tabs.is_empty()
+                || !replies.tabs.iter().any(|tab| tab.id == replies.active)
+                || replies.tabs.iter().any(|tab| {
+                    tab.id.is_nil()
+                        || tab.message_id.is_nil()
+                        || tab
+                            .fragment
+                            .as_ref()
+                            .is_some_and(|text| text.trim().is_empty())
+                        || has_protected_draft(&tab.answer)
+                })
+        }) {
             return Err(StorageError::InvalidDraftRecord.into());
         }
         let snapshot = |id, version| {
-            let replies = source.map(|message_id| {
-                let active = Uuid::new_v4();
-                DraftReplies {
-                    active,
-                    tabs: vec![DraftReply {
-                        id: active,
-                        message_id,
-                        fragment: None,
-                        answer: markdown.clone(),
-                        creation: 0,
-                    }],
-                }
-            });
+            let replies = replies.clone();
             PlaintextDraft {
                 id,
                 version,
@@ -1558,6 +1587,7 @@ impl Sync {
             Some(SendPermit::Plain(
                 access,
                 ComposerDraftMatch {
+                    replies: None,
                     text: draft.map_or("", |(_, text)| text),
                     source: None,
                 },
@@ -1602,6 +1632,7 @@ impl Sync {
             Some(SendPermit::Reply(
                 access,
                 ComposerDraftMatch {
+                    replies: None,
                     text: &answer,
                     source: Some(original.id),
                 },
@@ -1617,8 +1648,9 @@ impl Sync {
         answer: String,
         sources: &[crate::messenger::quote::PlainReplySource],
         authors: &[String],
+        draft: Option<(DraftVersion, &DraftReplies)>,
     ) -> Result<PreparedSend, PrepareSendError> {
-        let (target, _) = target.parts();
+        let (target, access) = target.parts();
         let (owner, generation, scope) = target.address();
         if sources.is_empty()
             || sources.len() != authors.len()
@@ -1627,6 +1659,14 @@ impl Sync {
                     || source.original.stream_id != scope.stream_id
                     || source.original.topic_id != scope.topic_id
             })
+        {
+            return Err(PrepareSendError::SourceChanged);
+        }
+        if let Some((_, replies)) = draft
+            && (replies.tabs.len() != sources.len()
+                || replies.tabs.iter().zip(sources).any(|(tab, source)| {
+                    tab.message_id != source.original.id || tab.fragment != source.fragment
+                }))
         {
             return Err(PrepareSendError::SourceChanged);
         }
@@ -1655,8 +1695,12 @@ impl Sync {
             generation,
             scope,
             PreparedSendBody::Markdown(markdown),
-            None,
-            Some(SendPermit::Replies(sources)),
+            draft.map(|(version, _)| (access, version)),
+            Some(SendPermit::Replies(
+                access,
+                draft.map(|(_, replies)| replies),
+                sources,
+            )),
         )
     }
 
@@ -1725,7 +1769,7 @@ impl Sync {
                         }
                         save(Some((access, expected)))
                     }
-                    Some(SendPermit::Replies(sources)) => {
+                    Some(SendPermit::Replies(access, replies, sources)) => {
                         for source in sources {
                             if !source.fence.still_matches(
                                 &self.storage,
@@ -1735,7 +1779,18 @@ impl Sync {
                                 return Err(PrepareSendError::SourceChanged);
                             }
                         }
-                        save(None)
+                        if let Some(replies) = replies {
+                            save(Some((
+                                access,
+                                ComposerDraftMatch {
+                                    text: "",
+                                    source: None,
+                                    replies: Some(replies),
+                                },
+                            )))
+                        } else {
+                            save(None)
+                        }
                     }
                     Some(SendPermit::Forward(permit)) => permit
                         .streams
