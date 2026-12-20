@@ -228,6 +228,7 @@ extension WorkspaceHistorySnapshot {
         protectedChat = mobile.protectedChat == true
         firstUnreadPosition = mobile.firstUnreadPosition.map { .init(token: $0.token, messageID: $0.messageId) }
         replyTopic = mobile.replyTopic
+        quickReactions = mobile.quickReactions.map { WorkspaceMessageReactionEmoji(serverID: $0) }
         rows = mobile.rows.map(WorkspaceHistoryRow.init(mobile:))
     }
 }
@@ -265,7 +266,7 @@ private extension WorkspaceHistoryRow {
             authorID: mobile.forwardAuthor,
             delivery: delivery,
             reactions: mobile.reactions.map {
-                .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn)
+                .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn, users: $0.users)
             },
             unread: mobile.unread,
             editable: mobile.editable,

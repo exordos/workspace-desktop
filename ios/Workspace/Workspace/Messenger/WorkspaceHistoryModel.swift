@@ -129,6 +129,7 @@ struct WorkspaceHistorySnapshot: Sendable {
     let older: Older
     let composer: WorkspaceTextComposerAvailability
     let rows: [WorkspaceHistoryRow]
+    var quickReactions: [WorkspaceMessageReactionEmoji] = []
     var protectedChat = false
     var replyTopic: String? = nil
     var firstUnreadPosition: WorkspaceFirstUnreadPosition? = nil
@@ -254,6 +255,7 @@ final class WorkspaceHistoryModel {
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
+    private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
     private(set) var firstUnreadMessage: String?
@@ -477,7 +479,9 @@ final class WorkspaceHistoryModel {
 
     /// Использует текущий статус подписки, чтобы старые строки не давали доступ к командам.
     func actions(for row: WorkspaceHistoryRow) -> WorkspaceMessageActions? {
-        row.actions(in: route, enabled: status == .ready)
+        guard var actions = row.actions(in: route, enabled: status == .ready) else { return nil }
+        if !quickReactions.isEmpty { actions.quickEmoji = Array(quickReactions.prefix(5)) }
+        return actions
     }
 
     /// Проверяет, доступна ли панель ключей для текущей истории.
@@ -855,6 +859,7 @@ final class WorkspaceHistoryModel {
                 && subscription?.startAttachmentUpload != nil
             attachment?.updateAvailability(canAttach)
             rows = update.rows
+            quickReactions = update.quickReactions
             older = update.older
         }
     }

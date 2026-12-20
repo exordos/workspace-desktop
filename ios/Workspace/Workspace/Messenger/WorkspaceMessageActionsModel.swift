@@ -44,6 +44,7 @@ struct WorkspaceMessageReaction: Identifiable, Equatable, Sendable {
     let emoji: WorkspaceMessageReactionEmoji
     let count: Int
     let isOwn: Bool
+    var users: [String]? = nil
 
     var id: String { emoji.id }
 
@@ -73,7 +74,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
 
     let target: WorkspaceMessageActionTarget
     let reactions: [WorkspaceMessageReaction]
-    let quickEmoji: [WorkspaceMessageReactionEmoji]
+    var quickEmoji: [WorkspaceMessageReactionEmoji]
     let allowsReactions: Bool
     let editableText: String?
     var canDelete = false

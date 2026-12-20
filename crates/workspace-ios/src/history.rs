@@ -424,6 +424,7 @@ pub struct MobileHistorySnapshot {
     pub composer: MobileComposerAvailability, // Разрешение Core на обычную отправку.
     pub protected_chat: Option<bool>, // Последний режим из каталога, только для показа панели.
     pub older: MobileHistoryOlder, // Доступность предыдущей страницы.
+    pub quick_reactions: Vec<String>, // Рейтинг реакций текущего входа.
     pub rows: Vec<MobileHistoryRow>, // Видимые сообщения в порядке от старых к новым.
     pub first_unread_position: Option<MobileFirstUnreadPosition>, // Цель прокрутки до подтверждения экраном.
 }
@@ -538,6 +539,7 @@ impl Address {
             .filter_map(|row| MobileHistoryRow::confirmed(row, self))
             .collect();
         MobileHistorySnapshot {
+            quick_reactions: Vec::new(),
             owner: self.owner.clone().into(),
             generation: self.generation.0,
             chat_id: self.scope.stream_id.to_string(),
@@ -1858,6 +1860,10 @@ impl Worker {
                                         }
                                     }
                                 }
+                                SyncChange::QuickReactionUsageChanged => {
+                                    let snapshot = self.updates.borrow().clone();
+                                    self.publish(snapshot);
+                                }
                                 SyncChange::HistoryMessageChanged { message_id }
                                 | SyncChange::HistoryMessageReactionsChanged { message_id }
                                     if self.updates.borrow().rows.iter().any(|row| row.id == message_id.to_string()) =>
@@ -2486,7 +2492,10 @@ impl Worker {
     }
 
     /// Публикует снимок под проверкой поколения, чтобы запоздавший запрос не открыл старые строки.
-    fn publish(&self, snapshot: MobileHistorySnapshot) {
+    fn publish(&self, mut snapshot: MobileHistorySnapshot) {
+        snapshot.quick_reactions = self.services.sync
+            .quick_reaction_usage(&self.address.owner, self.address.generation)
+            .map(|usage| usage.ranked()).unwrap_or_default();
         self.address.confirmed(&self.auth, || {
             self.updates.send_if_modified(|previous| {
                 if *previous == snapshot {
