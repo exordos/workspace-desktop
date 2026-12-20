@@ -116,6 +116,7 @@ private enum HistoryFixtureUpload {
 /// Посылает полное окно в том же порядке, что и ядро.
 private actor HistoryFixtureFeed {
     let feed = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
+    private static let video = WorkspaceReceivedAttachment(id: "fixture-received-video", displayName: "fixture-video.mov", kind: .video, contentType: "video/quicktime")
     private static let attachment = WorkspaceReceivedAttachment(id: "fixture-received-file", displayName: "Project brief.txt")
     private let route: WorkspaceHistoryRoute
     private let receivedAttachments: Bool
@@ -155,6 +156,10 @@ private actor HistoryFixtureFeed {
                     UIColor.systemBlue.setFill()
                     context.fill(CGRect(x: 0, y: 100, width: 240, height: 60))
                 }.pngData() ?? Data()
+            } else if attachment.id == Self.video.id {
+                // Проверочная сборка читает видео, которое тест положил во временный каталог.
+                let source = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-video.mov")
+                bytes = try Data(contentsOf: source)
             } else {
                 bytes = Data("Synthetic attachment preview.".utf8)
             }
@@ -315,7 +320,10 @@ private actor HistoryFixtureFeed {
             )
         } : []
         let samples = hasMessages && bubbles ? Self.bubbleSamples : []
-        visibleRows = (rows + samples + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
+        let videoRows: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-received-video")
+            ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, delivery: .confirmed, receivedAttachments: [Self.video])]
+            : []
+        visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
         feed.continuation.yield(.init(
             route: route,
             status: status,
