@@ -4,6 +4,32 @@ import XCTest
 
 @MainActor
 final class WorkspaceTextComposerTests: XCTestCase {
+    func testUnicodeSelectionAndMentionBoundaries() throws {
+        let text = "😀 @Анна"
+        let end = (text as NSString).length
+        let query = try XCTUnwrap(WorkspaceComposerTextRanges.mention(text, selection: NSRange(location: end, length: 0)))
+        XCTAssertEqual(query.text, "Анна")
+        XCTAssertEqual(query.range, NSRange(location: 3, length: 5))
+        XCTAssertNil(WorkspaceComposerTextRanges.mention("mail@example", selection: NSRange(location: 12, length: 0)))
+        XCTAssertNil(WorkspaceComposerTextRanges.mention(text, selection: NSRange(location: end, length: 1)))
+        let result = try XCTUnwrap(WorkspaceComposerTextRanges.formatted(text, selection: NSRange(location: 0, length: 2), marker: "**"))
+        XCTAssertEqual(result.text, "**😀** @Анна")
+        XCTAssertEqual(result.selection, NSRange(location: 2, length: 2))
+        XCTAssertNil(WorkspaceComposerTextRanges.formatted(text, selection: NSRange(location: end, length: 1), marker: "**"))
+    }
+
+    func testMentionCatalogUnavailableBeforeHistoryIsReady() async {
+        let history = WorkspaceHistoryModel(route: route(), source: .init(subscribe: {
+            throw WorkspaceTextComposerFailure.unavailable
+        }))
+        do {
+            _ = try await history.mentionPeople()
+            XCTFail("Каталог не должен открываться до готовности истории")
+        } catch {
+            XCTAssertEqual(error as? WorkspaceTextComposerFailure, .unavailable)
+        }
+    }
+
     func testBlankDraftAndUnreadyComposerCannotSubmit() async {
         let model = WorkspaceTextComposerModel(route: route())
         model.edit("First message")

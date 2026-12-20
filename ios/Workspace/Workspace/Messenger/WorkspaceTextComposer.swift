@@ -277,12 +277,9 @@ struct WorkspaceTextComposer: View {
 
     /// Оборачивает выделение в Markdown и оставляет курсор внутри пустого оформления.
     private func format(_ marker: String) {
-        let value = text() as NSString
-        guard NSMaxRange(selection) <= value.length else { return }
-        let selected = value.substring(with: selection)
-        let location = selection.location + (marker as NSString).length
-        replace(selection, with: marker + selected + marker)
-        selection = NSRange(location: location, length: (selected as NSString).length)
+        guard let result = WorkspaceComposerTextRanges.formatted(text(), selection: selection, marker: marker) else { return }
+        updateText(result.text)
+        selection = result.selection
     }
 
     /// Даёт каждому действию панели доступное имя и идентификатор.
@@ -296,12 +293,7 @@ struct WorkspaceTextComposer: View {
 
     /// Находит запрос перед курсором в координатах UTF-16 системного редактора.
     private var mentionQuery: (text: String, range: NSRange)? {
-        let value = text() as NSString
-        guard selection.length == 0, selection.location <= value.length else { return nil }
-        let prefix = value.substring(to: selection.location)
-        guard let range = prefix.range(of: #"(?<!\S)@[\p{L}\p{N}_.-]*$"#, options: .regularExpression) else { return nil }
-        let ns = NSRange(range, in: prefix)
-        return (String(prefix[range].dropFirst()), ns)
+        WorkspaceComposerTextRanges.mention(text(), selection: selection)
     }
 
     /// Заменяет выделение без пересчёта индексов Unicode в байты.

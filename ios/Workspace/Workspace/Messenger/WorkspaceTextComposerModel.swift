@@ -313,3 +313,27 @@ final class WorkspaceTextComposerModel {
         storedVersion = nil
     }
 }
+
+
+/// Работает с диапазонами UTF-16, которые возвращает системный редактор.
+enum WorkspaceComposerTextRanges {
+    /// Находит запрос упоминания непосредственно перед курсором.
+    static func mention(_ text: String, selection: NSRange) -> (text: String, range: NSRange)? {
+        let value = text as NSString
+        guard selection.length == 0, selection.location != NSNotFound,
+              selection.location <= value.length else { return nil }
+        let prefix = value.substring(to: selection.location)
+        guard let range = prefix.range(of: #"(?<!\S)@[\p{L}\p{N}_.-]*$"#, options: .regularExpression) else { return nil }
+        return (String(prefix[range].dropFirst()), NSRange(range, in: prefix))
+    }
+
+    /// Оборачивает выделение и возвращает его новый диапазон.
+    static func formatted(_ text: String, selection: NSRange, marker: String) -> (text: String, selection: NSRange)? {
+        let value = text as NSString
+        guard selection.location != NSNotFound, selection.location <= value.length,
+              selection.length <= value.length - selection.location else { return nil }
+        let selected = value.substring(with: selection)
+        let result = value.replacingCharacters(in: selection, with: marker + selected + marker)
+        return (result, NSRange(location: selection.location + (marker as NSString).length, length: selection.length))
+    }
+}
