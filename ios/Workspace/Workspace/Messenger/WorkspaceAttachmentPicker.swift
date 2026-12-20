@@ -227,7 +227,11 @@ private struct WorkspaceAttachmentDraftRow: View {
             thumbnail = nil
             guard let fileURL, let contentType, let type = UTType(mimeType: contentType) else { return }
             if type.conforms(to: .movie) {
-                let generator = WorkspaceDraftFrameGenerator(url: fileURL)
+                let preparation = Task.detached(priority: .utility) {
+                    WorkspaceDraftFrameGenerator(url: fileURL, contentType: contentType)
+                }
+                let generator = await preparation.value
+                guard !Task.isCancelled, let generator else { return }
                 let frame = Task { try? await generator.image() }
                 let image = await withTaskCancellationHandler {
                     await frame.value
@@ -334,13 +338,28 @@ final class WorkspacePickedMedia: Transferable, Sendable {
 /// Передаёт отмену генератору кадра из обработчика отмены задачи.
 private final class WorkspaceDraftFrameGenerator: @unchecked Sendable {
     private let generator: AVAssetImageGenerator
+    private let directory: URL
 
-    /// Настраивает небольшой кадр с учётом поворота видео.
-    init(url: URL) {
-        generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+    /// Создаёт отдельную копию с расширением для распознавания видео системой.
+    init?(url: URL, contentType: String) {
+        guard let ext = UTType(mimeType: contentType)?.preferredFilenameExtension,
+              ext.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else { return nil }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let preview = directory.appendingPathComponent("preview").appendingPathExtension(ext)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try FileManager.default.copyItem(at: url, to: preview)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            return nil
+        }
+        self.directory = directory
+        generator = AVAssetImageGenerator(asset: AVURLAsset(url: preview))
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 160, height: 160)
     }
+
+    deinit { try? FileManager.default.removeItem(at: directory) }
 
     /// Получает первый кадр видео.
     func image() async throws -> CGImage {

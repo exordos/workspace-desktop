@@ -96,7 +96,7 @@ private enum HistoryFixtureUpload {
             }
             stream.continuation.yield(.ready)
         }
-        return .init(
+        var upload = WorkspaceAttachmentUpload(
             next: {
                 var iterator = stream.stream.makeAsyncIterator()
                 return await iterator.next()
@@ -110,6 +110,14 @@ private enum HistoryFixtureUpload {
                 return try await destination.sendText(body)
             }
         )
+        upload.sendDraft = { markdown, _, _ in
+            try await destination.sendText(markdown.isEmpty ? filename : "\(markdown)\n\(filename)")
+        }
+        upload.sendFixtureGroup = { filenames, markdown in
+            let files = filenames.joined(separator: "\n")
+            return try await destination.sendText(markdown.isEmpty ? files : "\(markdown)\n\(files)")
+        }
+        return upload
     }
 }
 
