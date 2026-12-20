@@ -217,6 +217,44 @@ final class WorkspaceTextComposerTests: XCTestCase {
         XCTAssertEqual(model.quoteTabs[1].fragment, "part")
     }
 
+    func testRepeatedWholeReplySubmitsThroughLegacyDraftAndClears() async {
+        let model = WorkspaceTextComposerModel(route: route())
+        let calls = QuoteSubmissionRecorder()
+        model.bindDraftSource(.init(
+            load: { completion in MainActor.assumeIsolated { completion(.success(nil)) } },
+            save: { _, _, completion in
+                MainActor.assumeIsolated { completion(.success(.init(id: "draft", version: 1))) }
+            },
+            send: { text, version, source in
+                await calls.record(text: text, source: source, version: version?.version)
+                return "queued"
+            },
+            saveQuotes: { _, completion in
+                MainActor.assumeIsolated { completion(.failure(WorkspaceTextComposerFailure.queueWriteFailed)) }
+            },
+            sendQuotes: { _ in
+                await calls.recordQuoteSend()
+                throw WorkspaceTextComposerFailure.queueWriteFailed
+            }
+        ))
+        model.updateAvailability(.ready)
+        model.selectReply("original")
+        model.edit("Exact answer")
+        model.addQuote("original")
+        await model.submit(sendText: { _ in
+            XCTFail("Ожидалась отправка черновика")
+            return ""
+        })
+        let result = await calls.result()
+        XCTAssertEqual(result.text, "Exact answer")
+        XCTAssertEqual(result.source, "original")
+        XCTAssertEqual(result.version, 1)
+        XCTAssertFalse(result.usedQuotes)
+        XCTAssertEqual(result.count, 1)
+        XCTAssertEqual(model.draft, "")
+        XCTAssertNil(model.replySource)
+    }
+
     private func readyComposer() -> WorkspaceTextComposerModel {
         let model = WorkspaceTextComposerModel(route: route())
         model.updateAvailability(.ready)
@@ -262,5 +300,34 @@ private final class PendingSubmission {
     func reject() {
         completion?.resume(throwing: WorkspaceTextComposerFailure.queueWriteFailed)
         completion = nil
+    }
+}
+
+
+/// Запоминает вызовы отправки для проверки выбранного пути.
+private actor QuoteSubmissionRecorder {
+    private var text: String?
+    private var source: String?
+    private var version: UInt64?
+    private var usedQuotes = false
+    private var count = 0
+
+    /// Записывает отправку обычного ответа.
+    func record(text: String, source: String?, version: UInt64?) {
+        self.text = text
+        self.source = source
+        self.version = version
+        count += 1
+    }
+
+    /// Отмечает отправку через новый путь цитат.
+    func recordQuoteSend() {
+        usedQuotes = true
+        count += 1
+    }
+
+    /// Возвращает записанные вызовы.
+    func result() -> (text: String?, source: String?, version: UInt64?, usedQuotes: Bool, count: Int) {
+        (text, source, version, usedQuotes, count)
     }
 }
