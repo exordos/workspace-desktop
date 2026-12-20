@@ -157,6 +157,38 @@ final class WorkspaceTextComposerTests: XCTestCase {
         XCTAssertTrue(replacement.canSubmit)
     }
 
+    func testRemovingQuotePreservesAdjacentAnswersAndLastText() {
+        let model = readyComposer()
+        model.addQuote("first", fragment: "part")
+        model.edit("First answer")
+        model.addQuote("second")
+        model.edit("Second answer")
+        let first = model.quoteTabs[0].id
+        let second = model.quoteTabs[1].id
+        model.selectQuote(first)
+        XCTAssertEqual(model.draft, "First answer")
+        model.removeQuote(first)
+        XCTAssertEqual(model.activeQuote, second)
+        XCTAssertEqual(model.draft, "Second answer")
+        model.removeQuote(second)
+        XCTAssertNil(model.replySource)
+        XCTAssertTrue(model.quoteTabs.isEmpty)
+        XCTAssertEqual(model.draft, "Second answer")
+    }
+
+    func testSubmitUsesAllQuoteAnswersWithoutStaleActiveText() {
+        let model = readyComposer()
+        model.addQuote("first")
+        model.edit("First answer")
+        model.addQuote("second")
+        XCTAssertTrue(model.canSubmit)
+        model.selectQuote(model.quoteTabs[0].id)
+        model.edit("")
+        XCTAssertFalse(model.canSubmit)
+        model.selectQuote(model.quoteTabs[1].id)
+        XCTAssertFalse(model.canSubmit)
+    }
+
     private func readyComposer() -> WorkspaceTextComposerModel {
         let model = WorkspaceTextComposerModel(route: route())
         model.updateAvailability(.ready)

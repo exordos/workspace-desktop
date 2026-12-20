@@ -76,11 +76,15 @@ struct WorkspaceTextComposer: View {
                     ScrollView(.horizontal) {
                         HStack {
                             ForEach(model.quoteTabs, id: \.id) { tab in
-                                Button { model.selectQuote(tab.id) } label: {
-                                    Text(tab.creation + 1, format: .number)
-                                        .padding(8)
-                                        .background(model.activeQuote == tab.id ? WorkspaceColors.accent.opacity(0.25) : .clear, in: Capsule())
+                                HStack(spacing: 0) {
+                                    Button { model.selectQuote(tab.id) } label: {
+                                        Text(tab.creation + 1, format: .number).padding(8)
+                                    }
+                                    Button { model.removeQuote(tab.id) } label: {
+                                        Image(systemName: "xmark").font(.caption).padding(8)
+                                    }.accessibilityLabel("Remove quote")
                                 }
+                                .background(model.activeQuote == tab.id ? WorkspaceColors.accent.opacity(0.25) : .clear, in: Capsule())
                             }
                         }
                     }
@@ -157,7 +161,8 @@ struct WorkspaceTextComposer: View {
             .buttonStyle(.plain)
             .disabled(model.availability != .ready)
             Button {
-                model.selectReply(nil)
+                if let active = model.activeQuote { model.removeQuote(active) }
+                else { model.selectReply(nil) }
             } label: {
                 Image(systemName: "xmark")
                     .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)

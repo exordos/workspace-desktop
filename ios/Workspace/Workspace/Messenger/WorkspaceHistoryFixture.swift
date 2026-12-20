@@ -58,6 +58,27 @@ extension WorkspaceHistorySource {
             } else {
                 openQuote = nil
             }
+            let draft = FixtureQuoteDraftStore()
+            let textDraft: WorkspaceTextDraftSource? = bubbles ? .init(
+                load: { completion in
+                    let value = draft.read()
+                    Task { @MainActor in completion(.success(value)) }
+                },
+                save: { text, source, completion in
+                    let version = draft.saveText(text, source: source)
+                    Task { @MainActor in completion(.success(version)) }
+                },
+                send: { text, _, _ in try await fixture.sendText(text) },
+                loadQuotes: { draft.readQuotes() },
+                saveQuotes: { quotes, completion in
+                    let version = draft.saveQuotes(quotes)
+                    Task { @MainActor in completion(.success(version)) }
+                },
+                sendQuotes: { quotes in
+                    let text = quotes.tabs.map { $0.answer }.filter { !$0.isEmpty }.joined(separator: "\n\n")
+                    return try await fixture.sendText(text)
+                }
+            ) : nil
             var subscription = WorkspaceHistorySubscription(
                 next: {
                     var iterator = fixture.feed.stream.makeAsyncIterator()
@@ -67,6 +88,7 @@ extension WorkspaceHistorySource {
                 loadOlder: { await fixture.loadOlder() },
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
+                textDraft: textDraft,
                 openQuoteSource: openQuote,
                 reactionParticipantName: { id in
                     ["fixture-peer-a": "Alex Morgan", "fixture-peer-b": "Taylor Chen"][id]
@@ -98,6 +120,42 @@ extension WorkspaceHistorySource {
                 subscription.openQuotePosition = { id, quoted in try await fixture.quotePosition(id, quoted: quoted) }
             }
             return subscription
+        }
+    }
+}
+
+/// Хранит синтетический черновик фикстуры между действиями редактора.
+private final class FixtureQuoteDraftStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var version: UInt64 = 0
+    private var text: MobileTextDraft?
+    private var quotes: MobileQuoteDraft?
+
+    /// Возвращает текущий текст фикстуры.
+    func read() -> MobileTextDraft? { lock.withLock { text } }
+
+    /// Возвращает вкладки фикстуры.
+    func readQuotes() -> MobileQuoteDraft? { lock.withLock { quotes } }
+
+    /// Сохраняет обычный ввод.
+    func saveText(_ markdown: String, source: String?) -> MobileTextDraftVersion {
+        lock.withLock {
+            version += 1
+            let current = MobileTextDraftVersion(id: "fixture-draft", version: version)
+            text = MobileTextDraft(markdown: markdown, version: current, replySource: source)
+            quotes = nil
+            return current
+        }
+    }
+
+    /// Сохраняет вкладки в памяти фикстуры.
+    func saveQuotes(_ value: MobileQuoteDraft) -> MobileTextDraftVersion {
+        lock.withLock {
+            version += 1
+            let current = MobileTextDraftVersion(id: "fixture-draft", version: version)
+            quotes = value
+            text = MobileTextDraft(markdown: "", version: current, replySource: nil)
+            return current
         }
     }
 }

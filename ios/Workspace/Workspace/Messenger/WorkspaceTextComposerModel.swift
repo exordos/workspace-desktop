@@ -40,7 +40,7 @@ struct WorkspaceTextDraftSource: Sendable {
     let load: @Sendable (@escaping Loaded) -> Void
     let save: @Sendable (String, String?, @escaping Saved) -> Void
     let send: @Sendable (String, MobileTextDraftVersion?, String?) async throws -> String
-    var loadQuotes: @Sendable () async throws -> MobileQuoteDraft? = { nil }
+    var loadQuotes: (@Sendable () async throws -> MobileQuoteDraft?)? = nil
     var saveQuotes: (@Sendable (MobileQuoteDraft, @escaping Saved) -> Void)? = nil
     var sendQuotes: (@Sendable (MobileQuoteDraft) async throws -> String)? = nil
 }
@@ -141,6 +141,7 @@ final class WorkspaceTextComposerModel {
 
     var hasMessage: Bool {
         !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || quoteTabs.contains { $0.id != activeQuote && !$0.answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     var isSubmitting: Bool {
@@ -190,34 +191,39 @@ final class WorkspaceTextComposerModel {
                       self.requestedAvailability == availability else { return }
                 switch result {
                 case let .success(restored):
-                    Task { @MainActor [weak self] in
-                        do {
-                            let quotes = try await draftSource.loadQuotes()
-                            guard let self, self.binding == binding, self.restore == attempt,
-                                  self.requestedAvailability == availability else { return }
-                            self.restore = nil
-                            if !self.hasUnsavedEdit {
-                                self.draft = restored?.markdown ?? ""
-                                self.replySource = restored?.replySource
-                                self.storedVersion = restored?.version
-                                self.quoteTabs = []
-                                self.activeQuote = nil
-                                if let quotes, quotes.tabs.count > 1 || quotes.tabs.first?.fragment != nil {
-                                    self.quoteTabs = quotes.tabs
-                                    self.activeQuote = quotes.active
-                                    self.replySource = quotes.tabs.first(where: { $0.id == quotes.active })?.messageId
-                                    self.draft = quotes.tabs.first(where: { $0.id == quotes.active })?.answer ?? ""
-                                }
+                    let finish: @MainActor (MobileQuoteDraft?) -> Void = { [weak self] quotes in
+                        guard let self, self.binding == binding, self.restore == attempt,
+                              self.requestedAvailability == availability else { return }
+                        self.restore = nil
+                        if !self.hasUnsavedEdit {
+                            self.draft = restored?.markdown ?? ""
+                            self.replySource = restored?.replySource
+                            self.storedVersion = restored?.version
+                            self.quoteTabs = []
+                            self.activeQuote = nil
+                            if let quotes, quotes.tabs.count > 1 || quotes.tabs.first?.fragment != nil {
+                                self.quoteTabs = quotes.tabs
+                                self.activeQuote = quotes.active
+                                self.replySource = quotes.tabs.first(where: { $0.id == quotes.active })?.messageId
+                                self.draft = quotes.tabs.first(where: { $0.id == quotes.active })?.answer ?? ""
                             }
-                            self.restoredFor = availability
-                            self.availability = availability
-                            self.hasDraftWriteFailure = false
-                            if availability == .ready, self.hasUnsavedEdit { self.retryDraftSave() }
-                        } catch {
-                            guard let self, self.binding == binding, self.restore == attempt else { return }
-                            self.restore = nil
-                            self.hasDraftWriteFailure = true
                         }
+                        self.restoredFor = availability
+                        self.availability = availability
+                        self.hasDraftWriteFailure = false
+                        if availability == .ready, self.hasUnsavedEdit { self.retryDraftSave() }
+                    }
+                    if availability == .ready, let loadQuotes = draftSource.loadQuotes {
+                        Task { @MainActor [weak self] in
+                            do { finish(try await loadQuotes()) }
+                            catch {
+                                guard let self, self.binding == binding, self.restore == attempt else { return }
+                                self.restore = nil
+                                self.hasDraftWriteFailure = true
+                            }
+                        }
+                    } else {
+                        finish(nil)
                     }
                 case .failure:
                     self.restore = nil
@@ -284,6 +290,25 @@ final class WorkspaceTextComposerModel {
         activeQuote = id
         replySource = next.messageId
         draft = next.answer
+        replySelection = UUID()
+        draftChanged()
+    }
+
+    /// Удаляет одну цитату и выбирает соседнюю вкладку при необходимости.
+    func removeQuote(_ id: String) {
+        guard !isSubmitting, let index = quoteTabs.firstIndex(where: { $0.id == id }) else { return }
+        updateActiveQuote()
+        let wasActive = activeQuote == id
+        quoteTabs.remove(at: index)
+        if quoteTabs.isEmpty {
+            activeQuote = nil
+            replySource = nil
+        } else if wasActive {
+            let next = quoteTabs[min(index, quoteTabs.count - 1)]
+            activeQuote = next.id
+            replySource = next.messageId
+            draft = next.answer
+        }
         replySelection = UUID()
         draftChanged()
     }

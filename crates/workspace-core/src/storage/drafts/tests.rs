@@ -922,3 +922,81 @@ fn outbox_rejects_reply_version_from_another_topic() {
             .is_some_and(|draft| draft == saved)
     );
 }
+
+/// Очередь очищает только точный снимок вкладок, включая выделения и порядок.
+#[test]
+fn queued_quote_tabs_require_exact_snapshot() {
+    let storage = Storage::in_memory().unwrap();
+    let owner = owner();
+    let scope = scope(25, 26);
+    let access = storage.prepare_draft_access(&owner, scope).unwrap();
+    let mut snapshot = draft(21, 1, "");
+    let tab = Uuid::from_u128(31);
+    snapshot.replies = Some(DraftReplies {
+        active: tab,
+        tabs: vec![
+            DraftReply {
+                id: tab,
+                message_id: Uuid::from_u128(32),
+                fragment: Some("выделение".into()),
+                answer: "Ответ".into(),
+                creation: 0,
+            },
+            DraftReply {
+                id: Uuid::from_u128(33),
+                message_id: Uuid::from_u128(34),
+                fragment: None,
+                answer: "Второй".into(),
+                creation: 1,
+            },
+        ],
+    });
+    storage
+        .save_plaintext_draft_with_origin(&access, &snapshot, true)
+        .unwrap();
+    let enqueue = |id, replies: &DraftReplies| {
+        let message = crate::storage::PreparedSend {
+            canonical_id: Uuid::from_u128(id),
+            public_id: Uuid::from_u128(id + 10),
+            stream_id: scope.stream_id,
+            topic_id: scope.topic_id,
+            body: PreparedSendBody::Markdown("Ответ".into()),
+        };
+        storage
+            .save_prepared_send_with_access(
+                &owner,
+                &message,
+                Some((
+                    &access,
+                    DraftVersion {
+                        id: snapshot.id,
+                        version: 1,
+                    },
+                )),
+                Some((
+                    &access,
+                    super::ComposerDraftMatch {
+                        text: "",
+                        source: None,
+                        replies: Some(replies),
+                    },
+                )),
+            )
+            .unwrap();
+    };
+    let mut changed = snapshot.replies.clone().unwrap();
+    changed.tabs.reverse();
+    enqueue(41, &changed);
+    assert!(
+        storage
+            .read_plaintext_draft(&access, Some(snapshot.id))
+            .unwrap()
+            == Some(snapshot.clone())
+    );
+    enqueue(42, snapshot.replies.as_ref().unwrap());
+    let cleared = storage
+        .read_plaintext_draft(&access, Some(snapshot.id))
+        .unwrap()
+        .unwrap();
+    assert!(cleared.replies.is_none() && cleared.markdown.is_empty());
+}
