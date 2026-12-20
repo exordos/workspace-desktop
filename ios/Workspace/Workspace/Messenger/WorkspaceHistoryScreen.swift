@@ -21,7 +21,7 @@ struct WorkspaceHistoryScreen: View {
             .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                if channelTitle != nil, let channelSource, channelSource.scopeID == route.scopeID,
+                if let channelSource, channelSource.scopeID == route.scopeID,
                    case .topic = route.conversation {
                     ToolbarItem(placement: .primaryAction) {
                         Button { showingChannel = true } label: { Label("Channel details", systemImage: "info.circle") }

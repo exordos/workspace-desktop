@@ -666,45 +666,70 @@ struct WorkspaceChannelDetailsScreen: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                if let failure {
-                    Text(failure == .StaleSession ? "This session is no longer available" : "Couldn’t load channel details. Try again.")
-                    if failure != .StaleSession { Button("Try again") { attempt = UUID() } }
-                }
-                if let details {
-                    if let description = details.description, !description.isEmpty {
-                        Text(verbatim: description)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    if let failure {
+                        Text(failure == .StaleSession ? "This session is no longer available" : "Couldn’t load channel details. Try again.")
+                        if failure != .StaleSession { Button("Try again") { attempt = UUID() } }
                     }
-                    Section("Notifications") {
-                        Picker("Notifications", selection: Binding(
-                            get: { details.notificationMode },
-                            set: { mode in Task { await change { guard let set = source.setChannelNotifications else { throw MobileDirectChatError.Unavailable }; try await set(channel.id, mode) } } }
-                        )) {
-                            ForEach([MobileChannelNotificationMode.allMessages, .mentionsOnly, .muted], id: \.self) { mode in
-                                Text(verbatim: title(mode)).tag(mode)
+                    if let details {
+                        HStack(alignment: .top, spacing: 12) {
+                            Text(verbatim: String(details.name.prefix(1)).uppercased())
+                                .font(.title.weight(.medium))
+                                .frame(width: 56, height: 56)
+                                .background(WorkspaceColors.Chat.rowFill, in: RoundedRectangle(cornerRadius: 16))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(verbatim: details.name).font(.title2.weight(.semibold))
+                                Text(verbatim: String(localized: "Members") + " · \(details.members.count)")
+                                    .font(.subheadline).foregroundStyle(WorkspaceColors.secondaryText)
                             }
                         }
-                    }
-                    Section("Members") {
-                        if details.canAddMembers {
-                            Button("Invite") { showingInvite = true }
-                                .accessibilityIdentifier("channel.invite.\(channel.id)")
+                        if let description = details.description, !description.isEmpty {
+                            Text(verbatim: description).font(WorkspaceType.body)
                         }
-                        ForEach(details.members, id: \.bindingId) { member in
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Notifications").font(WorkspaceType.heading)
+                            Picker("Notifications", selection: Binding(
+                                get: { details.notificationMode },
+                                set: { mode in Task { await change { guard let set = source.setChannelNotifications else { throw MobileDirectChatError.Unavailable }; try await set(channel.id, mode) } } }
+                            )) {
+                                ForEach([MobileChannelNotificationMode.allMessages, .mentionsOnly, .muted], id: \.self) { mode in
+                                    Text(verbatim: title(mode)).tag(mode)
+                                }
+                            }.pickerStyle(.segmented)
+                        }
+                        VStack(alignment: .leading, spacing: 12) {
                             HStack {
-                                VStack(alignment: .leading) {
-                                    Text(verbatim: member.name ?? member.bindingId)
-                                    Text(verbatim: roleTitle(member.role)).font(.caption).foregroundStyle(.secondary)
-                                }
+                                Text("Members").font(WorkspaceType.heading)
                                 Spacer()
-                                if member.canRemove && !member.isSelf {
-                                    Button("Remove", role: .destructive) { removal = member }
+                                if details.canAddMembers {
+                                    Button("Invite") { showingInvite = true }
+                                        .accessibilityIdentifier("channel.invite.\(channel.id)")
+                                }
+                            }
+                            ForEach(details.members, id: \.bindingId) { member in
+                                HStack(spacing: 12) {
+                                    Text(verbatim: member.name.map { String($0.prefix(1)).uppercased() } ?? "?")
+                                        .frame(width: 40, height: 40)
+                                        .background(WorkspaceColors.Chat.rowFill, in: Circle())
+                                    VStack(alignment: .leading) {
+                                        Text(verbatim: member.name ?? String(localized: "Unknown member"))
+                                        Text(verbatim: roleTitle(member.role)).font(.caption).foregroundStyle(WorkspaceColors.secondaryText)
+                                    }
+                                    Spacer()
+                                    if member.canRemove && !member.isSelf {
+                                        Button("Remove", role: .destructive) { removal = member }
+                                    }
                                 }
                             }
                         }
-                    }
-                } else if failure == nil { ProgressView() }
+                    } else if failure == nil { ProgressView() }
+                }
+                .foregroundStyle(WorkspaceColors.primaryText)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding()
             }
+            .background(WorkspaceColors.background)
             .disabled(busy)
             .navigationTitle(details?.name ?? channel.name)
             .navigationBarTitleDisplayMode(.inline)
