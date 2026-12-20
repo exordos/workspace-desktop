@@ -1,6 +1,9 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Close the code block in the earlier reply before sending.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Закройте блок кода в предыдущем ответе перед отправкой." } } }
+    },
     "Channel details are unavailable for this conversation.": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сведения канала недоступны для этого разговора." } } }
     },

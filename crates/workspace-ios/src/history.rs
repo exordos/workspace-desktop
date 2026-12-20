@@ -446,6 +446,7 @@ pub enum MobileHistoryError {
     WorkerUnavailable,       // Рабочий поток истории не запущен или завершился.
     Closed,                  // Профиль или подписка закрылся.
     InvalidMessage,          // Core отклонил текст до записи.
+    OpenQuoteCodeFence,      // Закройте блок кода перед следующей цитатой.
     ComposerUnavailable,     // Точная цель или разрешённый формат изменились.
     QueueWriteFailed,        // Core не сохранил снимок отправки.
     DraftDestinationChanged, // Следующая запись черновика использует обновлённую тему.

@@ -62,7 +62,10 @@ extension WorkspaceHistorySource {
                     },
                     loadQuotes: { try await draftIO.loadQuotes() },
                     saveQuotes: { draftIO.saveQuotes($0, $1) },
-                    sendQuotes: { try await draftIO.sendQuotes($0) }
+                    sendQuotes: { quotes in
+                        do { return try await draftIO.sendQuotes(quotes) }
+                        catch let error as MobileHistoryError { throw WorkspaceTextComposerFailure(mobile: error) }
+                    }
                 ),
                 reportVisibleRows: { history.reportVisibleRows(messageIds: $0) },
                 openFirstUnread: { try await history.openFirstUnread() },
@@ -317,7 +320,7 @@ private extension WorkspaceMessageActionFailure {
         case .ActionUnconfirmed: .unconfirmed
         case .ActionBusy, .ActionFailed, .QueueWriteFailed: .failed
         case .InvalidChat, .InvalidTopic, .ConversationUnavailable, .SessionUnavailable,
-             .WorkerUnavailable, .Closed, .InvalidMessage, .ComposerUnavailable,
+             .WorkerUnavailable, .Closed, .InvalidMessage, .OpenQuoteCodeFence, .ComposerUnavailable,
              .MessageUnavailable, .EditUnavailable, .DeleteForbidden, .DraftDestinationChanged: .unavailable
         }
     }
@@ -328,6 +331,7 @@ private extension WorkspaceTextComposerFailure {
     init(mobile: MobileHistoryError) {
         self = switch mobile {
         case .InvalidMessage: .invalidMessage
+        case .OpenQuoteCodeFence: .openQuoteCodeFence
         case .MessageUnavailable: .quoteUnavailable
         case .DraftDestinationChanged: .draftDestinationChanged
         case .QueueWriteFailed: .queueWriteFailed

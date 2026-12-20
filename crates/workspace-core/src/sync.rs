@@ -311,6 +311,8 @@ pub enum PrepareSendError {
     IdCollision, // Случайный UUID уже занят: исходная запись осталась без изменений.
     #[error("a message must contain non-whitespace text up to 40000 Unicode code points")]
     InvalidText, // Пустой текст или превышение лимита Workspace.
+    #[error("close the code block before the next quote")]
+    OpenQuoteCodeFence, // Ограда ответа захватит следующую цитату.
     #[error("the forwarded message or its scope changed before queuing")]
     SourceChanged, // Исходная строка изменилась или отозван доступ к чату.
 }
@@ -1700,7 +1702,7 @@ impl Sync {
                 .take(replies.tabs.len().saturating_sub(1))
                 .any(|tab| crate::messenger::quote::has_open_code_fence(tab.answer.trim()))
         }) {
-            return Err(PrepareSendError::InvalidText);
+            return Err(PrepareSendError::OpenQuoteCodeFence);
         }
         let mut blocks: Vec<String> = sources
             .iter()

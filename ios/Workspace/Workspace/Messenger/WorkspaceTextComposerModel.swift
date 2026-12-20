@@ -14,6 +14,7 @@ enum WorkspaceTextComposerAvailability: Equatable {
 enum WorkspaceTextComposerFailure: Error, Equatable {
     case unavailable
     case invalidMessage
+    case openQuoteCodeFence
     case queueWriteFailed
     case draftDestinationChanged
     case quoteUnavailable
@@ -22,6 +23,8 @@ enum WorkspaceTextComposerFailure: Error, Equatable {
         switch self {
         case .unavailable, .draftDestinationChanged:
             String(localized: "Sending is unavailable in this conversation.")
+        case .openQuoteCodeFence:
+            String(localized: "Close the code block in the earlier reply before sending.")
         case .invalidMessage:
             String(localized: "This message can’t be sent. Edit it and try again.")
         case .quoteUnavailable:

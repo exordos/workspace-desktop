@@ -414,6 +414,14 @@ impl MobileHistorySubscription {
                 version.map(|version| (version, &replies)),
             )
             .map(|saved| saved.public_id.to_string())
-            .map_err(|_| MobileHistoryError::QueueWriteFailed)
+            .map_err(|error| match error {
+                workspace_core::sync::PrepareSendError::OpenQuoteCodeFence => {
+                    MobileHistoryError::OpenQuoteCodeFence
+                }
+                workspace_core::sync::PrepareSendError::InvalidText => {
+                    MobileHistoryError::InvalidMessage
+                }
+                _ => MobileHistoryError::QueueWriteFailed,
+            })
     }
 }
