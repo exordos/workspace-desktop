@@ -875,6 +875,8 @@ private struct WorkspaceHistoryTimeline: View {
     let reportVisibility: (Set<String>) -> Void
     let reportScroll: (CGFloat) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var highlightedID: String?
     @Namespace private var viewport
     @State private var frames: [String: CGRect] = [:]
     @State private var framesFirstID: String?
@@ -931,6 +933,14 @@ private struct WorkspaceHistoryTimeline: View {
                             thumbnailEnabled: visibleIDs.contains(row.id),
                             openAttachment: openAttachment
                             )
+                            .overlay {
+                                if highlightedID == row.id {
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(WorkspaceColors.Chat.accent.opacity(0.20))
+                                        .allowsHitTesting(false)
+                                        .accessibilityHidden(true)
+                                }
+                            }
                             .allowsHitTesting(selectedMessages == nil)
                             .padding(.leading, incoming ? 36 : 0)
                         }
@@ -961,11 +971,29 @@ private struct WorkspaceHistoryTimeline: View {
                     scroll.scrollTo(position.messageID, anchor: .center)
                 }
             }
-            .task(id: quoteJump?.token) {
+            .task(id: quoteJump.map { jump in
+                "\(jump.token)-\(rows.contains { $0.id == jump.messageID })"
+            }) {
+                highlightedID = nil
                 guard let quoteJump else { return }
                 await Task.yield()
                 guard !Task.isCancelled, rows.contains(where: { $0.id == quoteJump.messageID }) else { return }
-                scroll.scrollTo(quoteJump.messageID, anchor: .center)
+                if quoteJump.shouldScroll {
+                    scroll.scrollTo(quoteJump.messageID, anchor: .center)
+                }
+                if reduceMotion {
+                    highlightedID = quoteJump.messageID
+                } else {
+                    withAnimation(.easeIn(duration: 0.15)) { highlightedID = quoteJump.messageID }
+                }
+                do {
+                    try await Task.sleep(for: .seconds(1.2))
+                } catch { return }
+                if reduceMotion {
+                    highlightedID = nil
+                } else {
+                    withAnimation(.easeOut(duration: 0.25)) { highlightedID = nil }
+                }
             }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
                 if framesFirstID == nil { framesFirstID = rows.first?.id }

@@ -747,6 +747,7 @@ final class WorkspaceHistoryModel {
                firstUnreadPosition == nil {
                 if let _ = try? await position(source, quotedID) {
                     guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
+                    quoteJump = WorkspaceQuoteJump(messageID: source, shouldScroll: false)
                     return
                 }
                 guard accepts(observation), status == .ready, quoteSourceRequest == request else { return }
@@ -982,4 +983,5 @@ final class WorkspaceHistoryModel {
 struct WorkspaceQuoteJump: Equatable {
     let token = UUID() // Отличает повторное нажатие по той же цитате.
     let messageID: String // UUID оригинала в текущем окне.
+    var shouldScroll = true // Загруженное окно уже имеет собственную позицию прокрутки.
 }
