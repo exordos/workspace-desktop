@@ -218,6 +218,7 @@ final class WorkspaceAttachmentDraftModel {
     private(set) var isAvailable = false
     private var isInvalidated = false
     private var selection: Selection?
+    private var pickedMedia: WorkspacePickedMedia?
     private var failedSource: URL?
     var canRetryPreparation: Bool { failedSource != nil }
     @ObservationIgnored private var worker: Task<WorkspaceStagedAttachment, Error>?
@@ -274,7 +275,7 @@ final class WorkspaceAttachmentDraftModel {
     }
 
     /// Сохраняет отдельное состояние каждой выбранной копии и запускает загрузки.
-    func stageSelections(_ sources: [URL], selection: Selection) async {
+    func stageSelections(_ sources: [URL], selection: Selection, media: [WorkspacePickedMedia] = []) async {
         guard self.selection == selection, let first = sources.first else { return }
         let children = sources.dropFirst().map { _ in
             let child = WorkspaceAttachmentDraftModel(route: route, policy: policy, stage: stage)
@@ -282,6 +283,8 @@ final class WorkspaceAttachmentDraftModel {
             child.updateAvailability(isAvailable)
             return child
         }
+        pickedMedia = media.first
+        for (child, item) in zip(children, media.dropFirst()) { child.pickedMedia = item }
         additional = children
         for (child, source) in zip(children, sources.dropFirst()) {
             if let childSelection = child.beginSelection() {
@@ -475,6 +478,7 @@ final class WorkspaceAttachmentDraftModel {
         draft = nil
         failure = nil
         failedSource = nil
+        pickedMedia = nil
     }
 
     func invalidate() {

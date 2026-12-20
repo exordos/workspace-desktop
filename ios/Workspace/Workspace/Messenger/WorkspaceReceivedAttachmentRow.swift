@@ -42,6 +42,13 @@ struct WorkspaceReceivedAttachmentRow: View {
                 .frame(width: 40, height: 40)
                 .background(Color(.tertiarySystemFill))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay {
+                    if attachment.kind == .video, thumbnail.image != nil {
+                        Image(systemName: "play.circle.fill")
+                            .foregroundStyle(.white)
+                            .shadow(radius: 2)
+                    }
+                }
                 .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(attachment.displayName).lineLimit(2)
@@ -55,10 +62,10 @@ struct WorkspaceReceivedAttachmentRow: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityHint(Text("Opens file preview"))
-        .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil, image: attachment.kind == .image && thumbnailEnabled)) {
+        .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil, image: (attachment.kind == .image || attachment.kind == .video) && thumbnailEnabled)) {
             thumbnail.stop()
-            if enabled, thumbnailEnabled, attachment.kind == .image, let target, let source {
-                thumbnail.start(target: target, source: source)
+            if enabled, thumbnailEnabled, (attachment.kind == .image || attachment.kind == .video), let target, let source {
+                thumbnail.start(target: target, source: source, video: attachment.kind == .video)
             }
         }
         .onDisappear { thumbnail.stop() }

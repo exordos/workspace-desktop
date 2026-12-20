@@ -1,4 +1,6 @@
+import PhotosUI
 import SwiftUI
+import CoreTransferable
 import UniformTypeIdentifiers
 
 /// Скрепка в поле сообщения открывает системный выбор одного файла.
@@ -7,13 +9,23 @@ struct WorkspaceAttachmentPicker: View {
 
     @State private var selection: WorkspaceAttachmentDraftModel.Selection?
     @State private var isPresented = false
+    @State private var showPhotos = false
+    @State private var photos: [PhotosPickerItem] = []
+    @State private var photoTask: Task<Void, Never>?
 
     var body: some View {
         let presentedSelection = selection
-        Button {
-            guard let selection = model.beginSelection() else { return }
-            self.selection = selection
-            isPresented = true
+        Menu {
+            Button("Photo or video", systemImage: "photo.on.rectangle") {
+                guard let selection = model.beginSelection() else { return }
+                self.selection = selection
+                showPhotos = true
+            }
+            Button("Choose file", systemImage: "doc") {
+                guard let selection = model.beginSelection() else { return }
+                self.selection = selection
+                isPresented = true
+            }
         } label: {
             Image(systemName: "paperclip")
                 .font(.body)
@@ -26,6 +38,44 @@ struct WorkspaceAttachmentPicker: View {
         .disabled(!model.canPick)
         .accessibilityLabel("Attach file")
         .accessibilityIdentifier("workspace.composer.attach-file")
+        .photosPicker(isPresented: $showPhotos, selection: $photos, matching: .any(of: [.images, .videos]))
+        .onChange(of: showPhotos) { _, shown in
+            if !shown && photos.isEmpty && photoTask == nil, let selection {
+                model.cancelSelection(selection)
+                self.selection = nil
+            }
+        }
+        .onChange(of: photos) { _, items in
+            guard !items.isEmpty, let selection else { return }
+            photoTask?.cancel()
+            photoTask = Task { @MainActor in
+                var copies: [WorkspacePickedMedia] = []
+                defer {
+
+                    photos = []
+                    photoTask = nil
+                    if self.selection == selection { self.selection = nil }
+                }
+                do {
+                    for item in items {
+                        try Task.checkCancellation()
+                        guard let copy = try await item.loadTransferable(type: WorkspacePickedMedia.self) else {
+                            throw WorkspaceAttachmentDraftFailure.unreadable
+                        }
+                        copies.append(copy)
+                    }
+                    guard !Task.isCancelled else { return }
+                    await model.stageSelections(copies.map(\.url), selection: selection, media: copies)
+                } catch {
+                    if Task.isCancelled { model.cancelSelection(selection) }
+                    else { model.selectionFailed(selection) }
+                }
+            }
+        }
+        .onDisappear {
+            photoTask?.cancel()
+            if let selection { model.cancelSelection(selection) }
+        }
         .fileImporter(
             isPresented: Binding(
                 get: { isPresented && model.isCurrentSelection(presentedSelection) },
@@ -171,4 +221,39 @@ private extension WorkspaceAttachmentDraftFailure {
         .padding(.horizontal)
         .background(WorkspaceColors.Chat.rowFill)
         .preferredColorScheme(.dark)
+}
+
+/// Photos передаёт временный файл только на время импорта. Копия живёт до передачи в очередь.
+final class WorkspacePickedMedia: Transferable, Sendable {
+    let url: URL
+
+    private init(url: URL) { self.url = url }
+
+    deinit {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            try copy(received.file)
+        }
+        FileRepresentation(importedContentType: .image) { received in
+            try copy(received.file)
+        }
+    }
+
+    /// Сохраняет файл вне временной области Photos с исходным расширением.
+    private static func copy(_ source: URL) throws -> Self {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let url = directory.appendingPathComponent(source.lastPathComponent)
+        do {
+            try FileManager.default.copyItem(at: source, to: url)
+            return Self(url: url)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
 }

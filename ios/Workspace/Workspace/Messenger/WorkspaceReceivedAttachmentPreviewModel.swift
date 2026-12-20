@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import ImageIO
 import UIKit
@@ -195,7 +196,7 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
     @ObservationIgnored private var lease: WorkspaceReceivedAttachmentLease?
     private var attempt: UUID?
 
-    func start(target: WorkspaceReceivedAttachmentTarget, source: WorkspaceReceivedAttachmentPreviewSource) {
+    func start(target: WorkspaceReceivedAttachmentTarget, source: WorkspaceReceivedAttachmentPreviewSource, video: Bool = false) {
         stop()
         let id = UUID()
         attempt = id
@@ -216,7 +217,21 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
                 self.lease = lease
                 if let wait = lease.waitForRevocation { self.observe(id: id, wait: wait) }
                 let url = lease.fileURL
-                let decoded = await Task.detached(priority: .utility) { () -> UIImage? in
+                let decoded: UIImage?
+                if video {
+                    let generator = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+                    generator.appliesPreferredTrackTransform = true
+                    generator.maximumSize = CGSize(width: 160, height: 160)
+                    let frame = Task { try? await generator.image(at: .zero).image }
+                    let cgImage = await withTaskCancellationHandler {
+                        await frame.value
+                    } onCancel: {
+                        frame.cancel()
+                        generator.cancelAllCGImageGeneration()
+                    }
+                    decoded = cgImage.map { UIImage(cgImage: $0) }
+                } else {
+                decoded = await Task.detached(priority: .utility) { () -> UIImage? in
                     guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
                           let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, [
                             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -226,6 +241,7 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
                           ] as CFDictionary) else { return nil }
                     return UIImage(cgImage: thumbnail)
                 }.value
+                }
                 guard !Task.isCancelled, self.attempt == id else { return }
                 self.image = decoded
                 if decoded == nil { self.stop() }
