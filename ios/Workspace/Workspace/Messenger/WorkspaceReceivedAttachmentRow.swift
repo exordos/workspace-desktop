@@ -9,40 +9,105 @@ struct WorkspaceReceivedAttachmentRow: View {
     var source: WorkspaceReceivedAttachmentPreviewSource? = nil
     let enabled: Bool
     let thumbnailEnabled: Bool
+    var mediaRatio: CGFloat = 304 / 197
     let open: () -> Void
     @State private var thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
 
     init(attachment: WorkspaceReceivedAttachment, target: WorkspaceReceivedAttachmentTarget? = nil,
-         source: WorkspaceReceivedAttachmentPreviewSource? = nil, enabled: Bool, thumbnailEnabled: Bool = true, open: @escaping () -> Void) {
+         source: WorkspaceReceivedAttachmentPreviewSource? = nil, enabled: Bool, thumbnailEnabled: Bool = true, mediaRatio: CGFloat = 304 / 197, open: @escaping () -> Void) {
         self.attachment = attachment
         self.target = target
         self.source = source
         self.enabled = enabled
         self.thumbnailEnabled = thumbnailEnabled
+        self.mediaRatio = mediaRatio
         self.open = open
     }
+
+    @State private var retry = 0
 
     private struct LoadIdentity: Hashable {
         let target: WorkspaceReceivedAttachmentTarget?
         let enabled: Bool
         let hasSource: Bool
         let image: Bool
+        let retry: Int
     }
 
+    private var isMedia: Bool { attachment.kind == .image || attachment.kind == .video }
+
     var body: some View {
+        Group {
+            if isMedia {
+                inlineMedia
+            } else {
+                fileCard
+            }
+        }
+        .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil,
+                               image: isMedia && thumbnailEnabled, retry: retry)) {
+            thumbnail.stop()
+            if enabled, thumbnailEnabled, isMedia, let target, let source {
+                thumbnail.start(target: target, source: source, video: attachment.kind == .video)
+            }
+        }
+        .onDisappear { thumbnail.stop() }
+    }
+
+    /// Показывает фото или видео в пузыре с ограниченной шириной.
+    private var inlineMedia: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Button(action: open) {
+                Color(.tertiarySystemFill)
+                    .aspectRatio(mediaRatio, contentMode: .fit)
+                    .overlay {
+                        if let image = thumbnail.image {
+                            GeometryReader { geometry in
+                                Image(uiImage: image)
+                                    .resizable()
+                                    .scaledToFill()
+                                    .frame(width: geometry.size.width, height: geometry.size.height)
+                                    .clipped()
+                            }
+                        } else {
+                            Image(systemName: icon)
+                                .font(.title2)
+                                .foregroundStyle(WorkspaceColors.secondaryText)
+                        }
+                    }
+                    .overlay {
+                        if attachment.kind == .video {
+                            Image(systemName: "play.circle.fill")
+                                .font(.system(size: 36))
+                                .foregroundStyle(.white)
+                                .shadow(radius: 3)
+                        }
+                    }
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .contentShape(RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .disabled(!enabled)
+            .accessibilityLabel(attachment.displayName)
+            .accessibilityHint(Text("Opens file preview"))
+            if thumbnail.unavailable, enabled, thumbnailEnabled {
+                Button("Try again") { retry += 1 }
+                    .font(.footnote)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// Оставляет документы и аудио в списке файлов.
+    private var fileCard: some View {
         Button(action: open) {
             HStack(spacing: 12) {
-                Group {
-                    if let image = thumbnail.image {
-                        Image(uiImage: image).resizable().scaledToFill()
-                    } else {
-                        Image(systemName: icon).foregroundStyle(WorkspaceColors.secondaryText)
-                    }
-                }
-                .frame(width: 40, height: 40)
-                .background(Color(.tertiarySystemFill))
-                .clipShape(RoundedRectangle(cornerRadius: 8))
-                .accessibilityHidden(true)
+                Image(systemName: icon)
+                    .foregroundStyle(WorkspaceColors.secondaryText)
+                    .frame(width: 40, height: 40)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(attachment.displayName).lineLimit(2)
                     Text(metadataLabel).foregroundStyle(WorkspaceColors.secondaryText)
@@ -55,13 +120,6 @@ struct WorkspaceReceivedAttachmentRow: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .accessibilityHint(Text("Opens file preview"))
-        .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil, image: attachment.kind == .image && thumbnailEnabled)) {
-            thumbnail.stop()
-            if enabled, thumbnailEnabled, attachment.kind == .image, let target, let source {
-                thumbnail.start(target: target, source: source)
-            }
-        }
-        .onDisappear { thumbnail.stop() }
     }
 
     private var metadataLabel: String {

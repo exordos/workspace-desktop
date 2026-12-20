@@ -1,6 +1,54 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Channel details are unavailable for this conversation.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сведения канала недоступны для этого разговора." } } }
+    },
+    "Unknown member": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Неизвестный участник" } } }
+    },
+    "All messages": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Все сообщения" } } }
+    },
+    "Mentions only": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Только упоминания" } } }
+    },
+    "Muted": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Без уведомлений" } } }
+    },
+    "Notifications": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Уведомления" } } }
+    },
+    "Remove": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить" } } }
+    },
+    "Remove this member?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Удалить этого участника?" } } }
+    },
+    "Channel details": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сведения о канале" } } }
+    },
+    "Couldn’t load channel details. Try again.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось загрузить сведения о канале. Повторите попытку." } } }
+    },
+    "Guest": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Гость" } } }
+    },
+    "Member": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участник" } } }
+    },
+    "Moderator": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Модератор" } } }
+    },
+    "Administrator": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Администратор" } } }
+    },
+    "Owner": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Владелец" } } }
+    },
+    "Unknown role": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Неизвестная роль" } } }
+    },
     "You can connect to our public server:": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вы можете подключиться к нашему публичному серверу:" } } }
     },

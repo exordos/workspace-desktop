@@ -23,7 +23,7 @@ final class WorkspaceHistoryTests: XCTestCase {
         let owner = OwnerContext(accountId: "current", organizationId: "org", server: "https://example.test", projectId: "project", userId: "user")
         let expected = WorkspaceHistoryRoute(scopeID: route().scopeID, chatID: .init(rawValue: "chat"), expectedTopicID: UUID())
         func mobile(_ owner: OwnerContext, _ chat: String) -> MobileHistorySnapshot {
-            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, protectedChat: nil, older: .end, rows: [], firstUnreadPosition: nil)
+            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, protectedChat: nil, older: .end, quickReactions: [], rows: [], firstUnreadPosition: nil)
         }
         let accepted = try XCTUnwrap(WorkspaceHistorySnapshot(mobile: mobile(owner, "chat"), expectedRoute: expected))
         XCTAssertEqual(accepted.route, expected)

@@ -129,6 +129,7 @@ struct WorkspaceHistorySnapshot: Sendable {
     let older: Older
     let composer: WorkspaceTextComposerAvailability
     let rows: [WorkspaceHistoryRow]
+    var quickReactions: [WorkspaceMessageReactionEmoji] = []
     var protectedChat = false
     var replyTopic: String? = nil
     var firstUnreadPosition: WorkspaceFirstUnreadPosition? = nil
@@ -162,6 +163,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var cancelFirstUnread: (@Sendable (UInt64) async throws -> Void)? = nil
     var forward: WorkspaceForwardSource? = nil
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
+    var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -254,6 +256,15 @@ final class WorkspaceHistoryModel {
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
+    private var participantNames: [String: String] = [:]
+
+    /// Возвращает имя автора из подтверждённого профиля текущего входа.
+    func authorName(_ id: String) -> String? { participantNames[id] }
+    private var participantRevision = 0
+    private var participantTask: Task<Void, Never>?
+    private var participantVisible: Set<String> = []
+    private var authorRows: Set<String> = []
+    private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
     private(set) var firstUnreadMessage: String?
@@ -319,6 +330,11 @@ final class WorkspaceHistoryModel {
     func observe(attempt expectedAttempt: UUID) async {
         guard expectedAttempt == attempt, !Task.isCancelled, status != .accessLost else { return }
         let observation = UUID()
+        participantTask?.cancel()
+        participantTask = nil
+        participantVisible = []
+        authorRows = []
+        participantNames = [:]
         currentObservation = observation
         closeQuoteSource()
         receivedAttachmentPreview?.setAccess(false)
@@ -408,6 +424,45 @@ final class WorkspaceHistoryModel {
         subscription.reportVisibleRows(ids)
     }
 
+    /// Передаёт видимые строки для загрузки участников независимо от отметки чтения.
+    func reportReactionVisibility(_ visible: Set<String>?, authorRows: Set<String> = []) {
+        guard let observation = currentObservation, accepts(observation) else { return }
+        let ids = status == .ready ? (visible ?? []) : []
+        let authors = status == .ready ? authorRows.intersection(ids) : []
+        guard participantVisible != ids || self.authorRows != authors else { return }
+        participantVisible = ids
+        self.authorRows = authors
+        participantTask?.cancel()
+        participantTask = nil
+        loadVisibleParticipants()
+    }
+
+    /// Загружает имена только для видимых полных групп, по одному запросу.
+    private func loadVisibleParticipants() {
+        guard status == .ready, participantTask == nil,
+              let observation = currentObservation, let subscription else { return }
+        let ids = Set(rows.filter { participantVisible.contains($0.id) }.flatMap { row in
+            let author = authorRows.contains(row.id) ? row.authorID.map { [$0] } ?? [] : []
+            return author + row.reactions.flatMap { reaction -> [String] in
+                guard let users = reaction.users, (1...5).contains(users.count),
+                      users.count == reaction.count, Set(users).count == users.count else { return [] }
+                return users
+            }
+        }).filter { participantNames[$0] == nil }
+        guard !ids.isEmpty else { return }
+        let revision = participantRevision
+        participantTask = Task {
+            for id in ids {
+                guard !Task.isCancelled, accepts(observation) else { return }
+                let name = await subscription.reactionParticipantName(id)
+                guard !Task.isCancelled, accepts(observation) else { return }
+                if let name { participantNames[id] = name }
+            }
+            participantTask = nil
+            if participantRevision != revision { loadVisibleParticipants() }
+        }
+    }
+
     /// Открывает проверенное ядром окно и сообщает, если непрочитанных нет.
     func openFirstUnread() async {
         await openPosition(messageID: nil)
@@ -477,7 +532,10 @@ final class WorkspaceHistoryModel {
 
     /// Использует текущий статус подписки, чтобы старые строки не давали доступ к командам.
     func actions(for row: WorkspaceHistoryRow) -> WorkspaceMessageActions? {
-        row.actions(in: route, enabled: status == .ready)
+        guard var actions = row.actions(in: route, enabled: status == .ready) else { return nil }
+        actions.participantNames = participantNames
+        if !quickReactions.isEmpty { actions.quickEmoji = Array(quickReactions.prefix(5)) }
+        return actions
     }
 
     /// Проверяет, доступна ли панель ключей для текущей истории.
@@ -855,6 +913,9 @@ final class WorkspaceHistoryModel {
                 && subscription?.startAttachmentUpload != nil
             attachment?.updateAvailability(canAttach)
             rows = update.rows
+            quickReactions = update.quickReactions
+            participantRevision += 1
+            loadVisibleParticipants()
             older = update.older
         }
     }

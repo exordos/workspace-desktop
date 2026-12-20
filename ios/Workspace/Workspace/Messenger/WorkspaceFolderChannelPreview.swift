@@ -5,6 +5,7 @@ import SwiftUI
 struct WorkspaceFolderChannelFixture: View {
     var state: WorkspaceFolderChannelSnapshot.Status = .ready
     @State private var topicLinks = WorkspaceTopicLinkInbox()
+    @State private var channelDetails = FixtureChannelDetails()
     static let usesTopicLinkFixture = ProcessInfo.processInfo.arguments.contains("--topic-link-fixture")
         || UserDefaults.standard.bool(forKey: "WorkspaceTopicLinkFixture")
 
@@ -32,6 +33,7 @@ struct WorkspaceFolderChannelFixture: View {
             }
         )
         .environment(\.workspaceAvatarSource, .fixture(scopeID: scope.id))
+        .environment(\.workspaceDirectChatSource, channelDetails.source(scopeID: scope.id))
         .onOpenURL { url in
             guard Self.usesTopicLinkFixture else { return }
             topicLinks.receive(url, in: .scoped(scope.id))
@@ -47,6 +49,47 @@ struct WorkspaceFolderChannelFixture: View {
         else { return nil }
         return .init(streamId: stream, topicId: topic)
     }
+}
+
+/// Хранит изменения сведений канала в памяти для проверки переходов.
+private actor FixtureChannelDetails {
+    private var mode = MobileChannelNotificationMode.allMessages
+    private var members = [
+        MobileChannelMember(bindingId: "self", name: "Alex Morgan", role: "Owner", isSelf: true, canRemove: false),
+        MobileChannelMember(bindingId: "member", name: "Sam Taylor", role: "Member", isSelf: false, canRemove: true)
+    ]
+
+    /// Создаёт источник без сетевых запросов для штатного экрана темы.
+    nonisolated func source(scopeID: WorkspaceSignedInScope.ID) -> WorkspaceDirectChatSource {
+        .init(
+            scopeID: scopeID, load: {
+                [.init(id: "invite", name: "Jamie Lee", email: nil)]
+            }, open: { _ in "" },
+            addChannelMember: { _, id in await self.add(id) },
+            channelDetails: { _ in await self.details() },
+            setChannelNotifications: { _, mode in await self.set(mode) },
+            removeChannelMember: { _, id in await self.remove(id) },
+            history: { .fixture(route: $0) }
+        )
+    }
+
+    /// Возвращает текущий снимок для повторного открытия экрана.
+    private func details() -> MobileChannelDetails {
+        .init(name: "Workspace", description: "Design and development", notificationMode: mode,
+              canAddMembers: true, members: members)
+    }
+
+    /// Сохраняет выбранный режим между открытиями.
+    private func set(_ mode: MobileChannelNotificationMode) { self.mode = mode }
+
+    /// Добавляет выбранного сотрудника в снимок фикстуры.
+    private func add(_ id: String) {
+        guard !members.contains(where: { $0.bindingId == id }) else { return }
+        members.append(.init(bindingId: id, name: "Jamie Lee", role: "Member", isSelf: false, canRemove: true))
+    }
+
+    /// Удаляет выбранного участника из фикстуры.
+    private func remove(_ id: String) { members.removeAll { $0.bindingId == id } }
 }
 
 private extension WorkspaceFolderChannelSource {

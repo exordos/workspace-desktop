@@ -4,6 +4,8 @@ import UIKit
 /// Назначение системного стека мессенджера с отдельной историей для каждого маршрута.
 struct WorkspaceHistoryScreen: View {
     @Environment(\.workspaceProfileSource) private var profileSource
+    @Environment(\.workspaceDirectChatSource) private var channelSource
+    @State private var showingChannel = false
     @State private var showingContact = false
 
     let route: WorkspaceHistoryRoute
@@ -19,6 +21,12 @@ struct WorkspaceHistoryScreen: View {
             .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                if let channelSource, channelSource.scopeID == route.scopeID,
+                   case .topic = route.conversation {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { showingChannel = true } label: { Label("Channel details", systemImage: "info.circle") }
+                    }
+                }
                 if let profileSource, profileSource.scope == route.scopeID, directStreamID != nil {
                     ToolbarItem(placement: .principal) {
                         Button { showingContact = true } label: {
@@ -29,6 +37,14 @@ struct WorkspaceHistoryScreen: View {
                         }
                         .accessibilityHint("Opens the contact profile")
                     }
+                }
+            }
+            .sheet(isPresented: $showingChannel) {
+                if let channelSource, channelSource.scopeID == route.scopeID,
+                   case let .topic(streamID, topicID) = route.conversation {
+                    WorkspaceChannelDetailsScreen(source: channelSource, channel: .init(
+                        id: streamID.uuidString, name: channelTitle ?? "", archived: false, topicID: topicID.uuidString
+                    ))
                 }
             }
             .sheet(isPresented: $showingContact) {
@@ -129,6 +145,7 @@ private struct WorkspaceHistoryContent: View {
             clipboardEpoch = UUID()
             visibleIDs = []
             model.reportVisibleRows(nil)
+            model.reportReactionVisibility(nil)
         }
         .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
             clipboardActive = active
@@ -159,6 +176,12 @@ private struct WorkspaceHistoryContent: View {
         }
         .onChange(of: model.firstUnreadPosition) { _, position in
             positionFirstUnread(position)
+        }
+        .onChange(of: reactionVisibleRows, initial: true) { _, ids in
+            model.reportReactionVisibility(ids, authorRows: avatarAuthorRows)
+        }
+        .onChange(of: avatarAuthorRows) { _, ids in
+            model.reportReactionVisibility(reactionVisibleRows, authorRows: ids)
         }
         .onChange(of: readableRows, initial: true) { _, ids in
             model.reportVisibleRows(ids)
@@ -502,6 +525,12 @@ private struct WorkspaceHistoryContent: View {
                     canLoadOlder: model.status == .ready && command == nil,
                     loadOlder: model.loadOlder,
                     actions: model.actions(for:),
+                    authorName: { id in
+                        switch model.routeForFiles.conversation {
+                        case .direct, .directMention: return topicTitle
+                        case .topic: return model.authorName(id)
+                        }
+                    },
                     pendingActions: model.pendingActions,
                     perform: perform,
                     openMessageMenu: { row, actions, frame, showsTail, preview, reply, forward in
@@ -620,11 +649,29 @@ private struct WorkspaceHistoryContent: View {
         Task { await model.openQuoteSource(id, quotedID: quotedID) }
     }
 
-    /// Берёт видимый кадр только у активного экрана без открытого превью.
-    private var readableRows: Set<String>? {
+    /// Берёт видимые строки активного экрана без открытого превью.
+    private var reactionVisibleRows: Set<String>? {
         guard !positioning, !requestingMention, (mentionID == nil || openedMention), appeared, activeTab, scenePhase == .active, model.status == .ready,
               model.receivedAttachmentPreview?.presentation == nil, model.openedQuote == nil else { return nil }
-        return Set(model.rows.filter { $0.unread && visibleIDs.contains($0.id) }.map(\.id))
+        return visibleIDs
+    }
+
+    /// Выбирает последние видимые входящие строки групп канала для загрузки имени.
+    private var avatarAuthorRows: Set<String> {
+        guard case .topic = model.routeForFiles.conversation, let visible = reactionVisibleRows else { return [] }
+        let rows = model.displayRows
+        return Set(rows.indices.compactMap { index in
+            let row = rows[index]
+            guard row.direction == .incoming, row.authorID != nil, visible.contains(row.id) else { return nil }
+            if index + 1 < rows.count, WorkspaceHistoryTimeline.sharesMessageGroup(row, rows[index + 1]) { return nil }
+            return row.id
+        })
+    }
+
+    /// Отмечает прочитанными только видимые непрочитанные строки.
+    private var readableRows: Set<String>? {
+        guard let visible = reactionVisibleRows else { return nil }
+        return Set(model.rows.filter { $0.unread && visible.contains($0.id) }.map(\.id))
     }
 
     /// Закрывает системное подтверждение, если сообщение или экран уже недоступны.
@@ -802,6 +849,7 @@ private struct WorkspaceHistoryTimeline: View {
     let canLoadOlder: Bool
     let loadOlder: () -> Void
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
+    let authorName: (String) -> String?
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
@@ -839,13 +887,16 @@ private struct WorkspaceHistoryTimeline: View {
                     }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         let nextRow = rows.dropFirst(index + 1).first
+                        let showsTail = nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true
+                        let incoming = row.direction == .incoming
                         HStack(alignment: .center, spacing: 0) {
                             if let selectedMessages {
                                 selectionControl(row, selected: selectedMessages.contains(row.id))
                             }
                             WorkspaceHistoryBubble(
                             row: row,
-                            showsTail: nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true,
+                            authorName: row.authorID.flatMap(authorName),
+                            showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
                             pendingActions: pendingActions,
@@ -876,6 +927,7 @@ private struct WorkspaceHistoryTimeline: View {
                             openAttachment: openAttachment
                             )
                             .allowsHitTesting(selectedMessages == nil)
+                            .padding(.leading, incoming ? 36 : 0)
                         }
                             .background {
                                 GeometryReader { rowGeometry in
@@ -909,7 +961,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if framesFirstID == rows.first?.id { frames = latest }
                 let relevant = latest.filter { id, _ in
                     guard let row = byID[id] else { return false }
-                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty
+                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
                 }
                 reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
             }
@@ -966,7 +1018,7 @@ private struct WorkspaceHistoryTimeline: View {
     }
 
     /// Группирует только соседние сообщения с известным автором в один день.
-    private static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
+    fileprivate static func sharesMessageGroup(_ first: WorkspaceHistoryRow, _ next: WorkspaceHistoryRow) -> Bool {
         guard first.direction == next.direction,
               let authorID = first.authorID, authorID == next.authorID,
               let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
@@ -1007,6 +1059,7 @@ private struct WorkspaceHistoryScrollEdges: ViewModifier {
 /// Пузырь сообщения использует общую типографику и цвета, которые учитывают тему.
 private struct WorkspaceHistoryBubble: View {
     let row: WorkspaceHistoryRow
+    let authorName: String?
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
@@ -1073,7 +1126,7 @@ private struct WorkspaceHistoryBubble: View {
                 attachmentRows(preview: preview)
             }
             Group {
-                if row.quoteBlocks != nil {
+                if row.quoteBlocks != nil || row.receivedAttachments.contains(where: { $0.kind == .image || $0.kind == .video }) {
                     VStack(alignment: .leading, spacing: 4) {
                         message
                         metadata.frame(maxWidth: .infinity, alignment: .trailing)
@@ -1122,21 +1175,87 @@ private struct WorkspaceHistoryBubble: View {
         }
         .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .overlay(alignment: .bottomLeading) {
+            if !preview, !outgoing, showsTail {
+                WorkspaceCatalogAvatar(title: authorName ?? "", userID: row.authorID, initialsSize: 11)
+                    .frame(width: 30, height: 30)
+                    .offset(x: -36)
+                    .allowsHitTesting(false)
+            }
+        }
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
     }
 
-    /// Показывает вложения в порядке, заданном типом сообщения.
-    private func attachmentRows(preview: Bool) -> some View {
-        ForEach(row.receivedAttachments) { attachment in
-            WorkspaceReceivedAttachmentRow(
-                attachment: attachment,
-                target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
-                source: preview ? nil : attachmentSource,
-                enabled: canOpenAttachment,
-                thumbnailEnabled: !preview && thumbnailEnabled
-            ) {
-                openAttachment(attachment, row)
+    /// Размещает медиа сеткой, сохраняя карточки остальных файлов.
+    @ViewBuilder private func attachmentRows(preview: Bool) -> some View {
+        let groups = attachmentGroups(row.receivedAttachments)
+        ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+            if let first = group.first, first.kind == .image || first.kind == .video {
+                VStack(spacing: 4) {
+                    ForEach(Array(mediaRows(group).enumerated()), id: \.offset) { _, items in
+                        HStack(alignment: .top, spacing: 4) {
+                            ForEach(items) { attachment in
+                                attachmentRow(attachment, preview: preview, ratio: items.count == 1 ? 304 / 197 : items.count == 2 ? 1.5 : 98.6667 / 100)
+                                    .frame(maxWidth: .infinity)
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: 304)
+                .padding(.horizontal, -8)
+                .padding(.top, index == 0 && row.quote == nil && row.quoteBlocks == nil && row.forwardCard == nil ? -8 : 0)
+                .padding(.bottom, 4)
+            } else if let file = group.first {
+                attachmentRow(file, preview: preview, ratio: 1)
             }
+        }
+    }
+
+    /// Объединяет только соседние медиа, сохраняя порядок файлов в сообщении.
+    private func attachmentGroups(_ attachments: [WorkspaceReceivedAttachment]) -> [[WorkspaceReceivedAttachment]] {
+        var groups: [[WorkspaceReceivedAttachment]] = []
+        var previousWasMedia = false
+        for attachment in attachments {
+            let isMedia = attachment.kind == .image || attachment.kind == .video
+            if isMedia && previousWasMedia {
+                groups[groups.count - 1].append(attachment)
+            } else {
+                groups.append([attachment])
+            }
+            previousWasMedia = isMedia
+        }
+        return groups
+    }
+
+    /// Выбирает число карточек в ряду по мобильной сетке.
+    private func mediaRows(_ media: [WorkspaceReceivedAttachment]) -> [[WorkspaceReceivedAttachment]] {
+        let patterns: [Int: [Int]] = [
+            1: [1], 2: [2], 3: [3], 4: [2, 2], 5: [2, 3], 6: [3, 3],
+            7: [2, 3, 2], 8: [3, 2, 3], 9: [3, 3, 3], 10: [3, 2, 3, 2]
+        ]
+        var result: [[WorkspaceReceivedAttachment]] = []
+        var offset = 0
+        while offset < media.count {
+            let count = min(10, media.count - offset)
+            for size in patterns[count] ?? [] {
+                result.append(Array(media[offset..<(offset + size)]))
+                offset += size
+            }
+        }
+        return result
+    }
+
+    /// Связывает карточку с разрешённым просмотром текущей строки.
+    private func attachmentRow(_ attachment: WorkspaceReceivedAttachment, preview: Bool, ratio: CGFloat) -> some View {
+        WorkspaceReceivedAttachmentRow(
+            attachment: attachment,
+            target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
+            source: preview ? nil : attachmentSource,
+            enabled: canOpenAttachment && row.delivery == .confirmed,
+            thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed,
+            mediaRatio: ratio
+        ) {
+            openAttachment(attachment, row)
         }
     }
 

@@ -93,6 +93,11 @@ pub(super) fn references(row: &HistoryMessage, address: &Address) -> Vec<MobileR
     let Some(markdown) = row.body.markdown() else {
         return Vec::new();
     };
+    markdown_references(markdown)
+}
+
+/// Извлекает метаданные прямых ссылок из проверенного текста.
+pub(super) fn markdown_references(markdown: &str) -> Vec<MobileReceivedAttachment> {
     let mut ids = std::collections::HashSet::new();
     media_references(markdown)
         .into_iter()

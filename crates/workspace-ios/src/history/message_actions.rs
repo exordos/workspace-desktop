@@ -20,9 +20,10 @@ use super::{
 /// Число реакций по одному эмодзи и выбор текущего пользователя.
 #[derive(uniffi::Record, Clone, Eq, PartialEq)]
 pub struct MobileMessageReaction {
-    pub emoji: String, // Имя эмодзи, с которым Core переключает реакцию.
-    pub count: u32,    // Число пользователей с этой реакцией.
-    pub is_own: bool,  // Текущий пользователь поставил реакцию.
+    pub emoji: String,              // Имя эмодзи, с которым Core переключает реакцию.
+    pub count: u32,                 // Число пользователей с этой реакцией.
+    pub is_own: bool,               // Текущий пользователь поставил реакцию.
+    pub users: Option<Vec<String>>, // UUID участников, если сервер передал список.
 }
 
 impl From<&MessageReaction> for MobileMessageReaction {
@@ -32,6 +33,10 @@ impl From<&MessageReaction> for MobileMessageReaction {
             emoji: reaction.emoji.clone(),
             count: reaction.count,
             is_own: reaction.is_own,
+            users: reaction
+                .users
+                .as_ref()
+                .map(|users| users.iter().map(ToString::to_string).collect()),
         }
     }
 }

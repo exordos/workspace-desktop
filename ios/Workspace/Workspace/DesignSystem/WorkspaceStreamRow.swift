@@ -103,6 +103,7 @@ struct WorkspaceStreamRow<Avatar: View>: View {
 struct WorkspaceCatalogAvatar: View {
     let title: String
     var userID: String? = nil
+    private let initialsSize: CGFloat?
     @Environment(\.workspaceAvatarSource) private var source
     @State private var photo: Photo?
 
@@ -119,9 +120,10 @@ struct WorkspaceCatalogAvatar: View {
     }
 
     /// Связывает имя для заглушки с необязательным UUID сотрудника.
-    init(title: String, userID: String? = nil) {
+    init(title: String, userID: String? = nil, initialsSize: CGFloat? = nil) {
         self.title = title
         self.userID = userID
+        self.initialsSize = initialsSize
     }
 
     /// Рисует запасной аватар для строк каталога и боковой панели.
@@ -135,9 +137,15 @@ struct WorkspaceCatalogAvatar: View {
                         .resizable()
                         .scaledToFill()
                         .clipShape(Circle())
+                } else if initials.isEmpty {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: initialsSize ?? 14))
+                        .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                 } else {
                     Text(verbatim: initials)
-                        .font(WorkspaceType.label)
+                        .font(initialsSize.map { .system(size: $0, weight: .semibold) } ?? WorkspaceType.label)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.5)
                         .foregroundStyle(WorkspaceColors.Chat.secondaryText)
                 }
             }

@@ -33,6 +33,9 @@ struct WorkspaceAttachmentUpload: Sendable {
     var sendDraft: (@Sendable (String, MobileTextDraftVersion?, String?) async throws -> String)? = nil
     var mobile: MobileAttachmentUpload? = nil
     var sendGroup: (@Sendable ([MobileAttachmentUpload], String, MobileTextDraftVersion?, String?) async throws -> String)? = nil
+    #if DEBUG
+    var sendFixtureGroup: (@Sendable ([WorkspaceStagedAttachment], String) async throws -> String)? = nil
+    #endif
 }
 
 /// Временная копия одного вложения. Путь действует, пока черновик удерживает копию.
@@ -218,10 +221,11 @@ final class WorkspaceAttachmentDraftModel {
     private(set) var isAvailable = false
     private var isInvalidated = false
     private var selection: Selection?
+    private var pickedMedia: WorkspacePickedMedia?
     private var failedSource: URL?
     var canRetryPreparation: Bool { failedSource != nil }
     @ObservationIgnored private var worker: Task<WorkspaceStagedAttachment, Error>?
-    private let policy: WorkspaceAttachmentPolicy
+    let policy: WorkspaceAttachmentPolicy
     private let stage: Stage
 
     init(
@@ -274,7 +278,7 @@ final class WorkspaceAttachmentDraftModel {
     }
 
     /// Сохраняет отдельное состояние каждой выбранной копии и запускает загрузки.
-    func stageSelections(_ sources: [URL], selection: Selection) async {
+    func stageSelections(_ sources: [URL], selection: Selection, media: [WorkspacePickedMedia] = []) async {
         guard self.selection == selection, let first = sources.first else { return }
         let children = sources.dropFirst().map { _ in
             let child = WorkspaceAttachmentDraftModel(route: route, policy: policy, stage: stage)
@@ -282,6 +286,8 @@ final class WorkspaceAttachmentDraftModel {
             child.updateAvailability(isAvailable)
             return child
         }
+        pickedMedia = media.first
+        for (child, item) in zip(children, media.dropFirst()) { child.pickedMedia = item }
         additional = children
         for (child, source) in zip(children, sources.dropFirst()) {
             if let childSelection = child.beginSelection() {
@@ -406,19 +412,18 @@ final class WorkspaceAttachmentDraftModel {
         let id: String
         do {
             let others = primary === self ? additional : Array(additional.dropFirst())
-            if !others.isEmpty {
-                guard let sendGroup = upload.sendGroup, let first = upload.mobile else {
-                    throw WorkspaceTextComposerFailure.unavailable
-                }
-                let uploads = others.compactMap { $0.upload?.mobile }
-                guard uploads.count == others.count else { throw WorkspaceTextComposerFailure.unavailable }
-                id = try await sendGroup([first] + uploads, markdown, version, replySource)
-            } else if let sendDraft = upload.sendDraft {
-                id = try await sendDraft(markdown, version, replySource)
+            #if DEBUG
+            if !others.isEmpty, let sendFixtureGroup = upload.sendFixtureGroup {
+                let drafts = [draft] + others.compactMap(\.draft)
+                guard drafts.count == others.count + 1 else { throw WorkspaceTextComposerFailure.unavailable }
+                id = try await sendFixtureGroup(drafts, markdown)
             } else {
-                guard replySource == nil else { throw WorkspaceTextComposerFailure.unavailable }
-                id = try await upload.send(markdown)
+                id = try await sendProductionOrSingle(upload, others: others, markdown: markdown, version: version, replySource: replySource)
             }
+            #else
+            id = try await sendProductionOrSingle(upload, others: others, markdown: markdown, version: version, replySource: replySource)
+            #endif
+
         } catch WorkspaceTextComposerFailure.draftDestinationChanged {
             // Квитанция прежней темы больше не подходит. Повторно используем локальную копию.
             if primary.draft?.id == draft.id {
@@ -432,6 +437,22 @@ final class WorkspaceAttachmentDraftModel {
             remove()
         }
         return id
+    }
+
+    /// Отправляет обычную группу или один файл через квитанцию Core.
+    private func sendProductionOrSingle(_ upload: WorkspaceAttachmentUpload, others: [WorkspaceAttachmentDraftModel],
+                                        markdown: String, version: MobileTextDraftVersion?, replySource: String?) async throws -> String {
+        if !others.isEmpty {
+            guard let sendGroup = upload.sendGroup, let first = upload.mobile else { throw WorkspaceTextComposerFailure.unavailable }
+            let uploads = others.compactMap { $0.upload?.mobile }
+            guard uploads.count == others.count else { throw WorkspaceTextComposerFailure.unavailable }
+            return try await sendGroup([first] + uploads, markdown, version, replySource)
+        } else if let sendDraft = upload.sendDraft {
+            return try await sendDraft(markdown, version, replySource)
+        } else {
+            guard replySource == nil else { throw WorkspaceTextComposerFailure.unavailable }
+            return try await upload.send(markdown)
+        }
     }
 
     private func reuploadAfterDestinationChange() {
@@ -475,6 +496,7 @@ final class WorkspaceAttachmentDraftModel {
         draft = nil
         failure = nil
         failedSource = nil
+        pickedMedia = nil
     }
 
     func invalidate() {

@@ -1,5 +1,6 @@
 #if DEBUG
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Начинает проверку в каталоге, не открывая рабочий профиль.
 struct WorkspaceHistoryFixture: View {
@@ -67,6 +68,9 @@ extension WorkspaceHistorySource {
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
                 openQuoteSource: openQuote,
+                reactionParticipantName: { id in
+                    ["fixture-peer-a": "Alex Morgan", "fixture-peer-b": "Taylor Chen"][id]
+                },
                 toggleReaction: { try await fixture.toggleReaction(id: $0, emojiID: $1) },
                 startAttachmentUpload: startUpload,
                 receivedAttachmentPreview: (receivedAttachments || bubbles) ? .init(acquire: { target in
@@ -82,7 +86,6 @@ extension WorkspaceHistorySource {
 /// Имитирует загрузку обычного вложения.
 private enum HistoryFixtureUpload {
     static func start(_ staged: WorkspaceStagedAttachment, destination: HistoryFixtureFeed) -> WorkspaceAttachmentUpload {
-        let filename = staged.filename
         let byteCount = staged.byteCount
         let stream = AsyncStream<WorkspaceAttachmentUploadUpdate>.makeStream()
         let worker = Task {
@@ -93,7 +96,7 @@ private enum HistoryFixtureUpload {
             }
             stream.continuation.yield(.ready)
         }
-        return .init(
+        var upload = WorkspaceAttachmentUpload(
             next: {
                 var iterator = stream.stream.makeAsyncIterator()
                 return await iterator.next()
@@ -103,16 +106,29 @@ private enum HistoryFixtureUpload {
                 stream.continuation.finish()
             },
             send: { markdown in
-                let body = markdown.isEmpty ? filename : "\(markdown)\n\(filename)"
-                return try await destination.sendText(body)
+                try await destination.sendAttachments([staged], markdown: markdown)
             }
         )
+        upload.sendDraft = { markdown, _, _ in
+            try await destination.sendAttachments([staged], markdown: markdown)
+        }
+        upload.sendFixtureGroup = { drafts, markdown in
+            try await destination.sendAttachments(drafts, markdown: markdown)
+        }
+        return upload
     }
 }
 
 /// Посылает полное окно в том же порядке, что и ядро.
 private actor HistoryFixtureFeed {
     let feed = AsyncStream<WorkspaceHistorySnapshot>.makeStream()
+    private static let video = WorkspaceReceivedAttachment(id: "fixture-received-video", displayName: "fixture-video.mov", kind: .video, contentType: "video/quicktime")
+    private let filesDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private var sentFiles: [String: URL] = [:]
+    private var storedBytes: UInt64 = 0
+
+    deinit { try? FileManager.default.removeItem(at: filesDirectory) }
+
     private static let attachment = WorkspaceReceivedAttachment(id: "fixture-received-file", displayName: "Project brief.txt")
     private let route: WorkspaceHistoryRoute
     private let receivedAttachments: Bool
@@ -143,7 +159,9 @@ private actor HistoryFixtureFeed {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         do {
             let bytes: Data
-            if attachment.kind == .image {
+            if let stored = sentFiles[attachment.id] {
+                bytes = try Data(contentsOf: stored)
+            } else if attachment.kind == .image {
                 // Цветной кадр создаётся локально и живёт только до освобождения lease.
                 let renderer = UIGraphicsImageRenderer(size: CGSize(width: 240, height: 160))
                 bytes = renderer.image { context in
@@ -152,6 +170,10 @@ private actor HistoryFixtureFeed {
                     UIColor.systemBlue.setFill()
                     context.fill(CGRect(x: 0, y: 100, width: 240, height: 60))
                 }.pngData() ?? Data()
+            } else if attachment.id == Self.video.id {
+                // Проверочная сборка читает видео, которое тест положил во временный каталог.
+                let source = FileManager.default.temporaryDirectory.appendingPathComponent("fixture-video.mov")
+                bytes = try Data(contentsOf: source)
             } else {
                 bytes = Data("Synthetic attachment preview.".utf8)
             }
@@ -173,6 +195,51 @@ private actor HistoryFixtureFeed {
     func loadOlder() {
         hasOlderPage = false
         publish(status: .ready)
+    }
+
+    /// Сохраняет выбранные файлы до удаления черновика и публикует карточки сообщения.
+    func sendAttachments(_ drafts: [WorkspaceStagedAttachment], markdown: String) throws -> String {
+        guard status == .ready, !drafts.isEmpty, drafts.count <= 20 else {
+            throw WorkspaceTextComposerFailure.unavailable
+        }
+        let limit: UInt64 = 100 * 1024 * 1024
+        var total = storedBytes
+        for draft in drafts {
+            guard draft.byteCount <= limit - total else { throw WorkspaceTextComposerFailure.unavailable }
+            total += draft.byteCount
+        }
+        try FileManager.default.createDirectory(at: filesDirectory, withIntermediateDirectories: true)
+        var copies: [String: URL] = [:]
+        var cards: [WorkspaceReceivedAttachment] = []
+        do {
+            for draft in drafts {
+                let id = UUID().uuidString
+                let url = filesDirectory.appendingPathComponent(id)
+                try FileManager.default.copyItem(at: draft.fileURL, to: url)
+                copies[id] = url
+                let type = UTType(mimeType: draft.contentType)
+                let kind: MobileReceivedAttachmentKind = type?.conforms(to: .image) == true ? .image :
+                    type?.conforms(to: .movie) == true ? .video : type?.conforms(to: .audio) == true ? .audio : .file
+                cards.append(.init(id: id, displayName: draft.filename, kind: kind,
+                                   contentType: draft.contentType, declaredSizeBytes: draft.byteCount))
+            }
+        } catch {
+            for url in copies.values { try? FileManager.default.removeItem(at: url) }
+            throw error
+        }
+        sentFiles.merge(copies) { _, new in new }
+        storedBytes = total
+        let id = UUID().uuidString
+        outgoing.append(.init(id: id, body: markdown, sentAt: nil, direction: .outgoing,
+                              delivery: .waiting, receivedAttachments: cards))
+        publish(status: .ready)
+        Task {
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .sending)
+            try? await Task.sleep(for: .seconds(1))
+            updateDelivery(id, to: .confirmed)
+        }
+        return id
     }
 
     /// Имитирует приём в очередь и доставку под тем же UUID внутри локальной фикстуры.
@@ -264,7 +331,10 @@ private actor HistoryFixtureFeed {
         let photo = WorkspaceReceivedAttachment(id: "fixture-photo", displayName: "Landscape.png", kind: .image, contentType: "image/png")
         var result: [WorkspaceHistoryRow] = [
             .init(id: "bubble-short", body: "Hello!", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
-                  reactions: [.init(emoji: .init(serverID: "heart"), count: 4, isOwn: true)]),
+                  reactions: [
+                      .init(emoji: .init(serverID: "heart"), count: 2, isOwn: true, users: ["fixture-peer-a", "fixture-peer-b"]),
+                      .init(emoji: .init(serverID: "thumbs_up"), count: 4, isOwn: false)
+                  ]),
             .init(id: "bubble-long", body: "A longer message can wrap over several lines while keeping its time visible and the width stable when the menu opens.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed),
             .init(id: "bubble-quote", body: "Thanks, I will check it.", sentAt: date, direction: .outgoing, authorID: "fixture-self", delivery: .confirmed, replyTopic: "fixture-topic", quote: quote),
             .init(id: "bubble-multi", body: "Multiple quotes", sentAt: date, direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed,
@@ -309,7 +379,10 @@ private actor HistoryFixtureFeed {
             )
         } : []
         let samples = hasMessages && bubbles ? Self.bubbleSamples : []
-        visibleRows = (rows + samples + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
+        let videoRows: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-received-video")
+            ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed, receivedAttachments: [Self.video])]
+            : []
+        visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { changedRows[$0.id] ?? $0 }
         feed.continuation.yield(.init(
             route: route,
             status: status,
