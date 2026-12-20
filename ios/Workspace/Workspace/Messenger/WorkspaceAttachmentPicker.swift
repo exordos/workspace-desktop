@@ -13,6 +13,7 @@ struct WorkspaceAttachmentPicker: View {
     @State private var selection: WorkspaceAttachmentDraftModel.Selection?
     @State private var isPresented = false
     @State private var showPhotos = false
+    @State private var photoRoute: WorkspaceHistoryRoute?
     @State private var photos: [PhotosPickerItem] = []
     @State private var photoTask: Task<Void, Never>?
     @State private var mediaFailure: LocalizedStringKey?
@@ -21,6 +22,7 @@ struct WorkspaceAttachmentPicker: View {
         let presentedSelection = selection
         Menu {
             Button("Photo or video", systemImage: "photo.on.rectangle") {
+                photoRoute = model.route
                 showPhotos = true
             }
             Button("Choose file", systemImage: "doc") {
@@ -43,6 +45,10 @@ struct WorkspaceAttachmentPicker: View {
         .photosPicker(isPresented: $showPhotos, selection: $photos, matching: .any(of: [.images, .videos]))
         .onChange(of: photos) { _, items in
             guard !items.isEmpty else { return }
+            guard photoRoute == model.route else {
+                photos = []
+                return
+            }
             guard let selection = model.beginSelection() else {
                 photos = []
                 return
