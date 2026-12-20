@@ -58,7 +58,7 @@ extension WorkspaceHistorySource {
             } else {
                 openQuote = nil
             }
-            return WorkspaceHistorySubscription(
+            var subscription = WorkspaceHistorySubscription(
                 next: {
                     var iterator = fixture.feed.stream.makeAsyncIterator()
                     return await iterator.next()
@@ -67,14 +67,7 @@ extension WorkspaceHistorySource {
                 loadOlder: { await fixture.loadOlder() },
                 retry: { await fixture.start(failed: false) },
                 sendText: { try await fixture.sendText($0) },
-                confirmFirstUnread: bubbles ? { await fixture.finishPosition($0, cancel: false) } : nil,
-                cancelFirstUnread: bubbles ? { await fixture.finishPosition($0, cancel: true) } : nil,
-                forward: bubbles ? .init(
-                    load: { [.init(id: "fixture-destination", title: "Fixture recipient", direct: true, email: nil, topics: [])] },
-                    send: { try await fixture.forward($0, chat: $1, topic: $2) }
-                ) : nil,
                 openQuoteSource: openQuote,
-                openQuotePosition: bubbles ? { try await fixture.quotePosition($0, quoted: $1) } : nil,
                 reactionParticipantName: { id in
                     ["fixture-peer-a": "Alex Morgan", "fixture-peer-b": "Taylor Chen"][id]
                 },
@@ -93,6 +86,18 @@ extension WorkspaceHistorySource {
                 },
                 deleteMessage: { try await fixture.deleteMessage(id: $0) }
             )
+            if bubbles {
+                subscription.confirmFirstUnread = { token in await fixture.finishPosition(token, cancel: false) }
+                subscription.cancelFirstUnread = { token in await fixture.finishPosition(token, cancel: true) }
+                subscription.forward = WorkspaceForwardSource(
+                    load: {
+                        [MobileForwardChat(id: "fixture-destination", title: "Fixture recipient", direct: true, email: nil, topics: [])]
+                    },
+                    send: { ids, chat, topic in try await fixture.forward(ids, chat: chat, topic: topic) }
+                )
+                subscription.openQuotePosition = { id, quoted in try await fixture.quotePosition(id, quoted: quoted) }
+            }
+            return subscription
         }
     }
 }
