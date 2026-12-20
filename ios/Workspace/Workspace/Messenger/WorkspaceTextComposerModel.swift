@@ -273,9 +273,17 @@ final class WorkspaceTextComposerModel {
             activeQuote = id
         }
         guard !quoteTabs.contains(where: { $0.messageId == source && $0.fragment == fragment }) else { return }
+        let creation: UInt64
+        if let latest = quoteTabs.map(\.creation).max() {
+            let next = latest.addingReportingOverflow(1)
+            guard !next.overflow else { return }
+            creation = next.partialValue
+        } else {
+            creation = 0
+        }
         let id = UUID().uuidString
         quoteTabs.append(MobileQuoteTab(id: id, messageId: source, fragment: fragment,
-                                        answer: quoteTabs.isEmpty ? draft : "", creation: UInt64(quoteTabs.count)))
+                                        answer: quoteTabs.isEmpty ? draft : "", creation: creation))
         activeQuote = id
         replySource = source
         draft = quoteTabs.last?.answer ?? ""
