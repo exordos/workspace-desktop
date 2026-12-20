@@ -168,6 +168,28 @@ final class WorkspaceReceivedAttachmentPreviewTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 
+    func testThumbnailAcquisitionFailureCanBeRetried() async throws {
+        let thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
+        let failure = WorkspaceReceivedAttachmentPreviewSource(acquire: { _ in
+            throw CocoaError(.fileReadNoSuchFile)
+        })
+        thumbnail.start(target: target(), source: failure)
+        try await waitUntil { thumbnail.unavailable }
+        XCTAssertNil(thumbnail.image)
+
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let data = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { _ in
+            UIColor.red.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }.pngData())
+        try data.write(to: file)
+        defer { thumbnail.stop(); try? FileManager.default.removeItem(at: file) }
+        let source = WorkspaceReceivedAttachmentPreviewSource(acquire: { _ in .init(fileURL: file, release: {}) })
+        thumbnail.start(target: target(), source: source)
+        try await waitUntil { thumbnail.image != nil }
+        XCTAssertFalse(thumbnail.unavailable)
+    }
+
     func testThumbnailCanLoadAgainAfterDisappearing() async throws {
         let thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")

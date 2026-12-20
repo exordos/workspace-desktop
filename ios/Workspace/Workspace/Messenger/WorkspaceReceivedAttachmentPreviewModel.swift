@@ -251,8 +251,9 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
                 }
             } catch {
                 guard let self, self.attempt == id else { return }
+                let wasCancelled = Task.isCancelled
                 self.stop()
-                if !Task.isCancelled { self.unavailable = true }
+                if !wasCancelled { self.unavailable = true }
             }
         }
     }

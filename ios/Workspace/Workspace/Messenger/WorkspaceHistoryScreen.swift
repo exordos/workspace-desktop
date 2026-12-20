@@ -1188,27 +1188,43 @@ private struct WorkspaceHistoryBubble: View {
 
     /// Размещает медиа сеткой, сохраняя карточки остальных файлов.
     @ViewBuilder private func attachmentRows(preview: Bool) -> some View {
-        let media = row.receivedAttachments.filter { $0.kind == .image || $0.kind == .video }
-        let files = row.receivedAttachments.filter { $0.kind != .image && $0.kind != .video }
-        if !media.isEmpty {
-            VStack(spacing: 4) {
-                ForEach(Array(mediaRows(media).enumerated()), id: \.offset) { _, items in
-                    HStack(alignment: .top, spacing: 4) {
-                        ForEach(items) { attachment in
-                            attachmentRow(attachment, preview: preview, ratio: items.count == 1 ? 304 / 197 : items.count == 2 ? 1.5 : 98.6667 / 100)
-                                .frame(maxWidth: .infinity)
+        let groups = attachmentGroups(row.receivedAttachments)
+        ForEach(Array(groups.enumerated()), id: \.offset) { index, group in
+            if let first = group.first, first.kind == .image || first.kind == .video {
+                VStack(spacing: 4) {
+                    ForEach(Array(mediaRows(group).enumerated()), id: \.offset) { _, items in
+                        HStack(alignment: .top, spacing: 4) {
+                            ForEach(items) { attachment in
+                                attachmentRow(attachment, preview: preview, ratio: items.count == 1 ? 304 / 197 : items.count == 2 ? 1.5 : 98.6667 / 100)
+                                    .frame(maxWidth: .infinity)
+                            }
                         }
                     }
                 }
+                .frame(maxWidth: 304)
+                .padding(.horizontal, -8)
+                .padding(.top, index == 0 && row.quote == nil && row.quoteBlocks == nil && row.forwardCard == nil ? -8 : 0)
+                .padding(.bottom, 4)
+            } else if let file = group.first {
+                attachmentRow(file, preview: preview, ratio: 1)
             }
-            .frame(maxWidth: 304)
-            .padding(.horizontal, -8)
-            .padding(.top, row.quote == nil && row.quoteBlocks == nil && row.forwardCard == nil ? -8 : 0)
-            .padding(.bottom, 4)
         }
-        ForEach(files) { attachment in
-            attachmentRow(attachment, preview: preview, ratio: 1)
+    }
+
+    /// Объединяет только соседние медиа, сохраняя порядок файлов в сообщении.
+    private func attachmentGroups(_ attachments: [WorkspaceReceivedAttachment]) -> [[WorkspaceReceivedAttachment]] {
+        var groups: [[WorkspaceReceivedAttachment]] = []
+        var previousWasMedia = false
+        for attachment in attachments {
+            let isMedia = attachment.kind == .image || attachment.kind == .video
+            if isMedia && previousWasMedia {
+                groups[groups.count - 1].append(attachment)
+            } else {
+                groups.append([attachment])
+            }
+            previousWasMedia = isMedia
         }
+        return groups
     }
 
     /// Выбирает число карточек в ряду по мобильной сетке.
