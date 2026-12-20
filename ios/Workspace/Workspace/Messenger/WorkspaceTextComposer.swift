@@ -22,7 +22,21 @@ struct WorkspaceTextComposer: View {
     @State private var showingEmoji = false
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var people: [WorkspaceMentionPerson] = []
-    @State private var loadedPeople = false
+    @State private var peopleRoute: WorkspaceHistoryRoute?
+
+    private struct MentionContext: Hashable {
+        let route: WorkspaceHistoryRoute?
+        let edit: WorkspaceMessageActionTarget?
+        let query: String?
+        let eligible: Bool
+    }
+
+    private var mentionContext: MentionContext {
+        .init(route: history?.routeForFiles, edit: history?.editMode?.target,
+              query: mentionQuery?.text,
+              eligible: isEditing && !isFieldDisabled && !model.isSubmitting &&
+                  model.availability == .ready && history?.status == .ready && history?.protectedAvailable == false)
+    }
     @State private var showingFormat = false
     @State private var showingPreview = false
 
@@ -93,7 +107,7 @@ struct WorkspaceTextComposer: View {
         }
         .onChange(of: history?.routeForFiles) { _, _ in
             people = []
-            loadedPeople = false
+            peopleRoute = nil
             selection = NSRange(location: (text() as NSString).length, length: 0)
         }
         .onChange(of: model.replySelection) { _, _ in
@@ -172,7 +186,7 @@ struct WorkspaceTextComposer: View {
                     .environment(\.openURL, OpenURLAction { _ in .discarded })
                     .accessibilityIdentifier("workspace.composer.markdown-preview")
             }
-            if let query = mentionQuery, isEditing, !isFieldDisabled, !model.isSubmitting, model.availability == .ready {
+            if let query = mentionQuery, mentionContext.eligible, peopleRoute == mentionContext.route {
                 ForEach(people.filter { query.text.isEmpty || $0.name.localizedCaseInsensitiveContains(query.text) || ($0.email?.localizedCaseInsensitiveContains(query.text) ?? false) }.prefix(5)) { person in
                     Button {
                         guard let link = mobileUserMention(name: person.name, userId: person.id) else { return }
@@ -202,13 +216,22 @@ struct WorkspaceTextComposer: View {
             .frame(minHeight: Metrics.fieldMinHeight, maxHeight: 140)
             .padding(.leading, attachment == nil ? Metrics.horizontalInset : 0)
         }
-        .task(id: mentionQuery?.text) {
-            guard mentionQuery != nil, isEditing, !isFieldDisabled, model.availability == .ready, let history, !loadedPeople else { return }
+        .task(id: mentionContext) {
+            let context = mentionContext
+            guard context.eligible else {
+                people = []
+                peopleRoute = nil
+                return
+            }
+            guard context.query != nil, let route = context.route,
+                  let history, peopleRoute != route else { return }
             let results = try? await history.mentionPeople()
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, mentionContext == context, history.routeForFiles == route,
+                  history.status == .ready, !history.protectedAvailable,
+                  model.availability == .ready, !model.isSubmitting else { return }
             if let results {
                 people = results
-                loadedPeople = true
+                peopleRoute = route
             }
         }
 
