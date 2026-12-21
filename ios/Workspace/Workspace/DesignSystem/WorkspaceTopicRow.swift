@@ -12,6 +12,8 @@ struct WorkspaceTopicRow: View {
     let isSelected: Bool
     var accentColor: Color? = nil
 
+    @Environment(\.workspaceCompactChatRows) private var compact
+
     var body: some View {
         VStack(alignment: .trailing, spacing: 0) {
             HStack(alignment: .top, spacing: 8) {
@@ -31,7 +33,7 @@ struct WorkspaceTopicRow: View {
         }
         .padding(.leading, 24)
         .padding(.trailing, 8)
-        .padding(.vertical, 8)
+        .padding(.vertical, compact ? 4 : 8)
         .frame(maxWidth: .infinity, minHeight: 64, alignment: .leading)
         .contentShape(Rectangle())
         .background {

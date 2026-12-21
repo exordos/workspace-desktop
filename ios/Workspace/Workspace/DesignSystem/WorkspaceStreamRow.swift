@@ -15,14 +15,17 @@ struct WorkspaceStreamRow<Avatar: View>: View {
     var isSelected: Bool = false
     @ViewBuilder let avatar: () -> Avatar
 
+    @Environment(\.workspaceCompactChatRows) private var compact
+
     var body: some View {
         VStack(alignment: .trailing, spacing: 0) {
             content
             if dynamicTypeSize.isAccessibilitySize { metadata }
         }
         .foregroundStyle(WorkspaceColors.primaryText)
-        .padding(WorkspaceMetrics.Chat.rowPadding)
-        .frame(maxWidth: .infinity, minHeight: WorkspaceMetrics.Chat.rowMinHeight, alignment: .leading)
+        .padding(.horizontal, WorkspaceMetrics.Chat.rowPadding)
+        .padding(.vertical, compact ? 4 : WorkspaceMetrics.Chat.rowPadding)
+        .frame(maxWidth: .infinity, minHeight: compact ? 52 : WorkspaceMetrics.Chat.rowMinHeight, alignment: .leading)
         .contentShape(Rectangle())
         .background(
             isSelected ? WorkspaceColors.Chat.rowFill : Color.clear,

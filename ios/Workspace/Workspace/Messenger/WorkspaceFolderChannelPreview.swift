@@ -26,7 +26,7 @@ struct WorkspaceFolderChannelFixture: View {
             chatSource: .fixture(scopeID: scope.id),
             historySource: { .fixture(route: $0) },
             folderSource: .fixture(scopeID: scope.id, state: state),
-            sections: Self.usesTopicLinkFixture ? [.project, .messenger] : [.messenger, .project],
+            sections: Self.usesTopicLinkFixture ? [.profile, .messenger] : [.messenger, .profile],
             topicLinkID: topicLinks.requestID(for: scope.id),
             takeTopicLink: { id, folders in
                 topicLinks.take(id, scopeID: scope.id, folders: folders, resolve: fixtureTopic)

@@ -284,14 +284,14 @@ final class WorkspaceFolderChannelTests: XCTestCase {
         XCTAssertEqual(destination.streamID, stream.id)
         XCTAssertNil(inbox.take(id, scopeID: scopeID, folders: model, resolve: resolve))
 
-        var navigation = WorkspaceSignedInNavigation(scopeID: scopeID, sections: [.project, .messenger])
+        var navigation = WorkspaceSignedInNavigation(scopeID: scopeID, sections: [.profile, .messenger])
         var projectPath = NavigationPath()
         projectPath.append("Current project")
-        navigation.setPath(projectPath, for: .project)
+        navigation.setPath(projectPath, for: .profile)
         navigation.openTopic(destination)
         XCTAssertEqual(navigation.selection, .messenger)
         XCTAssertEqual(navigation.path(for: .messenger).count, 2)
-        XCTAssertEqual(navigation.path(for: .project).count, 1)
+        XCTAssertEqual(navigation.path(for: .profile).count, 1)
     }
 
     func testLinkIsDiscardedOnScopeLossAndAReplacedIDCannotConsumeLatest() throws {

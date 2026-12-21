@@ -50,11 +50,11 @@ struct WorkspaceCalendarFixtureScreen: View {
 
     var body: some View {
         let scope = Self.scope
-        WorkspaceSignedInShell(scope: scope, sections: [.calendar, .project]) { section in
+        WorkspaceSignedInShell(scope: scope, sections: [.calendar, .profile]) { section in
             if section == .calendar {
                 WorkspaceCalendarScreen(scopeID: scope.id, source: source, initialDate: date, calendar: calendar)
             } else {
-                WorkspaceProjectSummary(scope: scope)
+                WorkspaceOwnProfileScreen(scope: scope, model: WorkspaceProfileModel(source: nil))
             }
         }
     }

@@ -97,6 +97,7 @@ extension View {
 
 /// Закруглённый фон и активная область на всю ширину строки.
 private struct WorkspaceListRowStyle: ButtonStyle {
+    @Environment(\.workspaceCompactChatRows) private var compact
     let minimumHeight: CGFloat
     let fill: Color
 
@@ -107,7 +108,8 @@ private struct WorkspaceListRowStyle: ButtonStyle {
             .multilineTextAlignment(.leading)
             .fixedSize(horizontal: false, vertical: true)
             .padding(WorkspaceMetrics.Chat.rowPadding)
-            .frame(maxWidth: .infinity, minHeight: minimumHeight, alignment: .leading)
+            .padding(.vertical, compact && minimumHeight == WorkspaceMetrics.Chat.rowMinHeight ? -4 : 0)
+            .frame(maxWidth: .infinity, minHeight: compact && minimumHeight == WorkspaceMetrics.Chat.rowMinHeight ? 52 : minimumHeight, alignment: .leading)
             .background(fill, in: shape)
             .contentShape(shape)
             .opacity(configuration.isPressed ? 0.75 : 1)

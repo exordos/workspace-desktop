@@ -245,6 +245,7 @@ extension WorkspaceHistorySnapshot {
         case .encryptedLocked: .encryptedLocked
         }
         protectedChat = mobile.protectedChat == true
+        olderRevision = mobile.olderRevision
         firstUnreadPosition = mobile.firstUnreadPosition.map { .init(token: $0.token, messageID: $0.messageId) }
         replyTopic = mobile.replyTopic
         quickReactions = mobile.quickReactions.map { WorkspaceMessageReactionEmoji(serverID: $0) }

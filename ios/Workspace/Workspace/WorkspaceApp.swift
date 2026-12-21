@@ -161,9 +161,11 @@ struct WorkspaceSignedInContent: View {
     var folderSource: WorkspaceFolderChannelSource?
     var mailSource: WorkspaceMailSource?
     var calendarSource: WorkspaceCalendarSource?
-    var sections: [WorkspaceSignedInSection] = [.messenger, .project]
+    var profileSource: WorkspaceOwnProfileSource?
+    var sections: [WorkspaceSignedInSection] = [.messenger, .profile]
     var topicLinkID: UUID?
     var takeTopicLink: ((UUID, WorkspaceFolderChannelModel) -> WorkspaceFolderChannelTopicSelection?)?
+    var onClearCache: (() -> Void)?
     var onSignOut: (() -> Void)?
     var onShowAccounts: (() -> Void)?
 
@@ -176,27 +178,42 @@ struct WorkspaceSignedInContent: View {
 /// Держит подписку на папки над стеком, пока открыт текущий вход.
 private struct WorkspaceSignedInCatalog: View {
     let content: WorkspaceSignedInContent
+    @Environment(\.locale) private var systemLocale
     @State private var folders: WorkspaceFolderChannelModel?
+    @State private var profile: WorkspaceProfileModel
+    @State private var preferences: WorkspaceProfilePreferences
 
     init(content: WorkspaceSignedInContent) {
         self.content = content
+        _profile = State(initialValue: WorkspaceProfileModel(source: content.profileSource))
+        _preferences = State(initialValue: WorkspaceProfilePreferences(accountID: content.scope.id.owner.accountID))
         _folders = State(initialValue: content.folderSource.map {
             WorkspaceFolderChannelModel(scopeID: content.scope.id, source: $0)
         })
     }
 
     var body: some View {
-        if let folders {
-            shell.modifier(WorkspaceFolderChannelObservation(model: folders))
-        } else {
-            shell
+        Group {
+            if let folders {
+                shell.modifier(WorkspaceFolderChannelObservation(model: folders))
+            } else {
+                shell
+            }
         }
+        .environment(\.workspaceProfilePreferences, preferences)
+        .environment(\.workspaceCompactChatRows, preferences.compact)
+        .environment(\.locale, preferences.language.isEmpty ? systemLocale : Locale(identifier: preferences.language))
+        .preferredColorScheme(preferences.colorScheme)
+        .tint(preferences.accent)
+        .task { await profile.load() }
+        .task { await profile.loadAvatar() }
     }
 
     private var shell: some View {
         WorkspaceSignedInShell(
             scope: content.scope,
             sections: content.sections,
+            avatar: profile.avatar,
             topicLinkID: folders != nil && folders?.status != .loading ? content.topicLinkID : nil,
             takeTopicLink: { id in
                 guard let folders else { return nil }
@@ -204,9 +221,12 @@ private struct WorkspaceSignedInCatalog: View {
             }
         ) { section in
             switch section {
-            case .project:
-                WorkspaceProjectSummary(
+            case .profile:
+                WorkspaceOwnProfileScreen(
                     scope: content.scope,
+                    model: profile,
+                    folders: folders,
+                    onClearCache: content.onClearCache,
                     onSignOut: content.onSignOut,
                     onShowAccounts: content.onShowAccounts
                 )

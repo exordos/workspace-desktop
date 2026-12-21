@@ -13,6 +13,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     let initialCatalog: () -> InitialCatalog
     let topicDestination: (WorkspaceFolderChannelTopicSelection) -> TopicDestination
 
+    @Environment(\.workspaceProfilePreferences) private var preferences
     @Environment(\.workspaceSelectChannel) private var selectChannel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var searchText = ""
@@ -35,13 +36,20 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         VStack(spacing: 0) {
             if model.hasFolderList {
                 searchField
-                if !model.folders.isEmpty {
-                    folderSelector
-                }
-                if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    catalog
+                if preferences?.verticalFolders == true, !model.folders.isEmpty {
+                    HStack(alignment: .top, spacing: 0) {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(model.folders) { folder in folderButton(folder) }
+                            }
+                        }
+                        .frame(maxWidth: 112)
+                        Divider()
+                        catalogOrSearch
+                    }
                 } else {
-                    searchResults
+                    if !model.folders.isEmpty { folderSelector }
+                    catalogOrSearch
                 }
             } else {
                 initialCatalog()
@@ -218,36 +226,20 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         .padding(.vertical, 8)
     }
 
+    @ViewBuilder
+    private var catalogOrSearch: some View {
+        if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            catalog
+        } else {
+            searchResults
+        }
+    }
+
     /// Горизонтальная лента сохраняет порядок папок и системную доступность кнопок.
     private var folderSelector: some View {
         ScrollView(.horizontal) {
             HStack(spacing: WorkspaceMetrics.Chat.rowSpacing) {
-                ForEach(model.folders) { folder in
-                    let selected = folder.id == model.activeFolderID
-                    Button {
-                        model.selectFolder(folder.id)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Text(verbatim: folder.title)
-                            WorkspaceFolderChannelUnreadBadge(count: folder.unreadCount)
-                        }
-                        .font(WorkspaceType.messengerListTitle)
-                        .padding(.horizontal, WorkspaceMetrics.Chat.rowPadding)
-                        .frame(minHeight: 44)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .bottom) {
-                            if selected {
-                                Capsule()
-                                    .fill(WorkspaceColors.primaryText)
-                                    .frame(height: 1)
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                    .foregroundStyle(selected ? WorkspaceColors.primaryText : WorkspaceColors.secondaryText)
-                    .accessibilityAddTraits(selected ? .isSelected : [])
-                    .accessibilityValue(unreadAccessibilityValue(folder.unreadCount))
-                }
+                ForEach(model.folders) { folder in folderButton(folder) }
             }
             .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
         }
@@ -255,15 +247,65 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
     }
 
+    private func folderButton(_ folder: WorkspaceFolderChannelFolder) -> some View {
+        let selected = folder.id == model.activeFolderID
+        return Button {
+            model.selectFolder(folder.id)
+        } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: folder.title)
+                    .lineLimit(preferences?.verticalFolders == true ? 2 : 1)
+                WorkspaceFolderChannelUnreadBadge(count: folder.unreadCount)
+            }
+            .font(WorkspaceType.messengerListTitle)
+            .padding(.horizontal, WorkspaceMetrics.Chat.rowPadding)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .overlay(alignment: .bottom) {
+                if selected {
+                    Capsule()
+                        .fill(preferences?.accent ?? WorkspaceColors.primaryText)
+                        .frame(height: 1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(selected ? WorkspaceColors.primaryText : WorkspaceColors.secondaryText)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .accessibilityValue(unreadAccessibilityValue(folder.unreadCount))
+    }
+
+    /// Переставляет только каналы одной группы закрепления, сохраняя места личных чатов.
+    private func displayedRows(_ folder: WorkspaceFolderChannelFolder) -> [WorkspaceFolderChannelRow] {
+        guard preferences?.unreadFirst == true else { return folder.rows }
+        var groups = Dictionary(grouping: folder.rows.filter {
+            if case .channel = $0 { return true }
+            return false
+        }) { folder.items[$0.id]?.pinned == true }
+        for (pinned, channels) in groups {
+            let unread = channels.filter {
+                if case let .channel(channel) = $0 { return (channel.unreadCount ?? 0) > 0 }
+                return false
+            }
+            let unreadIDs = Set(unread.map(\.id))
+            groups[pinned] = Array((unread + channels.filter { !unreadIDs.contains($0.id) }).reversed())
+        }
+        return folder.rows.map { row in
+            guard case .channel = row else { return row }
+            return groups[folder.items[row.id]?.pinned == true]?.popLast() ?? row
+        }
+    }
+
     private var catalog: some View {
         GeometryReader { geometry in
             ScrollView {
                 if let folder = model.activeFolder, !folder.rows.isEmpty {
+                    let rows = displayedRows(folder)
                     LazyVStack(spacing: 0) {
-                        ForEach(folder.rows) { row in
+                        ForEach(rows) { row in
                             catalogRow(row, in: folder)
                                 .contextMenu { rowActions(row, in: folder) }
-                            if row.id != folder.rows.last?.id { listDivider }
+                            if row.id != rows.last?.id { listDivider }
                         }
                         if let status = catalogStatus(isEmpty: false) {
                             WorkspaceScreenStatus(state: status)
@@ -427,19 +469,22 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     }
 
     private func channelTopics(_ channel: WorkspaceFolderChannelChannel) -> some View {
-        GeometryReader { geometry in
+        let topics = preferences?.unreadFirst == true
+            ? channel.topics.filter { ($0.unreadCount ?? 0) > 0 } + channel.topics.filter { ($0.unreadCount ?? 0) == 0 }
+            : channel.topics
+        return GeometryReader { geometry in
             HStack(alignment: .top, spacing: 0) {
                 if let folder = model.activeFolder, !folder.rows.isEmpty, selectChannel != nil {
                     conversationRail(folder, selectedChannelID: channel.id)
                     Divider()
                 }
                 ScrollView {
-                if channel.topics.isEmpty {
+                if topics.isEmpty {
                     WorkspaceScreenStatus(state: .empty(title: String(localized: "No topics yet"), message: nil))
                         .frame(minHeight: geometry.size.height)
                 } else {
                     LazyVStack(spacing: 0) {
-                        ForEach(channel.topics) { topic in
+                        ForEach(topics) { topic in
                             NavigationLink(value: WorkspaceFolderChannelRoute.topic(streamID: channel.id, topicID: topic.id)) {
                                 WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author, time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()), unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
                             }
@@ -474,7 +519,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                                     }
                                 }
                             }
-                            if topic.id != channel.topics.last?.id { listDivider }
+                            if topic.id != topics.last?.id { listDivider }
                         }
                         if model.canCreateTopic {
                             Button("Create topic", systemImage: "plus") {
@@ -530,7 +575,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0) {
-                    ForEach(folder.rows) { row in
+                    ForEach(displayedRows(folder)) { row in
                         Group {
                             switch row {
                             case let .chat(chat, unreadCount):
@@ -652,7 +697,7 @@ private struct FolderRemoval {
 }
 
 /// Черновик редактора. UUID новой папки переживает повтор команды.
-private struct FolderEditor: Identifiable {
+struct FolderEditor: Identifiable {
     let id: UUID
     let title: String
     let creating: Bool
@@ -675,7 +720,7 @@ private struct FolderRequest: Identifiable {
     }
 }
 
-private struct WorkspaceFolderNameSheet: View {
+struct WorkspaceFolderNameSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var title: String
     let selection: FolderEditor

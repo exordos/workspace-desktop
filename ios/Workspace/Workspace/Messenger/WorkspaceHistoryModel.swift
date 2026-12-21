@@ -131,6 +131,7 @@ struct WorkspaceHistorySnapshot: Sendable {
     let rows: [WorkspaceHistoryRow]
     var quickReactions: [WorkspaceMessageReactionEmoji] = []
     var protectedChat = false
+    var olderRevision: UInt64 = 0
     var replyTopic: String? = nil
     var firstUnreadPosition: WorkspaceFirstUnreadPosition? = nil
 }
@@ -262,6 +263,9 @@ final class WorkspaceHistoryModel {
     private(set) var command: Command?
     private(set) var status: WorkspaceHistorySnapshot.Status = .loading
     private(set) var older: WorkspaceHistorySnapshot.Older = .end
+    private(set) var olderRevision: UInt64 = 0
+    private var requestedOlderRevision: UInt64?
+    var canRequestOlder: Bool { requestedOlderRevision != olderRevision }
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
     private(set) var files: WorkspaceHistoryFilesSource?
     private(set) var rows: [WorkspaceHistoryRow] = []
@@ -369,6 +373,7 @@ final class WorkspaceHistoryModel {
         protectedBusy = false
         protectedFailed = false
         command = nil
+        requestedOlderRevision = nil
         resetActions()
         status = .loading
         older = .end
@@ -899,6 +904,8 @@ final class WorkspaceHistoryModel {
     /// Запрашивает предыдущую страницу один раз до ответа ядра.
     func loadOlder() {
         guard status == .ready, older == .available, command == nil, subscription != nil else { return }
+        guard canRequestOlder else { return }
+        requestedOlderRevision = olderRevision
         command = .loadOlder
     }
 
@@ -986,6 +993,7 @@ final class WorkspaceHistoryModel {
             participantRevision += 1
             loadVisibleParticipants()
             older = update.older
+            olderRevision = update.olderRevision
         }
     }
 }

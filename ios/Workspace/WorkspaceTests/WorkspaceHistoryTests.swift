@@ -23,7 +23,7 @@ final class WorkspaceHistoryTests: XCTestCase {
         let owner = OwnerContext(accountId: "current", organizationId: "org", server: "https://example.test", projectId: "project", userId: "user")
         let expected = WorkspaceHistoryRoute(scopeID: route().scopeID, chatID: .init(rawValue: "chat"), expectedTopicID: UUID())
         func mobile(_ owner: OwnerContext, _ chat: String) -> MobileHistorySnapshot {
-            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, protectedChat: nil, older: .end, quickReactions: [], rows: [], firstUnreadPosition: nil)
+            .init(owner: owner, generation: 1, chatId: chat, topicId: nil, status: .ready, replyTopic: nil, composer: .ready, protectedChat: nil, older: .end, olderRevision: 0, quickReactions: [], rows: [], firstUnreadPosition: nil)
         }
         let accepted = try XCTUnwrap(WorkspaceHistorySnapshot(mobile: mobile(owner, "chat"), expectedRoute: expected))
         XCTAssertEqual(accepted.route, expected)
@@ -656,9 +656,14 @@ private actor HistoryTestCommands {
         return "queued-id"
     }
 
+    private var allowsLoads = false
+
+    /// Позволяет тесту проверить успешную постановку команды.
+    func allowLoads() { allowsLoads = true }
+
     func loadOlder() throws {
         loadCount += 1
-        throw HistoryTestError.offline
+        if !allowsLoads { throw HistoryTestError.offline }
     }
 
     func retry() {
@@ -684,5 +689,51 @@ private actor LateHistoryPage {
         buffered = snapshot
         pending?.resume(returning: snapshot)
         pending = nil
+    }
+}
+
+extension WorkspaceHistoryTests {
+    /// Проверяет раннюю загрузку и остановку при недоступной странице.
+    func testOlderTriggerUsesViewportDistance() {
+        XCTAssertFalse(OlderTrigger(top: -801, height: 800, firstID: "a", enabled: true).shouldLoad)
+        XCTAssertTrue(OlderTrigger(top: -800, height: 800, firstID: "a", enabled: true).shouldLoad)
+        XCTAssertTrue(OlderTrigger(top: 0, height: 800, firstID: "a", enabled: true).shouldLoad)
+        XCTAssertFalse(OlderTrigger(top: 0, height: 800, firstID: "a", enabled: false).shouldLoad)
+        XCTAssertFalse(OlderTrigger(top: nil, height: 800, firstID: nil, enabled: true).shouldLoad)
+    }
+}
+
+extension WorkspaceHistoryTests {
+    /// Проверяет повторный запрос после смены края без новых видимых строк.
+    func testOlderRequestsWaitForNewEdgeRevision() async throws {
+        let route = route()
+        let feed = HistoryTestFeed()
+        await feed.commands.allowLoads()
+        let model = WorkspaceHistoryModel(route: route, source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        var page = WorkspaceHistorySnapshot(route: route, status: .ready, older: .available, composer: .ready, rows: [])
+        page.olderRevision = 1
+        feed.send(page)
+        try await feed.waitUntilWaiting()
+        model.loadOlder()
+        await model.run(.loadOlder)
+        model.loadOlder()
+        XCTAssertNil(model.command)
+        page.olderRevision = 2
+        feed.send(page)
+        try await feed.waitUntilWaiting()
+        model.loadOlder()
+        await model.run(.loadOlder)
+        model.loadOlder()
+        XCTAssertNil(model.command)
+        page.olderRevision = 3
+        feed.send(page)
+        try await feed.waitUntilWaiting()
+        model.loadOlder()
+        await model.run(.loadOlder)
+        let count = await feed.commands.loadCount
+        XCTAssertEqual(count, 3)
     }
 }

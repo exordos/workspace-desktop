@@ -114,6 +114,8 @@ private struct WorkspaceHistoryContent: View {
     @State private var positionTask: Task<Void, Never>?
     @State private var positioning = false
     @State private var viewportRevision = UUID()
+    @State private var displayedRows: [WorkspaceHistoryRow]?
+    @State private var scrollMoving = false
 
     /// Создаёт новое состояние при смене владельца, поколения или чата.
     init(
@@ -134,6 +136,8 @@ private struct WorkspaceHistoryContent: View {
         timelineWithActions
         .onAppear { appeared = true }
         .onDisappear {
+            scrollMoving = false
+            displayedRows = nil
             model.closeQuoteSource()
             showingFiles = false
             showingProtectedKeys = false
@@ -156,6 +160,8 @@ private struct WorkspaceHistoryContent: View {
             clipboardActive = active
             clipboardEpoch = UUID()
             if !active {
+                scrollMoving = false
+                displayedRows = nil
                 pendingFragmentForward = nil
                 fragmentRow = nil
                 forwardRequest = nil
@@ -173,16 +179,19 @@ private struct WorkspaceHistoryContent: View {
         }
         .onChange(of: model.status) { _, status in
             if status != .ready {
+                displayedRows = nil
                 showingFiles = false
                 showingProtectedKeys = false
                 messageMenu = nil
                 clearSelection()
             }
         }
+        .onChange(of: model.displayRows, initial: true) { _, _ in publishRowsIfPossible() }
         .onChange(of: deleteConfirmationAvailable) { _, available in
             if !available { deleteConfirmation = nil }
         }
         .onChange(of: model.firstUnreadPosition) { _, position in
+            if position != nil { publishRowsIfPossible() }
             positionFirstUnread(position)
         }
         .onChange(of: reactionVisibleRows, initial: true) { _, ids in
@@ -548,12 +557,15 @@ private struct WorkspaceHistoryContent: View {
                     WorkspaceScreenStatus(state: status)
                 }
                 WorkspaceHistoryTimeline(
-                    rows: activeTab && scenePhase == .active ? model.displayRows : model.rows.filter { $0.protection == .plain },
+                    rows: timelineRows,
                     position: model.firstUnreadPosition,
                     quoteJump: model.quoteJump,
                     older: model.older,
                     isRequestingOlder: command == .loadOlder,
-                    canLoadOlder: model.status == .ready && command == nil,
+                    canLoadOlder: appeared && activeTab && scenePhase == .active && !positioning
+                        && model.status == .ready && command == nil && model.firstUnreadPosition == nil
+                        && model.canRequestOlder
+                        && timelineRows.first?.id == model.rows.first?.id,
                     loadOlder: model.loadOlder,
                     reactionNames: { row, emoji, publish in await model.reactionNames(rowID: row, emojiID: emoji, publish: publish) },
                     actions: model.actions(for:),
@@ -607,11 +619,36 @@ private struct WorkspaceHistoryContent: View {
                     reportScroll: { offset in
                         if !compactTopicHeader && offset > 48 { compactTopicHeader = true }
                         if compactTopicHeader && offset < 12 { compactTopicHeader = false }
+                    },
+                    reportMotion: { moving in
+                        scrollMoving = moving
+                        if !moving { publishRowsIfPossible() }
                     }
                 )
                 .id(viewportRevision)
             }
         }
+    }
+
+    /// Возвращает строки текущего окна с учётом активности вкладки и приложения.
+    private var timelineRows: [WorkspaceHistoryRow] {
+        guard activeTab, scenePhase == .active else { return model.rows.filter { $0.protection == .plain } }
+        return displayedRows ?? model.displayRows
+    }
+
+    /// Показывает ранние строки после остановки прокрутки, сохраняя текущий жест.
+    private func publishRowsIfPossible() {
+        guard activeTab, scenePhase == .active else { return }
+        let rows = model.displayRows
+        if model.status == .ready, scrollMoving, model.firstUnreadPosition == nil {
+            let currentIDs = Set((displayedRows ?? []).map(\.id))
+            if let overlap = rows.firstIndex(where: { currentIDs.contains($0.id) }), overlap > 0 {
+                // Сразу применяем изменения видимых строк, удерживая только новый префикс.
+                displayedRows = Array(rows[overlap...])
+                return
+            }
+        }
+        displayedRows = rows
     }
 
     /// Выполняет только актуальную команду загрузки, выбранную моделью истории.
@@ -696,8 +733,8 @@ private struct WorkspaceHistoryContent: View {
     /// Выбирает последние видимые входящие строки групп канала для загрузки имени.
     private var avatarAuthorRows: Set<String> {
         guard case .topic = model.routeForFiles.conversation, let visible = reactionVisibleRows else { return [] }
-        let rows = model.displayRows
-        return Set(rows.indices.compactMap { index in
+        let rows = timelineRows
+        return Set(rows.indices.compactMap { index -> String? in
             let row = rows[index]
             guard row.direction == .incoming, row.authorID != nil, visible.contains(row.id) else { return nil }
             if index + 1 < rows.count, WorkspaceHistoryTimeline.sharesMessageGroup(row, rows[index + 1]) { return nil }
@@ -708,7 +745,7 @@ private struct WorkspaceHistoryContent: View {
     /// Отмечает прочитанными только видимые непрочитанные строки.
     private var readableRows: Set<String>? {
         guard let visible = reactionVisibleRows else { return nil }
-        return Set(model.rows.filter { $0.unread && visible.contains($0.id) }.map(\.id))
+        return Set(timelineRows.filter { $0.unread && visible.contains($0.id) }.map(\.id))
     }
 
     /// Закрывает системное подтверждение, если сообщение или экран уже недоступны.
@@ -912,6 +949,12 @@ private struct WorkspaceHistoryTimeline: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var highlightedID: String?
+    let reportMotion: (Bool) -> Void
+
+    @State private var motionTask: Task<Void, Never>?
+    @State private var scrollID: String?
+    @State private var nearTop: String?
+    @State private var settledFirstID: String?
     @Namespace private var viewport
     @State private var frames: [String: CGRect] = [:]
     @State private var framesFirstID: String?
@@ -923,9 +966,6 @@ private struct WorkspaceHistoryTimeline: View {
             ScrollView {
                 // Строки идут от старых к новым, а короткая история остаётся у нижнего края.
                 LazyVStack(spacing: WorkspaceMetrics.Chat.rowPadding) {
-                    if older != .end {
-                        olderControl.accessibilitySortPriority(Double(rows.count + 1))
-                    }
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         let nextRow = rows.dropFirst(index + 1).first
                         let showsTail = nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true
@@ -979,6 +1019,8 @@ private struct WorkspaceHistoryTimeline: View {
                             .allowsHitTesting(selectedMessages == nil)
                             .padding(.leading, incoming ? 36 : 0)
                         }
+                            .frame(maxWidth: .infinity)
+                            .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
                             .background {
                                 GeometryReader { rowGeometry in
                                     Color.clear.preference(
@@ -990,15 +1032,25 @@ private struct WorkspaceHistoryTimeline: View {
                             .accessibilitySortPriority(Double(rows.count - index))
                     }
                 }
-                .padding(WorkspaceMetrics.Chat.horizontalInset)
+                .scrollTargetLayout()
                 .frame(minHeight: geometry.size.height, alignment: .bottom)
                 .accessibilityElement(children: .contain)
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.frame(in: .named(viewport)).maxY - geometry.size.height
                 } action: { reportScroll($0) }
+                .background {
+                    GeometryReader { content in
+                        let top = content.frame(in: .named(viewport)).minY
+                        Color.clear.preference(key: WorkspaceHistoryTop.self,
+                            value: OlderTrigger(top: top, height: geometry.size.height, firstID: rows.first?.id, enabled: true).shouldLoad
+                                ? (rows.first?.id ?? "") : nil)
+                    }
+                }
             }
             .modifier(WorkspaceHistoryScrollEdges())
+            .modifier(WorkspaceHistoryMotion(report: reportMotion))
             .defaultScrollAnchor(.bottom)
+            .scrollPosition(id: $scrollID)
             .clipped()
             .task(id: position?.token) {
                 if let position {
@@ -1030,7 +1082,35 @@ private struct WorkspaceHistoryTimeline: View {
                     withAnimation(.easeOut(duration: 0.25)) { highlightedID = nil }
                 }
             }
+            .onDisappear {
+                motionTask?.cancel()
+                motionTask = nil
+            }
+            .onPreferenceChange(WorkspaceHistoryTop.self) { nearTop = $0 }
+            .task(id: rows.first?.id) {
+                let firstID = rows.first?.id
+                if let settledFirstID, settledFirstID != firstID,
+                   rows.contains(where: { $0.id == settledFirstID }) {
+                    // После добавления старых строк ждём обновления геометрии.
+                    try? await Task.sleep(for: .milliseconds(150))
+                    guard !Task.isCancelled else { return }
+                }
+                settledFirstID = firstID
+            }
+            .task(id: olderRequest) {
+                let request = olderRequest
+                if request.enabled && (request.nearTop == request.firstID || rows.isEmpty) { loadOlder() }
+            }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
+                if #unavailable(iOS 18.0) {
+                    reportMotion(true)
+                    motionTask?.cancel()
+                    motionTask = Task {
+                        try? await Task.sleep(for: .milliseconds(180))
+                        guard !Task.isCancelled else { return }
+                        reportMotion(false)
+                    }
+                }
                 if framesFirstID == nil { framesFirstID = rows.first?.id }
                 if framesFirstID == rows.first?.id { frames = latest }
                 let relevant = latest.filter { id, _ in
@@ -1039,42 +1119,20 @@ private struct WorkspaceHistoryTimeline: View {
                 }
                 reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
             }
-            .onChange(of: rows.first?.id) { previous, firstID in
+            .onChange(of: rows.first?.id) { _, firstID in
                 framesFirstID = firstID
-                guard position == nil, let previous, firstID != previous,
-                      rows.dropFirst().contains(where: { $0.id == previous }),
-                      let visible = frames.filter({ $0.value.maxY > 0 && $0.value.minY < geometry.size.height })
-                        .min(by: { $0.value.minY < $1.value.minY }) else { return }
-                let available = geometry.size.height - visible.value.height
-                let y = available > 0 ? visible.value.minY / available : 0
-                // Якорь применяется к строке и окну одновременно, сохраняя её положение после добавления страниц.
-                scroll.scrollTo(visible.key, anchor: UnitPoint(x: 0.5, y: y))
             }
             }
         }
         .coordinateSpace(name: viewport)
     }
 
-    /// Кнопка занимает место только пока ядро сообщает о ранних сообщениях.
-    private var olderControl: some View {
-        Group {
-            if older == .loading || isRequestingOlder {
-                ProgressView {
-                    Text("Loading older messages")
-                        .font(WorkspaceType.caption)
-                }
-            } else {
-                Button(action: loadOlder) {
-                    Text("Load older messages")
-                        .font(WorkspaceType.label)
-                }
-                .disabled(!canLoadOlder)
-            }
-        }
-        .tint(WorkspaceColors.accent)
-        .frame(minHeight: WorkspaceMetrics.Auth.controlMinHeight)
+    /// Связывает запрос с измеренной страницей и её готовностью.
+    private var olderRequest: OlderRequest {
+        OlderRequest(nearTop: nearTop, firstID: rows.first?.id ?? "",
+                     enabled: canLoadOlder && older == .available
+                         && (rows.isEmpty || settledFirstID == rows.first?.id))
     }
-
     /// Связывает флажок с видимой подтверждённой строкой.
     private func selectionControl(_ row: WorkspaceHistoryRow, selected: Bool) -> some View {
         Button { toggleSelection(row.id) } label: {
@@ -1098,6 +1156,53 @@ private struct WorkspaceHistoryTimeline: View {
               let firstDate = first.sentAt, let nextDate = next.sentAt else { return false }
         return Calendar.current.isDate(firstDate, inSameDayAs: nextDate)
     }
+
+}
+
+/// Сообщает экрану о жесте и инерции прокрутки.
+private struct WorkspaceHistoryMotion: ViewModifier {
+    let report: (Bool) -> Void // Передаёт состояние прокрутки экрану
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content.onScrollPhaseChange { _, phase in
+                report(phase != .idle)
+            }
+        } else {
+            content
+        }
+    }
+}
+
+/// Передаёт положение начала истории относительно окна прокрутки.
+private struct WorkspaceHistoryTop: PreferenceKey {
+    static let defaultValue: String? = nil
+
+    static func reduce(value: inout String?, nextValue: () -> String?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// Сверяет сигнал прокрутки с текущей первой строкой.
+private struct OlderRequest: Equatable {
+    let nearTop: String? // Первая строка измеренной страницы
+    let firstID: String // Первая строка текущей страницы
+    let enabled: Bool // Доступна следующая страница
+}
+
+/// Запрашивает следующую страницу за одно окно до начала истории.
+struct OlderTrigger: Equatable {
+    let top: CGFloat? // Координата начала истории в окне
+    let height: CGFloat // Высота окна в точках
+    let firstID: String? // Первая загруженная строка
+    let enabled: Bool // Модель готова принять запрос
+
+    var shouldLoad: Bool {
+        guard enabled, firstID != nil, height > 0, let top else { return false }
+        return top >= -height
+    }
+
 }
 
 /// Хранит кадры строк в координатах обрезанного окна прокрутки.

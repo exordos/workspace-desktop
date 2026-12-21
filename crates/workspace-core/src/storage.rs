@@ -668,6 +668,56 @@ impl Storage {
         Ok(())
     }
 
+    /// Очищает восстанавливаемые данные одного владельца после остановки синхронизации.
+    pub fn clear_owner_messenger_cache(&self, owner: &OwnerContext) -> Result<(), StorageError> {
+        let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "DELETE FROM sync_cursors WHERE account_id = ?1 AND server = ?2
+             AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5 AND source = ?6",
+            params![
+                owner.account_id.0,
+                owner.server,
+                owner.organization_id,
+                owner.project_id,
+                owner.user_id,
+                crate::messenger::SOURCE_ID
+            ],
+        )?;
+        history::reset(&transaction, owner)?;
+        media::reset(&transaction, owner)?;
+        folders::reset(&transaction, owner)?;
+        avatars::reset(&transaction, owner)?;
+        bump_catalog_revision(&transaction, owner)?;
+        for table in [
+            "sync_messages",
+            "messenger_notification_targets",
+            "messenger_unread",
+            "messenger_catalog",
+            "messenger_catalog_fence",
+            "messenger_catalog_counts",
+            "messenger_catalog_checkpoint",
+        ] {
+            transaction.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE account_id = ?1 AND server = ?2
+                    AND organization_id = ?3 AND project_id = ?4 AND user_id = ?5"
+                ),
+                params![
+                    owner.account_id.0,
+                    owner.server,
+                    owner.organization_id,
+                    owner.project_id,
+                    owner.user_id
+                ],
+            )?;
+        }
+        transaction.commit()?;
+        drop(connection);
+        self.notify_catalog_change();
+        Ok(())
+    }
+
     /// Удаляет непригодную позицию и зависимые данные владельца одной транзакцией.
     pub(crate) fn reset_source(
         &self,
@@ -1550,6 +1600,40 @@ mod tests {
             project_id: "project".into(),
             user_id: "user".into(),
         }
+    }
+
+    /// Проверяет, что очистка оставляет сообщения и позицию другого владельца.
+    #[test]
+    fn clear_cache_preserves_other_owner() {
+        let storage = Storage::in_memory().unwrap();
+        let first = owner();
+        let mut second = first.clone();
+        second.project_id = "other".into();
+        for owner in [&first, &second] {
+            apply_message(
+                &storage,
+                owner,
+                crate::messenger::SOURCE_ID,
+                cursor("epoch", 1),
+                message("message", "Текст"),
+            )
+            .unwrap();
+        }
+        storage.clear_owner_messenger_cache(&first).unwrap();
+        assert!(storage.message(&first, "message").unwrap().is_none());
+        assert!(
+            storage
+                .cursor(&first, crate::messenger::SOURCE_ID)
+                .unwrap()
+                .is_none()
+        );
+        assert!(storage.message(&second, "message").unwrap().is_some());
+        assert!(
+            storage
+                .cursor(&second, crate::messenger::SOURCE_ID)
+                .unwrap()
+                .is_some()
+        );
     }
 
     /// Собирает тестовую позицию из метки и номера события.
