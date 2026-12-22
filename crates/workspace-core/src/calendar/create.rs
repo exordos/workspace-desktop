@@ -93,6 +93,11 @@ impl CalendarEventDraft {
 
     /// Проверяет возвращённое событие с учётом разной точности представления UTC.
     fn confirm(&self, event: CalendarEvent) -> Result<CalendarEvent, CalendarCreateError> {
+        if self.participant_uuids.is_some()
+            && (event.participant_ids.is_none() || event.participants_can_edit.is_none())
+        {
+            return Err(CalendarCreateError::UnknownOutcome(self.uuid));
+        }
         let participants_match = self.participant_uuids.as_ref().is_none_or(|expected| {
             event.participant_ids.as_ref().is_some_and(|actual| {
                 actual.iter().collect::<std::collections::HashSet<_>>()

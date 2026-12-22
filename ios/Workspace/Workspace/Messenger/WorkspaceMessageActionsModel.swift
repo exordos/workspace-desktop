@@ -19,7 +19,7 @@ struct WorkspaceMessageReactionEmoji: Identifiable, Equatable, Sendable {
         self.fallbackName = name
     }
 
-    /// Переводит частые реакции при чтении.
+    /// Переводит частые реакции при чтении, даже если меню открыли до смены языка.
     var name: String {
         switch id {
         case "heart": workspaceLocalized("Heart")

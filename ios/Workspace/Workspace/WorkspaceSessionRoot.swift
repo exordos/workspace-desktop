@@ -176,11 +176,11 @@ struct WorkspaceSessionRoot: View {
     }
 
     /// Связывает ошибку запуска или команды с её повтором.
-    private func error(_ title: String.LocalizationValue, retry: @escaping () -> Void)
+    private func error(_ title: LocalizedStringResource, retry: @escaping () -> Void)
         -> WorkspaceScreenStatus.State
     {
         .error(
-            title: String(localized: title),
+            title: workspaceLocalized(title),
             message: nil,
             retryTitle: workspaceLocalized("Try again"),
             retry: retry
