@@ -31,7 +31,9 @@
     </array>
     <key>LSMinimumSystemVersion</key>
     <string>11.0</string>
+    <key>NSCameraUsageDescription</key>
+    <string>Workspace использует камеру для видеозвонков.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>Workspace Desktop uses the microphone to transcribe speech locally into message drafts.</string>
+    <string>Workspace Desktop uses the microphone for calls and local speech transcription.</string>
 </dict>
 </plist>

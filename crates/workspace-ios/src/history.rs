@@ -203,6 +203,7 @@ fn multiple_quote_blocks(
 #[derive(uniffi::Record, Clone, Eq, PartialEq)]
 pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
+    pub call_id: Option<String>,                             // UUID встречи для карточки звонка.
     pub protection: MobileMessageProtection,                 // Доступность защищённого тела.
     pub protection_key_id: Option<String>,                   // Точное поколение для запроса ключа.
     pub key_request_id: Option<String>, // UUID запроса для связи со служебным ответом.
@@ -234,6 +235,9 @@ impl MobileHistoryRow {
         let decrypted;
         let mut key_request_id = None;
         let (body, protection, protection_key_id, protection_topic_id) = match &row.body {
+            workspace_core::storage::MessageBody::Call(_) => {
+                ("", MobileMessageProtection::Plain, None, None)
+            }
             workspace_core::storage::MessageBody::Markdown(body) => {
                 (body.as_str(), MobileMessageProtection::Plain, None, None)
             }
@@ -302,6 +306,7 @@ impl MobileHistoryRow {
         // Защищённое тело показываем только в строке. Обычные действия могут сохранить его копию.
         if protection != MobileMessageProtection::Plain {
             return Some(Self {
+                call_id: None,
                 id: row.id.to_string(),
                 protection,
                 protection_key_id,
@@ -346,6 +351,10 @@ impl MobileHistoryRow {
             .then(|| multiple_quote_blocks(body, &attachments))
             .flatten();
         Some(Self {
+            call_id: match &row.body {
+                workspace_core::storage::MessageBody::Call(id) => Some(id.to_string()),
+                _ => None,
+            },
             id: row.id.to_string(),
             protection,
             protection_key_id,
@@ -2339,6 +2348,7 @@ impl Worker {
                 .then(|| multiple_quote_blocks(body, &attachments))
                 .flatten();
             Some(MobileHistoryRow {
+                call_id: None,
                 id,
                 protection,
                 protection_key_id,
@@ -2613,3 +2623,147 @@ impl Worker {
 
 #[cfg(test)]
 mod tests;
+
+/// Держит вход в комнату до явного выхода из звонка.
+#[derive(uniffi::Object)]
+pub struct MobileWorkspaceCall {
+    grant: Mutex<Option<workspace_core::messenger::calls::WorkspaceCallGrant>>, // Одноразовый вход.
+    source: Arc<MessengerSource>,     // Источник исходного профиля.
+    auth: Auth,                       // Проверяет поколение входа.
+    owner: CoreOwnerContext,          // Владелец комнаты при входе.
+    generation: SessionGeneration,    // Поколение исходного входа.
+    executor: tokio::runtime::Handle, // Выполняет сетевые команды.
+}
+
+#[uniffi::export]
+impl MobileWorkspaceCall {
+    /// Передаёт данные только медиаадаптеру текущего звонка.
+    pub fn access(&self) -> Result<Vec<String>, MobileHistoryError> {
+        let grant = self.grant.lock().unwrap();
+        let grant = grant.as_ref().ok_or(MobileHistoryError::Closed)?;
+        self.auth
+            .with_confirmed_generation(&self.owner, self.generation, || {
+                grant.with_access(|url, token| vec![url.to_string(), token.to_owned()])
+            })
+            .map_err(|_| MobileHistoryError::SessionUnavailable)
+    }
+
+    /// Завершает вход один раз.
+    pub async fn leave(&self) -> Result<(), MobileHistoryError> {
+        let grant = self
+            .grant
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or(MobileHistoryError::Closed)?;
+        let source = self.source.clone();
+        let auth = self.auth.clone();
+        self.executor
+            .spawn(async move { source.leave_workspace_meet(&auth, grant).await })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+            .map_err(|_| MobileHistoryError::ActionUnconfirmed)
+    }
+}
+
+#[uniffi::export]
+impl MobileHistorySubscription {
+    /// Входит во встречу только после проверки её принадлежности текущей теме.
+    pub async fn join_workspace_call(
+        &self,
+        id: String,
+    ) -> Result<Arc<MobileWorkspaceCall>, MobileHistoryError> {
+        if *self.close.borrow() || self.composer.lock().unwrap().encrypted_topic.is_some() {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let topic = self
+            .address
+            .scope
+            .topic_id
+            .ok_or(MobileHistoryError::InvalidTopic)?;
+        let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
+        let executor = self
+            .services
+            .read_executor
+            .clone()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let source = self.services.source.clone();
+        let auth = self.auth.clone();
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        let device = self.services.device_id;
+        let task_source = source.clone();
+        let task_auth = auth.clone();
+        let grant = executor
+            .spawn(async move {
+                let card = task_source
+                    .get_workspace_meet(&task_auth, &owner, generation, meet)
+                    .await
+                    .map_err(|_| MobileHistoryError::ActionFailed)?
+                    .ok_or(MobileHistoryError::MessageUnavailable)?;
+                if card.topic_uuid != topic {
+                    return Err(MobileHistoryError::MessageUnavailable);
+                }
+                task_source
+                    .join_workspace_meet(&task_auth, &owner, generation, meet, device)
+                    .await
+                    .map_err(|_| MobileHistoryError::ActionUnconfirmed)
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)??;
+        Ok(Arc::new(MobileWorkspaceCall {
+            grant: Mutex::new(Some(grant)),
+            source,
+            auth,
+            owner: self.address.owner.clone(),
+            generation,
+            executor,
+        }))
+    }
+}
+
+#[uniffi::export]
+impl MobileHistorySubscription {
+    /// Создаёт встречу с UUID попытки, который сохраняется при повторе.
+    pub async fn create_workspace_call(&self, id: String) -> Result<String, MobileHistoryError> {
+        if *self.close.borrow() || self.composer.lock().unwrap().encrypted_topic.is_some() {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let topic = self
+            .address
+            .scope
+            .topic_id
+            .ok_or(MobileHistoryError::InvalidTopic)?;
+        let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
+        let executor = self
+            .services
+            .read_executor
+            .clone()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let source = self.services.source.clone();
+        let auth = self.auth.clone();
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        executor
+            .spawn(async move {
+                // После неопределённого ответа повтор сначала сверяет тот же UUID.
+                if let Some(card) = source
+                    .get_workspace_meet(&auth, &owner, generation, meet)
+                    .await
+                    .map_err(|_| MobileHistoryError::ActionUnconfirmed)?
+                {
+                    if card.topic_uuid != topic {
+                        return Err(MobileHistoryError::MessageUnavailable);
+                    }
+                    return Ok(card.uuid.to_string());
+                }
+                let card = source
+                    .create_workspace_meet(&auth, &owner, generation, topic, meet)
+                    .await
+                    .map_err(|_| MobileHistoryError::ActionUnconfirmed)?;
+                Ok(card.uuid.to_string())
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+    }
+}

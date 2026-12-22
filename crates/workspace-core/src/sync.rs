@@ -2132,7 +2132,7 @@ impl Sync {
                         generation,
                         SyncChange::HistoryMessageCreated { scope, message_id },
                     );
-                } else if saved.created_poll_updated {
+                } else if saved.created_body_updated {
                     self.publish(
                         owner,
                         generation,

@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A22222222222222222222222 = {isa = PBXBuildFile; productRef = A33333333333333333333333; };
 		6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */; };
 		F00000000000000000000001 /* JitsiMeetSDK in Frameworks */ = {isa = PBXBuildFile; productRef = F00000000000000000000002; };
 		F00000000000000000000003 /* WorkspaceJitsiCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
@@ -208,6 +209,7 @@
 			buildActionMask = 2147483647;
 			files = (
                 F00000000000000000000001,
+                A22222222222222222222222,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -448,7 +450,7 @@
 			dependencies = (
 			);
 			name = Workspace;
-            packageProductDependencies = (F00000000000000000000002,);
+            packageProductDependencies = (F00000000000000000000002, A33333333333333333333333,);
 			productName = Workspace;
 			productReference = 8C5695A0746934236604C2E3 /* Workspace.app */;
 			productType = "com.apple.product-type.application";
@@ -493,7 +495,7 @@
 			minimizedProjectReferenceProxies = 0;
 			preferredProjectObjectVersion = 77;
 			productRefGroup = 5859C6BF1E3FA1879DA1419E /* Products */;
-			packageReferences = (F00000000000000000000005,);
+			packageReferences = (F00000000000000000000005, A11111111111111111111111,);
             projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -877,9 +879,11 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+        A11111111111111111111111 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/livekit/client-sdk-swift.git"; requirement = {kind = exactVersion; version = 2.8.1; }; };
         F00000000000000000000005 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/jitsi/jitsi-meet-ios-sdk-releases.git"; requirement = {kind = exactVersion; version = 13.4.1; }; };
 /* End XCRemoteSwiftPackageReference section */
 /* Begin XCSwiftPackageProductDependency section */
+        A33333333333333333333333 = {isa = XCSwiftPackageProductDependency; package = A11111111111111111111111; productName = LiveKit; };
         F00000000000000000000002 = {isa = XCSwiftPackageProductDependency; package = F00000000000000000000005; productName = JitsiMeetSDK; };
 /* End XCSwiftPackageProductDependency section */
 

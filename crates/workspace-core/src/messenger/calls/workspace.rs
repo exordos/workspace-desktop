@@ -1,0 +1,202 @@
+//! Управляет встречами Workspace из темы и проверяет границы текущего входа.
+//! Здесь команды создания, входа и выхода и данные доступа к комнате.
+
+use reqwest::Url;
+use serde::Deserialize;
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    auth::{Auth, AuthError, Service},
+    context::{OwnerContext, SessionGeneration},
+    runtime::SourceError,
+};
+
+use super::super::MessengerSource;
+
+/// Подтверждённая сервером встреча в конкретной теме.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WorkspaceMeet {
+    pub uuid: Uuid,         // Идентификатор встречи.
+    pub topic_uuid: Uuid,   // Тема, которой принадлежит встреча.
+    pub project_id: String, // Проект владельца встречи.
+    pub created_at: String, // Время создания с сервера.
+    pub updated_at: String, // Время последнего изменения.
+}
+
+/// Короткоживущий доступ к комнате, связанный с одним устройством и входом.
+pub struct WorkspaceCallGrant {
+    pub(super) url: Url,                               // Проверенный адрес RTC.
+    pub(super) token: Zeroizing<String>,               // Секрет доступа к комнате.
+    release: Option<tokio::sync::oneshot::Sender<()>>, // Пока канал открыт, серверный вход принадлежит допуску.
+    completed: Option<tokio::sync::oneshot::Receiver<Result<(), WorkspaceCallError>>>, // Результат единственного выхода.
+    owner: OwnerContext,           // Владелец входа.
+    generation: SessionGeneration, // Поколение входа.
+}
+
+impl WorkspaceCallGrant {
+    /// Передаёт доступ медиаадаптеру без копирования секрета.
+    pub fn with_access<T>(&self, use_access: impl FnOnce(&Url, &str) -> T) -> T {
+        use_access(&self.url, &self.token)
+    }
+}
+
+/// Ошибка команды встречи.
+#[derive(Debug, Error)]
+pub enum WorkspaceCallError {
+    #[error(transparent)]
+    Auth(#[from] AuthError), // Вход завершён или недоступен.
+    #[error(transparent)]
+    Source(#[from] SourceError), // Сбой HTTP или неверный ответ.
+    #[error("invalid call reference")]
+    InvalidReference, // Некорректный идентификатор.
+    #[error("call transition rejected")]
+    Rejected, // Сервер отклонил переход.
+}
+
+/// Держит серверный вход до освобождения канала, даже если ожидание отменено.
+pub(in crate::messenger) fn start_workspace_join(
+    rest: std::sync::Arc<crate::messenger::rest::RestClient>,
+    request_owner: OwnerContext,
+    token: Zeroizing<String>,
+    meet: Uuid,
+    device: Uuid,
+) -> (
+    tokio::sync::oneshot::Receiver<Result<(Url, Zeroizing<String>, String), WorkspaceCallError>>,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<Result<(), WorkspaceCallError>>,
+) {
+    let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let result = rest
+            .join_workspace_meet(&request_owner, &token, meet, device)
+            .await;
+        let etag = result.as_ref().ok().map(|(_, _, etag)| etag.clone());
+        let delivered = result_tx.send(result).is_ok();
+        // Закрытие канала означает отмену или освобождение допуска.
+        if delivered {
+            let _ = release_rx.await;
+        }
+        if let Some(etag) = etag {
+            let result = rest
+                .leave_workspace_meet(&request_owner, &token, meet, device, &etag)
+                .await;
+            let _ = done_tx.send(result);
+        }
+    });
+    (result_rx, release_tx, done_rx)
+}
+
+impl MessengerSource {
+    /// Загружает встречи выбранной темы.
+    pub async fn workspace_topic_meets(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+    ) -> Result<Vec<WorkspaceMeet>, WorkspaceCallError> {
+        if topic.is_nil() {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let result = self.rest.workspace_topic_meets(owner, &token, topic).await;
+        auth.with_active_generation(owner, generation, || ())?;
+        Ok(result?)
+    }
+
+    /// Читает карточку встречи в текущем входе.
+    pub async fn get_workspace_meet(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        meet: Uuid,
+    ) -> Result<Option<WorkspaceMeet>, WorkspaceCallError> {
+        if meet.is_nil() {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let result = self.rest.get_workspace_meet(owner, &token, meet).await;
+        auth.with_active_generation(owner, generation, || ())?;
+        Ok(result?)
+    }
+
+    /// Создаёт встречу с заранее выбранным UUID для сверки при неопределённом ответе.
+    pub async fn create_workspace_meet(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+        meet: Uuid,
+    ) -> Result<WorkspaceMeet, WorkspaceCallError> {
+        if topic.is_nil() || meet.is_nil() {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let result = self
+            .rest
+            .create_workspace_meet(owner, &token, topic, meet)
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        Ok(result?)
+    }
+
+    /// Входит в комнату с идентификатором текущего устройства.
+    pub async fn join_workspace_meet(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        meet: Uuid,
+        device: Uuid,
+    ) -> Result<WorkspaceCallGrant, WorkspaceCallError> {
+        if meet.is_nil() || device.is_nil() {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        // Отдельная задача завершит серверный вход, даже если вызывающая сторона отменит ожидание.
+        let rest = self.rest.clone();
+        let request_owner = owner.clone();
+        let token = Zeroizing::new(token.to_string());
+        let (result_rx, release_tx, done_rx) =
+            start_workspace_join(rest, request_owner, token, meet, device);
+        let result = result_rx.await.map_err(|_| WorkspaceCallError::Rejected)?;
+        auth.with_active_generation(owner, generation, || ())?;
+        let (url, token, _) = result?;
+        Ok(WorkspaceCallGrant {
+            url,
+            token,
+            release: Some(release_tx),
+            completed: Some(done_rx),
+            owner: owner.clone(),
+            generation,
+        })
+    }
+
+    /// Завершает только тот вход, для которого сервер выдал версию.
+    pub async fn leave_workspace_meet(
+        &self,
+        auth: &Auth,
+        mut grant: WorkspaceCallGrant,
+    ) -> Result<(), WorkspaceCallError> {
+        // Задача выхода продолжит работу и при отмене ожидания вызывающей стороной.
+        drop(grant.release.take());
+        let completed = grant.completed.take().ok_or(WorkspaceCallError::Rejected)?;
+        let result = completed.await.map_err(|_| WorkspaceCallError::Rejected)?;
+        auth.with_active_generation(&grant.owner, grant.generation, || ())?;
+        result
+    }
+}

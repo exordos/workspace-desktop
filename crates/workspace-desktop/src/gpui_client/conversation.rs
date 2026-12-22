@@ -423,6 +423,22 @@ pub(super) struct DetailsProfileIntent {
 
 impl EventEmitter<DetailsProfileIntent> for Conversation {}
 
+/// Запрос входа в подтверждённую встречу из текущего разговора.
+pub(super) struct OpenWorkspaceCall {
+    pub address: ConversationAddress, // Адрес экрана, с которого нажали карточку.
+    pub message: Uuid,                // UUID сообщения для повторной проверки.
+    pub meet: Uuid,                   // UUID встречи из карточки.
+}
+
+impl EventEmitter<OpenWorkspaceCall> for Conversation {}
+
+impl Conversation {
+    /// Возвращает адрес для проверки действия, пришедшего из истории.
+    pub(super) fn current_address(&self) -> &ConversationAddress {
+        &self.address
+    }
+}
+
 /// Пользователь явно выбрал хвост вместо ожидаемого перехода к сообщению.
 pub(super) struct HistoryTargetCleared;
 

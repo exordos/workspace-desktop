@@ -37,6 +37,9 @@ struct WorkspaceSessionRoot: View {
         )) { sheet in
             accounts(sheetID: sheet.id)
         }
+        .onChange(of: session.signedIn?.scope.id, initial: true) { _, next in
+            WorkspaceLiveCall.shared.sessionChanged(to: next)
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             session.updateInactivity(phase)
             foreground.update(phase, wake: session.wakeRealtime)

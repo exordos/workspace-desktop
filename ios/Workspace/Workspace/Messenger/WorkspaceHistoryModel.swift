@@ -66,6 +66,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     }
 
     let id: String
+    var callID: String? = nil
     let body: String
     let sentAt: Date?
     let direction: Direction
@@ -149,6 +150,8 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var createWorkspaceCall: (@Sendable (String) async throws -> String)? = nil
+    var joinWorkspaceCall: (@Sendable (String) async throws -> MobileWorkspaceCall)? = nil
     var videoCallIDs: (@Sendable () async throws -> [String])? = nil
     var joinVideoCall: (@Sendable (String) async throws -> String)? = nil
     var startVideoCall: (@Sendable () async throws -> String)? = nil
@@ -327,6 +330,25 @@ final class WorkspaceHistoryModel {
         let ids = try? await load()
         guard !Task.isCancelled, accepts(observation) else { return }
         videoCallIDs = Set(ids ?? [])
+    }
+
+    var supportsWorkspaceCall: Bool {
+        guard case .topic = route.conversation else { return false }
+        return status == .ready && subscription?.createWorkspaceCall != nil && !protectedAvailable
+    }
+
+    /// Создаёт встречу и входит в подтверждённую комнату.
+    func createWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
+        guard supportsWorkspaceCall, let create = subscription?.createWorkspaceCall else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        return try await joinWorkspaceCall(create(id))
+    }
+
+    /// Передаёт подтверждённый вход общему экрану звонка.
+    func joinWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
+        guard let join = subscription?.joinWorkspaceCall else { throw WorkspaceMessageActionFailure.unavailable }
+        return try await join(id)
     }
 
     var supportsVideoCall: Bool {

@@ -1,6 +1,33 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Connecting": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Подключение" } } }
+    },
+    "Call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Звонок" } } }
+    },
+    "Couldn’t connect": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось подключиться" } } }
+    },
+    "Reconnecting": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Переподключение" } } }
+    },
+    "Camera unavailable": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Камера недоступна" } } }
+    },
+    "Microphone unavailable": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Микрофон недоступен" } } }
+    },
+    "Minimize": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Свернуть" } } }
+    },
+    "Retry": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Повторить" } } }
+    },
+    "Перейти в другой звонок?": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Перейти в другой звонок?" } } }
+    },
     "Close the code block in the earlier reply before sending.": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Закройте блок кода в предыдущем ответе перед отправкой." } } }
     },

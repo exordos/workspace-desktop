@@ -34,6 +34,8 @@ extension WorkspaceHistorySource {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
                 },
+                createWorkspaceCall: { try await history.createWorkspaceCall(id: $0) },
+                joinWorkspaceCall: { try await history.joinWorkspaceCall(id: $0) },
                 videoCallIDs: { try await history.videoCallIds() },
                 joinVideoCall: { try await history.joinVideoCall(messageId: $0) },
                 startVideoCall: { try await history.startVideoCall() },
@@ -276,6 +278,7 @@ private extension WorkspaceHistoryRow {
         }
         self.init(
             id: mobile.id,
+            callID: mobile.callId,
             body: mobile.body,
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,

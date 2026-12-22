@@ -51,6 +51,8 @@ pub(super) struct Calls {
     settings: Option<Arc<JitsiSettings>>, // Проверенный сервер Jitsi текущего владельца.
     settings_task: Option<Task<()>>, // Одно чтение конфигурации для этого экрана.
     checked: bool,                  // Настройки прочитаны, в том числе если сервис отключён.
+    #[cfg(feature = "livekit-calls")]
+    create_id: Option<Uuid>, // Сохраняет UUID при повторе после неопределённого ответа.
     pending: Option<Task<()>>,      // Ожидает подтверждения отправки приглашения.
     join_task: Option<Task<()>>,    // Проверяет оригинал ссылки перед входом в комнату.
     failed: bool,                   // Видимая ошибка последней попытки.
@@ -66,6 +68,8 @@ impl Calls {
             settings: None,
             settings_task: None,
             checked: false,
+            #[cfg(feature = "livekit-calls")]
+            create_id: None,
             pending: None,
             join_task: None,
             failed: false,
@@ -159,7 +163,11 @@ impl Conversation {
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         let protected = self.protected_call_route(cx);
-        if !self.has_access() || self.calls.settings.is_none() || self.favorites_presentation {
+        let native = cfg!(feature = "livekit-calls") && !protected;
+        if !self.has_access()
+            || (!native && self.calls.settings.is_none())
+            || self.favorites_presentation
+        {
             return None;
         }
         let locale = Preferences::read_for(cx, &self.address.route.owner).language;
@@ -234,6 +242,11 @@ impl Conversation {
 
     /// Запускает общий сценарий звонка из шапки или правой панели.
     pub(super) fn start_call(&mut self, cx: &mut Context<Self>) {
+        #[cfg(feature = "livekit-calls")]
+        if !self.protected_call_route(cx) {
+            self.create_workspace_call(cx);
+            return;
+        }
         if !self.has_access()
             || self.favorites_presentation
             || self.calls.pending.is_some()
@@ -502,4 +515,89 @@ pub(super) fn join_card(
             .debug_selector(move || format!("protected-call-join-{id}"))
             .into_any_element(),
     )
+}
+
+impl Conversation {
+    /// Передаёт окну вход только для карточки, которая ещё есть в открытой истории.
+    pub(super) fn open_workspace_call(
+        &mut self,
+        message: Uuid,
+        meet: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.has_access() {
+            return;
+        }
+        let State::Ready(window) = &self.state else {
+            return;
+        };
+        if !window
+            .messages
+            .iter()
+            .any(|row| row.id == message && matches!(row.body, MessageBody::Call(id) if id == meet))
+        {
+            return;
+        }
+        cx.emit(super::OpenWorkspaceCall {
+            address: self.address.clone(),
+            message,
+            meet,
+        });
+    }
+}
+
+#[cfg(feature = "livekit-calls")]
+impl Conversation {
+    /// Создаёт встречу обычной темы и передаёт подтверждённый UUID окну.
+    fn create_workspace_call(&mut self, cx: &mut Context<Self>) {
+        if !self.has_access() || self.favorites_presentation || self.calls.pending.is_some() {
+            return;
+        }
+        let (Some(topic), Some(runtime)) =
+            (self.send_topic_for_call(cx), self.calls.runtime.clone())
+        else {
+            return;
+        };
+        let meet = *self.calls.create_id.get_or_insert_with(Uuid::new_v4);
+        let address = self.address.clone();
+        self.calls.failed = false;
+        self.calls.pending = Some(cx.spawn(async move |weak, cx| {
+            let reply = runtime
+                .conversation(address, move |services, address| async move {
+                    services
+                        .messenger
+                        .create_workspace_meet(
+                            &services.auth,
+                            &address.route.owner,
+                            address.generation,
+                            topic,
+                            meet,
+                        )
+                        .await
+                })
+                .await;
+            let _ = weak.update(cx, |view, cx| {
+                let Some(result) = reply.for_current(Some(&view.address)) else {
+                    return;
+                };
+                view.calls.pending.take();
+                if !view.has_access() {
+                    return;
+                }
+                match result {
+                    Ok(Ok(card)) if card.uuid == meet && card.topic_uuid == topic => {
+                        view.calls.create_id = None;
+                        cx.emit(super::OpenWorkspaceCall {
+                            address: view.address.clone(),
+                            message: Uuid::nil(),
+                            meet,
+                        });
+                    }
+                    _ => view.calls.failed = true,
+                }
+                view.refresh_call_controls(cx);
+            });
+        }));
+        self.refresh_call_controls(cx);
+    }
 }

@@ -86,6 +86,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var batchDelete: [WorkspaceMessageActions.Request] = []
     @State private var deletingSelection = false
     @State private var selectionFailed = false
+    @State private var workspaceAttempt = UUID().uuidString
     @State private var incomingCallID: String?
     @State private var acceptedCallID: String?
     @State private var callURL: URL?
@@ -224,6 +225,21 @@ private struct WorkspaceHistoryContent: View {
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
+            if model.supportsWorkspaceCall {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        let id = workspaceAttempt
+                        Task {
+                            await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                let call = try await model.createWorkspaceCall(id)
+                                workspaceAttempt = UUID().uuidString
+                                return call
+                            }
+                        }
+                    } label: { Label("Call", systemImage: "video") }
+                    .disabled(!activeTab)
+                }
+            }
             if model.supportsVideoCall {
                 ToolbarItem(placement: .primaryAction) {
                     Button { confirmCall = true } label: { Label("Video call", systemImage: "video") }
@@ -593,10 +609,14 @@ private struct WorkspaceHistoryContent: View {
                     openQuote: openQuote,
                     keyAction: performKeyAction,
                     joinCall: { row in
-                        if row.direction == .outgoing { joinCall(row.id) }
+                        if let id = row.callID {
+                            Task {
+                                await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
+                            }
+                        } else if row.direction == .outgoing { joinCall(row.id) }
                         else { incomingCallID = row.id }
                     },
-                    videoCallIDs: model.videoCallIDs,
+                    videoCallIDs: model.videoCallIDs.union(model.rows.filter { $0.callID != nil }.map(\.id)),
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -1490,7 +1510,7 @@ private struct WorkspaceHistoryBubble: View {
         } else {
             let text = row.renderBody ?? row.quote?.answer ?? row.body
             VStack(alignment: .leading, spacing: 6) {
-                if !text.isEmpty || row.receivedAttachments.isEmpty {
+                if !text.isEmpty || (row.receivedAttachments.isEmpty && row.callID == nil) {
                     Text(verbatim: text)
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)

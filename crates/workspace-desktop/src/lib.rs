@@ -7,3 +7,6 @@
 pub mod gpui_client;
 
 pub mod platform;
+
+#[cfg(feature = "livekit-calls")]
+pub mod livekit_media;

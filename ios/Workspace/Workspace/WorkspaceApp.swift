@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspaceApp: App {
     var body: some Scene {
         WindowGroup {
+            Group {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--design-system") {
                 designSystem
@@ -32,6 +33,8 @@ struct WorkspaceApp: App {
             #else
             WorkspaceSessionRoot()
             #endif
+            }
+            .modifier(WorkspaceCallPresentation())
         }
     }
 
