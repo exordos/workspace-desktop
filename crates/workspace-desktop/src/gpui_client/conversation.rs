@@ -423,6 +423,7 @@ pub(super) struct DetailsProfileIntent {
 
 impl EventEmitter<DetailsProfileIntent> for Conversation {}
 
+#[cfg(feature = "livekit-calls")]
 /// Запрос входа в подтверждённую встречу из текущего разговора.
 pub(super) struct OpenWorkspaceCall {
     pub address: ConversationAddress, // Адрес экрана, с которого нажали карточку.
@@ -430,8 +431,10 @@ pub(super) struct OpenWorkspaceCall {
     pub meet: Uuid,                   // UUID встречи из карточки.
 }
 
+#[cfg(feature = "livekit-calls")]
 impl EventEmitter<OpenWorkspaceCall> for Conversation {}
 
+#[cfg(feature = "livekit-calls")]
 impl Conversation {
     /// Возвращает адрес для проверки действия, пришедшего из истории.
     pub(super) fn current_address(&self) -> &ConversationAddress {

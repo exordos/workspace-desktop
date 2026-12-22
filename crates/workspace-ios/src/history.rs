@@ -235,6 +235,7 @@ impl MobileHistoryRow {
     fn poll_row(row: &HistoryMessage, own_user: Option<uuid::Uuid>, body: String) -> Self {
         Self {
             id: row.id.to_string(),
+            call_id: None,
             protection: MobileMessageProtection::Plain,
             protection_key_id: None,
             key_request_id: None,

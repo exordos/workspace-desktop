@@ -517,6 +517,7 @@ pub(super) fn join_card(
     )
 }
 
+#[cfg(feature = "livekit-calls")]
 impl Conversation {
     /// Передаёт окну вход только для карточки, которая ещё есть в открытой истории.
     pub(super) fn open_workspace_call(
