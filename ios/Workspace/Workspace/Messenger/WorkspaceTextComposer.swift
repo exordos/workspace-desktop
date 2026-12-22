@@ -19,6 +19,9 @@ struct WorkspaceTextComposer: View {
     var openQuote: ((String) -> Void)? = nil
 
     @State private var isEditing = false
+    @State private var showingStickers = false
+
+    @State private var showingPoll = false
     @State private var showingEmoji = false
     @State private var selection = NSRange(location: 0, length: 0)
     @State private var people: [WorkspaceMentionPerson] = []
@@ -110,6 +113,16 @@ struct WorkspaceTextComposer: View {
                 .clipShape(.rect(topLeadingRadius: Metrics.cornerRadius, topTrailingRadius: Metrics.cornerRadius))
                 .ignoresSafeArea(edges: .bottom)
         }
+        .sheet(isPresented: $showingStickers) {
+            if let source = history?.stickerSource {
+                WorkspaceStickerPicker(source: source)
+            }
+        }
+        .sheet(isPresented: $showingPoll) {
+            if let history {
+                WorkspacePollComposer { question, options in try await history.sendPoll(question, options) }
+            }
+        }
         .sheet(isPresented: $showingEmoji) {
             WorkspaceReactionPicker { emoji in
                 guard !isFieldDisabled, !model.isSubmitting else { return }
@@ -178,6 +191,13 @@ struct WorkspaceTextComposer: View {
 
     @ViewBuilder
     private var normalControls: some View {
+        if history?.supportsPoll == true, history?.editMode == nil {
+            Button { showingPoll = true } label: {
+                Image(systemName: "chart.bar").frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+            }
+            .accessibilityLabel("Create poll")
+            .disabled(model.isSubmitting)
+        }
         if let attachment {
             WorkspaceAttachmentPicker(model: attachment)
                 .padding(.bottom, 2)
@@ -266,6 +286,17 @@ struct WorkspaceTextComposer: View {
         .disabled(isFieldDisabled || model.isSubmitting)
         .accessibilityLabel("Formatting")
         .accessibilityIdentifier("workspace.composer.format")
+
+        if history?.stickerSource != nil {
+            Button { showingStickers = true } label: {
+                Image(systemName: "square.grid.2x2")
+                    .foregroundStyle(WorkspaceColors.secondaryText)
+                    .frame(width: Metrics.sendHitSize, height: Metrics.sendHitSize)
+            }
+            .buttonStyle(.plain)
+            .disabled(isFieldDisabled || model.isSubmitting || !model.draft.isEmpty || history?.editMode != nil)
+            .accessibilityLabel("Stickers")
+        }
 
         Button { showingEmoji = true } label: {
             Image(systemName: "face.smiling")
@@ -516,5 +547,209 @@ private struct WorkspaceComposerEditor: UIViewRepresentable {
         func textViewDidBeginEditing(_ textView: UITextView) { parent.focused = true }
         /// Сообщает о закрытии клавиатуры.
         func textViewDidEndEditing(_ textView: UITextView) { parent.focused = false }
+    }
+}
+
+/// Карточка стикера, полученная из каталога Core.
+struct WorkspaceSticker: Identifiable, Sendable {
+    let id: String
+    let title: String
+    let favorite: Bool
+}
+
+/// Страница каталога с маркером продолжения.
+struct WorkspaceStickerPage: Sendable {
+    let rows: [WorkspaceSticker]
+    let next: String?
+}
+
+/// Команды каталога, привязанные к открытой истории.
+struct WorkspaceStickerSource: Sendable {
+    let route: WorkspaceHistoryRoute
+    let page: @Sendable (String, Bool, String?) async throws -> WorkspaceStickerPage
+    let image: @Sendable (String) async throws -> Data
+    let favorite: @Sendable (String, Bool) async throws -> Void
+    let send: @Sendable (String) async throws -> Void
+}
+
+/// Показывает изображения только после проверки ссылки в Core.
+struct WorkspaceStickerImage: View {
+    let id: String
+    let source: WorkspaceStickerSource
+    @State private var image: UIImage?
+    @State private var failed = false
+    @State private var loadedKey: ImageKey?
+
+    private struct ImageKey: Equatable {
+        let route: WorkspaceHistoryRoute
+        let id: String
+    }
+
+    var body: some View {
+        Group {
+            if loadedKey == ImageKey(route: source.route, id: id), let image {
+                Image(uiImage: image).resizable().scaledToFit()
+            } else if failed {
+                Image(systemName: "photo.badge.exclamationmark")
+                    .foregroundStyle(WorkspaceColors.secondaryText)
+            } else {
+                ProgressView()
+            }
+        }
+        .task(id: ImageKey(route: source.route, id: id)) {
+            loadedKey = nil
+            image = nil
+            failed = false
+            if let bytes = try? await source.image(id), !Task.isCancelled {
+                image = UIImage(data: bytes)
+                loadedKey = ImageKey(route: source.route, id: id)
+            }
+            if !Task.isCancelled { failed = image == nil }
+        }
+    }
+}
+
+/// Выбирает стикер из каталога или избранного и отправляет его в открытую тему.
+private struct WorkspaceStickerPicker: View {
+    let source: WorkspaceStickerSource
+    @Environment(\.dismiss) private var dismiss
+    @State private var query = ""
+    @State private var favorite = false
+    @State private var rows: [WorkspaceSticker] = []
+    @State private var next: String?
+    @State private var failed = false
+    @State private var sending = false
+
+    private struct Filter: Equatable {
+        let query: String
+        let favorite: Bool
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 85))]) {
+                    ForEach(rows) { row in
+                        Button {
+                            guard !sending else { return }
+                            sending = true
+                            Task {
+                                do {
+                                    try await source.send(row.id)
+                                    dismiss()
+                                } catch {
+                                    failed = true
+                                }
+                                sending = false
+                            }
+                        } label: {
+                            WorkspaceStickerImage(id: row.id, source: source)
+                                .frame(width: 80, height: 80)
+                        }
+                        .accessibilityLabel(Text(verbatim: row.title))
+                        .contextMenu {
+                            Button {
+                                Task {
+                                    do {
+                                        try await source.favorite(row.id, !row.favorite)
+                                        await load(marker: nil)
+                                    } catch { failed = true }
+                                }
+                            } label: {
+                                Label(row.favorite ? "Remove from favorites" : "Add to favorites",
+                                      systemImage: row.favorite ? "star.slash" : "star")
+                            }
+                        }
+                        .disabled(sending)
+                    }
+                }
+                if let next {
+                    Button("Load more") { Task { await load(marker: next) } }
+                }
+                if failed {
+                    Button("Try again") { Task { await load(marker: nil) } }
+                }
+            }
+            .searchable(text: $query)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .primaryAction) {
+                    Button { favorite.toggle() } label: {
+                        Image(systemName: favorite ? "star.fill" : "star")
+                    }.accessibilityLabel("Favorites")
+                }
+            }
+            .navigationTitle("Stickers")
+            .task(id: Filter(query: query, favorite: favorite)) { await load(marker: nil) }
+        }
+    }
+
+    /// Загружает страницу и отбрасывает ответ старого поиска.
+    @MainActor private func load(marker: String?) async {
+        let filter = Filter(query: query, favorite: favorite)
+        do {
+            let page = try await source.page(filter.query, filter.favorite, marker)
+            guard !Task.isCancelled, filter == Filter(query: query, favorite: favorite) else { return }
+            rows = marker == nil ? page.rows : rows + page.rows
+            next = page.next
+            failed = false
+        } catch {
+            if !Task.isCancelled { failed = true }
+        }
+    }
+}
+
+/// Читает только отдельную ссылку с UUID каталога.
+func workspaceStickerID(_ text: String) -> String? {
+    let value = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let prefix = "![sticker](urn:sticker:"
+    guard value.lowercased().hasPrefix(prefix), value.hasSuffix(")") else { return nil }
+    let id = String(value.dropFirst(prefix.count).dropLast())
+    guard let uuid = UUID(uuidString: id), uuid.uuidString.lowercased() == id.lowercased() else { return nil }
+    return uuid.uuidString
+}
+
+/// Форма простого опроса в выбранной теме.
+private struct WorkspacePollComposer: View {
+    let send: (String, [String]) async throws -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var question = ""
+    @State private var options = ["", ""]
+    @State private var busy = false
+    @State private var failed = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                TextField("Question", text: $question)
+                ForEach(options.indices, id: \.self) { index in
+                    TextField("Option", text: $options[index])
+                }
+                if options.count < 20 {
+                    Button("Add option") { options.append("") }
+                }
+            }
+            .disabled(busy)
+            .navigationTitle("Create poll")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Send") {
+                        Task {
+                            busy = true
+                            defer { busy = false }
+                            do { try await send(question, options); dismiss() }
+                            catch { failed = true }
+                        }
+                    }
+                    .disabled(busy || question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || options.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count < 2)
+                }
+            }
+            .alert("Couldn’t send poll", isPresented: $failed) { Button("OK", role: .cancel) {} }
+            .interactiveDismissDisabled(busy)
+        }
     }
 }

@@ -176,6 +176,11 @@ struct WorkspaceMessageActionsMenu: View {
                 }
             }
         }
+        if let starred = actions.starred {
+            Button { perform(.init(target: actions.target, action: .star(!starred))) } label: {
+                Label(starred ? "Remove bookmark" : "Bookmark", systemImage: starred ? "bookmark.slash" : "bookmark")
+            }
+        }
         if actions.canCopyLink {
             Button { perform(.init(target: actions.target, action: .copyLink)) } label: {
                 Label("Copy link", systemImage: "link")

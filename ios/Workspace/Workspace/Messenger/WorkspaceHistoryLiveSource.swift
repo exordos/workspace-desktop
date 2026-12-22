@@ -34,6 +34,20 @@ extension WorkspaceHistorySource {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
                 },
+                stickerPage: { query, favorite, marker in
+                    let page = try await history.stickerPage(query: query, favorite: favorite, marker: marker)
+                    return WorkspaceStickerPage(rows: page.rows.map {
+                        WorkspaceSticker(id: $0.id, title: $0.title, favorite: $0.favorite)
+                    }, next: page.next)
+                },
+                stickerImage: { Data(try await history.stickerImage(id: $0)) },
+                favoriteSticker: { try await history.favoriteSticker(id: $0, favorite: $1) },
+                sendSticker: { _ = try await history.sendSticker(id: $0) },
+
+                pollAvailable: { history.pollAvailable() },
+                sendPoll: { question, options in
+                    return try await history.sendPoll(question: question, options: options)
+                },
                 videoCallIDs: { try await history.videoCallIds() },
                 joinVideoCall: { try await history.joinVideoCall(messageId: $0) },
                 startVideoCall: { try await history.startVideoCall() },
@@ -82,6 +96,17 @@ extension WorkspaceHistorySource {
                 },
                 openQuotePosition: { try await history.openQuotePosition(sourceId: $0, quotedId: $1) },
                 reactionParticipantName: { await history.reactionParticipantName(userId: $0) },
+                setStar: { id, value in
+                    do { try await history.setStar(messageId: id, starred: value) }
+                    catch let error as MobileHistoryError { throw WorkspaceMessageActionFailure(mobile: error) }
+                },
+                pollVoters: { id, question, option, marker in
+                    let page = try await history.pollVoters(messageId: id, question: question, option: option, marker: marker)
+                    return (page.ids, page.next)
+                },
+                votePoll: { id, question, option, selected in
+                    try await history.votePoll(messageId: id, question: question, option: option, selected: selected)
+                },
                 toggleReaction: { id, emoji in
                     do {
                         _ = try await history.toggleReaction(messageId: id, emoji: emoji)
@@ -290,6 +315,7 @@ private extension WorkspaceHistoryRow {
             reactions: mobile.reactions.map {
                 .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn, users: $0.users)
             },
+            starred: mobile.starred,
             unread: mobile.unread,
             editable: mobile.editable,
             deletable: mobile.deletable,

@@ -24,6 +24,10 @@ pub struct CalendarEventUpdate {
     ends_at: String,             // Конец в UTC.
     description: Option<String>, // Описание, сохраняемое при редактировании.
     location: Option<String>,    // Место, сохраняемое при редактировании.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participant_uuids: Option<Vec<Uuid>>, // Новый состав встречи.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participants_can_edit: Option<bool>, // Новое право участников.
 }
 
 impl CalendarEventUpdate {
@@ -49,7 +53,43 @@ impl CalendarEventUpdate {
             ends_at,
             description: event.description.clone(),
             location: event.location.clone(),
+            participant_uuids: None,
+            participants_can_edit: None,
         })
+    }
+
+    /// Задаёт полный состав и право участников для изменения организатором.
+    pub fn with_participants(
+        mut self,
+        ids: Vec<Uuid>,
+        can_edit: bool,
+    ) -> Result<Self, CalendarCreateError> {
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        if ids.iter().any(Uuid::is_nil) || unique.len() != ids.len() {
+            return Err(CalendarCreateError::Validation);
+        }
+        self.participant_uuids = Some(ids);
+        self.participants_can_edit = Some(can_edit);
+        Ok(self)
+    }
+
+    /// Формирует тело PUT с составом на верхнем уровне.
+    fn request_body(&self) -> Result<serde_json::Value, CalendarCreateError> {
+        let mut payload =
+            serde_json::to_value(self).map_err(|_| CalendarCreateError::Validation)?;
+        let fields = payload
+            .as_object_mut()
+            .ok_or(CalendarCreateError::Validation)?;
+        let participants = fields.remove("participant_uuids");
+        let can_edit = fields.remove("participants_can_edit");
+        let mut body = serde_json::json!({"payload": payload});
+        if let Some(value) = participants {
+            body["participant_uuids"] = value;
+        }
+        if let Some(value) = can_edit {
+            body["participants_can_edit"] = value;
+        }
+        Ok(body)
     }
 
     /// Проверяет, совпадает ли ответ с отправленным содержимым.
@@ -59,7 +99,27 @@ impl CalendarEventUpdate {
             && utc_key(&event.ends_at) == utc_key(&self.ends_at)
             && event.description == self.description
             && event.location == self.location
+            && self.participant_uuids.as_ref().is_none_or(|ids| {
+                event.participant_ids.as_ref().is_some_and(|actual| {
+                    ids.iter().collect::<std::collections::HashSet<_>>() == actual.iter().collect()
+                })
+            })
+            && self
+                .participants_can_edit
+                .is_none_or(|value| event.participants_can_edit == Some(value))
     }
+}
+
+/// Проверяет, что состав меняет организатор актуального события.
+fn check_participant_update(
+    current: &CalendarEvent,
+    expected: &CalendarEvent,
+    user: Uuid,
+) -> Result<(), CalendarCreateError> {
+    if current.owner_user_id != Some(user) || current != expected {
+        return Err(CalendarCreateError::Conflict);
+    }
+    Ok(())
 }
 
 impl CalendarClient {
@@ -122,15 +182,22 @@ impl CalendarClient {
     ) -> Result<CalendarEvent, CalendarCreateError> {
         self.check_personal_calendar(owner, generation, event.calendar_id)
             .await?;
+        if let Some(ids) = &update.participant_uuids {
+            let current = self
+                .event(owner, generation, event.id)
+                .await?
+                .ok_or(CalendarCreateError::Conflict)?;
+            let user =
+                Uuid::parse_str(&owner.user_id).map_err(|_| CalendarCreateError::Validation)?;
+            check_participant_update(&current, event, user)?;
+            let available = self.calendar_participants(owner, generation).await?;
+            if ids.iter().any(|id| *id == user || !available.contains(id)) {
+                return Err(CalendarCreateError::Validation);
+            }
+        }
+        let body = update.request_body()?;
         let result = self
-            .write_event(
-                owner,
-                generation,
-                event.id,
-                "",
-                false,
-                &serde_json::json!({"payload": update}),
-            )
+            .write_event(owner, generation, event.id, "", false, &body)
             .await;
         let result = result?;
         if result.id != event.id
@@ -246,6 +313,9 @@ mod tests {
         let event = CalendarEvent {
             id: Uuid::from_u128(1),
             calendar_id: Uuid::from_u128(2),
+            owner_user_id: None,
+            participant_ids: None,
+            participants_can_edit: None,
             title: "До".into(),
             starts_at: "2026-01-01T10:00:00Z".into(),
             ends_at: "2026-01-01T11:00:00Z".into(),
@@ -271,5 +341,55 @@ mod tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod participant_update_tests {
+    use super::*;
+
+    /// Отклоняет чужое событие и устаревший снимок организатора.
+    #[test]
+    fn rejects_other_owner_and_stale_event() {
+        let user = Uuid::from_u128(1);
+        let event = CalendarEvent {
+            id: Uuid::from_u128(2),
+            calendar_id: Uuid::from_u128(3),
+            owner_user_id: Some(user),
+            participant_ids: None,
+            participants_can_edit: None,
+            title: "Meeting".into(),
+            starts_at: "2026-12-22T10:00:00Z".into(),
+            ends_at: "2026-12-22T11:00:00Z".into(),
+            description: None,
+            location: None,
+        };
+        assert!(check_participant_update(&event, &event, user).is_ok());
+        assert!(check_participant_update(&event, &event, Uuid::from_u128(4)).is_err());
+        let mut changed = event.clone();
+        changed.title = "Changed".into();
+        assert!(check_participant_update(&changed, &event, user).is_err());
+    }
+
+    /// Проверяет явную очистку состава и отключение права в JSON.
+    #[test]
+    fn serializes_empty_participants_and_false() {
+        let update = CalendarEventUpdate {
+            kind: "event",
+            title: "Meeting".into(),
+            starts_at: "2026-12-22T10:00:00Z".into(),
+            ends_at: "2026-12-22T11:00:00Z".into(),
+            description: None,
+            location: None,
+            participant_uuids: None,
+            participants_can_edit: None,
+        }
+        .with_participants(Vec::new(), false)
+        .unwrap();
+        let json = update.request_body().unwrap();
+        assert!(json["payload"].get("participant_uuids").is_none());
+        assert!(json["payload"].get("participants_can_edit").is_none());
+        assert_eq!(json["participant_uuids"], serde_json::json!([]));
+        assert_eq!(json["participants_can_edit"], false);
     }
 }

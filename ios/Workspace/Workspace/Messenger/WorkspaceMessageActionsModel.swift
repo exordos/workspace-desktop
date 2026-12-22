@@ -70,6 +70,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
         case reaction(emojiID: String, add: Bool)
         case edit
         case delete
+        case star(Bool)
         case copyLink
     }
 
@@ -87,6 +88,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
     let editableText: String?
     var canDelete = false
     var canCopyLink = false
+    var starred: Bool? = nil
 
     /// Определяет действие по подтверждённой реакции текущего пользователя.
     func toggle(_ emoji: WorkspaceMessageReactionEmoji) -> Request? {

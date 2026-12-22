@@ -578,6 +578,7 @@ private struct WorkspaceHistoryContent: View {
                     WorkspaceScreenStatus(state: status)
                 }
                 WorkspaceHistoryTimeline(
+                    stickerSource: model.stickerSource,
                     rows: timelineRows,
                     position: model.firstUnreadPosition,
                     quoteJump: model.quoteJump,
@@ -588,6 +589,8 @@ private struct WorkspaceHistoryContent: View {
                         && model.canRequestOlder
                         && timelineRows.first?.id == model.rows.first?.id,
                     loadOlder: model.loadOlder,
+                    pollVoters: { try await model.pollVoters($0, $1, $2, $3) },
+                    votePoll: { try await model.votePoll($0, $1, $2, $3) },
                     reactionNames: { row, emoji, publish in await model.reactionNames(rowID: row, emojiID: emoji, publish: publish) },
                     actions: model.actions(for:),
                     authorName: { id in
@@ -937,6 +940,7 @@ private struct WorkspaceTopicHistoryHeader: View {
 
 /// Нативная прокрутка отсчитывает смещение от новых сообщений.
 private struct WorkspaceHistoryTimeline: View {
+    let stickerSource: WorkspaceStickerSource?
     let rows: [WorkspaceHistoryRow]
     let position: WorkspaceFirstUnreadPosition?
     let quoteJump: WorkspaceQuoteJump?
@@ -944,6 +948,8 @@ private struct WorkspaceHistoryTimeline: View {
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
     let loadOlder: () -> Void
+    let pollVoters: (String, String, String, String?) async throws -> ([String], String?)
+    let votePoll: (String, String, String, Bool) async throws -> Void
     let reactionNames: (String, String, @MainActor (String, String) -> Void) async -> Void
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let authorName: (String) -> String?
@@ -999,10 +1005,13 @@ private struct WorkspaceHistoryTimeline: View {
                             }
                             WorkspaceHistoryBubble(
                             row: row,
+                            stickerSource: stickerSource,
                             authorName: row.authorID.flatMap(authorName),
                             showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
+                            pollVoters: { question, option, marker in try await pollVoters(row.id, question, option, marker) },
+                            votePoll: { question, option, selected in try await votePoll(row.id, question, option, selected) },
                             reactionNames: { emoji, publish in await reactionNames(row.id, emoji, publish) },
                             pendingActions: pendingActions,
                             perform: perform,
@@ -1295,10 +1304,13 @@ private struct WorkspaceHistoryScrollEdges: ViewModifier {
 /// Пузырь сообщения использует общую типографику и цвета, которые учитывают тему.
 private struct WorkspaceHistoryBubble: View {
     let row: WorkspaceHistoryRow
+    let stickerSource: WorkspaceStickerSource?
     let authorName: String?
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
+    let pollVoters: (String, String, String?) async throws -> ([String], String?)
+    let votePoll: (String, String, Bool) async throws -> Void
     let reactionNames: (String, @MainActor (String, String) -> Void) async -> Void
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
@@ -1544,12 +1556,17 @@ private struct WorkspaceHistoryBubble: View {
                     }
                 }
             }
+        } else if let poll = WorkspacePollPayload(json: row.body) {
+            WorkspacePollView(poll: poll, vote: votePoll, voters: pollVoters)
         } else if let card = row.forwardCard {
             WorkspaceForwardMessage(card: card)
         } else {
             let text = row.renderBody ?? row.quote?.answer ?? row.body
             VStack(alignment: .leading, spacing: 6) {
-                if !text.isEmpty || row.receivedAttachments.isEmpty {
+                if let stickerSource, let id = workspaceStickerID(text) {
+                    WorkspaceStickerImage(id: id, source: stickerSource)
+                        .frame(width: 150, height: 150)
+                } else if !text.isEmpty || row.receivedAttachments.isEmpty {
                     Text(verbatim: text)
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)
@@ -2202,5 +2219,118 @@ private struct WorkspaceQuoteSelectionText: UIViewRepresentable {
         init(_ parent: WorkspaceQuoteSelectionText) { self.parent = parent }
         /// Передаёт диапазон в экран.
         func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
+    }
+}
+
+/// Показывает вопросы и варианты сохранённого опроса.
+private struct WorkspacePollPayload {
+    let questions: [Question]
+    let selected: Set<String>
+    let canInspect: Bool
+    let canVote: Bool
+    struct Question: Decodable { let uuid: String; let text: String; let options: [Option] }
+    struct Option: Decodable { let uuid: String; let text: String }
+    private struct Payload: Decodable {
+        let results_visibility: String?
+        let is_anonymous: Bool?
+        let kind: String
+        let questions: [Question]
+        let multiple_answers: Bool?
+        let allow_revote: Bool?
+        let _poll_state: State?
+    }
+    private struct State: Decodable {
+        let is_closed: Bool?
+        let my_votes: [Vote]?
+    }
+    private struct Vote: Decodable { let option_uuids: [String]? }
+    init?(json: String) {
+        guard let data = json.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              payload.kind == "poll" else { return nil }
+        let state = payload._poll_state
+        let visible = payload.results_visibility == "always"
+            || (payload.results_visibility == "after_vote"
+                && (state?.is_closed == true || !(state?.my_votes ?? []).isEmpty))
+        canInspect = payload.is_anonymous == false && visible
+        questions = payload.questions
+        selected = Set(payload._poll_state?.my_votes?.flatMap { $0.option_uuids ?? [] } ?? [])
+        canVote = payload._poll_state?.is_closed == false && payload.multiple_answers == false
+            && payload.questions.count == 1 && (selected.isEmpty || payload.allow_revote == true)
+    }
+}
+
+/// Отображает доступный текст опроса в истории.
+private struct WorkspacePollView: View {
+    let poll: WorkspacePollPayload
+    let vote: (String, String, Bool) async throws -> Void
+    let voters: (String, String, String?) async throws -> ([String], String?)
+    @State private var showing = false
+    @State private var questionID = ""
+    @State private var optionID = ""
+    @State private var ids: [String] = []
+    @State private var next: String?
+    @State private var failed = false
+    @State private var voteFailed = false
+
+    /// Связывает отображение с командами текущей истории.
+    init(poll: WorkspacePollPayload, vote: @escaping (String, String, Bool) async throws -> Void,
+         voters: @escaping (String, String, String?) async throws -> ([String], String?)) {
+        self.poll = poll
+        self.vote = vote
+        self.voters = voters
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(poll.questions.indices, id: \.self) { index in
+                Text(verbatim: poll.questions[index].text).font(.headline)
+                ForEach(0..<poll.questions[index].options.count, id: \.self) { option in
+                    let question = poll.questions[index]
+                    let answer = question.options[option]
+                    Button {
+                        Task {
+                            do { try await vote(question.uuid, answer.uuid, !poll.selected.contains(answer.uuid)) }
+                            catch { voteFailed = true }
+                        }
+                    } label: {
+                        Label(answer.text, systemImage: poll.selected.contains(answer.uuid) ? "checkmark.circle.fill" : "circle")
+                    }.disabled(!poll.canVote)
+                    if poll.canInspect {
+                        Button("View voters") {
+                            questionID = question.uuid
+                            optionID = answer.uuid
+                            ids = []
+                            next = nil
+                            failed = false
+                            showing = true
+                        }
+                    }
+                }
+            }
+        }
+        .alert("Couldn’t vote", isPresented: $voteFailed) { Button("OK", role: .cancel) {} }
+        .sheet(isPresented: $showing) {
+            NavigationStack {
+                List {
+                    ForEach(ids, id: \.self) { Text(verbatim: $0) }
+                    if failed || next != nil {
+                        Button(failed ? "Try again" : "Load more") { Task { await loadVoters() } }
+                    }
+                }
+                .navigationTitle("View voters")
+                .task { await loadVoters() }
+            }
+        }
+    }
+
+    /// Загружает следующую страницу для выбранного варианта.
+    private func loadVoters() async {
+        do {
+            let page = try await voters(questionID, optionID, next)
+            ids.append(contentsOf: page.0.filter { !ids.contains($0) })
+            next = page.1
+            failed = false
+        } catch { failed = true }
     }
 }

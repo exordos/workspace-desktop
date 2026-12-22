@@ -8,8 +8,8 @@ use workspace_core::{
     auth::{AuthError, IamError},
     context::{OwnerContext, SessionGeneration},
     mail::{
-        Folder, FolderKind, MailClient, MailError, Mailbox, MessagePageMarker, MessageQuery,
-        MessageScope, MessageSummary,
+        Folder, FolderKind, MailClient, MailError, MailImageRef, Mailbox, MessagePageMarker,
+        MessageQuery, MessageScope, MessageSummary,
     },
 };
 
@@ -47,6 +47,16 @@ pub struct MobileMailMessage {
     pub to_addresses: Vec<String>, // Основные получатели письма.
     pub cc_addresses: Vec<String>, // Получатели открытой копии.
     pub body: String,              // Обычный текст, подготовленный Core.
+    pub safe_html: Option<String>, // Документ без сетевых ресурсов.
+    pub image_refs: Vec<MobileMailImageReference>, // Источники изображений в документе.
+}
+
+/// Источник изображения с индексом в подготовленном документе.
+#[derive(uniffi::Record)]
+pub struct MobileMailImageReference {
+    pub index: u32,                 // Индекс в атрибуте workspace-image.
+    pub remote_url: Option<String>, // HTTPS-адрес, требующий согласия.
+    pub inline_urn: Option<String>, // Вложение текущего письма.
 }
 
 /// Причина, по которой экран не смог прочитать почту.
@@ -56,6 +66,9 @@ pub enum MobileMailError {
     Denied,       // Сервис или IAM отклонил доступ.
     Unavailable,  // Сервис, сеть или ответ временно непригодны для чтения.
     NotFound,     // Письмо исчезло или покинуло папку.
+    Uncertain,    // Сервер мог принять запись, требуется сверка.
+    Conflict,     // Редакция изменилась на сервере.
+    Unsupported,  // Форма не может сохранить все части письма.
 }
 
 impl std::fmt::Display for MobileMailError {
@@ -87,6 +100,8 @@ impl From<MailError> for MobileMailError {
             MailError::Auth(error) => error.into(),
             MailError::Unauthorized | MailError::Forbidden => Self::Denied,
             MailError::NotFound => Self::NotFound,
+            MailError::UnknownWrite => Self::Uncertain,
+            MailError::Conflict => Self::Conflict,
             _ => Self::Unavailable,
         }
     }
@@ -273,8 +288,71 @@ pub(super) async fn load_message(
         to_addresses,
         cc_addresses: details.cc_addresses,
         body: details.body,
+        safe_html: details.safe_html,
+        image_refs: details
+            .image_refs
+            .into_iter()
+            .enumerate()
+            .map(|(index, image)| {
+                let (remote_url, inline_urn) = match image {
+                    MailImageRef::Remote(url) => (Some(url), None),
+                    MailImageRef::Inline(urn) => (None, Some(urn)),
+                };
+                MobileMailImageReference {
+                    index: index as u32,
+                    remote_url,
+                    inline_urn,
+                }
+            })
+            .collect(),
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Загружает только растровое вложение, подтверждённое текущим письмом.
+pub(super) async fn load_inline_image(
+    client: MailClient,
+    message: Arc<MobileMailMessageRef>,
+    urn: String,
+) -> Result<Vec<u8>, MobileMailError> {
+    let scope = &message.scope;
+    let details = client
+        .get_message(&scope.session.owner, scope.session.generation, message.id)
+        .await?;
+    if !scope.contains(&details.summary)
+        || !details
+            .image_refs
+            .iter()
+            .any(|image| matches!(image, MailImageRef::Inline(value) if value == &urn))
+    {
+        return Err(MobileMailError::Denied);
+    }
+    let attachment = client
+        .attachment_metadata(&scope.session.owner, scope.session.generation, &urn)
+        .await?;
+    if attachment.size_bytes > 5 * 1024 * 1024
+        || !matches!(
+            attachment.content_type.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+        )
+    {
+        return Err(MobileMailError::Unsupported);
+    }
+    let download = client
+        .download_attachment(&scope.session.owner, scope.session.generation, &attachment)
+        .await?;
+    let bytes = download.bytes();
+    let valid = match attachment.content_type.as_str() {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
+        _ => false,
+    };
+    if !valid {
+        return Err(MobileMailError::Unsupported);
+    }
+    Ok(bytes.to_vec())
+}

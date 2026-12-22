@@ -304,6 +304,39 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// Резервирует отправку до сетевого запроса. Запись переживает перезапуск.
+    pub fn reserve_mail_send(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        let count = connection.execute(
+            "INSERT OR IGNORE INTO mail_send_guards(owner, mailbox, draft) VALUES (?1, ?2, ?3)",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+        )?;
+        Ok(count == 1)
+    }
+
+    /// Удаляет резерв после подтверждённого результата отправки.
+    pub fn finish_mail_send(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<(), StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        connection.execute(
+            "DELETE FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Проверяет незавершённую отправку для списка черновиков.
+    pub fn mail_send_pending(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()], |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Читает сохранённый список чатов этого владельца. Отсутствие записи означает первый запуск.
     pub(crate) fn chat_catalog(
         &self,
@@ -413,7 +446,13 @@ impl Storage {
         connection.pragma_update(None, "foreign_keys", true)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_cursors (
+            "CREATE TABLE IF NOT EXISTS mail_send_guards (
+                owner TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                draft TEXT NOT NULL,
+                PRIMARY KEY (owner, mailbox, draft)
+            );
+            CREATE TABLE IF NOT EXISTS sync_cursors (
                 account_id TEXT NOT NULL,
                 server TEXT NOT NULL,
                 organization_id TEXT NOT NULL,

@@ -17,6 +17,7 @@ struct WorkspaceCalendarScreen: View {
 private struct WorkspaceCalendarDayView: View {
     @Environment(\.locale) private var locale
     @State private var model: WorkspaceCalendarModel
+    @State private var creating = false
 
     init(
         scopeID: WorkspaceSignedInScope.ID, source: WorkspaceCalendarSource,
@@ -39,6 +40,17 @@ private struct WorkspaceCalendarDayView: View {
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .navigationTitle("Calendar")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if model.source.create != nil {
+                Button { creating = true } label: { Image(systemName: "plus") }
+                    .accessibilityLabel("New event")
+            }
+        }
+        .sheet(isPresented: $creating) {
+            WorkspaceCalendarEditor(source: model.source, day: model.day, event: nil) {
+                model.eventSaved()
+            }
+        }
         .navigationDestination(item: Binding(
             get: { model.selection },
             set: { if $0 == nil { model.closeEvent() } }
@@ -156,6 +168,7 @@ private struct WorkspaceCalendarEventView: View {
     @Environment(\.locale) private var locale
     let model: WorkspaceCalendarModel
     let route: WorkspaceCalendarModel.Selection
+    @State private var editing = false
 
     var body: some View {
         let attempt = model.detailAttempt
@@ -170,6 +183,16 @@ private struct WorkspaceCalendarEventView: View {
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .navigationTitle("Calendar")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if case let .ready(event) = model.eventState, event.update != nil {
+                Button("Edit") { editing = true }
+                    .sheet(isPresented: $editing) {
+                        WorkspaceCalendarEditor(source: model.source, day: model.day, event: event) {
+                            model.eventSaved()
+                        }
+                    }
+            }
+        }
         .task(id: attempt) { await model.loadEvent(route, attempt: attempt) }
         .accessibilityIdentifier("workspace.calendar.event")
     }
@@ -241,4 +264,162 @@ private func workspaceCalendarTime(
         time: .shortened, locale: locale, calendar: calendar, timeZone: calendar.timeZone
     )
     return Text("\(event.startsAt.formatted(style)) – \(event.endsAt.formatted(style))")
+}
+
+/// Редактирует личное событие и сохраняет идентификатор попытки при обрыве связи.
+private struct WorkspaceCalendarEditor: View {
+    let source: WorkspaceCalendarSource
+    let event: WorkspaceCalendarEvent?
+    let saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var calendars: [MobileWritableCalendar] = []
+    @State private var calendarID = ""
+    @State private var participants: [WorkspaceCalendarParticipant] = []
+    @State private var selectedParticipants: Set<String> = []
+    @State private var canEdit = false
+    @State private var participantFailure = false
+    @State private var participantSearch = ""
+    @State private var title = ""
+    @State private var start: Date
+    @State private var end: Date
+    @State private var attemptID = UUID().uuidString
+    @State private var uncertain = false
+    @State private var busy = false
+    @State private var failed = false
+
+    init(source: WorkspaceCalendarSource, day: Date, event: WorkspaceCalendarEvent?, saved: @escaping () -> Void) {
+        self.source = source
+        self.event = event
+        self.saved = saved
+        _title = State(initialValue: event?.title ?? "")
+        _start = State(initialValue: event?.startsAt ?? day)
+        _end = State(initialValue: event?.endsAt ?? day.addingTimeInterval(3600))
+        _calendarID = State(initialValue: event?.calendarID ?? "")
+        _selectedParticipants = State(initialValue: Set(event?.participants ?? []))
+        _canEdit = State(initialValue: event?.canEdit ?? false)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if event == nil {
+                    Picker("Calendar", selection: $calendarID) {
+                        ForEach(calendars, id: \.id) { calendar in Text(calendar.name).tag(calendar.id) }
+                    }
+                }
+                TextField("Event title", text: $title)
+                DatePicker("Starts", selection: $start)
+                DatePicker("Ends", selection: $end)
+                if event == nil || event?.updateParticipants != nil {
+                    Section("Participants") {
+                        TextField("Search participants", text: $participantSearch)
+                        ForEach(participants.filter {
+                            participantSearch.isEmpty || $0.name.localizedCaseInsensitiveContains(participantSearch)
+                        }) { participant in
+                            Button {
+                                if selectedParticipants.contains(participant.id) {
+                                    selectedParticipants.remove(participant.id)
+                                } else {
+                                    selectedParticipants.insert(participant.id)
+                                }
+                            } label: {
+                                HStack {
+                                    Text(verbatim: participant.name)
+                                    Spacer()
+                                    if selectedParticipants.contains(participant.id) { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                        ForEach(selectedParticipants.filter { id in !participants.contains(where: { $0.id.caseInsensitiveCompare(id) == .orderedSame }) }.sorted(), id: \.self) { id in
+                            Button {
+                                selectedParticipants.remove(id)
+                            } label: {
+                                HStack {
+                                    Text(verbatim: id)
+                                    Spacer()
+                                    Image(systemName: "xmark")
+                                }
+                            }
+                        }
+                        if participantFailure {
+                            Button("Try again") { Task { await loadParticipants() } }
+                        }
+                        if !selectedParticipants.isEmpty || event?.updateParticipants != nil {
+                            Toggle("Participants can edit", isOn: $canEdit)
+                        }
+                    }
+                }
+                if failed {
+                    Text(uncertain ? "Check the event before retrying." : "Couldn’t save event.")
+                }
+            }
+            .disabled(busy || uncertain)
+            .navigationTitle(event == nil ? "New event" : "Edit event")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        if uncertain { saved() }
+                        dismiss()
+                    }.disabled(busy)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(uncertain ? "Check again" : "Save") { Task { await save() } }
+                        .disabled(busy || title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || calendarID.isEmpty || end <= start || (uncertain && event != nil))
+                }
+            }
+            .interactiveDismissDisabled(busy || uncertain)
+            .task {
+                if event == nil, let writable = source.writable {
+                    do {
+                        let rows = try await writable()
+                        guard !Task.isCancelled else { return }
+                        calendars = rows
+                        calendarID = calendars.first(where: { $0.primary })?.id ?? calendars.first?.id ?? ""
+                    } catch {
+                        if !Task.isCancelled { failed = true }
+                    }
+                }
+                guard !Task.isCancelled, event == nil || event?.updateParticipants != nil else { return }
+                await loadParticipants()
+            }
+        }
+    }
+
+    /// Загружает участников текущего проекта для выбора в новой встрече.
+    @MainActor private func loadParticipants() async {
+        guard let load = source.participants else { return }
+        participantFailure = false
+        do {
+            let rows = try await load()
+            guard !Task.isCancelled else { return }
+            participants = rows
+        } catch {
+            if !Task.isCancelled { participantFailure = true }
+        }
+    }
+
+    /// Сверяет прежнюю попытку создания и обновляет день после подтверждения.
+    private func save() async {
+        guard !busy else { return }
+        busy = true
+        failed = false
+        defer { busy = false }
+        do {
+            if let update = event?.updateParticipants {
+                try await update(title, start, end, selectedParticipants.sorted(), canEdit)
+            } else if let update = event?.update {
+                try await update(title, start, end)
+            } else if let create = source.create {
+                try await create(attemptID, calendarID, title, start, end, uncertain,
+                                 selectedParticipants.sorted(), canEdit)
+            } else { return }
+            dismiss()
+            saved()
+        } catch {
+            failed = true
+            if (error as? MobileCalendarError) == .UnknownOutcome { uncertain = true }
+        }
+    }
 }

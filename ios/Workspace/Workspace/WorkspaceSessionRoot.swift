@@ -65,6 +65,9 @@ struct WorkspaceSessionRoot: View {
             chatSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             historySource: { .live(auth: auth, owner: owner, route: $0) },
             mentionSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
+            markedSource: .init(load: { _, marker in
+                try await auth.loadMobileMentions(owner: owner, generation: scope.id.generation, unread: false, marked: true, marker: marker)
+            }),
             draftsSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             folderSource: .live(auth: auth, owner: owner, generation: scope.id.generation),
             mailSource: .live(auth: auth, owner: owner, generation: scope.id.generation),

@@ -157,6 +157,7 @@ struct WorkspaceSignedInContent: View {
     let chatSource: WorkspaceChatListSource
     let historySource: (WorkspaceHistoryRoute) -> WorkspaceHistorySource
     var mentionSource: WorkspaceMentionsSource?
+    var markedSource: WorkspaceMentionsSource?
     var draftsSource: WorkspaceDraftsSource?
     var folderSource: WorkspaceFolderChannelSource?
     var mailSource: WorkspaceMailSource?
@@ -272,6 +273,13 @@ private struct WorkspaceSignedInCatalog: View {
                         }
                     }
                 }
+                if content.markedSource != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NavigationLink(value: WorkspaceMarkedDestination()) {
+                            Label("Bookmarked messages", systemImage: "bookmark")
+                        }
+                    }
+                }
                 if content.mentionSource != nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink(value: WorkspaceMentionsDestination()) {
@@ -283,6 +291,11 @@ private struct WorkspaceSignedInCatalog: View {
             .navigationDestination(for: WorkspaceDraftsDestination.self) { _ in
                 if let source = content.draftsSource {
                     WorkspaceDraftsScreen(scopeID: scopeID, source: source, folders: folders)
+                }
+            }
+            .navigationDestination(for: WorkspaceMarkedDestination.self) { _ in
+                if let source = content.markedSource {
+                    WorkspaceMentionsScreen(scopeID: scopeID, source: source, folders: folders, marked: true)
                 }
             }
             .navigationDestination(for: WorkspaceMentionsDestination.self) { _ in

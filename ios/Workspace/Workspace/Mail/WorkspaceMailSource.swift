@@ -4,6 +4,7 @@ import Foundation
 struct WorkspaceMailSource: Sendable {
     let scopeID: WorkspaceSignedInScope.ID
     let loadInbox: @Sendable () async throws -> WorkspaceMailInbox
+    var compose: WorkspaceMailComposeSource? = nil
 }
 
 /// Ядро отличает отсутствие настройки от настроенного, но пустого ящика.
@@ -37,6 +38,16 @@ struct WorkspaceMailDetail: Sendable {
     let to: [String]
     let cc: [String]
     let body: String?
+    var safeHTML: String? = nil
+    var imageRefs: [WorkspaceMailImageReference] = []
+    var loadRemoteImage: (@Sendable (String) async -> Data?)? = nil
+}
+
+/// Ссылка на картинку из очищенного документа письма.
+struct WorkspaceMailImageReference: Sendable {
+    let index: UInt32
+    let remoteURL: String?
+    let inlinePng: (@Sendable () async -> Data?)?
 }
 
 /// Причины, которые меняют доступность повторной попытки.
@@ -52,7 +63,7 @@ extension WorkspaceMailSource {
     static func live(auth: MobileAuth, owner: OwnerContext, generation: UInt64) -> Self {
         let reader = WorkspaceLiveMailReader(auth: auth, owner: owner, generation: generation)
         let scopeID = WorkspaceSignedInScope(context: owner, generation: generation, projectName: nil).id
-        return Self(scopeID: scopeID) { try await reader.loadInbox() }
+        return Self(scopeID: scopeID, loadInbox: { try await reader.loadInbox() }, compose: .live(auth: auth, owner: owner, generation: generation))
     }
 }
 
@@ -90,7 +101,24 @@ private struct WorkspaceLiveMailReader: Sendable {
                 date: mailDate(item.row),
                 to: item.toAddresses,
                 cc: item.ccAddresses,
-                body: item.body
+                body: item.body,
+                safeHTML: item.safeHtml,
+                imageRefs: item.imageRefs.map { reference in
+                    let inline: (@Sendable () async -> Data?)?
+                    if let urn = reference.inlineUrn {
+                        inline = {
+                            guard let bytes = try? await auth.loadMailInlineImage(
+                                owner: owner, generation: generation, message: message, urn: urn
+                            ) else { return nil }
+                            return Data(bytes)
+                        }
+                    } else {
+                        inline = nil
+                    }
+                    return WorkspaceMailImageReference(
+                        index: reference.index, remoteURL: reference.remoteUrl, inlinePng: inline
+                    )
+                }
             )
         } catch {
             throw mapError(error)
@@ -131,7 +159,142 @@ private struct WorkspaceLiveMailReader: Sendable {
         case .Denied: .denied
         case .StaleSession: .staleSession
         case .NotFound: .notFound
-        case .Unavailable, nil: .unavailable
+        case .Unavailable, .Uncertain, .Conflict, .Unsupported, nil: .unavailable
         }
     }
+}
+
+/// Команды почты одного входа для формы и списка исходящих.
+struct WorkspaceMailComposeSource: Sendable {
+    let senders: @Sendable () async throws -> [WorkspaceMailSender]
+    let save: @Sendable (String, String, WorkspaceMailForm, WorkspaceMailForm?) async throws -> Void
+    let send: @Sendable (String, String, WorkspaceMailForm) async throws -> Void
+    let outgoing: @Sendable (String) async throws -> WorkspaceOutgoingPage
+    let copy: @Sendable (String, String) async throws -> WorkspaceMailForm
+    let drafts: @Sendable (String) async throws -> WorkspaceDraftPage
+    let pending: @Sendable (String, String) async throws -> Bool
+}
+
+/// Адрес подключённого отправителя.
+struct WorkspaceMailSender: Identifiable, Sendable {
+    let id: String
+    let address: String
+}
+
+/// Текстовые поля формы, которые сверяются с сохранённым черновиком.
+struct WorkspaceMailForm: Equatable, Sendable {
+    var to: [String] = []
+    var cc: [String] = []
+    var bcc: [String] = []
+    var subject = ""
+    var body = ""
+
+    /// Преобразует поля в тип общей почтовой границы.
+    var native: MobileMailFields {
+        MobileMailFields(to: to, cc: cc, bcc: bcc, subject: subject, body: body)
+    }
+
+    /// Возвращает редакцию, полученную от сервера.
+    init(_ fields: MobileMailFields) {
+        to = fields.to
+        cc = fields.cc
+        bcc = fields.bcc
+        subject = fields.subject
+        body = fields.body
+    }
+
+    init() {}
+}
+
+/// Строка исходящих конкретного отправителя.
+struct WorkspaceOutgoingRow: Identifiable, Sendable {
+    let id: String
+    let subject: String
+    let recipients: [String]
+    let failed: Bool
+}
+
+/// Страница исходящих с продолжением исходного запроса.
+struct WorkspaceOutgoingPage: Sendable {
+    let rows: [WorkspaceOutgoingRow]
+    let next: (@Sendable () async throws -> WorkspaceOutgoingPage)?
+}
+
+extension WorkspaceMailComposeSource {
+    /// Передаёт операции в Core с владельцем текущего входа.
+    static func live(auth: MobileAuth, owner: OwnerContext, generation: UInt64) -> Self {
+        let reader = WorkspaceLiveMailCompose(auth: auth, owner: owner, generation: generation)
+        return Self(
+            senders: { try await reader.senders() },
+            save: { mailbox, id, form, expected in
+                _ = try await auth.saveMailDraft(owner: owner, generation: generation, mailbox: mailbox,
+                                             id: id, fields: form.native, expected: expected?.native)
+            },
+            send: { mailbox, id, form in
+                try await auth.sendMailDraft(owner: owner, generation: generation, mailbox: mailbox,
+                                             id: id, fields: form.native)
+            },
+            outgoing: { try await reader.outgoing($0, cursor: nil) },
+            copy: { mailbox, id in
+                WorkspaceMailForm(try await auth.failedMailCopy(owner: owner, generation: generation,
+                                                                 mailbox: mailbox, id: id))
+            },
+            drafts: { try await reader.drafts($0, cursor: nil) },
+            pending: { mailbox, id in
+                try await auth.mailSendPending(owner: owner, generation: generation, mailbox: mailbox, id: id)
+            }
+        )
+    }
+}
+
+/// Преобразует страницы исходящих и хранит параметры входа.
+private struct WorkspaceLiveMailCompose: Sendable {
+    let auth: MobileAuth
+    let owner: OwnerContext
+    let generation: UInt64
+
+    func senders() async throws -> [WorkspaceMailSender] {
+        try await auth.mailSenders(owner: owner, generation: generation).map {
+            WorkspaceMailSender(id: $0.id, address: $0.address)
+        }
+    }
+
+    /// Читает страницу черновиков с сохранением исходного UUID.
+    func drafts(_ mailbox: String, cursor: MobileDraftCursor?) async throws -> WorkspaceDraftPage {
+        let page = try await auth.mailDrafts(owner: owner, generation: generation, mailbox: mailbox, cursor: cursor)
+        let next: (@Sendable () async throws -> WorkspaceDraftPage)?
+        if let cursor = page.next {
+            next = { try await drafts(mailbox, cursor: cursor) }
+        } else {
+            next = nil
+        }
+        return WorkspaceDraftPage(rows: page.rows.map {
+            WorkspaceSavedDraft(id: $0.id, form: WorkspaceMailForm($0.fields))
+        }, next: next)
+    }
+
+    func outgoing(_ mailbox: String, cursor: MobileOutgoingCursor?) async throws -> WorkspaceOutgoingPage {
+        let page = try await auth.mailOutgoing(owner: owner, generation: generation, mailbox: mailbox, cursor: cursor)
+        let next: (@Sendable () async throws -> WorkspaceOutgoingPage)?
+        if let cursor = page.next {
+            next = { try await outgoing(mailbox, cursor: cursor) }
+        } else {
+            next = nil
+        }
+        return WorkspaceOutgoingPage(rows: page.rows.map {
+            WorkspaceOutgoingRow(id: $0.id, subject: $0.subject, recipients: $0.recipients, failed: $0.failed)
+        }, next: next)
+    }
+}
+
+/// Черновик для повторного открытия в исходном ящике.
+struct WorkspaceSavedDraft: Identifiable, Sendable {
+    let id: String
+    let form: WorkspaceMailForm
+}
+
+/// Страница серверных черновиков.
+struct WorkspaceDraftPage: Sendable {
+    let rows: [WorkspaceSavedDraft]
+    let next: (@Sendable () async throws -> WorkspaceDraftPage)?
 }

@@ -87,6 +87,7 @@
 		1565AAB5460A453BAE7E01F2 /* WorkspaceCallVideoToggleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */; };
 		86E2CC1ECBC44B72922C55A1 /* WorkspaceNotificationRouteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */; };
 		9733F6035D184D21A537DAB5 /* WorkspaceMailSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */; };
+		ACF130F7C4E145BAA1873602 /* WorkspaceMailRemoteImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */; };
 		09669644CCB3420388917E78 /* WorkspaceMailModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */; };
 		9A06730C9894482DBBB3AF3B /* WorkspaceMailScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */; };
 		BE7F05B8D4CA4067A98706C8 /* WorkspaceMailFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */; };
@@ -191,6 +192,7 @@
 		626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceCallVideoToggleTests.swift; sourceTree = "<group>"; };
 		CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceNotificationRouteTests.swift; sourceTree = "<group>"; };
 		DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailSource.swift; sourceTree = "<group>"; };
+		ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailRemoteImages.swift; sourceTree = "<group>"; };
 		DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailModel.swift; sourceTree = "<group>"; };
 		7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailScreen.swift; sourceTree = "<group>"; };
 		5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailFixture.swift; sourceTree = "<group>"; };
@@ -413,6 +415,7 @@
 			isa = PBXGroup;
 			children = (
 				DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */,
+				ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */,
 				DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */,
 				7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */,
 				5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */,
@@ -634,6 +637,7 @@
 				1E24CAB4462B5708BB1EE8BD /* WorkspaceCalendarScreen.swift in Sources */,
 				A00373B324E753F890C22B27 /* WorkspaceCalendarFixture.swift in Sources */,
 				9733F6035D184D21A537DAB5 /* WorkspaceMailSource.swift in Sources */,
+				ACF130F7C4E145BAA1873602 /* WorkspaceMailRemoteImages.swift in Sources */,
 				09669644CCB3420388917E78 /* WorkspaceMailModel.swift in Sources */,
 				9A06730C9894482DBBB3AF3B /* WorkspaceMailScreen.swift in Sources */,
 				BE7F05B8D4CA4067A98706C8 /* WorkspaceMailFixture.swift in Sources */,

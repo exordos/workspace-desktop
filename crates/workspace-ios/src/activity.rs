@@ -63,6 +63,7 @@ impl MobileAuth {
         owner: OwnerContext,
         generation: u64,
         unread: bool,
+        marked: bool,
         marker: Option<String>,
     ) -> Result<MobileMentionPage, MobileMentionError> {
         let marker = marker
@@ -80,7 +81,9 @@ impl MobileAuth {
                 .build()
                 .map_err(|_| MobileMentionError::Unavailable)?;
             runtime.block_on(async move {
-                let filter = if unread {
+                let filter = if marked {
+                    ActivityMessageFilter::Marked
+                } else if unread {
                     ActivityMessageFilter::UnreadMentions
                 } else {
                     ActivityMessageFilter::Mentions

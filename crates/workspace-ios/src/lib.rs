@@ -17,6 +17,7 @@ mod login;
 #[cfg(test)]
 mod login_storage;
 mod mail;
+mod mail_compose;
 mod mobile_auth;
 mod organization;
 mod own_profile;
@@ -57,6 +58,10 @@ pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};
 pub use mail::{
     MobileMailCursor, MobileMailError, MobileMailInbox, MobileMailMessage, MobileMailMessageRef,
     MobileMailPage, MobileMailRow,
+};
+pub use mail_compose::{
+    MobileDraftCursor, MobileDraftPage, MobileMailDraft, MobileMailFields, MobileMailSender,
+    MobileOutgoingCursor, MobileOutgoingMail, MobileOutgoingPage,
 };
 pub use mobile_auth::MobileAuth;
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};

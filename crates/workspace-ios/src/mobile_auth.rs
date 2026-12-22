@@ -513,6 +513,155 @@ impl MobileAuth {
         self.run_mail(&session, move |client| mail::load_message(client, message))
             .await
     }
+    /// Читает встроенное растровое вложение из подтверждённого письма.
+    pub async fn load_mail_inline_image(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        message: Arc<MobileMailMessageRef>,
+        urn: String,
+    ) -> Result<Vec<u8>, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        message.scope.validate(&session)?;
+        self.run_mail(&session, move |client| mail::load_inline_image(client, message, urn)).await
+    }
+
+}
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Возвращает доступные для отправки ящики.
+    pub async fn mail_senders(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Vec<crate::MobileMailSender>, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                let boxes = client
+                    .list_mailboxes(&session.owner, session.generation)
+                    .await?;
+                Ok(boxes
+                    .into_iter()
+                    .filter(|m| m.can_send())
+                    .filter_map(|m| {
+                        Some(crate::MobileMailSender {
+                            id: m.id.to_string(),
+                            address: m.address?,
+                        })
+                    })
+                    .collect())
+            }
+        })
+        .await
+    }
+
+    /// Сохраняет форму в выбранном ящике с проверкой прежней редакции.
+    pub async fn save_mail_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+        fields: crate::MobileMailFields,
+        expected: Option<crate::MobileMailFields>,
+    ) -> Result<crate::MobileMailDraft, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_compose::save(client, session, mailbox, id, fields, expected)
+        })
+        .await
+    }
+
+    /// Отправляет сохранённую редакцию с тем же UUID.
+    pub async fn send_mail_draft(&self, owner: OwnerContext, generation: u64, mailbox: String, id: String, fields: crate::MobileMailFields) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        let storage = self.cache_reset.as_ref().and_then(|(_, storage)| storage.upgrade()).ok_or(MobileMailError::Unavailable)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                if storage.mail_send_pending(&session.owner, mailbox, id).map_err(|_| MobileMailError::Unavailable)? {
+                    return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                }
+                crate::mail_compose::send(client, session, mailbox, id, fields, &storage).await
+            }
+        }).await
+    }
+
+    /// Проверяет незавершённую отправку перед открытием черновика.
+    pub fn mail_send_pending(&self, owner: OwnerContext, generation: u64, mailbox: String, id: String) -> Result<bool, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        let storage = self.cache_reset.as_ref().and_then(|(_, storage)| storage.upgrade()).ok_or(MobileMailError::Unavailable)?;
+        self.with_mail_session(&session, |_| storage.mail_send_pending(&session.owner, mailbox, id))?
+            .map_err(|_| MobileMailError::Unavailable)
+    }
+
+    /// Читает сохранённые черновики выбранного ящика.
+    pub async fn mail_drafts(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        cursor: Option<Arc<crate::MobileDraftCursor>>,
+    ) -> Result<crate::MobileDraftPage, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        if let Some(cursor) = &cursor {
+            cursor.validate(&session, mailbox)?;
+        }
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_compose::drafts(client, session, mailbox, cursor)
+        })
+        .await
+    }
+
+    /// Проверяет письмо с ошибкой перед созданием новой копии.
+    pub async fn failed_mail_copy(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+    ) -> Result<crate::MobileMailFields, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_compose::failed_copy(client, session, mailbox, id)
+        })
+        .await
+    }
+
+    /// Читает исходящие выбранного ящика.
+    pub async fn mail_outgoing(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        cursor: Option<Arc<crate::MobileOutgoingCursor>>,
+    ) -> Result<crate::MobileOutgoingPage, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        if let Some(cursor) = &cursor {
+            cursor.validate(&session)?;
+        }
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_compose::outgoing(client, session, mailbox, cursor)
+        })
+        .await
+    }
 }
 
 impl MobileAuth {
@@ -584,6 +733,119 @@ impl MobileAuth {
 
 #[uniffi::export]
 impl MobileAuth {
+    /// Возвращает доступные личные календари текущего входа.
+    pub async fn writable_calendars(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Vec<calendar::MobileWritableCalendar>, MobileCalendarError> {
+        let session = self.calendar_session(owner, generation);
+        let request = session.clone();
+        self.run_calendar(&session, move |client| calendar::writable(client, request))
+            .await
+    }
+
+    /// Читает UUID участников, которых можно пригласить в текущем проекте.
+    pub async fn calendar_participants(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Vec<String>, MobileCalendarError> {
+        let session = self.calendar_session(owner, generation);
+        let request = session.clone();
+        self.run_calendar(&session, move |client| async move {
+            Ok(client
+                .calendar_participants(&request.owner, request.generation)
+                .await?
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect())
+        })
+        .await
+    }
+
+    /// Создаёт событие или сверяет предыдущую попытку с тем же UUID.
+    pub async fn create_calendar_event(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        id: String,
+        calendar_id: String,
+        title: String,
+        start: String,
+        end: String,
+        retry: bool,
+        participants: Vec<String>,
+        can_edit: bool,
+    ) -> Result<MobileCalendarEvent, MobileCalendarError> {
+        let session = self.calendar_session(owner, generation);
+        let request = session.clone();
+        self.run_calendar(&session, move |client| {
+            calendar::create(
+                client,
+                request,
+                id,
+                calendar_id,
+                title,
+                start,
+                end,
+                retry,
+                participants,
+                can_edit,
+            )
+        })
+        .await
+    }
+
+    /// Изменяет событие по ссылке из текущего расписания.
+    pub async fn update_calendar_event(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        event: Arc<MobileCalendarEventRef>,
+        expected: MobileCalendarEvent,
+        title: String,
+        start: String,
+        end: String,
+    ) -> Result<MobileCalendarEvent, MobileCalendarError> {
+        let session = self.calendar_session(owner, generation);
+        event.validate(&session)?;
+        self.run_calendar(&session, move |client| {
+            calendar::update(client, event, expected, title, start, end, None, false)
+        })
+        .await
+    }
+
+    /// Изменяет состав встречи после проверки ссылки текущего организатора.
+    pub async fn update_calendar_participants(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        event: Arc<MobileCalendarEventRef>,
+        expected: MobileCalendarEvent,
+        title: String,
+        start: String,
+        end: String,
+        participants: Vec<String>,
+        can_edit: bool,
+    ) -> Result<MobileCalendarEvent, MobileCalendarError> {
+        let session = self.calendar_session(owner, generation);
+        event.validate(&session)?;
+        self.run_calendar(&session, move |client| {
+            calendar::update(
+                client,
+                event,
+                expected,
+                title,
+                start,
+                end,
+                Some(participants),
+                can_edit,
+            )
+        })
+        .await
+    }
+
     /// Читает расписание выбранного входа в полуоткрытом UTC окне.
     pub async fn load_calendar_day(
         &self,

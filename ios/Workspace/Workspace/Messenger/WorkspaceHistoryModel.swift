@@ -81,6 +81,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     var authorID: String? = nil
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
+    var starred: Bool? = nil
     var unread = false
     var editable = false
     var deletable = false
@@ -104,7 +105,8 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
             allowsReactions: enabled,
             editableText: enabled && editable ? body : nil,
             canDelete: enabled && deletable,
-            canCopyLink: enabled && copyLink
+            canCopyLink: enabled && copyLink,
+            starred: enabled ? starred : nil
         )
     }
 }
@@ -149,6 +151,13 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
+    var stickerPage: (@Sendable (String, Bool, String?) async throws -> WorkspaceStickerPage)? = nil
+    var stickerImage: (@Sendable (String) async throws -> Data)? = nil
+    var favoriteSticker: (@Sendable (String, Bool) async throws -> Void)? = nil
+    var sendSticker: (@Sendable (String) async throws -> Void)? = nil
+
+    var pollAvailable: (@Sendable () -> Bool)? = nil
+    var sendPoll: (@Sendable (String, [String]) async throws -> String)? = nil
     var videoCallIDs: (@Sendable () async throws -> [String])? = nil
     var joinVideoCall: (@Sendable (String) async throws -> String)? = nil
     var startVideoCall: (@Sendable () async throws -> String)? = nil
@@ -166,6 +175,9 @@ struct WorkspaceHistorySubscription: Sendable {
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
     var openQuotePosition: (@Sendable (String, String) async throws -> String?)? = nil
     var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
+    var setStar: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
+    var pollVoters: @Sendable (String, String, String, String?) async throws -> ([String], String?) = { _, _, _, _ in throw WorkspaceMessageActionFailure.unavailable }
+    var votePoll: @Sendable (String, String, String, Bool) async throws -> Void = { _, _, _, _ in throw WorkspaceMessageActionFailure.unavailable }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -257,6 +269,13 @@ final class WorkspaceHistoryModel {
     }
     private let source: WorkspaceHistorySource
     @ObservationIgnored private var currentObservation: UUID?
+    var stickerSource: WorkspaceStickerSource? {
+        guard status == .ready, !protectedAvailable, let subscription,
+              let page = subscription.stickerPage, let image = subscription.stickerImage,
+              let send = subscription.sendSticker, let favorite = subscription.favoriteSticker else { return nil }
+        return WorkspaceStickerSource(route: route, page: page, image: image, favorite: favorite, send: send)
+    }
+
     @ObservationIgnored private var subscription: WorkspaceHistorySubscription?
 
     private(set) var attempt = UUID()
@@ -289,6 +308,14 @@ final class WorkspaceHistoryModel {
         let people = try await load()
         guard status == .ready, !protectedAvailable else { throw WorkspaceTextComposerFailure.unavailable }
         return people
+    }
+
+    var supportsPoll: Bool { status == .ready && subscription?.pollAvailable?() == true }
+
+    /// Отправляет опрос в текущую тему.
+    func sendPoll(_ question: String, _ options: [String]) async throws {
+        guard supportsPoll, let send = subscription?.sendPoll else { throw WorkspaceMessageActionFailure.unavailable }
+        _ = try await send(question, options)
     }
 
     var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
@@ -549,6 +576,18 @@ final class WorkspaceHistoryModel {
     func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
     /// Читает имена только для полного состава текущей реакции активной истории.
+    /// Читает голосовавших из текущей истории.
+    func pollVoters(_ row: String, _ question: String, _ option: String, _ marker: String?) async throws -> ([String], String?) {
+        guard status == .ready, let subscription else { throw WorkspaceMessageActionFailure.unavailable }
+        return try await subscription.pollVoters(row, question, option, marker)
+    }
+
+    /// Отправляет выбор только из текущего окна истории.
+    func votePoll(_ row: String, _ question: String, _ option: String, _ selected: Bool) async throws {
+        guard status == .ready, let subscription else { throw WorkspaceMessageActionFailure.unavailable }
+        try await subscription.votePoll(row, question, option, selected)
+    }
+
     func reactionNames(rowID: String, emojiID: String, publish: @MainActor (String, String) -> Void) async {
         guard let observation = currentObservation, accepts(observation), let subscription else { return }
         func currentUsers() -> [String]? {
@@ -808,6 +847,15 @@ final class WorkspaceHistoryModel {
               let actions = actions(for: row) else { return }
 
         switch request.action {
+        case let .star(value):
+            guard actions.starred != nil, !pendingActions.contains(request) else { return }
+            pendingActions.insert(request)
+            defer { if accepts(observation) { pendingActions.remove(request) } }
+            do {
+                try await subscription.setStar(row.id, value)
+            } catch {
+                if accepts(observation) { actionFailure = .failed }
+            }
         case .copyLink:
             return // Буфер меняет экран после проверки его видимости.
         case .delete:

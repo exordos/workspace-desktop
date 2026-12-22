@@ -127,6 +127,7 @@ pub struct MessagePageMarker {
     owner: OwnerContext,           // Аккаунт Workspace, которому принадлежит результат.
     generation: SessionGeneration, // Вход, в котором началась выборка.
     query: MessageQuery,           // Область и фильтры исходной выборки.
+    outgoing: bool,                // Продолжение списка исходящих.
 }
 
 /// Одна страница писем в порядке сервера и необязательное продолжение.
@@ -173,6 +174,16 @@ pub struct MessageDetails {
     pub bcc_addresses: Vec<String>, // Получатели скрытой копии, если их вернул сервер.
     pub reply_to_id: Option<Uuid>, // Исходное письмо Workspace, если есть связь.
     pub body: String,              // Обычный текст или текст, извлечённый из HTML.
+    pub has_html: bool,            // Письмо содержит HTML-часть.
+    pub safe_html: Option<String>, // Подготовленный документ без внешних ресурсов.
+    pub image_refs: Vec<MailImageRef>, // Изображения, найденные в подготовленном документе.
+}
+
+/// Источник изображения для локальной подстановки в очищенный документ.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MailImageRef {
+    Inline(String), // URN вложения этого письма.
+    Remote(String), // HTTPS-адрес, требующий разрешения пользователя.
 }
 
 /// Причины, по которым почта не смогла прочитать данные или завершить команду.
@@ -334,10 +345,52 @@ impl MailClient {
         limit: NonZeroU32,
         marker: Option<&MessagePageMarker>,
     ) -> Result<MessagePage, MailError> {
+        self.list_messages_filtered(owner, generation, query, limit, marker, false)
+            .await
+    }
+
+    /// Читает только письма в очереди или с ошибкой выбранного ящика.
+    pub async fn list_outgoing_messages(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        mailbox: Uuid,
+        limit: NonZeroU32,
+        marker: Option<&MessagePageMarker>,
+    ) -> Result<MessagePage, MailError> {
+        let query = MessageQuery {
+            scope: MessageScope::Mailbox(mailbox),
+            read: None,
+            starred: None,
+        };
+        self.list_messages_filtered(owner, generation, query, limit, marker, true)
+            .await
+    }
+
+    /// Проверяет область и тип выборки при продолжении страницы.
+    async fn list_messages_filtered(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        query: MessageQuery,
+        limit: NonZeroU32,
+        marker: Option<&MessagePageMarker>,
+        outgoing: bool,
+    ) -> Result<MessagePage, MailError> {
         let mut parameters = query.parameters();
+        if outgoing {
+            parameters.push((
+                "q",
+                "delivery_status = \"queued\" OR delivery_status = \"failed\"".to_owned(),
+            ));
+        }
         parameters.push(("page_limit", limit.to_string()));
         if let Some(marker) = marker {
-            if &marker.owner != owner || marker.generation != generation || marker.query != query {
+            if &marker.owner != owner
+                || marker.generation != generation
+                || marker.query != query
+                || marker.outgoing != outgoing
+            {
                 return Err(MailError::InvalidPageMarker);
             }
             parameters.push(("page_marker", marker.id.to_string()));
@@ -352,7 +405,13 @@ impl MailClient {
                     .into_iter()
                     .map(|row| {
                         let message = row.into_summary(owner)?;
-                        if !query.matches(&message) {
+                        if !query.matches(&message)
+                            || (outgoing
+                                && !matches!(
+                                    message.delivery_status,
+                                    DeliveryStatus::Queued | DeliveryStatus::Failed
+                                ))
+                        {
                             return Err(MailError::InvalidResponse);
                         }
                         Ok(message)
@@ -369,6 +428,7 @@ impl MailClient {
                     owner: owner.clone(),
                     generation,
                     query,
+                    outgoing,
                 });
                 Ok(MessagePage { messages, next })
             },

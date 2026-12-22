@@ -3,13 +3,16 @@ import SwiftUI
 /// Ключ системного перехода к упоминаниям.
 struct WorkspaceMentionsDestination: Hashable {}
 
+/// Переход к личным закладкам.
+struct WorkspaceMarkedDestination: Hashable {}
+
 /// Загрузка страниц привязана к владельцу и поколению текущего экрана.
 struct WorkspaceMentionsSource: Sendable {
     let load: @Sendable (Bool, String?) async throws -> MobileMentionPage
 
     static func live(auth: MobileAuth, owner: OwnerContext, generation: UInt64) -> Self {
         Self(load: { unread, marker in
-            try await auth.loadMobileMentions(owner: owner, generation: generation, unread: unread, marker: marker)
+            try await auth.loadMobileMentions(owner: owner, generation: generation, unread: unread, marked: false, marker: marker)
         })
     }
 }
@@ -19,6 +22,7 @@ struct WorkspaceMentionsScreen: View {
     let scopeID: WorkspaceSignedInScope.ID
     let source: WorkspaceMentionsSource
     let folders: WorkspaceFolderChannelModel
+    var marked = false
     @State private var unread = false
     @State private var rows: [MobileMention] = []
     @State private var next: String?
@@ -29,18 +33,20 @@ struct WorkspaceMentionsScreen: View {
 
     var body: some View {
         VStack {
+            if !marked {
             Picker("Mentions", selection: $unread) {
                 Text("All").tag(false)
                 Text("Unread").tag(true)
             }
             .pickerStyle(.segmented)
             .padding()
+            }
             if rows.isEmpty && loading {
                 WorkspaceScreenStatus(state: .loading(title: String(localized: "Loading mentions")))
             } else if rows.isEmpty && failed {
                 WorkspaceScreenStatus(state: .error(title: String(localized: "Couldn’t load mentions"), message: nil, retryTitle: String(localized: "Try again"), retry: { attempt = UUID() }))
             } else if rows.isEmpty {
-                WorkspaceScreenStatus(state: .empty(title: String(localized: "No mentions"), message: nil))
+                WorkspaceScreenStatus(state: .empty(title: marked ? String(localized: "No bookmarks") : String(localized: "No mentions"), message: nil))
             } else {
                 List {
                     ForEach(rows, id: \.id) { row in
@@ -63,7 +69,7 @@ struct WorkspaceMentionsScreen: View {
                 .listStyle(.plain)
             }
         }
-        .navigationTitle("Mentions")
+        .navigationTitle(marked ? Text("Bookmarked messages") : Text("Mentions"))
         .task(id: "\(unread)-\(attempt)") {
             rows = []
             next = nil

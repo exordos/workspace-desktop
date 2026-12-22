@@ -223,6 +223,28 @@ impl MessageDetailsRow {
             return Err(MailError::InvalidResponse);
         }
         self.summary.check(owner)?;
+        let has_html = self.summary.payload.as_ref().is_some_and(|payload| {
+            let BodyPayload::Multipart { parts, .. } = payload;
+            parts
+                .iter()
+                .any(|part| matches!(part, BodyPart::Html { .. }))
+        });
+        let document = self.summary.payload.as_ref().and_then(|payload| {
+            let BodyPayload::Multipart {
+                parts,
+                inline_images,
+            } = payload;
+            parts.iter().find_map(|part| match part {
+                BodyPart::Html { content } => super::body::safe_mail_document(
+                    content,
+                    inline_images,
+                    &self.summary.attachment_urns,
+                ),
+                _ => None,
+            })
+        });
+        let (safe_html, image_refs) =
+            document.map_or((None, Vec::new()), |(html, images)| (Some(html), images));
         let body = self
             .summary
             .payload
@@ -236,6 +258,9 @@ impl MessageDetailsRow {
             bcc_addresses: self.bcc_addresses,
             reply_to_id: self.reply_to_uuid,
             body,
+            has_html,
+            safe_html,
+            image_refs,
         })
     }
 }
@@ -244,7 +269,11 @@ impl MessageDetailsRow {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub(super) enum BodyPayload {
-    Multipart { parts: Vec<BodyPart> }, // Текст и его HTML-вариант, если они доступны.
+    Multipart {
+        parts: Vec<BodyPart>, // Текст и HTML письма.
+        #[serde(default)]
+        inline_images: serde_json::Value, // Необязательная карта CID.
+    },
 }
 
 /// Один из доступных вариантов письма. Неизвестный вид можно пропустить.
@@ -264,7 +293,7 @@ pub(super) enum BodyPart {
 impl BodyPayload {
     /// Собирает части черновика отдельно, чтобы повторно сохранить текст и HTML.
     pub(super) fn into_parts(self) -> (String, Option<String>) {
-        let Self::Multipart { parts } = self;
+        let Self::Multipart { parts, .. } = self;
         let mut text = Vec::new();
         let mut html = Vec::new();
         for part in parts {
@@ -279,7 +308,7 @@ impl BodyPayload {
 
     /// Находит непустую текстовую часть или первый пригодный HTML-вариант.
     fn preferred_part(self) -> Option<BodyPart> {
-        let Self::Multipart { parts } = self;
+        let Self::Multipart { parts, .. } = self;
         let mut html = None;
         for part in parts {
             match part {

@@ -30,7 +30,7 @@ final class WorkspaceCalendarModel {
 
     let calendar: Calendar
     private let scopeID: WorkspaceSignedInScope.ID
-    private let source: WorkspaceCalendarSource
+    let source: WorkspaceCalendarSource
     private static let log = Logger(subsystem: "com.exordos.workspace", category: "Calendar")
 
     @ObservationIgnored private var dayOperation: UUID?
@@ -66,6 +66,11 @@ final class WorkspaceCalendarModel {
     /// Повторяет загрузку выбранного дня после временной ошибки.
     func retryDay() {
         guard case .failed = dayState else { return }
+        restartDay()
+    }
+
+    /// Обновляет повестку после сохранения события.
+    func eventSaved() {
         restartDay()
     }
 

@@ -1,6 +1,12 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Some images couldn’t be loaded": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Некоторые изображения не удалось загрузить" } } }
+    },
+    "Load external images": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Загрузить внешние изображения" } } }
+    },
     "Close the code block in the earlier reply before sending.": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Закройте блок кода в предыдущем ответе перед отправкой." } } }
     },
@@ -523,6 +529,141 @@
     },
     "Vertical list": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вертикальный список" } } }
+    },
+    "Add to favorites": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Добавить в избранное" } } }
+    },
+    "Bookmark": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "В закладки" } } }
+    },
+    "Bookmarked messages": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Закладки" } } }
+    },
+    "Check again": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Проверить снова" } } }
+    },
+    "Check the event before retrying.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Проверьте событие перед повтором." } } }
+    },
+    "Couldn’t save event.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить событие." } } }
+    },
+    "Couldn’t vote": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось проголосовать" } } }
+    },
+    "Edit event": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Редактировать событие" } } }
+    },
+    "Ends": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Конец" } } }
+    },
+    "Event title": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Название события" } } }
+    },
+    "Favorites": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Избранное" } } }
+    },
+    "Load more": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Загрузить ещё" } } }
+    },
+    "New event": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Новое событие" } } }
+    },
+    "No bookmarks": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Нет закладок" } } }
+    },
+    "Remove bookmark": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Убрать из закладок" } } }
+    },
+    "Remove from favorites": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Убрать из избранного" } } }
+    },
+    "Starts": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Начало" } } }
+    },
+    "Stickers": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Стикеры" } } }
+    },
+    "View voters": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Голосовавшие" } } }
+    },
+    "This message can’t be copied as text.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Это письмо нельзя скопировать как текст." } } }
+    },
+    "The message contains formatting or attachments.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Письмо содержит форматирование или вложения." } } }
+    },
+    "Outbox": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Исходящие" } } }
+    },
+    "Sender": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отправитель" } } }
+    },
+    "Delivery failed": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ошибка доставки" } } }
+    },
+    "Queued": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "В очереди" } } }
+    },
+    "Copy to draft": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копировать в черновик" } } }
+    },
+    "Drafts": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Черновики" } } }
+    },
+    "New message": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Новое письмо" } } }
+    },
+    "Subject": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Тема" } } }
+    },
+    "To": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Кому" } } }
+    },
+    "Cc": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Копия" } } }
+    },
+    "Bcc": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Скрытая копия" } } }
+    },
+    "Save draft": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Сохранить черновик" } } }
+    },
+    "Send": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Отправить" } } }
+    },
+    "The original message may have been delivered. Check before sending a copy.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Исходное письмо могло быть доставлено. Проверьте перед отправкой копии." } } }
+    },
+    "Delivery is unconfirmed. Check Outbox before sending again.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Доставка не подтверждена. Проверьте исходящие перед повторной отправкой." } } }
+    },
+    "Couldn’t save or send mail.": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось сохранить или отправить письмо." } } }
+    },
+    "Participants": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участники" } } }
+    },
+    "Search participants": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Поиск участников" } } }
+    },
+    "Participants can edit": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участники могут редактировать" } } }
+    },
+    "Couldn’t send poll": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось отправить опрос" } } }
+    },
+    "Add option": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Добавить вариант" } } }
+    },
+    "Option": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вариант" } } }
+    },
+    "Question": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вопрос" } } }
+    },
+    "Create poll": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Создать опрос" } } }
     }
   },
   "version": "1.0"

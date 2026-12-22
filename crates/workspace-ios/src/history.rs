@@ -11,6 +11,7 @@ pub(crate) mod protected_chat;
 mod reading;
 mod received_attachments;
 mod replies;
+pub mod stickers;
 
 use std::{
     collections::HashSet,
@@ -217,6 +218,7 @@ pub struct MobileHistoryRow {
     pub unread: bool, // Непрочитанная строка в формате, который Core может отметить.
     pub editable: bool, // Ядро подтвердило, что этот текст можно предложить для правки.
     pub deletable: bool, // Для подтверждённой строки можно предложить удаление.
+    pub starred: Option<bool>, // Личная отметка, None если сервер не сообщил состояние.
     pub copy_link: bool, // Для обычной нативной строки доступна постоянная ссылка.
     pub forward_topic: Option<String>, // Тема оригинала, если Core поддерживает пересылку его тела.
     pub forward_author: Option<String>, // UUID автора для поиска подписи при пересылке.
@@ -228,6 +230,40 @@ pub struct MobileHistoryRow {
 }
 
 impl MobileHistoryRow {
+    /// Создаёт строку опроса без действий редактирования текста.
+    fn poll_row(row: &HistoryMessage, own_user: Option<uuid::Uuid>, body: String) -> Self {
+        Self {
+            id: row.id.to_string(),
+            protection: MobileMessageProtection::Plain,
+            protection_key_id: None,
+            key_request_id: None,
+            protection_topic_id: None,
+            body,
+            render_body: None,
+            sent_at: row.metadata.created_at.as_str().to_owned(),
+            delivery: MobileHistoryDelivery::Confirmed,
+            direction: if own_user.is_some() && row.metadata.author_id == own_user {
+                MobileHistoryDirection::Outgoing
+            } else {
+                MobileHistoryDirection::Incoming
+            },
+            reactions: Vec::new(),
+            received_attachments: Vec::new(),
+            unread: false,
+            editable: false,
+            deletable: false,
+            starred: None,
+            copy_link: false,
+            forward_topic: None,
+            forward_author: None,
+            forward_card: None,
+            reply_topic: None,
+            quote: None,
+            quote_blocks: None,
+            updated_at: None,
+        }
+    }
+
     /// Преобразует серверное сообщение в видимую строку обычного текста.
     fn confirmed(row: &HistoryMessage, address: &Address) -> Option<Self> {
         let own_user = address.owner.user_id.parse().ok();
@@ -297,7 +333,11 @@ impl MobileHistoryRow {
                     Some(row.topic_id.to_string()),
                 )
             }
-            _ => return None,
+            workspace_core::storage::MessageBody::Poll(payload) => {
+                // Передаём исходное состояние опроса для отдельного отображения.
+                let body = serde_json::to_string(payload).ok()?;
+                return Some(Self::poll_row(row, own_user, body));
+            }
         };
         // Защищённое тело показываем только в строке. Обычные действия могут сохранить его копию.
         if protection != MobileMessageProtection::Plain {
@@ -321,6 +361,7 @@ impl MobileHistoryRow {
                 unread: false,
                 editable: false,
                 deletable: false,
+                starred: None,
                 copy_link: false,
                 forward_topic: None,
                 forward_author: None,
@@ -369,6 +410,8 @@ impl MobileHistoryRow {
             unread: row.read == Some(false) && row.read_eligible(),
             editable: is_plain_edit_candidate(&address.owner, row),
             deletable: history_delete_target(&address.owner, address.scope, row).is_some(),
+            starred: (row.metadata.native_source != Some(false))
+                .then_some(row.starred.unwrap_or(false)),
             copy_link: row.metadata.native_source != Some(false)
                 && workspace_core::messenger::references::message_permalink(&address.owner, row.id)
                     .is_some(),
@@ -618,6 +661,7 @@ struct Reader {
 /// Подписка экрана на историю конкретного владельца, поколения и чата.
 #[derive(uniffi::Object)]
 pub struct MobileHistorySubscription {
+    prepared_poll: AsyncMutex<Option<workspace_core::messenger::send::PreparedPoll>>, // Снимок для безопасного повтора.
     video_settings: Arc<tokio::sync::OnceCell<workspace_core::messenger::calls::JitsiSettings>>, // Настройки Jitsi текущего окна.
     auth: Auth,                // Подтверждает актуальность снимка перед передачей.
     address: Arc<Address>,     // Неизменный адрес этой подписки.
@@ -809,6 +853,7 @@ impl MobileHistorySubscription {
             })
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
         Ok(Self {
+            prepared_poll: AsyncMutex::new(None),
             video_settings: Arc::new(tokio::sync::OnceCell::new()),
             auth: auth.clone(),
             address,
@@ -1434,6 +1479,85 @@ impl MobileHistorySubscription {
     }
 
     /// Фиксирует текст для проверенной темы. Возвращает публичный UUID после записи Core.
+    /// Проверяет разрешение текущего окна на создание опроса.
+    pub fn poll_available(&self) -> bool {
+        self.address.confirmed(&self.auth, || ()).is_some()
+            && self.address.visible(&self.auth)
+            && self
+                .composer
+                .lock()
+                .unwrap()
+                .target
+                .as_ref()
+                .is_some_and(|target| target.poll_allowed())
+    }
+
+    /// Отправляет простой опрос с сохранением UUID при повторе.
+    pub async fn send_poll(
+        &self,
+        question: String,
+        options: Vec<String>,
+    ) -> Result<String, MobileHistoryError> {
+        self.address
+            .confirmed(&self.auth, || ())
+            .ok_or(MobileHistoryError::SessionUnavailable)?;
+        if !self.address.visible(&self.auth) {
+            return Err(MobileHistoryError::ConversationUnavailable);
+        }
+        let scope = self.address.scope;
+        let topic = scope.topic_id.ok_or(MobileHistoryError::InvalidMessage)?;
+        let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+        let mut saved = self.prepared_poll.lock().await;
+        if saved
+            .as_ref()
+            .is_some_and(|poll| !poll.matches_form(&question, &labels))
+        {
+            return Err(MobileHistoryError::QueueWriteFailed);
+        }
+        if saved.is_none() {
+            *saved = Some(
+                workspace_core::messenger::send::PreparedPoll::simple(
+                    self.address.owner.clone(),
+                    self.address.generation,
+                    scope.stream_id,
+                    topic,
+                    &question,
+                    &labels,
+                )
+                .ok_or(MobileHistoryError::InvalidMessage)?,
+            );
+        }
+        let poll = saved.as_ref().ok_or(MobileHistoryError::InvalidMessage)?;
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        // Снимок остаётся в подписке до подтверждения сервера.
+        let executor = self
+            .services
+            .read_executor
+            .as_ref()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let services = self.services.clone();
+        let poll = poll.clone();
+        let result = executor
+            .spawn(async move {
+                services
+                    .source
+                    .post_prepared_poll(&services.sync, &owner, generation, &poll)
+                    .await
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
+        if let Err(error) = result {
+            if !matches!(error, workspace_core::messenger::send::SendError::Unknown) {
+                *saved = None;
+            }
+            return Err(MobileHistoryError::QueueWriteFailed);
+        }
+        *saved = None;
+        self.foreground.send_replace(());
+        Ok(result.unwrap().id.to_string())
+    }
+
     pub async fn send_text(&self, markdown: String) -> Result<String, MobileHistoryError> {
         if markdown.trim().is_empty() {
             return Err(MobileHistoryError::InvalidMessage);
@@ -1486,6 +1610,42 @@ impl MobileHistorySubscription {
     }
 
     /// Переключает реакцию владельца на подтверждённую строку этого окна.
+    /// Загружает страницу голосовавших, если сервер разрешает просмотр.
+    pub async fn poll_voters(
+        &self,
+        message_id: String,
+        question: String,
+        option: String,
+        marker: Option<String>,
+    ) -> Result<message_actions::MobilePollVoters, MobileHistoryError> {
+        self.request_message_action(&message_id, |reply| MessageAction::PollVoters {
+            message_id: message_id.clone(),
+            question,
+            option,
+            marker,
+            reply,
+        })
+        .await
+    }
+
+    /// Передаёт выбор варианта открытого опроса в Core.
+    pub async fn vote_poll(
+        &self,
+        message_id: String,
+        question: String,
+        option: String,
+        selected: bool,
+    ) -> Result<(), MobileHistoryError> {
+        self.request_message_action(&message_id, |reply| MessageAction::VotePoll {
+            message_id: message_id.clone(),
+            question,
+            option,
+            selected,
+            reply,
+        })
+        .await
+    }
+
     pub async fn toggle_reaction(
         &self,
         message_id: String,
@@ -1494,6 +1654,20 @@ impl MobileHistorySubscription {
         self.request_message_action(&message_id, |reply| MessageAction::ToggleReaction {
             message_id: message_id.clone(),
             emoji,
+            reply,
+        })
+        .await
+    }
+
+    /// Меняет личную отметку подтверждённого сообщения.
+    pub async fn set_star(
+        &self,
+        message_id: String,
+        starred: bool,
+    ) -> Result<(), MobileHistoryError> {
+        self.request_message_action(&message_id, |reply| MessageAction::SetStar {
+            message_id: message_id.clone(),
+            starred,
             reply,
         })
         .await
@@ -1949,6 +2123,7 @@ impl Worker {
                                 }
                                 SyncChange::HistoryMessageChanged { message_id }
                                 | SyncChange::HistoryMessageReactionsChanged { message_id }
+                                | SyncChange::HistoryMessageStarChanged { message_id, .. }
                                     if self.updates.borrow().rows.iter().any(|row| row.id == message_id.to_string()) =>
                                 {
                                     self.refresh(status, availability);
@@ -2354,6 +2529,7 @@ impl Worker {
                 unread: false,
                 editable: false,
                 deletable: false,
+                starred: None,
                 copy_link: false,
                 forward_topic: None,
                 forward_author: None,

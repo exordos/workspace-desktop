@@ -177,6 +177,11 @@ pub struct CurrentPlainSendTarget {
 }
 
 impl CurrentPlainSendTarget {
+    /// Проверяет, разрешено ли создание опроса в точной теме.
+    pub fn poll_allowed(&self) -> bool {
+        self.target.poll_allowed()
+    }
+
     /// Сообщает, поддерживает ли точная тема внутренние цитаты Workspace.
     pub fn supports_reply(&self) -> bool {
         !self.target.literal_markers_allowed()
