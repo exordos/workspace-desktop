@@ -2293,19 +2293,27 @@ fn message_row(
             .map(|(index, reference)| (index, media_album::reference_ratio(reference)))
             .collect()
     };
-    // Ограниченную рамку применяем только к единственному фото, не к видео или плитке альбома.
-    let single_image = if let [item] = media.as_slice() {
-        if let Some((_, layout)) = protected_album {
-            layout
-                .album_file(item.0)
-                .is_some_and(|(_, kind)| kind == workspace_core::storage::media::MediaKind::Image)
-        } else {
-            row.media.get(item.0).is_some_and(|reference| {
-                reference.kind == workspace_core::storage::media::MediaKind::Image
-            })
+    let measured_ratio = match (media.as_slice(), extras.media) {
+        ([(position, None)], Some(cards)) => {
+            if let Some((text, layout)) = protected_album {
+                layout.album_file(*position).and_then(|(file, _)| {
+                    let key = AttachmentKey {
+                        message: id,
+                        file,
+                        position: *position,
+                    };
+                    cards.protected_ratio(&ProtectedAttachment::direct(key, text.clone()))
+                })
+            } else {
+                let key = AttachmentKey {
+                    message: id,
+                    file: row.media[*position].file_id,
+                    position: *position,
+                };
+                cards.inline_ratio(key)
+            }
         }
-    } else {
-        false
+        _ => None,
     };
     let (rows, index) = history;
     let mut text_layout = None;
@@ -2774,8 +2782,8 @@ fn message_row(
     } else if let Some(cards) = extras.media.filter(|_| !media.is_empty()) {
         let corners =
             bubble.media_corners(row.ends_group, content.is_some() || accessory.is_some());
-        let (album, photo_width) =
-            media_album::render(&media, corners, single_image, |position, tile| {
+        let (album, media_width) =
+            media_album::render(&media, corners, measured_ratio, |position, tile| {
                 let app = extras
                     .app
                     .as_deref_mut()
@@ -2810,7 +2818,7 @@ fn message_row(
                     )
                 }
             });
-        let preferred_width = photo_width.map(|width| {
+        let preferred_width = media_width.map(|width| {
             let has_file_footer = match protected_album {
                 Some((_, layout)) => layout.has_file_footer(),
                 None => row

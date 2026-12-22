@@ -1,5 +1,7 @@
+import AVFoundation
 import Darwin
 import Foundation
+import ImageIO
 import Observation
 import os
 import UniformTypeIdentifiers
@@ -44,14 +46,19 @@ final class WorkspaceStagedAttachment: Identifiable, Sendable {
     let filename: String
     let contentType: String
     let byteCount: UInt64
+    let dimensions: MobileAttachmentDimensions?
     let fileURL: URL
     private let directory: URL
     private let removed = OSAllocatedUnfairLock(initialState: false)
 
-    fileprivate init(filename: String, contentType: String, byteCount: UInt64, fileURL: URL, directory: URL) {
+    fileprivate init(
+        filename: String, contentType: String, byteCount: UInt64,
+        dimensions: MobileAttachmentDimensions?, fileURL: URL, directory: URL
+    ) {
         self.filename = filename
         self.contentType = contentType
         self.byteCount = byteCount
+        self.dimensions = dimensions
         self.fileURL = fileURL
         self.directory = directory
     }
@@ -72,14 +79,39 @@ final class WorkspaceStagedAttachment: Identifiable, Sendable {
 
 /// Координирует чтение с провайдером Files и копирует обычные файлы ограниченными блоками.
 struct WorkspaceAttachmentStager: Sendable {
+    private struct Copy {
+        let fileURL: URL
+        let directory: URL
+        let byteCount: UInt64
+    }
+
     let directory: URL
 
     init(directory: URL = FileManager.default.temporaryDirectory) {
         self.directory = directory
     }
 
-    /// Копирует выбранный файл из Files с проверкой размера.
-    func stage(_ source: URL, policy: WorkspaceAttachmentPolicy) throws -> WorkspaceStagedAttachment {
+    /// Готовит приватную копию и читает размеры именно тех байтов, которые будут отправлены.
+    func stage(_ source: URL, policy: WorkspaceAttachmentPolicy) async throws -> WorkspaceStagedAttachment {
+        let copy = try copySelected(source, policy: policy)
+        do {
+            let filename = source.lastPathComponent
+            let fileExtension = source.pathExtension
+            let mime = UTType(filenameExtension: fileExtension)?.preferredMIMEType ?? "application/octet-stream"
+            let dimensions = await Self.mediaDimensions(at: copy.fileURL, mime: mime)
+            try Task.checkCancellation()
+            return WorkspaceStagedAttachment(
+                filename: filename, contentType: mime, byteCount: copy.byteCount,
+                dimensions: dimensions, fileURL: copy.fileURL, directory: copy.directory
+            )
+        } catch {
+            try? FileManager.default.removeItem(at: copy.directory)
+            throw error
+        }
+    }
+
+    /// Копирует содержимое, пока у приложения открыт доступ через провайдера Files.
+    private func copySelected(_ source: URL, policy: WorkspaceAttachmentPolicy) throws -> Copy {
         guard source.isFileURL, !source.lastPathComponent.isEmpty else {
             throw WorkspaceAttachmentDraftFailure.unsupported
         }
@@ -95,25 +127,24 @@ struct WorkspaceAttachmentStager: Sendable {
             throw WorkspaceAttachmentDraftFailure.unsupported
         }
         // Для локального файла URL может быть доступен и без отдельного разрешения.
-        var result: Result<WorkspaceStagedAttachment, Error>?
+        var result: Result<Copy, Error>?
         var coordinatorError: NSError?
         let coordinator = NSFileCoordinator()
         coordinator.coordinate(readingItemAt: source, options: [], error: &coordinatorError) { coordinatedURL in
             result = Result {
-                try copy(coordinatedURL, filename: source.lastPathComponent, policy: policy)
+                try copy(coordinatedURL, policy: policy)
             }
         }
         guard coordinatorError == nil, let result else {
+            if case let .success(copy)? = result {
+                try? FileManager.default.removeItem(at: copy.directory)
+            }
             throw WorkspaceAttachmentDraftFailure.unreadable
         }
         return try result.get()
     }
 
-    private func copy(
-        _ source: URL,
-        filename: String,
-        policy: WorkspaceAttachmentPolicy
-    ) throws -> WorkspaceStagedAttachment {
+    private func copy(_ source: URL, policy: WorkspaceAttachmentPolicy) throws -> Copy {
         try Task.checkCancellation()
         // Не читать символьные ссылки и не блокироваться на специальных файлах.
         let inputDescriptor = source.withUnsafeFileSystemRepresentation { path in
@@ -165,16 +196,37 @@ struct WorkspaceAttachmentStager: Sendable {
         }
         try Task.checkCancellation()
 
-        let fileExtension = (filename as NSString).pathExtension
-        let mime = UTType(filenameExtension: fileExtension)?.preferredMIMEType ?? "application/octet-stream"
         complete = true
-        return WorkspaceStagedAttachment(
-            filename: filename,
-            contentType: mime,
-            byteCount: byteCount,
-            fileURL: destination,
-            directory: stagingDirectory
-        )
+        return Copy(fileURL: destination, directory: stagingDirectory, byteCount: byteCount)
+    }
+
+    /// Читает заголовок фото или свойства видеодорожки с учётом ориентации.
+    private static func mediaDimensions(at url: URL, mime: String) async -> MobileAttachmentDimensions? {
+        if mime.hasPrefix("image/") {
+            guard let image = CGImageSourceCreateWithURL(url as CFURL, nil),
+                  let properties = CGImageSourceCopyPropertiesAtIndex(image, 0, nil) as? [String: Any],
+                  let width = properties[kCGImagePropertyPixelWidth as String] as? UInt32,
+                  let height = properties[kCGImagePropertyPixelHeight as String] as? UInt32,
+                  width > 0, height > 0 else { return nil }
+            let orientation = properties[kCGImagePropertyOrientation as String] as? UInt32 ?? 1
+            // При повороте на 90° или 270° стороны отображаемого фото меняются местами.
+            if (5...8).contains(orientation) {
+                return .init(width: height, height: width)
+            }
+            return .init(width: width, height: height)
+        }
+        guard mime.hasPrefix("video/") else { return nil }
+        let asset = AVURLAsset(url: url, options: [
+            AVURLAssetOverrideMIMETypeKey: mime,
+            AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
+        ])
+        guard let track = try? await asset.loadTracks(withMediaType: .video).first,
+              let (size, transform) = try? await track.load(.naturalSize, .preferredTransform) else { return nil }
+        let displayed = CGRect(origin: .zero, size: size).applying(transform).size
+        guard let width = UInt32(exactly: displayed.width.rounded()),
+              let height = UInt32(exactly: displayed.height.rounded()),
+              width > 0, height > 0 else { return nil }
+        return .init(width: width, height: height)
     }
 
     private func makeStagingDirectory() throws -> URL {
@@ -231,7 +283,7 @@ final class WorkspaceAttachmentDraftModel {
     init(
         route: WorkspaceHistoryRoute,
         policy: WorkspaceAttachmentPolicy,
-        stage: @escaping Stage = { try WorkspaceAttachmentStager().stage($0, policy: $1) }
+        stage: @escaping Stage = { try await WorkspaceAttachmentStager().stage($0, policy: $1) }
     ) {
         self.route = route
         self.policy = policy

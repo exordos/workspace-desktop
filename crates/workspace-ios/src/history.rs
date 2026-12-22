@@ -51,8 +51,8 @@ use crate::{folders::topic_visible, login::OwnerContext};
 
 use attachments::AttachmentTransfer;
 pub use attachments::{
-    MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
-    MobileAttachmentUploadStatus, mobile_attachment_max_bytes,
+    MobileAttachmentDimensions, MobileAttachmentError, MobileAttachmentUpload,
+    MobileAttachmentUploadSnapshot, MobileAttachmentUploadStatus, mobile_attachment_max_bytes,
 };
 pub use drafts::{MobileTextDraft, MobileTextDraftVersion};
 pub use forward::{MobileForwardCard, MobileForwardChat, MobileForwardTopic};

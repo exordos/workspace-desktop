@@ -94,7 +94,8 @@ extension WorkspaceHistorySource {
                     do {
                         upload = try history.startAttachmentUpload(
                             filePath: staged.fileURL.path, filename: staged.filename,
-                            contentType: staged.contentType, byteCount: staged.byteCount
+                            contentType: staged.contentType, byteCount: staged.byteCount,
+                            dimensions: staged.dimensions
                         )
                     } catch let error as MobileAttachmentError {
                         throw WorkspaceAttachmentDraftFailure(mobile: error)

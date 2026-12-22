@@ -106,6 +106,7 @@ pub(super) fn quote_image_key(message: Uuid, media: &[MediaReference]) -> Option
 /// Задаёт квадратное кадрирование и одинаковое скругление миниатюры цитаты.
 pub(super) fn quote_image_tile() -> Tile {
     Tile {
+        measure: false,
         ratio: 1.,
         crop: true,
         corners: Corners::all(PANEL_RADIUS),
@@ -142,7 +143,8 @@ enum Photo {
 /// Декодированный кадр живёт отдельно от временного файла и остаётся отзываемым.
 #[derive(Clone)]
 struct ProtectedPicture {
-    image: Arc<RenderImage>, // Пиксели для одного защищённого места в окне.
+    measured_ratio: Option<f32>, // Пропорции до обрезки, доступны вместе с допуском кадра.
+    image: Arc<RenderImage>,     // Пиксели для одного защищённого места в окне.
     permit: ProtectedPreviewPermit, // Core проверяет файл, сообщения, ключи и поколение входа.
 }
 
@@ -624,6 +626,7 @@ impl Cards {
                 inline::Frame {
                     kind,
                     tile: Tile {
+                        measure: false,
                         ratio,
                         crop: true,
                         corners: gpui::Corners {
@@ -739,6 +742,16 @@ impl Cards {
     pub(super) fn shows_inline(&self, reference: &MediaReference) -> bool {
         (self.inline_load.is_some() || self.visual_fixture)
             && matches!(reference.kind, MediaKind::Image | MediaKind::Video)
+    }
+
+    /// Возвращает уже измеренные пропорции обычного кадра.
+    pub(super) fn inline_ratio(&self, key: AttachmentKey) -> Option<f32> {
+        self.inline_thumbs.measured_ratio(key)
+    }
+
+    /// Возвращает пропорции кадра, пока разрешён показ исходного вложения.
+    pub(super) fn protected_ratio(&self, source: &ProtectedAttachment) -> Option<f32> {
+        self.protected_thumbs.measured_ratio(source)
     }
 
     /// Проверяет допуск открытой истории на защищённые кадры.
@@ -869,7 +882,9 @@ impl Cards {
             && source.with_current(|| ()).is_some()
         {
             let address = source.card_address();
-            let thumbnail = self.protected_thumbs.render(&source, kind, tile, load, app);
+            let thumbnail =
+                self.protected_thumbs
+                    .render(&source, kind, tile, load, self.target.clone(), app);
             let card = match tile {
                 Some(tile) => tile.round(card_element(address).overflow_hidden().bg(palette.card)),
                 None => media_card(address, size(px(260.), px(176.)), palette),
@@ -1084,6 +1099,12 @@ impl Conversation {
     fn quote_thumbnail_changed(&self, source: Uuid, cx: &mut Context<Self>) {
         self.viewport.invalidate_quotes_of(source);
         self.refresh_composer_quote_thumbnail(source, cx);
+        cx.notify();
+    }
+
+    /// Перемеряет бабл после получения пропорций, сохраняя место чтения.
+    fn media_size_changed(&self, message: Uuid, cx: &mut Context<Self>) {
+        self.viewport.invalidate_row_height(message);
         cx.notify();
     }
 
@@ -1315,8 +1336,12 @@ impl Conversation {
                             if let Some((_, image)) = preview.replace((key, thumb)) {
                                 cx.defer(move |app| app.drop_image(image, None));
                             }
-                        } else {
-                            view.attachments.inline_thumbs.fill_failed(key, thumb, cx);
+                        } else if view
+                            .attachments
+                            .inline_thumbs
+                            .fill_failed(key, thumb, &full, cx)
+                        {
+                            view.viewport.invalidate_row_height(key.message);
                         }
                         PictureState::Ready(full)
                     }
@@ -1403,13 +1428,14 @@ fn decode_protected_thumbnail(
     tile: Option<Tile>,
 ) -> Option<ProtectedPicture> {
     let pixels = inline::decode_pixels(&mut file, kind).ok()?;
-    let pixels = match tile {
-        Some(tile) if tile.crop => inline::crop_to_tile(pixels, tile.ratio),
-        _ => pixels,
-    };
+    let (pixels, measured_ratio) = inline::prepare_preview(pixels, tile);
     let image = render_image(pixels);
     let permit = file.protected_preview_permit()?;
-    Some(ProtectedPicture { image, permit })
+    Some(ProtectedPicture {
+        image,
+        permit,
+        measured_ratio,
+    })
 }
 
 /// Готовит кадры для полного просмотра и карточки, декодируя оригинал один раз.
@@ -1435,6 +1461,7 @@ fn decode(mut file: MediaFile, protected: bool) -> Result<Photo, PictureError> {
         .protected_preview_permit()
         .ok_or(PictureError::Unavailable)?;
     Ok(Photo::Protected(ProtectedPicture {
+        measured_ratio: None,
         image: full,
         permit,
     }))
@@ -1454,7 +1481,14 @@ fn protected_photo(
                 return;
             }
             let (bounds, corners) = match tile {
-                Some(tile) => (bounds, tile.corners.clamp_radii_for_quad_size(bounds.size)),
+                Some(tile) => (
+                    if tile.crop {
+                        bounds
+                    } else {
+                        ObjectFit::Contain.get_bounds(bounds, picture.image.size(0))
+                    },
+                    tile.corners.clamp_radii_for_quad_size(bounds.size),
+                ),
                 None => (
                     ObjectFit::Contain.get_bounds(bounds, picture.image.size(0)),
                     Corners::default(),

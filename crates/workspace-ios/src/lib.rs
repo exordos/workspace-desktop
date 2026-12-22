@@ -42,15 +42,15 @@ pub use history::protected_chat::{
     MobileChatKey, MobileChatKeyRequest, MobileChatKeyRequestStatus, MobileProtectedChatInfo,
 };
 pub use history::{
-    MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
-    MobileAttachmentUploadStatus, MobileComposerAvailability, MobileFileGalleryItem,
-    MobileFileGalleryPage, MobileForwardCard, MobileForwardChat, MobileForwardTopic,
-    MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder,
-    MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription,
-    MobileKeyCapabilities, MobileMessageProtection, MobileMessageReaction, MobileQuoteHeader,
-    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
-    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, MobileTextDraft,
-    MobileTextDraftVersion, mobile_attachment_max_bytes,
+    MobileAttachmentDimensions, MobileAttachmentError, MobileAttachmentUpload,
+    MobileAttachmentUploadSnapshot, MobileAttachmentUploadStatus, MobileComposerAvailability,
+    MobileFileGalleryItem, MobileFileGalleryPage, MobileForwardCard, MobileForwardChat,
+    MobileForwardTopic, MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError,
+    MobileHistoryOlder, MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus,
+    MobileHistorySubscription, MobileKeyCapabilities, MobileMessageProtection,
+    MobileMessageReaction, MobileQuoteHeader, MobileReactionToggle, MobileReceivedAttachment,
+    MobileReceivedAttachmentError, MobileReceivedAttachmentKind, MobileReceivedAttachmentLease,
+    MobileTextDraft, MobileTextDraftVersion, mobile_attachment_max_bytes,
 };
 pub use incoming_links::MobileWorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};

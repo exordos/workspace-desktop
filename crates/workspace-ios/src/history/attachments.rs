@@ -65,12 +65,20 @@ pub struct MobileAttachmentUploadSnapshot {
     pub failure: Option<MobileAttachmentError>, // Причина есть только у Failed.
 }
 
+/// Размеры отправляемого медиа с учётом ориентации в просмотре.
+#[derive(uniffi::Record)]
+pub struct MobileAttachmentDimensions {
+    pub width: u32,  // Ширина в пикселях.
+    pub height: u32, // Высота в пикселях.
+}
+
 /// Данные проверенной копии из области временных файлов приложения.
 struct StagedFile {
-    path: String,         // Абсолютный путь к payload.
-    filename: String,     // Последний компонент исходного имени, независимо от имени копии.
+    path: String,                                   // Абсолютный путь к payload.
+    filename: String, // Последний компонент исходного имени, независимо от имени копии.
     content_type: String, // MIME из системного выбора.
-    byte_count: u64,      // Размер копии, который определила оболочка.
+    byte_count: u64,  // Размер копии, который определила оболочка.
+    dimensions: Option<MobileAttachmentDimensions>, // Размеры кадра из системного декодера.
 }
 
 /// Данные одного наблюдателя, который получает каждый конечный результат один раз.
@@ -195,6 +203,7 @@ impl MobileHistorySubscription {
         filename: String,
         content_type: String,
         byte_count: u64,
+        dimensions: Option<MobileAttachmentDimensions>,
     ) -> Result<Arc<MobileAttachmentUpload>, MobileAttachmentError> {
         check_count(byte_count)?;
         if filename.is_empty() || filename == "." || filename == ".." || filename.contains('/') {
@@ -238,6 +247,7 @@ impl MobileHistorySubscription {
             filename,
             content_type,
             byte_count,
+            dimensions,
         };
         let runtime = Builder::new_current_thread()
             .enable_all()
@@ -498,7 +508,7 @@ impl StagedFile {
             name: self.filename,
             content_type: self.content_type,
             bytes,
-            dimensions: None,
+            dimensions: self.dimensions.map(|size| (size.width, size.height)),
         })
     }
 }

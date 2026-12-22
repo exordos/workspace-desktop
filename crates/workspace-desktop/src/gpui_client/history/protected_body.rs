@@ -41,10 +41,10 @@ enum Part {
     Quote(Uuid),        // Публичный UUID исходного сообщения, которое проверит Core.
     Sticker(Uuid),      // Публичный UUID каталога из расшифрованного отдельного сообщения.
     File {
-        id: Uuid,        // Публичный ID вложения.
-        kind: MediaKind, // Общий тип карточки файла.
-        position: usize, // Место ссылки внутри исходного сообщения.
-        ratio: f32,      // Пропорции кадра без имени и URL защищённого файла.
+        id: Uuid,           // Публичный ID вложения.
+        kind: MediaKind,    // Общий тип карточки файла.
+        position: usize,    // Место ссылки внутри исходного сообщения.
+        ratio: Option<f32>, // Пропорции из ссылки, если отправитель их указал.
     },
 }
 
@@ -156,7 +156,7 @@ impl ProtectedLayout {
     }
 
     /// Даёт альбому позиции прямых медиа и их пропорции без открытой ссылки.
-    pub(super) fn album(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
+    pub(super) fn album(&self) -> impl Iterator<Item = (usize, Option<f32>)> + '_ {
         self.0.iter().filter_map(|part| match part {
             Part::File {
                 kind: MediaKind::Image | MediaKind::Video,
