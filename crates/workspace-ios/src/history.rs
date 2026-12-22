@@ -1077,16 +1077,20 @@ impl MobileHistorySubscription {
         {
             return None;
         }
-        let profile = self
-            .services
-            .source
-            .reference_user_profile(
-                &self.services.sync,
-                &self.address.owner,
-                self.address.generation,
-                id,
-            )
+        // UniFFI опрашивает future вне Tokio. Сетевой запрос выполняем на runtime профиля.
+        let executor = self.services.read_executor.as_ref()?;
+        let source = self.services.source.clone();
+        let sync = self.services.sync.clone();
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        let profile = executor
+            .spawn(async move {
+                source
+                    .reference_user_profile(&sync, &owner, generation, id)
+                    .await
+            })
             .await
+            .ok()?
             .ok()
             .flatten()?;
         if *self.close.borrow() {
