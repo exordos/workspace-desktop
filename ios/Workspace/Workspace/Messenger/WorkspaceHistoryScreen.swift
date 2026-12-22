@@ -1102,6 +1102,7 @@ private struct WorkspaceHistoryTimeline: View {
                     }
                 }
             }
+            .contentMargins(.bottom, WorkspaceMetrics.Chat.rowPadding, for: .scrollContent)
             .modifier(WorkspaceHistoryScrollEdges())
             .modifier(WorkspaceHistoryMotion(report: reportMotion))
             .defaultScrollAnchor(.bottom)
