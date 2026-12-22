@@ -114,6 +114,7 @@ struct Row {
     starred: bool,                  // Личная отметка владельца на подтверждённой строке.
     poll_native: bool,              // Источник сообщения подтверждён сервером.
     poll: Option<serde_json::Value>, // Подтверждённое тело опроса для отдельного бабла.
+    call: Option<Uuid>,             // UUID встречи из серверной карточки.
     retry_send: Option<Uuid>, // Канонический UUID защищённой попытки, которую можно повторить.
     plain_text: bool,         // Обычное текстовое содержимое без зависимости от других строк.
     media: Vec<MediaReference>, // Прямые вложения подтверждённой строки или очереди.
@@ -2712,7 +2713,51 @@ fn message_row(
             })
             .into_any_element()
     });
-    let mut bubble = if let Some(access) = protected_call {
+    let mut bubble = if row.call.is_some() {
+        let card_bubble = MessageBubble {
+            author: bubble.author.clone(),
+            body: SharedString::default(),
+            time: (!special_reaction_footer)
+                .then(|| bubble.time.clone())
+                .flatten(),
+            own: bubble.own,
+            delivery: (!special_reaction_footer)
+                .then_some(bubble.delivery)
+                .flatten(),
+        };
+        let card = call_card(
+            bubble_palette,
+            &card_bubble,
+            controls.locale.tr("call.messageTitle").into(),
+            |_| div(),
+            controls.jitsi_location.clone(),
+            None,
+            message_selected,
+        );
+        let meet = row.call.expect("UUID встречи проверен выше");
+        let card = frame_call_card(card, accessory, overlay);
+        #[cfg(feature = "livekit-calls")]
+        let card = if row.confirmed() {
+            let target = controls.conversation.clone();
+            card.id((gpui::ElementId::Uuid(id), "workspace-call-card"))
+                .cursor_pointer()
+                .on_click(move |_, _, app| {
+                    if let Some(target) = &target {
+                        let _ =
+                            target.update(app, |view, cx| view.open_workspace_call(id, meet, cx));
+                    }
+                })
+                .into_any_element()
+        } else {
+            card.into_any_element()
+        };
+        #[cfg(not(feature = "livekit-calls"))]
+        let card = {
+            let _ = meet;
+            card.into_any_element()
+        };
+        align_call_bubble(row.own, card)
+    } else if let Some(access) = protected_call {
         let join = join_card(
             id,
             access,
@@ -4626,7 +4671,7 @@ fn build_rows(
             let own = user.is_some() && message.metadata.author_id == user;
             let (encrypted, text) = match &message.body {
                 MessageBody::Markdown(text) => (None, text.as_str()),
-                MessageBody::Poll(_) => (None, ""),
+                MessageBody::Poll(_) | MessageBody::Call(_) => (None, ""),
                 MessageBody::Encrypted { .. } => {
                     let state = encryption
                         .and_then(|encryption| encryption.presentation(message.id))
@@ -4665,7 +4710,7 @@ fn build_rows(
                 && service.is_none()
                 && media.is_empty()
                 && body.plain()
-                && !matches!(&message.body, MessageBody::Poll(_))
+                && !matches!(&message.body, MessageBody::Poll(_) | MessageBody::Call(_))
                 && standalone_sticker_id(text).is_none();
             let time = stamp.as_ref().map(|local| local.short_time());
             Row {
@@ -4681,6 +4726,10 @@ fn build_rows(
                 poll_native: message.metadata.native_source == Some(true),
                 poll: match &message.body {
                     MessageBody::Poll(payload) => Some(payload.clone()),
+                    _ => None,
+                },
+                call: match &message.body {
+                    MessageBody::Call(id) => Some(*id),
                     _ => None,
                 },
                 retry_send: None,
@@ -4741,6 +4790,7 @@ fn build_rows(
                         starred: false,
                         poll_native: false,
                         poll: None,
+                        call: None,
                         retry_send,
                         plain_text: false,
                         media,

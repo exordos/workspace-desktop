@@ -41,12 +41,12 @@ struct WorkspaceMessageReactionChips: View {
                 NavigationStack {
                     List(selectedParticipants ?? [], id: \.self) { id in
                         HStack {
-                            WorkspaceCatalogAvatar(title: names[id] ?? String(localized: "Unknown member"), userID: id, initialsSize: 14)
+                            WorkspaceCatalogAvatar(title: names[id] ?? workspaceLocalized("Unknown member"), userID: id, initialsSize: 14)
                                 .frame(width: 36, height: 36)
-                            Text(verbatim: names[id] ?? String(localized: "Unknown member"))
+                            Text(verbatim: names[id] ?? workspaceLocalized("Unknown member"))
                         }
                     }
-                    .navigationTitle("Reaction participants")
+                    .workspaceNavigationTitle("Reaction participants")
                     .toolbar {
                         ToolbarItem(placement: .confirmationAction) {
                             Button("Done") { selectedReaction = nil }

@@ -3,6 +3,8 @@
 
 mod activity;
 mod calendar;
+#[cfg(feature = "livekit-calls")]
+mod calls;
 mod dictation;
 mod encrypted_channel;
 mod history_positions;
@@ -182,6 +184,8 @@ pub(super) struct Client {
     idle: Option<preference_runtime::IdleSession>, // Таймер автовыхода для выбранного входа.
     places: preference_runtime::Places,  // Маршруты навигации назад и вперёд выбранного входа.
     parked_dictations: Vec<dictation::ParkedDictation>, // Композеры с фоновым распознаванием по чатам.
+    #[cfg(feature = "livekit-calls")]
+    call: Option<calls::CallView>, // Активная комната переживает смену разговора.
     conversation: Option<Entity<Conversation>>,         // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
@@ -462,6 +466,8 @@ impl Client {
             idle: None,
             places: preference_runtime::Places::default(),
             parked_dictations: Vec::new(),
+            #[cfg(feature = "livekit-calls")]
+            call: None,
             conversation: None,
             pending_sidebar_details: None,
             encrypted_channel: None,
@@ -1030,6 +1036,14 @@ impl Client {
                 client.open_details_topic(target, cx)
             },
         ));
+        #[cfg(feature = "livekit-calls")]
+        cx.subscribe(
+            &conversation,
+            |client, _, target: &super::conversation::OpenWorkspaceCall, cx| {
+                client.request_workspace_call(target, cx);
+            },
+        )
+        .detach();
         cx.subscribe(
             &conversation,
             |client, sender, target: &OpenContactDirect, cx| {
@@ -1836,6 +1850,27 @@ impl Render for Client {
         self.open_requested_encrypted_channel(window, cx);
         self.sync_conversation_read_visibility(window, cx);
         let palette = Palette::for_window(window, cx);
+        #[cfg(feature = "livekit-calls")]
+        if self.call.as_ref().is_some_and(|call| {
+            self.selected_session_status() != Some(SessionStatus::Active)
+                || !self
+                    .shell
+                    .selected()
+                    .is_some_and(|session| call.belongs_to(session))
+        }) {
+            if self
+                .call
+                .as_mut()
+                .is_some_and(|call| call.stop_for_session_change())
+            {
+                self.call.take();
+            }
+        }
+        #[cfg(feature = "livekit-calls")]
+        if let Some(call) = self.call.as_ref().filter(|call| !call.minimized) {
+            let content = call.render(palette, cx);
+            return WindowHeader::frame(content, window, cx);
+        }
         let content = self.render_content(palette, window, cx);
         WindowHeader::frame(content, window, cx)
     }
@@ -1880,6 +1915,33 @@ impl Client {
                     .update(cx, |panel, cx| panel.close_all(window, cx));
             }))
             .children(WindowHeader::render(window, cx, palette));
+        #[cfg(feature = "livekit-calls")]
+        let root = if self.call.as_ref().is_some_and(|call| {
+            call.minimized
+                && self.selected_session_status() == Some(SessionStatus::Active)
+                && self
+                    .shell
+                    .selected()
+                    .is_some_and(|session| call.belongs_to(session))
+        }) {
+            root.child(
+                div()
+                    .id("call-restore")
+                    .child(
+                        super::preferences::Preferences::read(cx)
+                            .language
+                            .tr("call.restore"),
+                    )
+                    .on_click(cx.listener(|client, _, _, cx| {
+                        if let Some(call) = client.call.as_mut() {
+                            call.minimized = false;
+                        }
+                        cx.notify();
+                    })),
+            )
+        } else {
+            root
+        };
         if let Some(sign_in) = &self.sign_in {
             return root
                 .children(self.toasts.read(cx).banner(palette))

@@ -213,6 +213,9 @@ fn make_preview(
             }
             SidebarPreviewBody::Summary(summary)
         }
+        MessageBody::Call(_) => {
+            SidebarPreviewBody::Summary(MessagePreview::short("Звонок", TEXT_LIMIT))
+        }
         MessageBody::Poll(_) => {
             SidebarPreviewBody::Summary(MessagePreview::short("Опрос", TEXT_LIMIT))
         }

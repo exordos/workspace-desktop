@@ -33,32 +33,32 @@ private struct WorkspaceMailInboxScreen: View {
         Group {
             switch model.status {
             case .loading:
-                status(.loading(title: String(localized: "Loading mail")))
+                status(.loading(title: workspaceLocalized("Loading mail")))
             case .unconfigured:
                 status(.empty(
-                    title: String(localized: "Mail account isn’t set up"),
-                    message: String(localized: "Connect a mail account in Workspace to see your inbox.")
+                    title: workspaceLocalized("Mail account isn’t set up"),
+                    message: workspaceLocalized("Connect a mail account in Workspace to see your inbox.")
                 ))
             case .denied:
-                status(.empty(title: String(localized: "Mail access is unavailable"), message: nil))
+                status(.empty(title: workspaceLocalized("Mail access is unavailable"), message: nil))
             case .failed:
                 status(.error(
-                    title: String(localized: "Couldn’t load mail"),
+                    title: workspaceLocalized("Couldn’t load mail"),
                     message: nil,
-                    retryTitle: String(localized: "Try again"),
+                    retryTitle: workspaceLocalized("Try again"),
                     retry: model.retryInbox
                 ))
             case .ready where model.rows.isEmpty && !model.hasMore:
-                status(.empty(title: String(localized: "Inbox is empty"), message: nil))
+                status(.empty(title: workspaceLocalized("Inbox is empty"), message: nil))
             case .ready:
                 rows
             }
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("Inbox")
+        .workspaceNavigationTitle("Inbox")
         .toolbar {
             if source.compose != nil {
-                Button("Outbox") { showWorkspace = true }
+                Button(workspaceLocalized("Outbox")) { showWorkspace = true }
             }
         }
         .sheet(isPresented: $showWorkspace) {
@@ -69,7 +69,7 @@ private struct WorkspaceMailInboxScreen: View {
             if let row = model.rows.first(where: { $0.id == route.id }) {
                 WorkspaceMailReader(row: row)
             } else {
-                status(.empty(title: String(localized: "Message unavailable"), message: nil))
+                status(.empty(title: workspaceLocalized("Message unavailable"), message: nil))
             }
         }
         .task(id: inboxAttempt) { await model.loadInbox(attempt: inboxAttempt) }
@@ -121,12 +121,12 @@ private struct WorkspaceMailInboxScreen: View {
             Button("Load more mail", action: model.requestNextPage)
                 .frame(maxWidth: .infinity, minHeight: 44)
         case .loading:
-            WorkspaceScreenStatus(state: .loading(title: String(localized: "Loading more mail")))
+            WorkspaceScreenStatus(state: .loading(title: workspaceLocalized("Loading more mail")))
         case .failed:
             WorkspaceScreenStatus(state: .error(
-                title: String(localized: "Couldn’t load more mail"),
+                title: workspaceLocalized("Couldn’t load more mail"),
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: model.requestNextPage
             ))
         case .idle:
@@ -196,7 +196,7 @@ private struct WorkspaceMailReader: View {
         Group {
             switch lifecycle.phase {
             case .empty, .loading:
-                status(.loading(title: String(localized: "Loading message")))
+                status(.loading(title: workspaceLocalized("Loading message")))
             case let .ready(detail):
                 content(detail)
             case let .error(error):
@@ -204,7 +204,7 @@ private struct WorkspaceMailReader: View {
             }
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("Message")
+        .workspaceNavigationTitle("Message")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             lifecycle.start(for: row.id) { try await row.loadDetail() }
@@ -225,10 +225,10 @@ private struct WorkspaceMailReader: View {
                     Text(verbatim: detail.from)
                         .font(.headline)
                     if !detail.to.isEmpty {
-                        Text("To: \(detail.to.formatted(.list(type: .and)))")
+                        Text("To: \(detail.to.formatted(.list(type: .and).locale(WorkspaceLocalization.shared.locale)))")
                     }
                     if !detail.cc.isEmpty {
-                        Text("Cc: \(detail.cc.formatted(.list(type: .and)))")
+                        Text("Cc: \(detail.cc.formatted(.list(type: .and).locale(WorkspaceLocalization.shared.locale)))")
                     }
                     if let date = detail.date {
                         Text(date, format: .dateTime.day().month().year().hour().minute())
@@ -270,12 +270,12 @@ private struct WorkspaceMailReader: View {
     private func failure(_ error: any Error) -> WorkspaceScreenStatus.State {
         switch error as? WorkspaceMailSourceError {
         case .denied, .staleSession, .notFound:
-            .empty(title: String(localized: "Message unavailable"), message: nil)
+            .empty(title: workspaceLocalized("Message unavailable"), message: nil)
         case .unavailable, nil:
             .error(
-                title: String(localized: "Couldn’t load message"),
+                title: workspaceLocalized("Couldn’t load message"),
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: { lifecycle.retry(for: row.id) }
             )
         }
@@ -283,7 +283,7 @@ private struct WorkspaceMailReader: View {
 }
 
 private func workspaceMailSubject(_ subject: String?) -> String {
-    guard let subject, !subject.isEmpty else { return String(localized: "No subject") }
+    guard let subject, !subject.isEmpty else { return workspaceLocalized("No subject") }
     return subject
 }
 

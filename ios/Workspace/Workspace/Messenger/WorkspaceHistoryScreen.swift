@@ -86,6 +86,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var batchDelete: [WorkspaceMessageActions.Request] = []
     @State private var deletingSelection = false
     @State private var selectionFailed = false
+    @State private var workspaceAttempt = UUID().uuidString
     @State private var incomingCallID: String?
     @State private var acceptedCallID: String?
     @State private var callURL: URL?
@@ -245,6 +246,21 @@ private struct WorkspaceHistoryContent: View {
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
+            if model.supportsWorkspaceCall {
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        let id = workspaceAttempt
+                        Task {
+                            await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                let call = try await model.createWorkspaceCall(id)
+                                workspaceAttempt = UUID().uuidString
+                                return call
+                            }
+                        }
+                    } label: { Label("Call", systemImage: "video") }
+                    .disabled(!activeTab)
+                }
+            }
             if model.supportsVideoCall {
                 ToolbarItem(placement: .primaryAction) {
                     Button { confirmCall = true } label: { Label("Video call", systemImage: "video") }
@@ -274,7 +290,9 @@ private struct WorkspaceHistoryContent: View {
             get: { model.firstUnreadMessage != nil },
             set: { if !$0 { model.dismissFirstUnreadMessage() } }
         )) { Button("OK", role: .cancel) { model.dismissFirstUnreadMessage() } } message: {
-            Text(verbatim: model.firstUnreadMessage ?? "")
+            if let notice = model.firstUnreadMessage {
+                WorkspaceLocalizedText(notice.title)
+            }
         }
     }
 
@@ -415,7 +433,7 @@ private struct WorkspaceHistoryContent: View {
                     .textSelection(.enabled)
                     .padding()
                 }
-                .navigationTitle("Original message")
+                .workspaceNavigationTitle("Original message")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -617,10 +635,14 @@ private struct WorkspaceHistoryContent: View {
                     openQuote: openQuote,
                     keyAction: performKeyAction,
                     joinCall: { row in
-                        if row.direction == .outgoing { joinCall(row.id) }
+                        if let id = row.callID {
+                            Task {
+                                await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
+                            }
+                        } else if row.direction == .outgoing { joinCall(row.id) }
                         else { incomingCallID = row.id }
                     },
-                    videoCallIDs: model.videoCallIDs,
+                    videoCallIDs: model.videoCallIDs.union(model.rows.filter { $0.callID != nil }.map(\.id)),
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -881,26 +903,26 @@ private struct WorkspaceHistoryContent: View {
     private var status: WorkspaceScreenStatus.State? {
         switch model.status {
         case .loading:
-            .loading(title: String(localized: "Loading history"))
+            .loading(title: workspaceLocalized("Loading history"))
         case .ready:
             if model.rows.isEmpty && model.older == .end {
-                .empty(title: String(localized: "No messages yet"), message: nil)
+                .empty(title: workspaceLocalized("No messages yet"), message: nil)
             } else {
                 nil
             }
         case .failed:
             if model.command == .retry {
-                .loading(title: String(localized: "Loading history"))
+                .loading(title: workspaceLocalized("Loading history"))
             } else {
                 .error(
-                    title: String(localized: "Couldn’t load history"),
+                    title: workspaceLocalized("Couldn’t load history"),
                     message: nil,
-                    retryTitle: String(localized: "Try again"),
+                    retryTitle: workspaceLocalized("Try again"),
                     retry: model.retry
                 )
             }
         case .accessLost:
-            .empty(title: String(localized: "Chat access was lost"), message: nil)
+            .empty(title: workspaceLocalized("Chat access was lost"), message: nil)
         }
     }
 }
@@ -1363,9 +1385,9 @@ private struct WorkspaceHistoryBubble: View {
                     openQuote(quote.sourceID, row.delivery == .confirmed ? row.id : nil)
                 } label: {
                     quoteCard(
-                        author: quoteOriginal?.direction == .outgoing ? String(localized: "You") : quote.author,
+                        author: quoteOriginal?.direction == .outgoing ? workspaceLocalized("You") : quote.author,
                         fragment: quote.fragment ?? quoteOriginal?.quote?.answer
-                            ?? quoteOriginal?.body ?? String(localized: "Original message")
+                            ?? quoteOriginal?.body ?? workspaceLocalized("Original message")
                     )
                 }
                 .buttonStyle(.plain)
@@ -1552,7 +1574,7 @@ private struct WorkspaceHistoryBubble: View {
                     case let .text(text):
                         Text(verbatim: text).font(WorkspaceType.messageBody).foregroundStyle(WorkspaceColors.primaryText)
                     case let .quote(_, author, fragment):
-                        quoteCard(author: author, fragment: fragment ?? String(localized: "Original message"))
+                        quoteCard(author: author, fragment: fragment ?? workspaceLocalized("Original message"))
                     }
                 }
             }
@@ -1566,7 +1588,7 @@ private struct WorkspaceHistoryBubble: View {
                 if let stickerSource, let id = workspaceStickerID(text) {
                     WorkspaceStickerImage(id: id, source: stickerSource)
                         .frame(width: 150, height: 150)
-                } else if !text.isEmpty || row.receivedAttachments.isEmpty {
+                } else if !text.isEmpty || (row.receivedAttachments.isEmpty && row.callID == nil) {
                     Text(verbatim: text)
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)
@@ -1965,7 +1987,7 @@ private struct WorkspaceHistoryFilesScreen: View {
                         HStack {
                             Image(systemName: "doc")
                             VStack(alignment: .leading) {
-                                Text(verbatim: item.name ?? String(localized: "File"))
+                                Text(verbatim: item.name ?? workspaceLocalized("File"))
                                 if let size = item.sizeBytes {
                                     Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
                                         .font(.caption).foregroundStyle(.secondary)
@@ -1981,7 +2003,7 @@ private struct WorkspaceHistoryFilesScreen: View {
                 }
                 if started && items.isEmpty && !loading && !failed { Text("No files yet") }
             }
-            .navigationTitle("Files")
+            .workspaceNavigationTitle("Files")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
         }
@@ -2078,7 +2100,7 @@ private struct WorkspaceProtectedKeysScreen: View {
             }
             .disabled(model.protectedBusy)
             .overlay { if model.protectedBusy { ProgressView() } }
-            .navigationTitle("Encryption key")
+            .workspaceNavigationTitle("Encryption key")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }

@@ -68,7 +68,7 @@ struct WorkspaceOTPScreen: View {
     /// Оставляет один системный редактор для ввода, вставки и автозаполнения.
     private var codeField: some View {
         WorkspaceAuthField(
-            title: String(localized: "One-time code"),
+            title: workspaceLocalized("One-time code"),
             text: $code,
             keyboardType: .asciiCapable,
             textContentType: .oneTimeCode,
@@ -88,17 +88,17 @@ struct WorkspaceOTPScreen: View {
             if state == .unavailable {
                 WorkspaceScreenStatus(
                     state: .empty(
-                        title: String(localized: "Couldn’t confirm the code"),
-                        message: String(localized: "Enter a code and try again.")
+                        title: workspaceLocalized("Couldn’t confirm the code"),
+                        message: workspaceLocalized("Enter a code and try again.")
                     )
                 )
             }
 
             WorkspaceAuthButton(
-                title: state == .unavailable ? String(localized: "Try again") : String(localized: "Confirm"),
+                title: state == .unavailable ? workspaceLocalized("Try again") : workspaceLocalized("Confirm"),
                 isEnabled: hasCode,
                 isLoading: state == .submitting,
-                loadingAccessibilityValue: String(localized: "Confirming code"),
+                loadingAccessibilityValue: workspaceLocalized("Confirming code"),
                 action: submit
             )
             .accessibilityIdentifier("workspace.auth.otp.confirm")
@@ -106,7 +106,7 @@ struct WorkspaceOTPScreen: View {
     }
 
     private var invalidCodeMessage: String {
-        String(localized: "Incorrect code. Enter a new code and try again.")
+        workspaceLocalized("Incorrect code. Enter a new code and try again.")
     }
 
     /// Код проверяет IAM. Экран проверяет только, что поле заполнено.

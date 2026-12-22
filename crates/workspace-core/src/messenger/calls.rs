@@ -2,6 +2,11 @@
 //! Ссылку нового звонка можно открыть только после подтверждения того же сообщения.
 
 mod ordinary;
+mod workspace;
+
+#[cfg(test)]
+pub(super) use workspace::start_workspace_join;
+pub use workspace::{WorkspaceCallError, WorkspaceCallGrant, WorkspaceMeet};
 
 use std::{
     pin::pin,

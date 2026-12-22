@@ -24,6 +24,7 @@ mod sidebar_actions;
 pub(super) mod stickers;
 mod summary_settings;
 mod upload;
+mod workspace_calls;
 
 use std::{
     collections::HashSet,
@@ -1533,6 +1534,16 @@ impl WireMessageBody {
                 payload,
                 canonical_id,
             }));
+        }
+        if self.kind == "call" {
+            let id = self
+                .fields
+                .get("meet_uuid")
+                .and_then(Value::as_str)
+                .and_then(parse_uuid)
+                .filter(|id| !id.is_nil())
+                .ok_or(SourceError::InvalidResponse)?;
+            return Ok(Some(MessageBody::Call(id)));
         }
         if self.kind == "poll" {
             let mut fields = self.fields;

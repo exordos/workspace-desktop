@@ -42,11 +42,11 @@ struct WorkspaceMentionsScreen: View {
             .padding()
             }
             if rows.isEmpty && loading {
-                WorkspaceScreenStatus(state: .loading(title: String(localized: "Loading mentions")))
+                WorkspaceScreenStatus(state: .loading(title: workspaceLocalized("Loading mentions")))
             } else if rows.isEmpty && failed {
-                WorkspaceScreenStatus(state: .error(title: String(localized: "Couldn’t load mentions"), message: nil, retryTitle: String(localized: "Try again"), retry: { attempt = UUID() }))
+                WorkspaceScreenStatus(state: .error(title: workspaceLocalized("Couldn’t load mentions"), message: nil, retryTitle: workspaceLocalized("Try again"), retry: { attempt = UUID() }))
             } else if rows.isEmpty {
-                WorkspaceScreenStatus(state: .empty(title: marked ? String(localized: "No bookmarks") : String(localized: "No mentions"), message: nil))
+                WorkspaceScreenStatus(state: .empty(title: marked ? workspaceLocalized("No bookmarks") : workspaceLocalized("No mentions"), message: nil))
             } else {
                 List {
                     ForEach(rows, id: \.id) { row in
@@ -69,7 +69,7 @@ struct WorkspaceMentionsScreen: View {
                 .listStyle(.plain)
             }
         }
-        .navigationTitle(marked ? Text("Bookmarked messages") : Text("Mentions"))
+        .workspaceNavigationTitle(marked ? "Bookmarked messages" : "Mentions")
         .task(id: "\(unread)-\(attempt)") {
             rows = []
             next = nil
@@ -82,10 +82,10 @@ struct WorkspaceMentionsScreen: View {
     private func mention(_ row: MobileMention) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
-                Text(row.author ?? String(localized: "Unknown author")).font(.headline)
+                Text(row.author ?? workspaceLocalized("Unknown author")).font(.headline)
                 if !row.read { Circle().fill(.blue).frame(width: 8, height: 8) }
             }
-            Text(row.preview ?? String(localized: "Message")).font(.subheadline).lineLimit(2)
+            Text(row.preview ?? workspaceLocalized("Message")).font(.subheadline).lineLimit(2)
         }
     }
 
@@ -150,11 +150,11 @@ struct WorkspaceDraftsScreen: View {
     var body: some View {
         Group {
             if loading {
-                WorkspaceScreenStatus(state: .loading(title: String(localized: "Loading drafts")))
+                WorkspaceScreenStatus(state: .loading(title: workspaceLocalized("Loading drafts")))
             } else if failed {
-                WorkspaceScreenStatus(state: .error(title: String(localized: "Couldn’t load drafts"), message: nil, retryTitle: String(localized: "Try again"), retry: { attempt = UUID() }))
+                WorkspaceScreenStatus(state: .error(title: workspaceLocalized("Couldn’t load drafts"), message: nil, retryTitle: workspaceLocalized("Try again"), retry: { attempt = UUID() }))
             } else if visibleRows.isEmpty {
-                WorkspaceScreenStatus(state: .empty(title: String(localized: "No local drafts"), message: nil))
+                WorkspaceScreenStatus(state: .empty(title: workspaceLocalized("No local drafts"), message: nil))
             } else {
                 List {
                     ForEach(Array(visibleRows.prefix(limit)), id: \.id) { row in
@@ -170,7 +170,7 @@ struct WorkspaceDraftsScreen: View {
                 }.listStyle(.plain)
             }
         }
-        .navigationTitle("Drafts")
+        .workspaceNavigationTitle("Drafts")
         .task(id: attempt) {
             loading = true
             failed = false

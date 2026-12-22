@@ -290,7 +290,7 @@ impl MessengerSource {
         let activation = activation.clone();
         let key_id = match &original.body {
             MessageBody::Encrypted { key_id, .. } => Some(*key_id),
-            MessageBody::Markdown(_) | MessageBody::Poll(_) => None,
+            MessageBody::Markdown(_) | MessageBody::Poll(_) | MessageBody::Call(_) => None,
             MessageBody::KeyService { .. } => return Err(OpenHistoryError::MessageMissing),
         };
         let prepared = tokio::task::spawn_blocking(move || {
@@ -323,7 +323,7 @@ impl MessengerSource {
                     Some((Some(holder.into_permission()), excerpt, media))
                 }
                 MessageBody::KeyService { .. } => None,
-                MessageBody::Poll(_) => None,
+                MessageBody::Poll(_) | MessageBody::Call(_) => None,
             }
         })
         .await

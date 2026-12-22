@@ -61,7 +61,7 @@ private extension WorkspaceFolderChannelSnapshot {
         allChats = WorkspaceFolderChannelFolder(
             mobile: mobile.allChats,
             id: .allChats,
-            title: mobile.allChats.title.isEmpty ? String(localized: "All chats") : mobile.allChats.title
+            title: mobile.allChats.title.isEmpty ? workspaceLocalized("All chats") : mobile.allChats.title
         )
     }
 }
@@ -92,7 +92,7 @@ private extension WorkspaceFolderChannelFolder {
 
 private func workspacePreviewAuthor(_ author: MobilePreviewAuthor) -> String {
     switch author {
-    case .own: String(localized: "You")
+    case .own: workspaceLocalized("You")
     case let .named(name): name
     }
 }

@@ -5,7 +5,7 @@ struct WorkspaceAuthButton: View {
     let title: String
     var isEnabled = true
     var isLoading = false
-    var loadingAccessibilityValue = String(localized: "Loading")
+    var loadingAccessibilityValue = workspaceLocalized("Loading")
     let action: () -> Void
 
     var body: some View {

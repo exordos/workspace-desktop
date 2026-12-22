@@ -48,3 +48,5 @@
 Desktop использует GPUI, iOS — SwiftUI. Авторизация и синхронизация работают через общее ядро на Rust.
 
 [Архитектура](docs/plans/workspace-desktop-architecture.md) · [Дорожная карта Desktop](docs/plans/workspace-desktop-roadmap.md) · [План iOS](docs/plans/ios/README.md)
+
+Проверка нативных звонков на macOS — [инструкция для разработчика](docs/agents/workspace-livekit-macos.md).

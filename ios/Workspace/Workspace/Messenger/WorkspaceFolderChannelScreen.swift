@@ -30,7 +30,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     @State private var command: FolderRequest?
     @State private var commandFailure: FolderRequest?
     @State private var showFailure = false
-    @State private var failureMessage = ""
+    @State private var failureMessage: LocalizedStringResource = ""
 
     var body: some View {
         VStack(spacing: 0) {
@@ -59,7 +59,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
             }
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("Messenger")
+        .workspaceNavigationTitle("Messenger")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if model.canManageFolders || command != nil {
@@ -96,7 +96,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
             }
             Button("OK", role: .cancel) {}
         } message: {
-            Text(verbatim: failureMessage)
+            WorkspaceLocalizedText(failureMessage)
         }
         .task(id: command?.id) {
             guard let command else { return }
@@ -173,13 +173,13 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 editor = request.editor
                 editor?.invalidTitle = true
             case MobileFolderCommandError.NeedsRefresh:
-                failureMessage = String(localized: "The server may have applied the change. Check the refreshed folder list before trying again.")
+                failureMessage = "The server may have applied the change. Check the refreshed folder list before trying again."
                 showFailure = true
             case MobileFolderCommandError.Unavailable:
-                failureMessage = String(localized: "This action is no longer available.")
+                failureMessage = "This action is no longer available."
                 showFailure = true
             default:
-                failureMessage = String(localized: "The change failed. Try again.")
+                failureMessage = "The change failed. Try again."
                 commandFailure = request
                 showFailure = true
             }
@@ -341,7 +341,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                     ForEach(outside) { row in searchRow(row, in: all) }
                 }
                 if inside.isEmpty && outside.isEmpty {
-                    WorkspaceScreenStatus(state: .empty(title: String(localized: "No results"), message: nil))
+                    WorkspaceScreenStatus(state: .empty(title: workspaceLocalized("No results"), message: nil))
                 }
             }
             .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
@@ -356,7 +356,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
             ForEach(channel.topics.filter { mobileCatalogMatches(query: searchText, text: $0.title) }) { topic in
                 NavigationLink(value: WorkspaceFolderChannelRoute.topic(streamID: channel.id, topicID: topic.id)) {
                     WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author,
-                                      time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()),
+                                      time: topic.lastMessageAt?.formatted(.dateTime.hour().minute().locale(WorkspaceLocalization.shared.locale)),
                                       unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
                 }
                 .buttonStyle(.plain)
@@ -461,10 +461,10 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
 
     private func notificationTitle(_ mode: MobileTopicNotificationMode) -> String {
         switch mode {
-        case .default: String(localized: "Use channel setting")
-        case .mute: String(localized: "Mute")
-        case .unmute: String(localized: "Unmute")
-        case .follow: String(localized: "Follow")
+        case .default: workspaceLocalized("Use channel setting")
+        case .mute: workspaceLocalized("Mute")
+        case .unmute: workspaceLocalized("Unmute")
+        case .follow: workspaceLocalized("Follow")
         }
     }
 
@@ -480,13 +480,13 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 }
                 ScrollView {
                 if topics.isEmpty {
-                    WorkspaceScreenStatus(state: .empty(title: String(localized: "No topics yet"), message: nil))
+                    WorkspaceScreenStatus(state: .empty(title: workspaceLocalized("No topics yet"), message: nil))
                         .frame(minHeight: geometry.size.height)
                 } else {
                     LazyVStack(spacing: 0) {
                         ForEach(topics) { topic in
                             NavigationLink(value: WorkspaceFolderChannelRoute.topic(streamID: channel.id, topicID: topic.id)) {
-                                WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author, time: topic.lastMessageAt?.formatted(.dateTime.hour().minute()), unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
+                                WorkspaceTopicRow(title: topic.title, preview: topic.preview, author: topic.author, time: topic.lastMessageAt?.formatted(.dateTime.hour().minute().locale(WorkspaceLocalization.shared.locale)), unreadCount: topic.unreadCount, isSelected: false, accentColor: WorkspaceColors.Chat.topicAccent(topic.color))
                             }
                             .buttonStyle(.plain)
                             .accessibilityValue(unreadAccessibilityValue(topic.unreadCount))
@@ -646,7 +646,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 title: title,
                 preview: preview,
                 author: author,
-                time: time?.formatted(.dateTime.hour().minute()),
+                time: time?.formatted(.dateTime.hour().minute().locale(WorkspaceLocalization.shared.locale)),
                 unreadCount: unreadCount,
                 isPinned: pinned
             ) {
@@ -660,21 +660,21 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     private func catalogStatus(isEmpty: Bool) -> WorkspaceScreenStatus.State? {
         switch model.status {
         case .loading:
-            .loading(title: String(localized: "Refreshing folders"))
+            .loading(title: workspaceLocalized("Refreshing folders"))
         case .ready:
-            isEmpty ? .empty(title: String(localized: "No chats in this folder"), message: nil) : nil
+            isEmpty ? .empty(title: workspaceLocalized("No chats in this folder"), message: nil) : nil
         case .failed:
             .error(
-                title: String(localized: "Couldn’t load folders"),
+                title: workspaceLocalized("Couldn’t load folders"),
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: model.retry
             )
         }
     }
 
     private var unavailable: some View {
-        WorkspaceScreenStatus(state: .empty(title: String(localized: "Conversation unavailable"), message: nil))
+        WorkspaceScreenStatus(state: .empty(title: workspaceLocalized("Conversation unavailable"), message: nil))
             .frame(maxHeight: .infinity)
             .background { WorkspaceColors.background.ignoresSafeArea() }
     }

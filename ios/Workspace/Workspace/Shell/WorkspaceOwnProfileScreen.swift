@@ -182,7 +182,7 @@ struct WorkspaceOwnProfileScreen: View {
                             LabeledContent("Current server", value: scope.id.owner.server)
                             if let email = model.details?.email { LabeledContent("Email", value: email) }
                         }
-                        .navigationTitle("Current server")
+                        .workspaceNavigationTitle("Current server")
                         .navigationBarTitleDisplayMode(.inline)
                     } label: {
                         row("Current server", icon: "server.rack", subtitle: scope.id.owner.server)
@@ -249,7 +249,7 @@ struct WorkspaceOwnProfileScreen: View {
             .padding(.vertical, 12)
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("My profile")
+        .workspaceNavigationTitle("My profile")
         .navigationBarTitleDisplayMode(.inline)
         .onChange(of: model.details != nil, initial: true) { _, available in
             if available { syncStatus() }
@@ -346,7 +346,7 @@ struct WorkspaceOwnProfileScreen: View {
                     }
                     .padding()
                 }
-                .navigationTitle("Choose emoji")
+                .workspaceNavigationTitle("Choose emoji")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("Cancel") { showEmoji = false } }
             }
@@ -499,11 +499,11 @@ private struct WorkspacePersonalProfileScreen: View {
                 }
                 if let registered = model.details?.createdAt {
                     let timestamp = ISO8601DateFormatter().date(from: registered)
-                    LabeledContent("Registered", value: timestamp?.formatted(date: .abbreviated, time: .omitted) ?? registered)
+                    LabeledContent("Registered", value: timestamp?.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: WorkspaceLocalization.shared.locale)) ?? registered)
                 }
             }
         }
-        .navigationTitle("Personal information")
+        .workspaceNavigationTitle("Personal information")
         .navigationBarTitleDisplayMode(.inline)
         .task { if identity == nil { await load() } }
         .sheet(isPresented: $editing) {
@@ -589,7 +589,7 @@ private struct WorkspaceIdentityEditor: View {
                 TextField("About me", text: field(\.description), axis: .vertical)
             }
             .disabled(request != nil)
-            .navigationTitle("Edit personal information")
+            .workspaceNavigationTitle("Edit personal information")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

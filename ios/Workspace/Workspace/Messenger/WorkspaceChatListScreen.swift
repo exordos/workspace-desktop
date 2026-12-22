@@ -34,7 +34,7 @@ struct WorkspaceChatListScreen: View {
             }
         }
             .id(scopeID)
-            .navigationTitle("Messenger")
+            .workspaceNavigationTitle("Messenger")
             .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -94,16 +94,16 @@ private struct WorkspaceChatListContent: View {
     private var status: WorkspaceScreenStatus.State? {
         switch model.status {
         case .loading:
-            .loading(title: String(localized: "Loading chats"))
+            .loading(title: workspaceLocalized("Loading chats"))
         case .failed:
             .error(
-                title: String(localized: "Couldn’t load chats"),
+                title: workspaceLocalized("Couldn’t load chats"),
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: model.retry
             )
         case .ready:
-            model.rows.isEmpty ? .empty(title: String(localized: "No chats yet"), message: nil) : nil
+            model.rows.isEmpty ? .empty(title: workspaceLocalized("No chats yet"), message: nil) : nil
         }
     }
 
@@ -116,7 +116,7 @@ private struct WorkspaceChatListContent: View {
             WorkspaceChatRow(
                 title: row.title,
                 preview: row.preview,
-                time: row.lastMessageAt?.formatted(.dateTime.hour().minute())
+                time: row.lastMessageAt?.formatted(.dateTime.hour().minute().locale(WorkspaceLocalization.shared.locale))
             ) {
                 WorkspaceCatalogAvatar(title: row.title, userID: row.peerID)
             }

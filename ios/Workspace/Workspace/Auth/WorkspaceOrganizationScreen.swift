@@ -55,9 +55,9 @@ struct WorkspaceOrganizationScreen: View {
                     if case let .unavailable(message, retry) = state {
                         WorkspaceScreenStatus(
                             state: .error(
-                                title: String(localized: "Couldn’t connect to the organization"),
+                                title: workspaceLocalized("Couldn’t connect to the organization"),
                                 message: message,
-                                retryTitle: String(localized: "Try again"),
+                                retryTitle: workspaceLocalized("Try again"),
                                 retry: {
                                     addressFocused = false
                                     retry()
@@ -106,7 +106,7 @@ struct WorkspaceOrganizationScreen: View {
     private var manualEntry: some View {
         VStack(alignment: .leading, spacing: WorkspaceMetrics.Auth.horizontalInset) {
             VStack(alignment: .leading, spacing: 2) {
-                let fieldTitle = String(localized: "Organization address")
+                let fieldTitle = workspaceLocalized("Organization address")
 
                 Text(verbatim: fieldTitle)
                     .font(WorkspaceType.body)
@@ -128,10 +128,10 @@ struct WorkspaceOrganizationScreen: View {
             }
 
             WorkspaceAuthButton(
-                title: String(localized: "Sign in"),
+                title: workspaceLocalized("Sign in"),
                 isEnabled: hasAddress,
                 isLoading: state.isChecking,
-                loadingAccessibilityValue: String(localized: "Checking organization"),
+                loadingAccessibilityValue: workspaceLocalized("Checking organization"),
                 action: submitAddress
             )
         }

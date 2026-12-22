@@ -38,7 +38,7 @@ private struct WorkspaceCalendarDayView: View {
         .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("Calendar")
+        .workspaceNavigationTitle("Calendar")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if model.source.create != nil {
@@ -97,9 +97,9 @@ private struct WorkspaceCalendarDayView: View {
     private var dayContent: some View {
         switch model.dayState {
         case .loading:
-            status(.loading(title: String(localized: "Loading events")))
+            status(.loading(title: workspaceLocalized("Loading events")))
         case .ready(let events) where events.isEmpty:
-            status(.empty(title: String(localized: "No events scheduled"), message: nil))
+            status(.empty(title: workspaceLocalized("No events scheduled"), message: nil))
         case .ready(let events):
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 8) {
@@ -109,11 +109,11 @@ private struct WorkspaceCalendarDayView: View {
                 }
             }
         case .denied:
-            status(.empty(title: String(localized: "Calendar access is unavailable"), message: nil))
+            status(.empty(title: workspaceLocalized("Calendar access is unavailable"), message: nil))
         case .failed:
             status(.error(
-                title: String(localized: "Couldn’t load events"), message: nil,
-                retryTitle: String(localized: "Try again"), retry: model.retryDay
+                title: workspaceLocalized("Couldn’t load events"), message: nil,
+                retryTitle: workspaceLocalized("Try again"), retry: model.retryDay
             ))
         }
     }
@@ -176,12 +176,12 @@ private struct WorkspaceCalendarEventView: View {
             if model.selection == route {
                 detailContent
             } else {
-                status(.empty(title: String(localized: "Event unavailable"), message: nil))
+                status(.empty(title: workspaceLocalized("Event unavailable"), message: nil))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background { WorkspaceColors.background.ignoresSafeArea() }
-        .navigationTitle("Calendar")
+        .workspaceNavigationTitle("Calendar")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             if case let .ready(event) = model.eventState, event.update != nil {
@@ -201,7 +201,7 @@ private struct WorkspaceCalendarEventView: View {
     private var detailContent: some View {
         switch model.eventState {
         case .loading:
-            status(.loading(title: String(localized: "Loading event")))
+            status(.loading(title: workspaceLocalized("Loading event")))
         case .ready(let event):
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -219,13 +219,13 @@ private struct WorkspaceCalendarEventView: View {
                 .padding(WorkspaceMetrics.Chat.horizontalInset)
             }
         case .missing:
-            status(.empty(title: String(localized: "This event no longer exists"), message: nil))
+            status(.empty(title: workspaceLocalized("This event no longer exists"), message: nil))
         case .denied:
-            status(.empty(title: String(localized: "Calendar access is unavailable"), message: nil))
+            status(.empty(title: workspaceLocalized("Calendar access is unavailable"), message: nil))
         case .failed:
             status(.error(
-                title: String(localized: "Couldn’t load event"), message: nil,
-                retryTitle: String(localized: "Try again"), retry: model.retryEvent
+                title: workspaceLocalized("Couldn’t load event"), message: nil,
+                retryTitle: workspaceLocalized("Try again"), retry: model.retryEvent
             ))
         }
     }
@@ -252,7 +252,7 @@ private struct WorkspaceCalendarEventView: View {
 /// Подписывает встречу без заголовка так, чтобы её можно было открыть из списка.
 private func workspaceCalendarTitle(_ event: WorkspaceCalendarEvent) -> String {
     event.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        ? String(localized: "Untitled event") : event.title
+        ? workspaceLocalized("Untitled event") : event.title
 }
 
 /// Показывает обе даты для встречи, которая пересекает локальную полночь.
