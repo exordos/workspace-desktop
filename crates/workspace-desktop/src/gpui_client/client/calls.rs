@@ -25,6 +25,16 @@ use crate::{
     livekit_media,
 };
 
+/// Проверяет отмену после подключения, сохраняя комнату для закрытия.
+async fn finish_connect<T>(
+    connection: impl std::future::Future<Output = T>,
+    stop: &watch::Receiver<bool>,
+) -> (T, bool) {
+    let result = connection.await;
+    let stopped = *stop.borrow();
+    (result, stopped)
+}
+
 /// Действие кнопки на экране состояния звонка.
 #[derive(Clone, Copy)]
 enum StatusAction {
@@ -261,10 +271,15 @@ impl Client {
                     };
                     if !*stop_rx.borrow() {
                         let credentials = grant.with_access(|url, token| (url.to_string(), zeroize::Zeroizing::new(token.to_owned())));
-                        let connection = livekit_media::connect(&credentials.0, &credentials.1).await;
+                        let (connection, stopped) = finish_connect(
+                            livekit_media::connect(&credentials.0, &credentials.1), &stop_rx
+                        ).await;
                         drop(credentials);
                         if connection.is_err() { log::warn!("event=workspace_call_failed stage=rtc_connect"); }
                         if let Ok((room, mut events)) = connection {
+                            if stopped {
+                                let _ = room.close().await;
+                            } else {
                             log::info!("event=workspace_call_rtc_connected");
                             'media: {
                             // ADM нужен для воспроизведения и после выключения микрофона.
@@ -361,6 +376,7 @@ impl Client {
                             }
                             let _ = room.close().await;
                             drop(audio);
+                            }
                             }
                         }
                     }
@@ -837,6 +853,26 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use workspace_core::auth::SessionStatus;
     use workspace_core::context::AccountId;
+
+    /// Проверяет отмену, пока подключение ещё ожидает ответа.
+    #[tokio::test]
+    async fn stop_during_connect_prevents_media_start() {
+        let (stop, receiver) = watch::channel(false);
+        let (connected, wait) = tokio::sync::oneshot::channel();
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            finish_connect(async move {
+                started.send(()).unwrap();
+                wait.await
+            }, &receiver).await
+        });
+        pending.await.unwrap();
+        stop.send_replace(true);
+        connected.send(()).unwrap();
+        let (connection, stopped) = task.await.unwrap();
+        assert!(connection.is_ok());
+        assert!(stopped);
+    }
 
     /// Проверяет, что закрытие окна сохраняет комнату и позволяет открыть её снова.
     #[gpui::test]
