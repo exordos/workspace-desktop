@@ -38,10 +38,12 @@ struct Panel {
     channel_filter: usize,        // Активный фильтр в карточке каналов.
     selected: u8,                 // Номер выбранной строки каталога.
     draft: Entity<Editor>,        // Общий редактор с локальным черновиком.
-    retrying_notice: bool,        // Пример плашки временно показывает повторную проверку.
-    polls: polls::Examples,       // Выбор в демонстрационном опросе и видимость большого примера.
-    pickers: pickers::Pickers,    // Календарь и часы со своим выбором в этой теме.
-    pickers_only: bool,           // Показывает только примеры календаря и часов.
+    notifications: Entity<workspace_desktop::gpui_client::ui::ToastHost>, // Общий хост примеров уведомлений.
+    network_lost: bool,        // Галерея показывает управляемое состояние связи.
+    retrying_notice: bool,     // Пример плашки временно показывает повторную проверку.
+    polls: polls::Examples,    // Выбор в демонстрационном опросе и видимость большого примера.
+    pickers: pickers::Pickers, // Календарь и часы со своим выбором в этой теме.
+    pickers_only: bool,        // Показывает только примеры календаря и часов.
 }
 
 impl Panel {
@@ -53,6 +55,18 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let notifications = cx.new(workspace_desktop::gpui_client::ui::ToastHost::new);
+        cx.observe(&notifications, |_, _, cx| cx.notify()).detach();
+        notifications.update(cx, |host, cx| {
+            host.notify(
+                workspace_desktop::gpui_client::ui::NotificationSpec::Banner {
+                    key: workspace_desktop::gpui_client::ui::NotificationKey::Example(1),
+                    message: "Связь потеряна. Проверяем подключение…".into(),
+                    tone: workspace_desktop::gpui_client::ui::NotificationTone::Warning,
+                },
+                cx,
+            );
+        });
         Self {
             mode,
             id,
@@ -61,6 +75,8 @@ impl Panel {
             channel_filter: 2,
             selected: 0,
             draft: cx.new(Editor::for_conversation),
+            notifications,
+            network_lost: true,
             retrying_notice: false,
             polls: polls::Examples::default(),
             pickers: pickers::Pickers::new(Palette::for_mode(mode), window, cx),
@@ -174,6 +190,29 @@ impl Panel {
             )
             .child(delivery(palette, "Посмотрел, спасибо!", DeliveryMark::Read))
             .child(delivery(palette, "Повторю после проверки связи", DeliveryMark::Failed))
+            .child({
+                let target = cx.entity().downgrade();
+                let toggle = Button::new("gallery-network-toggle", "Изменить состояние связи");
+                div().flex().flex_col().gap_2()
+                    .children(self.notifications.read(cx).banner(palette))
+                    .child(toggle.render(palette, None, move |_, app| {
+                        let _ = target.update(app, |panel, cx| {
+                            panel.network_lost = !panel.network_lost;
+                            panel.notifications.update(cx, |host, cx| {
+                                if panel.network_lost {
+                                    host.notify(workspace_desktop::gpui_client::ui::NotificationSpec::Banner {
+                                        key: workspace_desktop::gpui_client::ui::NotificationKey::Example(1),
+                                        message: "Связь потеряна. Проверяем подключение…".into(),
+                    tone: workspace_desktop::gpui_client::ui::NotificationTone::Warning,
+                                    }, cx);
+                                } else {
+                                    host.dismiss_key(workspace_desktop::gpui_client::ui::NotificationKey::Example(1), cx);
+                                }
+                            });
+                            cx.notify();
+                        });
+                    }))
+            })
             .child(conversation_notices::examples(
                 palette,
                 self.retrying_notice,

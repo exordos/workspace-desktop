@@ -330,6 +330,7 @@ impl Client {
         .detach();
         let initial_focus = cx.focus_handle();
         let toasts = cx.new(ToastHost::new);
+        cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
         let right_panel = cx.new(|cx| RightPanel::new(initial_focus.clone(), cx));
         cx.observe(&right_panel, |_, _, cx| cx.notify()).detach();
         sidebar.update(cx, |sidebar, _| sidebar.set_action_panel(&right_panel));
@@ -650,7 +651,7 @@ impl Client {
             }
             RuntimeEvent::Sync(update) => {
                 use workspace_core::sync::{HistoryRevocation, SyncChange};
-                self.note_message_navigation_change(Some(update));
+                self.note_message_navigation_change(Some(update), cx);
                 if let SyncChange::HistoryAccessRevoked(revoked) = update.change {
                     self.places.revoke_reading(update, revoked);
                     self.revoke_dictations(update, Some(revoked), cx);
@@ -713,7 +714,7 @@ impl Client {
             }
             RuntimeEvent::SyncLagged => {
                 self.mark_calendar_for_reconcile(None, cx);
-                self.note_message_navigation_change(None);
+                self.note_message_navigation_change(None, cx);
                 if let Some(session) = self.shell.selected()
                     && let Some((_, activation)) = self.runtime.message_encryption(session)
                 {
@@ -870,6 +871,9 @@ impl Client {
         self.sync_activity(cx);
         self.sync_mail(cx);
         self.sync_calendar(cx);
+        self.toasts.update(cx, |host, cx| {
+            host.retain_session(self.shell.selected(), cx)
+        });
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
@@ -1198,9 +1202,14 @@ impl Client {
                 if client.mail.as_ref() != Some(&source) || !client.workspace_allowed(cx) {
                     return;
                 }
+                let session = source.read(cx).session().clone();
                 client.toasts.update(cx, |host, cx| {
-                    host.show(
-                        Toast::new(feedback.message.clone(), ToastPosition::BottomRight),
+                    host.notify(
+                        crate::gpui_client::ui::NotificationSpec::Toast(
+                            Toast::new(feedback.message.clone(), ToastPosition::BottomRight)
+                                .for_session(session)
+                                .with_tone(crate::gpui_client::ui::NotificationTone::Success),
+                        ),
                         cx,
                     );
                 });
@@ -1873,6 +1882,7 @@ impl Client {
             .children(WindowHeader::render(window, cx, palette));
         if let Some(sign_in) = &self.sign_in {
             return root
+                .children(self.toasts.read(cx).banner(palette))
                 .children(updates::UpdateCheck::notice(
                     &self.updates,
                     palette,
@@ -2041,6 +2051,7 @@ impl Client {
                 .track_focus(&self.top_zone)
                 .child(self.top_bar.clone()),
         )
+        .children(self.toasts.read(cx).banner(palette))
         .children(updates::UpdateCheck::notice(
             &self.updates,
             palette,

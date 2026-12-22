@@ -19,7 +19,7 @@ const DELAYED: Uuid = Uuid::from_u128(450);
 const REMOTE: Uuid = Uuid::from_u128(500);
 const MARK_REMOTE: &str = "history-message-mark-00000000-0000-0000-0000-0000000001f4";
 const ERROR: &str = "message-navigation-error";
-const RETRY: &str = "message-navigation-retry";
+const RETRY: &str = "workspace-toast-action";
 
 /// Даёт текущей личке ссылки на загруженное, недоступное и два удалённых сообщения.
 #[derive(Default)]
@@ -477,7 +477,7 @@ fn message_navigation_reports_denial_and_retries_before_showing_target(cx: &mut 
     until(
         ui,
         "временная ошибка предлагает повтор",
-        |ui| ui.debug_bounds(ERROR).is_some() && ui.debug_bounds(RETRY).is_some(),
+        |ui| ui.debug_bounds(RETRY).is_some(),
     );
     assert!(ui.debug_bounds(LINK_REMOTE).is_some());
     fixture.remote_ready.store(true, Ordering::SeqCst);

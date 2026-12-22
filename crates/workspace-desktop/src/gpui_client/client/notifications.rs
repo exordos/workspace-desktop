@@ -53,11 +53,11 @@ impl Client {
             self.notification_inbox.waiting_for_permission = false;
             if status == Some(NotificationPermission::Enabled) {
                 self.toasts.update(cx, |host, cx| {
-                    host.show(
-                        Toast::new(
+                    host.notify(
+                        crate::gpui_client::ui::NotificationSpec::Toast(Toast::new(
                             language.tr("desktop.notifications.permissionEnabled"),
                             ToastPosition::TopLeft,
-                        ),
+                        )),
                         cx,
                     );
                 });
