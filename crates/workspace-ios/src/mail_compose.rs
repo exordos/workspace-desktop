@@ -145,10 +145,25 @@ pub(crate) async fn outgoing(
 }
 
 /// Сверяет результат прежней попытки по UUID, не вызывая повторную отправку.
-pub(crate) async fn check_send(client: MailClient, session: MailSession, mailbox: Uuid, id: Uuid) -> Result<(), MobileMailError> {
-    match client.get_message(&session.owner, session.generation, id).await {
-        Ok(message) if message.summary.mailbox_id == Some(mailbox)
-            && matches!(message.summary.delivery_status, DeliveryStatus::Queued | DeliveryStatus::Sent) => Ok(()),
+pub(crate) async fn check_send(
+    client: MailClient,
+    session: MailSession,
+    mailbox: Uuid,
+    id: Uuid,
+) -> Result<(), MobileMailError> {
+    match client
+        .get_message(&session.owner, session.generation, id)
+        .await
+    {
+        Ok(message)
+            if message.summary.mailbox_id == Some(mailbox)
+                && matches!(
+                    message.summary.delivery_status,
+                    DeliveryStatus::Queued | DeliveryStatus::Sent
+                ) =>
+        {
+            Ok(())
+        }
         _ => Err(MobileMailError::Uncertain),
     }
 }
@@ -247,7 +262,14 @@ pub(crate) async fn send(
         Err(error) => return Err(error.into()),
     }
     client
-        .send_draft_guarded(&session.owner, session.generation, draft, &fields.fields(), storage, mailbox)
+        .send_draft_guarded(
+            &session.owner,
+            session.generation,
+            draft,
+            &fields.fields(),
+            storage,
+            mailbox,
+        )
         .await
         .map_err(|error| {
             if matches!(error, MailError::UnknownWrite) {

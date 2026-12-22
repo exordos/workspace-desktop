@@ -605,21 +605,43 @@ async fn discards_late_success_and_failure_from_a_previous_login() {
 async fn outgoing_pages_keep_mailbox_and_delivery_filter() {
     let mut queued = message(FIRST, Some(ACCOUNT), json!([]));
     queued["delivery_status"] = json!("queued");
-    let query = format!("mail/messages/?external_account_uuid={ACCOUNT}&q=delivery_status+%3D+%22queued%22+OR+delivery_status+%3D+%22failed%22&page_limit=1");
+    let query = format!(
+        "mail/messages/?external_account_uuid={ACCOUNT}&q=delivery_status+%3D+%22queued%22+OR+delivery_status+%3D+%22failed%22&page_limit=1"
+    );
     let server = Server::start(vec![
         Step::get(A, query.clone(), json!([queued])).marker(FIRST),
         Step::get(A, format!("{query}&page_marker={FIRST}"), json!([])),
-    ]).await;
+    ])
+    .await;
     let fixture = Fixture::new(|_, _| unreachable!());
     let (owner, generation) = server.login(&fixture, A);
     let client = server.client(&fixture);
     let limit = NonZeroU32::new(1).unwrap();
-    let page = client.list_outgoing_messages(&owner, generation, ACCOUNT, limit, None).await.unwrap();
+    let page = client
+        .list_outgoing_messages(&owner, generation, ACCOUNT, limit, None)
+        .await
+        .unwrap();
     assert_eq!(page.messages[0].delivery_status, DeliveryStatus::Queued);
     let marker = page.next.unwrap();
-    let ordinary = MessageQuery { scope: MessageScope::Mailbox(ACCOUNT), read: None, starred: None };
-    assert_eq!(client.list_messages(&owner, generation, ordinary, limit, Some(&marker)).await, Err(MailError::InvalidPageMarker));
-    assert!(client.list_outgoing_messages(&owner, generation, ACCOUNT, limit, Some(&marker)).await.unwrap().messages.is_empty());
+    let ordinary = MessageQuery {
+        scope: MessageScope::Mailbox(ACCOUNT),
+        read: None,
+        starred: None,
+    };
+    assert_eq!(
+        client
+            .list_messages(&owner, generation, ordinary, limit, Some(&marker))
+            .await,
+        Err(MailError::InvalidPageMarker)
+    );
+    assert!(
+        client
+            .list_outgoing_messages(&owner, generation, ACCOUNT, limit, Some(&marker))
+            .await
+            .unwrap()
+            .messages
+            .is_empty()
+    );
 }
 
 /// Проверяет, что резерв отправки сохраняется между открытиями базы и разделён по ящикам.

@@ -309,21 +309,38 @@ impl MailClient {
         id: Uuid,
         expected_fields: &DraftFields,
     ) -> Result<MessageDetails, MailError> {
-        self.send_draft_with_guard(owner, generation, id, expected_fields, None).await
+        self.send_draft_with_guard(owner, generation, id, expected_fields, None)
+            .await
     }
 
     /// Отправляет с устойчивым резервом после проверки полей и перед HTTP.
     pub async fn send_draft_guarded(
-        &self, owner: &OwnerContext, generation: SessionGeneration, id: Uuid,
-        expected_fields: &DraftFields, storage: &crate::storage::Storage, mailbox: Uuid,
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        expected_fields: &DraftFields,
+        storage: &crate::storage::Storage,
+        mailbox: Uuid,
     ) -> Result<MessageDetails, MailError> {
-        self.send_draft_with_guard(owner, generation, id, expected_fields, Some((storage, mailbox))).await
+        self.send_draft_with_guard(
+            owner,
+            generation,
+            id,
+            expected_fields,
+            Some((storage, mailbox)),
+        )
+        .await
     }
 
     /// Выполняет общую проверку отправки и при необходимости сохраняет резерв.
     async fn send_draft_with_guard(
-        &self, owner: &OwnerContext, generation: SessionGeneration, id: Uuid,
-        expected_fields: &DraftFields, guard: Option<(&crate::storage::Storage, Uuid)>,
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        expected_fields: &DraftFields,
+        guard: Option<(&crate::storage::Storage, Uuid)>,
     ) -> Result<MessageDetails, MailError> {
         validate_id(id)?;
         let expected_fields = expected_fields.normalized(id)?;
@@ -349,7 +366,10 @@ impl MailClient {
             if expected_mailbox != mailbox_id {
                 return Err(MailError::Validation);
             }
-            if !storage.reserve_mail_send(owner, mailbox_id, id).map_err(|_| MailError::UnknownWrite)? {
+            if !storage
+                .reserve_mail_send(owner, mailbox_id, id)
+                .map_err(|_| MailError::UnknownWrite)?
+            {
                 return Err(MailError::UnknownWrite);
             }
         }
@@ -373,7 +393,9 @@ impl MailClient {
                     && confirms_send(&message, Some(mailbox_id))
                 {
                     if let Some((storage, _)) = guard {
-                        storage.finish_mail_send(owner, mailbox_id, id).map_err(|_| MailError::UnknownWrite)?;
+                        storage
+                            .finish_mail_send(owner, mailbox_id, id)
+                            .map_err(|_| MailError::UnknownWrite)?;
                     }
                     return Ok(message);
                 }
@@ -394,7 +416,9 @@ impl MailClient {
         {
             Ok(message) => {
                 if let Some((storage, _)) = guard {
-                    storage.finish_mail_send(owner, mailbox_id, id).map_err(|_| MailError::UnknownWrite)?;
+                    storage
+                        .finish_mail_send(owner, mailbox_id, id)
+                        .map_err(|_| MailError::UnknownWrite)?;
                 }
                 Ok(message)
             }

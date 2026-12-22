@@ -523,9 +523,11 @@ impl MobileAuth {
     ) -> Result<Vec<u8>, MobileMailError> {
         let session = self.mail_session(owner, generation);
         message.scope.validate(&session)?;
-        self.run_mail(&session, move |client| mail::load_inline_image(client, message, urn)).await
+        self.run_mail(&session, move |client| {
+            mail::load_inline_image(client, message, urn)
+        })
+        .await
     }
-
 }
 
 #[uniffi::export]
@@ -579,30 +581,57 @@ impl MobileAuth {
     }
 
     /// Отправляет сохранённую редакцию с тем же UUID.
-    pub async fn send_mail_draft(&self, owner: OwnerContext, generation: u64, mailbox: String, id: String, fields: crate::MobileMailFields) -> Result<(), MobileMailError> {
+    pub async fn send_mail_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+        fields: crate::MobileMailFields,
+    ) -> Result<(), MobileMailError> {
         let session = self.mail_session(owner, generation);
         let mailbox = crate::mail_compose::id(&mailbox)?;
         let id = crate::mail_compose::id(&id)?;
-        let storage = self.cache_reset.as_ref().and_then(|(_, storage)| storage.upgrade()).ok_or(MobileMailError::Unavailable)?;
+        let storage = self
+            .cache_reset
+            .as_ref()
+            .and_then(|(_, storage)| storage.upgrade())
+            .ok_or(MobileMailError::Unavailable)?;
         self.run_mail(&session, {
             let session = session.clone();
             move |client| async move {
-                if storage.mail_send_pending(&session.owner, mailbox, id).map_err(|_| MobileMailError::Unavailable)? {
+                if storage
+                    .mail_send_pending(&session.owner, mailbox, id)
+                    .map_err(|_| MobileMailError::Unavailable)?
+                {
                     return crate::mail_compose::check_send(client, session, mailbox, id).await;
                 }
                 crate::mail_compose::send(client, session, mailbox, id, fields, &storage).await
             }
-        }).await
+        })
+        .await
     }
 
     /// Проверяет незавершённую отправку перед открытием черновика.
-    pub fn mail_send_pending(&self, owner: OwnerContext, generation: u64, mailbox: String, id: String) -> Result<bool, MobileMailError> {
+    pub fn mail_send_pending(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+    ) -> Result<bool, MobileMailError> {
         let session = self.mail_session(owner, generation);
         let mailbox = crate::mail_compose::id(&mailbox)?;
         let id = crate::mail_compose::id(&id)?;
-        let storage = self.cache_reset.as_ref().and_then(|(_, storage)| storage.upgrade()).ok_or(MobileMailError::Unavailable)?;
-        self.with_mail_session(&session, |_| storage.mail_send_pending(&session.owner, mailbox, id))?
-            .map_err(|_| MobileMailError::Unavailable)
+        let storage = self
+            .cache_reset
+            .as_ref()
+            .and_then(|(_, storage)| storage.upgrade())
+            .ok_or(MobileMailError::Unavailable)?;
+        self.with_mail_session(&session, |_| {
+            storage.mail_send_pending(&session.owner, mailbox, id)
+        })?
+        .map_err(|_| MobileMailError::Unavailable)
     }
 
     /// Читает сохранённые черновики выбранного ящика.

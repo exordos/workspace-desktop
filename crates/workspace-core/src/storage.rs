@@ -323,7 +323,12 @@ pub struct Storage {
 
 impl Storage {
     /// Резервирует отправку до сетевого запроса. Запись переживает перезапуск.
-    pub fn reserve_mail_send(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<bool, StorageError> {
+    pub fn reserve_mail_send(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<bool, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
         let count = connection.execute(
@@ -334,7 +339,12 @@ impl Storage {
     }
 
     /// Удаляет резерв после подтверждённого результата отправки.
-    pub fn finish_mail_send(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<(), StorageError> {
+    pub fn finish_mail_send(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<(), StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
         connection.execute(
@@ -345,7 +355,12 @@ impl Storage {
     }
 
     /// Проверяет незавершённую отправку для списка черновиков.
-    pub fn mail_send_pending(&self, owner: &OwnerContext, mailbox: Uuid, draft: Uuid) -> Result<bool, StorageError> {
+    pub fn mail_send_pending(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<bool, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
         let count: i64 = connection.query_row(
