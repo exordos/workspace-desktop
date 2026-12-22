@@ -28,6 +28,7 @@ final class WorkspaceLiveCall: ObservableObject {
     private var retryID: String?
     private var retryScope: WorkspaceSignedInScope.ID?
     private let events = WorkspaceRoomEvents()
+    @Published private(set) var deviceBusy = false
     private var busy = false
     private var stopRequested = false
     private var pending: (() async throws -> MobileWorkspaceCall)?
@@ -78,8 +79,8 @@ final class WorkspaceLiveCall: ObservableObject {
             state = "Call"
             do {
                 try await room.localParticipant.setMicrophone(enabled: true)
-                microphone = true
-            } catch { microphone = false }
+            } catch { state = "Microphone unavailable" }
+            syncDevices(room)
             if stopRequested || !isCurrent(scope, epoch: expectedEpoch) || room.connectionState == .disconnected {
                 throw WorkspaceMessageActionFailure.unavailable
             }
@@ -181,23 +182,39 @@ final class WorkspaceLiveCall: ObservableObject {
         }
     }
 
-    /// Меняет состояние устройства после ответа SDK.
-    func toggleCamera() async {
-        guard let room else { return }
-        do {
-            try await room.localParticipant.setCamera(enabled: !camera)
-            camera.toggle()
-        } catch { state = "Camera unavailable" }
+    /// Читает фактическое состояние устройств из SDK.
+    private func syncDevices(_ room: Room) {
+        guard self.room === room else { return }
+        microphone = room.localParticipant.isMicrophoneEnabled()
+        camera = room.localParticipant.isCameraEnabled()
     }
 
-    /// Меняет состояние микрофона после ответа SDK.
-    func toggleMicrophone() async {
-        guard let room else { return }
+    /// Меняет камеру, пока другие запросы устройств ожидают завершения.
+    func toggleCamera() async {
+        guard let room, !busy, !deviceBusy, room.connectionState == .connected else { return }
+        deviceBusy = true
+        defer { deviceBusy = false }
         do {
-            try await room.localParticipant.setMicrophone(enabled: !microphone)
-            microphone.toggle()
-        } catch { state = "Microphone unavailable" }
+            try await room.localParticipant.setCamera(enabled: !room.localParticipant.isCameraEnabled())
+        } catch {
+            if self.room === room { state = "Camera unavailable" }
+        }
+        syncDevices(room)
     }
+
+    /// Меняет микрофон и учитывает только ответ текущей комнаты.
+    func toggleMicrophone() async {
+        guard let room, !busy, !deviceBusy, room.connectionState == .connected else { return }
+        deviceBusy = true
+        defer { deviceBusy = false }
+        do {
+            try await room.localParticipant.setMicrophone(enabled: !room.localParticipant.isMicrophoneEnabled())
+        } catch {
+            if self.room === room { state = "Microphone unavailable" }
+        }
+        syncDevices(room)
+    }
+
 }
 
 /// Показывает звонок поверх текущего маршрута.
@@ -246,6 +263,7 @@ struct WorkspaceCallPresentation: ViewModifier {
                     }
                 }
                 .font(.title2)
+                .disabled(call.deviceBusy || call.room?.connectionState != .connected)
             }
             .padding(24)
             .foregroundStyle(.white)
