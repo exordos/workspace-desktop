@@ -16,6 +16,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
     @Environment(\.workspaceProfilePreferences) private var preferences
     @Environment(\.workspaceSelectChannel) private var selectChannel
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @GestureState private var folderDragging = false
     @State private var searchText = ""
     @FocusState private var searchFocused: Bool
     @State private var topicEditor: TopicEditor?
@@ -38,12 +39,8 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 searchField
                 if preferences?.verticalFolders == true, !model.folders.isEmpty {
                     HStack(alignment: .top, spacing: 0) {
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 4) {
-                                ForEach(model.folders) { folder in folderButton(folder) }
-                            }
-                        }
-                        .frame(maxWidth: 112)
+                        folderSelectorVertical
+                            .frame(maxWidth: 112)
                         Divider()
                         catalogOrSearch
                     }
@@ -237,14 +234,44 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
 
     /// Горизонтальная лента сохраняет порядок папок и системную доступность кнопок.
     private var folderSelector: some View {
-        ScrollView(.horizontal) {
-            HStack(spacing: WorkspaceMetrics.Chat.rowSpacing) {
-                ForEach(model.folders) { folder in folderButton(folder) }
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal) {
+                HStack(spacing: WorkspaceMetrics.Chat.rowSpacing) {
+                    ForEach(model.folders) { folder in folderButton(folder).id(folder.id) }
+                }
+                .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
             }
-            .padding(.horizontal, WorkspaceMetrics.Chat.horizontalInset)
+            .scrollIndicators(.hidden)
+            .onChange(of: model.activeFolderID) { _, id in
+                proxy.scrollTo(id, anchor: .center)
+            }
         }
-        .scrollIndicators(.hidden)
         .overlay(alignment: .bottom) { Divider().allowsHitTesting(false) }
+    }
+
+    /// Вертикальный список удерживает выбранную папку в видимой области.
+    private var folderSelectorVertical: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(model.folders) { folder in folderButton(folder).id(folder.id) }
+                }
+            }
+            .onChange(of: model.activeFolderID) { _, id in
+                proxy.scrollTo(id)
+            }
+        }
+    }
+
+    /// Выбирает соседнюю папку после горизонтального свайпа по каталогу.
+    private func moveFolder(translation: CGSize) {
+        guard abs(translation.width) > 45,
+              abs(translation.width) > abs(translation.height) * 1.5,
+              let index = model.folders.firstIndex(where: { $0.id == model.activeFolderID })
+        else { return }
+        let next = index + (translation.width < 0 ? 1 : -1)
+        guard model.folders.indices.contains(next) else { return }
+        model.selectFolder(model.folders[next].id)
     }
 
     private func folderButton(_ folder: WorkspaceFolderChannelFolder) -> some View {
@@ -304,6 +331,7 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                     LazyVStack(spacing: 0) {
                         ForEach(rows) { row in
                             catalogRow(row, in: folder)
+                                .disabled(folderDragging)
                                 .contextMenu { rowActions(row, in: folder) }
                             if row.id != rows.last?.id { listDivider }
                         }
@@ -318,6 +346,18 @@ struct WorkspaceFolderChannelScreen<InitialCatalog: View, TopicDestination: View
                 }
             }
             .refreshable { await model.refresh() }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 15)
+                    .updating($folderDragging) { value, dragging, _ in
+                        // После выбора горизонтали удерживаем блокировку до конца жеста.
+                        if abs(value.translation.width) > abs(value.translation.height) * 1.5 {
+                            dragging = true
+                        }
+                    }
+                    .onEnded { value in
+                        moveFolder(translation: value.translation)
+                    }
+            )
         }
     }
 
