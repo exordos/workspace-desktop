@@ -16,21 +16,29 @@ struct WorkspaceHistoryFixture: View {
             generation: 1,
             projectName: "Design"
         )
-        WorkspaceSignedInContent(
-            scope: scope,
-            chatSource: .fixture(scopeID: scope.id),
-            historySource: {
-                .fixture(
-                    route: $0,
-                    initialFailure: ProcessInfo.processInfo.arguments.contains("--history-fixture-retry"),
-                    attachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-attachments"),
-                    receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment"),
-                    bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles"),
-                    delayedPages: ProcessInfo.processInfo.arguments.contains("--history-fixture-delayed-pages")
-                )
-            },
-            sections: [.messenger, .profile]
-        )
+        if ProcessInfo.processInfo.arguments.contains("--history-fixture-call-cards") {
+            let route = WorkspaceHistoryRoute(scopeID: scope.id, chatID: .init(rawValue: "fixture-1"))
+            NavigationStack {
+                WorkspaceHistoryScreen(route: route, title: "Design team", source: .fixture(route: route))
+            }
+            .preferredColorScheme(.dark)
+        } else {
+            WorkspaceSignedInContent(
+                scope: scope,
+                chatSource: .fixture(scopeID: scope.id),
+                historySource: {
+                    .fixture(
+                        route: $0,
+                        initialFailure: ProcessInfo.processInfo.arguments.contains("--history-fixture-retry"),
+                        attachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-attachments"),
+                        receivedAttachments: ProcessInfo.processInfo.arguments.contains("--history-fixture-received-attachment"),
+                        bubbles: ProcessInfo.processInfo.arguments.contains("--history-fixture-bubbles"),
+                        delayedPages: ProcessInfo.processInfo.arguments.contains("--history-fixture-delayed-pages")
+                    )
+                },
+                sections: [.messenger, .profile]
+            )
+        }
     }
 }
 
@@ -110,6 +118,9 @@ extension WorkspaceHistorySource {
                 },
                 deleteMessage: { try await fixture.deleteMessage(id: $0) }
             )
+            if ProcessInfo.processInfo.arguments.contains("--history-fixture-call-cards") {
+                subscription.workspaceCallEnded = { id, _ in id.hasSuffix("2") }
+            }
             if bubbles {
                 subscription.confirmFirstUnread = { token in await fixture.finishPosition(token, cancel: false) }
                 subscription.cancelFirstUnread = { token in await fixture.finishPosition(token, cancel: true) }
@@ -525,11 +536,21 @@ private actor HistoryFixtureFeed {
                 receivedAttachments: number == 40 && receivedAttachments ? [Self.attachment] : []
             )
         } : []
+        let callCards: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-call-cards")
+            ? (1...2).map { number in
+                .init(id: "fixture-call-\(number)",
+                      callID: "00000000-0000-4000-8000-00000000000\(number)",
+                      callTopicID: "00000000-0000-4000-8000-000000000003",
+                      body: "", sentAt: Date(timeIntervalSince1970: 1_767_267_100 + Double(number * 60)),
+                      direction: number == 1 ? .outgoing : .incoming, delivery: .confirmed)
+            } : []
         let samples = hasMessages && bubbles ? Self.bubbleSamples : []
         let videoRows: [WorkspaceHistoryRow] = hasMessages && ProcessInfo.processInfo.arguments.contains("--history-fixture-received-video")
             ? [.init(id: "fixture-video-message", body: "Video", sentAt: Date(timeIntervalSince1970: 1_767_267_100), direction: .incoming, authorID: "fixture-peer-a", delivery: .confirmed, receivedAttachments: [Self.video])]
             : []
-        visibleRows = (rows + samples + videoRows + outgoing).filter { !deletedIDs.contains($0.id) }.map { row in
+        let displayedRows = ProcessInfo.processInfo.arguments.contains("--history-fixture-call-cards")
+            ? callCards : rows + samples + videoRows + outgoing
+        visibleRows = displayedRows.filter { !deletedIDs.contains($0.id) }.map { row in
             var result = changedRows[row.id] ?? row
             if bubbles && ["bubble-short", "bubble-long", "fixture-message-39"].contains(row.id) {
                 result.forwardable = true

@@ -92,9 +92,10 @@ final class WorkspaceLiveCall: ObservableObject {
             currentID = nil
             microphone = false
             camera = false
-            state = "Couldn’t connect"
+            let ended = (error as? MobileHistoryError) == .CallEnded
+            state = ended ? "Call ended" : "Couldn’t connect"
             let stillCurrent = isCurrent(scope, epoch: expectedEpoch)
-            failure = !stopRequested && stillCurrent
+            failure = !ended && !stopRequested && stillCurrent
             if stopRequested || !stillCurrent { presented = false }
         }
     }

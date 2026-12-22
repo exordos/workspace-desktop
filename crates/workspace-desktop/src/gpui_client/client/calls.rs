@@ -14,7 +14,10 @@ use gpui::{
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
-use workspace_core::context::{OwnerContext, SessionGeneration};
+use workspace_core::{
+    context::{OwnerContext, SessionGeneration},
+    messenger::calls::WorkspaceCallError,
+};
 
 use super::Client;
 use crate::{
@@ -241,8 +244,10 @@ impl Client {
         let address = target.address.clone();
         let scope = address.route.scope;
         let meet = target.meet;
+        let message = target.message;
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let (done_tx, mut done) = tokio::sync::oneshot::channel::<()>();
+        let (ended_tx, mut ended) = tokio::sync::oneshot::channel();
         let (stop, stop_rx) = watch::channel(false);
         let (frames_tx, mut frames) = watch::channel(None);
         let (speakers_tx, mut speakers_rx) = watch::channel((false, false));
@@ -256,6 +261,7 @@ impl Client {
         let owner = address.route.owner.clone();
         let generation = address.generation;
         let view_frames = frames.clone();
+        let source_address = address.clone();
         let updates = cx.spawn(async move |weak, cx| {
             let result = runtime.request(move |services| async move {
                 // Задача владеет grant до закрытия комнаты и переживает сворачивание окна.
@@ -265,9 +271,19 @@ impl Client {
                     let auth = services.auth;
                     let messenger = services.messenger;
                     if *stop_rx.borrow() { return; }
-                    let Ok(grant) = messenger.join_workspace_call(&services.sync, &owner, generation, scope, meet, device).await else {
-                        log::warn!("event=workspace_call_failed stage=join");
-                        return;
+                    let grant = match messenger
+                        .join_workspace_call(&services.sync, &owner, generation, scope, meet, device)
+                        .await
+                    {
+                        Ok(grant) => grant,
+                        Err(WorkspaceCallError::Ended) => {
+                            let _ = ended_tx.send(());
+                            return;
+                        }
+                        Err(_) => {
+                            log::warn!("event=workspace_call_failed stage=join");
+                            return;
+                        }
                     };
                     if !*stop_rx.borrow() {
                         let credentials = grant.with_access(|url, token| (url.to_string(), zeroize::Zeroizing::new(token.to_owned())));
@@ -416,7 +432,15 @@ impl Client {
                     }).is_err() { return; }
                 }
             }
+            let ended = ended.try_recv().is_ok();
             let _ = weak.update(cx, |client, cx| {
+                if ended && let Some(conversation) = &client.conversation {
+                    conversation.update(cx, |view, cx| {
+                        if view.address() == &source_address {
+                            view.workspace_meet_did_end(message, meet, cx);
+                        }
+                    });
+                }
                 if client.call.as_ref().is_some_and(|call| call.attempt == attempt) {
                     if client.call.as_ref().is_some_and(|call| call.stopping) {
                         let pending = client.call.take().and_then(|mut call| {

@@ -561,6 +561,9 @@ private struct WorkspaceHistoryContent: View {
                     },
                     openQuote: openQuote,
                     keyAction: performKeyAction,
+                    callVisibleIDs: appeared && activeTab && scenePhase == .active ? visibleIDs : [],
+                    checkCall: { try await model.workspaceCallEnded($0, topic: $1) },
+                    endedCallsOnJoin: model.endedCallsOnJoin,
                     joinCall: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
                         if row.callID != nil {
@@ -907,6 +910,9 @@ private struct WorkspaceHistoryTimeline: View {
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
     let keyAction: (WorkspaceHistoryRow) -> Void
+    let callVisibleIDs: Set<String>
+    let checkCall: (String, String) async throws -> Bool
+    let endedCallsOnJoin: Set<String>
     let joinCall: (WorkspaceHistoryRow) -> Void
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
@@ -975,6 +981,9 @@ private struct WorkspaceHistoryTimeline: View {
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
                             keyAction: { keyAction(row) },
+                            callVisible: callVisibleIDs.contains(row.id),
+                            checkCall: checkCall,
+                            endedOnJoin: row.nativeCallID.map(endedCallsOnJoin.contains) ?? false,
                             joinCall: { joinCall(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
@@ -1108,7 +1117,7 @@ private struct WorkspaceHistoryTimeline: View {
         if framesFirstID == rows.first?.id { frames = latest }
         let relevant = latest.filter { id, _ in
             guard let row = byID[id] else { return false }
-            return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
+            return id == position?.messageID || row.nativeCallID != nil || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
         }
         let overlapping = Set<String>(relevant.compactMap { id, frame -> String? in
             guard byID[id]?.receivedAttachments.isEmpty == false,
@@ -1267,6 +1276,9 @@ private struct WorkspaceHistoryBubble: View {
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
     let keyAction: () -> Void
+    let callVisible: Bool
+    let checkCall: (String, String) async throws -> Bool
+    let endedOnJoin: Bool
     let joinCall: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
@@ -1276,6 +1288,12 @@ private struct WorkspaceHistoryBubble: View {
     let photoEnabled: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
 
+    private enum CallStatus {
+        case checking, available, ended, failed
+    }
+
+    @State private var callStatus = CallStatus.checking
+    @State private var callRetry = 0
     @State private var bubbleFrame = CGRect.zero
 
     private var outgoing: Bool { row.direction == .outgoing }
@@ -1283,7 +1301,7 @@ private struct WorkspaceHistoryBubble: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil || actions.canCopyLink {
-                bubble()
+                interactiveBubble
                     .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
                     .contentShape(.interaction, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
                     .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("workspace.history.overlay")) } action: { bubbleFrame = $0 }
@@ -1291,7 +1309,7 @@ private struct WorkspaceHistoryBubble: View {
                         openMessageMenu(bubbleFrame, showsTail, AnyView(bubble(preview: true)))
                     }
             } else {
-                bubble()
+                interactiveBubble
             }
             if let actions, !actions.reactions.isEmpty {
                 WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform, loadNames: reactionNames)
@@ -1300,6 +1318,44 @@ private struct WorkspaceHistoryBubble: View {
         }
         .frame(maxWidth: maxWidth, alignment: outgoing ? .trailing : .leading)
         .frame(maxWidth: .infinity, alignment: outgoing ? .trailing : .leading)
+        .task(id: "\(row.nativeCallID ?? ""):\(callVisible):\(callRetry):\(endedOnJoin)") {
+            guard callVisible, !endedOnJoin, let id = row.nativeCallID, let topic = row.callTopicID else { return }
+            while !Task.isCancelled {
+                do {
+                    let ended = try await checkCall(id, topic)
+                    guard !Task.isCancelled else { return }
+                    callStatus = ended ? .ended : .available
+                    if ended { return }
+                    try await Task.sleep(for: .seconds(15))
+                } catch {
+                    if !Task.isCancelled { callStatus = .failed }
+                    return
+                }
+            }
+        }
+    }
+
+    /// Действие доступно по всей карточке звонка, пока его можно выполнить.
+    @ViewBuilder
+    private var interactiveBubble: some View {
+        if row.nativeCallID != nil, row.quote == nil, row.quoteBlocks == nil,
+           row.forwardCard == nil, row.receivedAttachments.isEmpty,
+           !endedOnJoin, callStatus == .available || callStatus == .failed {
+            Button {
+                if callStatus == .available {
+                    joinCall()
+                } else {
+                    callStatus = .checking
+                    callRetry += 1
+                }
+            } label: {
+                bubble()
+            }
+            .buttonStyle(.plain)
+            .accessibilityHint(callStatus == .available ? Text("Connect to call") : Text("Retry"))
+        } else {
+            bubble()
+        }
     }
 
     /// Оставляет текст и время одним элементом, а чипы доступны отдельно.
@@ -1323,7 +1379,9 @@ private struct WorkspaceHistoryBubble: View {
                 attachmentRows(preview: preview)
             }
             Group {
-                if row.quoteBlocks != nil || row.receivedAttachments.contains(where: { $0.kind == .image || $0.kind == .video }) {
+                if row.nativeCallID != nil {
+                    message
+                } else if row.quoteBlocks != nil || row.receivedAttachments.contains(where: { $0.kind == .image || $0.kind == .video }) {
                     VStack(alignment: .leading, spacing: 4) {
                         message
                         metadata.frame(maxWidth: .infinity, alignment: .trailing)
@@ -1355,16 +1413,16 @@ private struct WorkspaceHistoryBubble: View {
                     bottomLeadingRadius: outgoing ? WorkspaceMetrics.Chat.cornerRadius : 0,
                     bottomTrailingRadius: outgoing ? 0 : WorkspaceMetrics.Chat.cornerRadius,
                     topTrailingRadius: WorkspaceMetrics.Chat.cornerRadius
-                ).fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+                ).fill(bubbleFill)
             } else {
                 RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius)
-                    .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+                    .fill(bubbleFill)
             }
         }
         .overlay(alignment: outgoing ? .bottomTrailing : .bottomLeading) {
             if showsTail {
                 WorkspaceHistoryBubbleTail(outgoing: outgoing)
-                    .fill(outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill)
+                    .fill(bubbleFill)
                     .frame(width: WorkspaceHistoryBubbleTail.width, height: WorkspaceHistoryBubbleTail.height)
                     .offset(x: outgoing ? WorkspaceHistoryBubbleTail.overlap : WorkspaceHistoryBubbleTail.width - 2 * WorkspaceHistoryBubbleTail.overlap)
                     .allowsHitTesting(false)
@@ -1381,6 +1439,12 @@ private struct WorkspaceHistoryBubble: View {
             }
         }
         .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
+    }
+
+    /// Использует цвет карточки звонка для поверхности и хвоста сообщения.
+    private var bubbleFill: Color {
+        if row.nativeCallID != nil { return Color(red: 28 / 255.0, green: 43 / 255.0, blue: 32 / 255.0) }
+        return outgoing ? WorkspaceColors.Chat.outgoingBubble : WorkspaceColors.Chat.rowFill
     }
 
     /// Размещает медиа сеткой, сохраняя карточки остальных файлов.
@@ -1494,12 +1558,41 @@ private struct WorkspaceHistoryBubble: View {
                 .font(WorkspaceType.messageBody)
         } else if row.nativeCallID != nil {
             VStack(alignment: .leading, spacing: 8) {
-                Label("Video call", systemImage: "video.fill")
-                    .font(WorkspaceType.label)
-                Button(action: joinCall) { Label("Connect to call", systemImage: "video") }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                HStack(alignment: .top, spacing: 12) {
+                    Text("Call")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(Color(red: 38 / 255.0, green: 192 / 255.0, blue: 56 / 255.0))
+                    Spacer(minLength: 12)
+                    Image(systemName: "phone")
+                        .font(.system(size: 21))
+                        .foregroundStyle(Color(red: 38 / 255.0, green: 192 / 255.0, blue: 56 / 255.0))
+                        .frame(width: 32, height: 32, alignment: .top)
+                        .accessibilityHidden(true)
+                }
+                .frame(height: 16, alignment: .top)
+                HStack(alignment: .bottom, spacing: 12) {
+                    switch endedOnJoin ? CallStatus.ended : callStatus {
+                    case .ended:
+                        Text("Call ended")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.5))
+                    case .failed:
+                        Text("Try again")
+                            .font(.system(size: 14))
+                            .foregroundStyle(.white.opacity(0.5))
+                    case .checking:
+                        ProgressView()
+                    case .available:
+                        EmptyView()
+                    }
+                    Spacer(minLength: 8)
+                    metadata
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+                .frame(minHeight: 28, alignment: .bottom)
             }
+            .frame(minWidth: 0, idealWidth: 242, maxWidth: 242, alignment: .topLeading)
+            .frame(minHeight: 52, alignment: .topLeading)
         } else if let blocks = row.quoteBlocks {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in

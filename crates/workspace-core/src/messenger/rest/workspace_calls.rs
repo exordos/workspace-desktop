@@ -237,6 +237,9 @@ impl RestClient {
             .send()
             .await
             .map_err(request_error)?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(WorkspaceCallError::Ended);
+        }
         if matches!(
             response.status(),
             StatusCode::CONFLICT | StatusCode::PRECONDITION_FAILED
@@ -441,6 +444,27 @@ mod http_tests {
                     json!({}),
                     "",
                 ),
+                (
+                    format!("GET /api/workspace/v1/calls/meets/{id}"),
+                    None,
+                    "503 Service Unavailable",
+                    json!({}),
+                    "",
+                ),
+                (
+                    format!("GET /api/workspace/v1/calls/meets/{id}"),
+                    None,
+                    "404 Not Found",
+                    json!({}),
+                    "",
+                ),
+                (
+                    format!("POST /api/workspace/v1/calls/meets/{id}/actions/join/invoke"),
+                    Some(json!({"device_uuid":device})),
+                    "404 Not Found",
+                    json!({}),
+                    "",
+                ),
             ];
             for (index, (line, body, status, response, tag)) in steps.into_iter().enumerate() {
                 let (socket, _) = listener.accept().await.unwrap();
@@ -524,6 +548,15 @@ mod http_tests {
         drop(result);
         drop(release);
         completed.await.unwrap().unwrap();
+        assert!(matches!(
+            client.get_workspace_meet(&owner, "token", id).await,
+            Err(WorkspaceCallError::Source(crate::runtime::SourceError::Temporary))
+        ));
+        assert!(client.get_workspace_meet(&owner, "token", id).await.unwrap().is_none());
+        assert!(matches!(
+            client.join_workspace_meet(&owner, "token", id, device).await,
+            Err(WorkspaceCallError::Ended)
+        ));
         server.await.unwrap();
     }
 }

@@ -3,6 +3,7 @@
 
 mod workspace;
 
+pub(super) use workspace::EndedCalls;
 #[cfg(test)]
 pub(super) use workspace::start_workspace_join;
 pub use workspace::{WorkspaceCallError, WorkspaceCallGrant, WorkspaceMeet};

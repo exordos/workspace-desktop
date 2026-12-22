@@ -205,6 +205,7 @@ fn multiple_quote_blocks(
 pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
     pub call_id: Option<String>,                             // UUID встречи для карточки звонка.
+    pub call_topic_id: Option<String>, // Точная тема серверной карточки звонка.
     pub protection: MobileMessageProtection,                 // Доступность защищённого тела.
     pub protection_key_id: Option<String>,                   // Точное поколение для запроса ключа.
     pub key_request_id: Option<String>, // UUID запроса для связи со служебным ответом.
@@ -236,6 +237,7 @@ impl MobileHistoryRow {
         Self {
             id: row.id.to_string(),
             call_id: None,
+            call_topic_id: None,
             protection: MobileMessageProtection::Plain,
             protection_key_id: None,
             key_request_id: None,
@@ -348,6 +350,7 @@ impl MobileHistoryRow {
         if protection != MobileMessageProtection::Plain {
             return Some(Self {
                 call_id: None,
+                call_topic_id: None,
                 id: row.id.to_string(),
                 protection,
                 protection_key_id,
@@ -397,6 +400,8 @@ impl MobileHistoryRow {
                 workspace_core::storage::MessageBody::Call(id) => Some(id.to_string()),
                 _ => None,
             },
+            call_topic_id: matches!(&row.body, workspace_core::storage::MessageBody::Call(_))
+                .then(|| row.topic_id.to_string()),
             id: row.id.to_string(),
             protection,
             protection_key_id,
@@ -511,6 +516,7 @@ pub enum MobileHistoryError {
     ActionBusy,              // Рабочий поток уже обрабатывает запрос.
     ActionFailed,            // Core не подтвердил действие.
     ActionUnconfirmed,       // Операция могла завершиться на сервере, нужна сверка.
+    CallEnded,              // Сервер подтвердил завершение встречи.
 }
 
 impl fmt::Display for MobileHistoryError {
@@ -2413,6 +2419,7 @@ impl Worker {
                 .flatten();
             Some(MobileHistoryRow {
                 call_id: None,
+                call_topic_id: None,
                 id,
                 protection,
                 protection_key_id,
@@ -2733,6 +2740,40 @@ impl MobileWorkspaceCall {
 
 #[uniffi::export]
 impl MobileHistorySubscription {
+    /// Проверяет состояние карточки в текущем разговоре через общий кеш встреч.
+    pub async fn workspace_call_ended(
+        &self,
+        id: String,
+        topic_id: String,
+    ) -> Result<bool, MobileHistoryError> {
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
+        let topic: Uuid = topic_id.parse().map_err(|_| MobileHistoryError::InvalidTopic)?;
+        if self.address.scope.topic_id.is_some_and(|expected| expected != topic) {
+            return Err(MobileHistoryError::InvalidTopic);
+        }
+        let auth = self.auth.clone();
+        let source = self.services.source.clone();
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        let executor = self
+            .services
+            .read_executor
+            .clone()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        executor
+            .spawn(async move {
+                source
+                    .check_workspace_meet(&auth, &owner, generation, topic, meet)
+                    .await
+                    .map_err(|_| MobileHistoryError::ActionFailed)
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+    }
+
     /// Входит во встречу только после проверки её принадлежности текущей теме.
     pub async fn join_workspace_call(
         &self,
@@ -2760,7 +2801,12 @@ impl MobileHistorySubscription {
                 task_source
                     .join_workspace_call(&sync, &owner, generation, scope, meet, device)
                     .await
-                    .map_err(|_| MobileHistoryError::ActionUnconfirmed)
+                    .map_err(|error| match error {
+                        workspace_core::messenger::calls::WorkspaceCallError::Ended => {
+                            MobileHistoryError::CallEnded
+                        }
+                        _ => MobileHistoryError::ActionUnconfirmed,
+                    })
             })
             .await
             .map_err(|_| MobileHistoryError::WorkerUnavailable)??;

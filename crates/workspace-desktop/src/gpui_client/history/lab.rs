@@ -410,6 +410,10 @@ fn extend_history(history: &mut HistoryWindow, direction: HistoryDirection) {
 
 /// Открывает выбранную сцену и завершает приложение при закрытии окна.
 pub fn run() {
+    if std::env::var_os("WORKSPACE_CALL_CARD_PREVIEW").is_some() {
+        call_preview();
+        return;
+    }
     if visual::run_from_args() {
         return;
     }
@@ -442,3 +446,39 @@ pub fn run() {
 #[cfg(all(test, feature = "gpui-test"))]
 #[path = "lab_tests.rs"]
 mod tests;
+
+/// Показывает рабочие карточки звонков на синтетических данных для визуальной проверки.
+fn call_preview() {
+    use crate::gpui_client::ui::MessageBubble;
+    use super::viewport::{call_card, call_card_with_tail};
+    use gpui::Render;
+
+    struct Preview;
+    impl Render for Preview {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let palette = Palette::for_mode(ThemeMode::Dark);
+            let cards = [(false, false), (true, true)];
+            div().size_full().bg(palette.background).p_8().flex().flex_col().gap_6()
+                .children(cards.into_iter().map(|(own, ended)| {
+                    let bubble = MessageBubble {
+                        author: None, body: "".into(), time: Some("16:47".into()), own, delivery: None,
+                    };
+                    let action = ended.then(|| div().child("Звонок завершён").into_any_element());
+                    let card = call_card(palette, &bubble, "Звонок".into(),
+                        Some("Команда".into()), action, false);
+                    div().w_full().flex().when(own, |row| row.justify_end())
+                        .child(div().w(px(353.)).child(call_card_with_tail(card, own, false)))
+                }))
+        }
+    }
+    Application::new().with_assets(WorkspaceAssets).run(|cx: &mut App| {
+        cx.on_window_closed(|cx| { if cx.windows().is_empty() { cx.quit(); } }).detach();
+        let bounds = Bounds::centered(None, size(px(760.), px(340.)), cx);
+        cx.open_window(WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Workspace · Карточки звонков".into()), ..Default::default() }),
+            ..Default::default()
+        }, |_, cx| cx.new(|_| Preview)).expect("Не удалось открыть карточки");
+        cx.activate(true);
+    });
+}

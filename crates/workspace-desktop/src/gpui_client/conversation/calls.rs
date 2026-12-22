@@ -1,7 +1,9 @@
 //! Подключает звонок к шапке и панели сведений, а защищённое приглашение — к истории.
 //! Core проверяет приглашение, а экран открывает ссылку только для ещё живого адреса.
 
-use super::{Conversation, State, action, heading::icon_button};
+use std::collections::HashMap;
+
+use super::{Conversation, State, action, heading::icon_button, viewport::CallCardStatus};
 use crate::gpui_client::{
     preferences::Preferences,
     runtime::RuntimeClient,
@@ -14,20 +16,24 @@ use workspace_core::storage::MessageBody;
 
 /// Состояние звонка одного открытого разговора.
 pub(super) struct Calls {
-    runtime: Option<RuntimeClient>, // Запускает команды через рабочий Core.
+    pub(super) statuses: HashMap<(Uuid, Uuid), CallCardStatus>, // Результаты по встречам истории.
+    checks: HashMap<(Uuid, Uuid), Task<()>>,                  // Проверки и задержки повторного чтения.
+    runtime: Option<RuntimeClient>,                   // Запускает команды через рабочий Core.
     #[cfg(feature = "livekit-calls")]
     create_id: Option<Uuid>, // Сохраняет UUID при повторе после неопределённого ответа.
-    choices: Option<Vec<(Uuid, String)>>, // Встречи для выбора в защищённой теме.
-    pending: Option<Task<()>>,      // Ожидает подтверждения отправки приглашения.
-    failed: bool,                   // Видимая ошибка последней попытки.
-    header_focus: FocusHandle,      // Кнопка в шапке.
-    details_focus: FocusHandle,     // Кнопка в сведениях.
+    choices: Option<Vec<(Uuid, String)>>,             // Встречи для выбора в защищённой теме.
+    pending: Option<Task<()>>,                        // Ожидает подтверждения отправки приглашения.
+    failed: bool,                                     // Видимая ошибка последней попытки.
+    header_focus: FocusHandle,                        // Кнопка в шапке.
+    details_focus: FocusHandle,                       // Кнопка в сведениях.
 }
 
 impl Calls {
     /// Готовит состояние и клавиатурный фокус общих кнопок.
     pub(super) fn new(cx: &App) -> Self {
         Self {
+            statuses: HashMap::new(),
+            checks: HashMap::new(),
             runtime: None,
             #[cfg(feature = "livekit-calls")]
             create_id: None,
@@ -46,6 +52,8 @@ impl Calls {
 
     /// Закрывает ожидание и не позволяет прийти к системному открытию после отзыва.
     pub(super) fn cancel(&mut self) {
+        self.checks.clear();
+        self.statuses.clear();
         self.choices = None;
         self.pending.take();
         self.failed = false;
@@ -313,5 +321,111 @@ impl Conversation {
             });
         }));
         self.refresh_call_controls(cx);
+    }
+}
+
+impl Conversation {
+    /// Проверяет видимую карточку встречи и обновляет её до завершения.
+    pub(super) fn observe_workspace_meet(
+        &mut self,
+        topic: Uuid,
+        meet: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (topic, meet);
+        if !self.has_access()
+            || self.calls.checks.contains_key(&key)
+            || matches!(
+                self.calls.statuses.get(&key),
+                Some(CallCardStatus::Failed | CallCardStatus::Ended)
+            )
+        {
+            return;
+        }
+        let Some(runtime) = self.calls.runtime.clone() else {
+            return;
+        };
+        let address = self.address.clone();
+        if topic.is_nil()
+            || address
+                .route
+                .scope
+                .topic_id
+                .is_some_and(|expected| expected != topic)
+        {
+            return;
+        }
+        self.calls.checks.insert(
+            key,
+            cx.spawn(async move |weak, cx| {
+                let reply = runtime
+                    .conversation(address, move |services, address| async move {
+                        services
+                            .messenger
+                            .check_workspace_meet(
+                                &services.auth,
+                                &address.route.owner,
+                                address.generation,
+                                topic,
+                                meet,
+                            )
+                            .await
+                    })
+                    .await;
+                let status = match reply.value {
+                    Ok(Ok(true)) => CallCardStatus::Ended,
+                    Ok(Ok(false)) => CallCardStatus::Available,
+                    _ => CallCardStatus::Failed,
+                };
+                let _ = weak.update(cx, |view, cx| {
+                    if view.has_access()
+                        && view.calls.statuses.get(&key) != Some(&CallCardStatus::Ended)
+                    {
+                        view.calls.statuses.insert(key, status);
+                        cx.notify();
+                    }
+                });
+                if status == CallCardStatus::Available {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(15))
+                        .await;
+                }
+                let _ = weak.update(cx, |view, cx| {
+                    view.calls.checks.remove(&key);
+                    cx.notify();
+                });
+            }),
+        );
+    }
+
+    /// Обновляет карточку после подтверждённого завершения встречи.
+    #[cfg(feature = "livekit-calls")]
+    pub(in crate::gpui_client) fn workspace_meet_did_end(
+        &mut self,
+        message: Uuid,
+        meet: Uuid,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Ready(window) = &self.state else {
+            return;
+        };
+        let Some(row) = window.messages.iter().find(|row| {
+            row.id == message && matches!(row.body, MessageBody::Call(id) if id == meet)
+        }) else {
+            return;
+        };
+        let key = (row.topic_id, meet);
+        self.calls.checks.remove(&key);
+        self.calls.statuses.insert(key, CallCardStatus::Ended);
+        cx.notify();
+    }
+
+    /// Повторяет проверку после ошибки сети.
+    #[cfg(feature = "livekit-calls")]
+    pub(super) fn retry_workspace_meet(&mut self, topic: Uuid, meet: Uuid, cx: &mut Context<Self>) {
+        self.calls.statuses.remove(&(topic, meet));
+        self.calls.checks.remove(&(topic, meet));
+        self.observe_workspace_meet(topic, meet, cx);
+        cx.notify();
     }
 }
