@@ -524,8 +524,6 @@ impl MailClient {
                         | StatusCode::BAD_REQUEST
                         | StatusCode::UNPROCESSABLE_ENTITY
                         | StatusCode::TOO_MANY_REQUESTS
-                        | StatusCode::CONFLICT
-                        | StatusCode::NOT_FOUND
                 ) && let Some((storage, mailbox, draft)) = reservation
                 {
                     storage
