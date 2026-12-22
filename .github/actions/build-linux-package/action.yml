@@ -11,10 +11,18 @@ runs:
           binutils desktop-file-utils libasound2-dev libdbus-1-dev libfontconfig1-dev libfreetype-dev \
           libwayland-dev libx11-dev libx11-xcb-dev libxcb1-dev \
           libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+    - name: Install Clang 22 for libwebrtc
+      shell: bash
+      run: |
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /usr/share/keyrings/llvm-archive-keyring.asc > /dev/null
+        echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" | sudo tee /etc/apt/sources.list.d/llvm-22.list > /dev/null
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends clang-22
     - name: Build and verify the package
       shell: bash
       run: |
         rustup toolchain install stable --profile minimal
+        export CC=clang-22 CXX=clang++-22
         export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
         cargo +stable build --locked --release --target x86_64-unknown-linux-gnu -p workspace-desktop --bin workspace-desktop
         bash scripts/bundle-workspace-desktop-linux.sh \
