@@ -234,13 +234,16 @@ mod tests {
                         )
                     );
                 }
+                let mut call_cards = false;
                 loop {
                     line.clear();
                     assert!(socket.read_line(&mut line).await.unwrap() > 0);
                     if line == "\r\n" {
                         break;
                     }
+                    call_cards |= line.eq_ignore_ascii_case("X-Workspace-Call-Cards: 1\r\n");
                 }
+                assert_eq!(call_cards, page);
                 let response = format!(
                     "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()

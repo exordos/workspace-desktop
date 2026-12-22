@@ -15,6 +15,25 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertFalse(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: false))
     }
 
+    func testNativeCallCardIdentity() {
+        let meet = UUID().uuidString
+        var incoming = row("incoming")
+        XCTAssertNil(incoming.nativeCallID)
+        incoming.callID = meet
+        XCTAssertEqual(incoming.nativeCallID, meet)
+
+        var outgoing = WorkspaceHistoryRow(id: "outgoing", body: "", sentAt: nil, direction: .outgoing, delivery: .confirmed)
+        outgoing.callID = meet
+        XCTAssertEqual(outgoing.nativeCallID, meet)
+
+        incoming.protection = .locked
+        XCTAssertNil(incoming.nativeCallID)
+        outgoing.callID = "not-a-uuid"
+        XCTAssertNil(outgoing.nativeCallID)
+        let pending = WorkspaceHistoryRow(id: "pending", callID: meet, body: "", sentAt: nil, direction: .incoming, delivery: .waiting)
+        XCTAssertNil(pending.nativeCallID)
+    }
+
     func testHistoryViewportExcludesOffscreenAndPrefetchedRows() {
         let frames: [String: CGRect] = [
             "above": .init(x: 0, y: -50, width: 10, height: 50),

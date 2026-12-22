@@ -184,6 +184,9 @@
     "Start video call": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Начать видеозвонок" } } }
     },
+    "Connect to call": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Подключиться" } } }
+    },
     "Join call": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Войти в звонок" } } }
     },

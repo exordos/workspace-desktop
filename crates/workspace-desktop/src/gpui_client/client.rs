@@ -1863,13 +1863,16 @@ impl Render for Client {
                 .as_mut()
                 .is_some_and(|call| call.stop_for_session_change())
             {
-                self.call.take();
+                if let Some(mut call) = self.call.take() {
+                    call.release_images(cx);
+                }
             }
         }
         #[cfg(feature = "livekit-calls")]
         if let Some(call) = self.call.as_ref().filter(|call| !call.minimized) {
-            let content = call.render(palette, cx);
-            return WindowHeader::frame(content, window, cx);
+            if !call.separate {
+                return WindowHeader::frame(call.render(palette, cx, true), window, cx);
+            }
         }
         let content = self.render_content(palette, window, cx);
         WindowHeader::frame(content, window, cx)
@@ -1933,9 +1936,7 @@ impl Client {
                             .tr("call.restore"),
                     )
                     .on_click(cx.listener(|client, _, _, cx| {
-                        if let Some(call) = client.call.as_mut() {
-                            call.minimized = false;
-                        }
+                        client.open_call_window(cx);
                         cx.notify();
                     })),
             )

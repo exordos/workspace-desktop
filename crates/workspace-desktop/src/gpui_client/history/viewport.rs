@@ -2697,37 +2697,42 @@ fn message_row(
                 .then_some(bubble.delivery)
                 .flatten(),
         };
+        let meet = row.call.expect("UUID встречи проверен выше");
+        #[cfg(feature = "livekit-calls")]
+        let join = {
+            let target = controls.conversation.clone();
+            let mut button = Button::new(
+                (gpui::ElementId::Uuid(id), "workspace-call-join"),
+                controls.locale.tr("call.join"),
+            );
+            button.disabled = !row.confirmed() || target.is_none();
+            Some(
+                button
+                    .render(bubble_palette, None, move |_, app| {
+                        if let Some(target) = &target {
+                            let _ = target
+                                .update(app, |view, cx| view.open_workspace_call(id, meet, cx));
+                        }
+                    })
+                    .debug_selector(move || format!("workspace-call-join-{id}"))
+                    .into_any_element(),
+            )
+        };
+        #[cfg(not(feature = "livekit-calls"))]
+        let join = {
+            let _ = meet;
+            None
+        };
         let card = call_card(
             bubble_palette,
             &card_bubble,
             controls.locale.tr("call.messageTitle").into(),
             |_| div(),
             None,
-            None,
+            join,
             message_selected,
         );
-        let meet = row.call.expect("UUID встречи проверен выше");
         let card = frame_call_card(card, accessory, overlay);
-        #[cfg(feature = "livekit-calls")]
-        let card = if row.confirmed() {
-            let target = controls.conversation.clone();
-            card.id((gpui::ElementId::Uuid(id), "workspace-call-card"))
-                .cursor_pointer()
-                .on_click(move |_, _, app| {
-                    if let Some(target) = &target {
-                        let _ =
-                            target.update(app, |view, cx| view.open_workspace_call(id, meet, cx));
-                    }
-                })
-                .into_any_element()
-        } else {
-            card.into_any_element()
-        };
-        #[cfg(not(feature = "livekit-calls"))]
-        let card = {
-            let _ = meet;
-            card.into_any_element()
-        };
         align_call_bubble(row.own, card)
     } else if let Some(sticker) = sticker_content {
         bubble.render_standalone_media(

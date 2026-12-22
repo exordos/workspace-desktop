@@ -30,6 +30,7 @@ use super::rest::{IncomingMessage, validate_cursor, wire_event, workspace_origin
 
 const EVENTS_PATH: &str = "/api/workspace/v1/events/ws";
 const EVENTS_PROTOCOL: &str = "workspace.events.v1";
+const CALLS_PROTOCOL: &str = "workspace.events.v1.calls";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(35);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -66,12 +67,11 @@ pub(super) async fn connect(
         .await
         .map_err(|_| SourceError::Temporary)?
         .map_err(websocket_error)?;
-    if response
+    let selected = response
         .headers()
         .get(SEC_WEBSOCKET_PROTOCOL)
-        .and_then(|header| header.to_str().ok())
-        != Some(EVENTS_PROTOCOL)
-    {
+        .and_then(|header| header.to_str().ok());
+    if !supported_protocol(selected) {
         return Err(SourceError::InvalidResponse);
     }
 
@@ -88,6 +88,11 @@ pub(super) async fn connect(
             Err(error) => Some((Err(error), None)),
         }
     })))
+}
+
+/// Принимает только один из предложенных серверу протоколов событий.
+fn supported_protocol(selected: Option<&str>) -> bool {
+    matches!(selected, Some(CALLS_PROTOCOL | EVENTS_PROTOCOL))
 }
 
 /// Собирает адрес WSS и передаёт позицию и токен при открытии соединения.
@@ -113,8 +118,10 @@ fn request(
     {
         return Err(SourceError::Unauthorized);
     }
-    let mut protocol = HeaderValue::from_str(&format!("{EVENTS_PROTOCOL}, bearer.{access_token}"))
-        .map_err(|_| SourceError::Unauthorized)?;
+    let mut protocol = HeaderValue::from_str(&format!(
+        "{CALLS_PROTOCOL}, {EVENTS_PROTOCOL}, bearer.{access_token}"
+    ))
+    .map_err(|_| SourceError::Unauthorized)?;
     protocol.set_sensitive(true);
     let mut request = url
         .as_str()
@@ -279,13 +286,28 @@ mod tests {
             "wss://example.test:9443/api/workspace/v1/events/ws?last_epoch_version=12&epoch_generation=a%2Bb%26c"
         );
         let protocol = &request.headers()[SEC_WEBSOCKET_PROTOCOL];
-        assert_eq!(protocol, "workspace.events.v1, bearer.test-token");
+        assert_eq!(
+            protocol,
+            "workspace.events.v1.calls, workspace.events.v1, bearer.test-token"
+        );
         assert!(protocol.is_sensitive());
         assert!(!request.headers().contains_key("authorization"));
         assert!(matches!(
             super::request(&owner, &cursor, "test-token, bearer.invalid"),
             Err(SourceError::Unauthorized)
         ));
+    }
+
+    /// Проверяет выбор нового и прежнего протоколов и отклонение чужого выбора.
+    #[test]
+    fn accepts_only_offered_event_protocols() {
+        assert!(supported_protocol(Some(CALLS_PROTOCOL)));
+        assert!(supported_protocol(Some(EVENTS_PROTOCOL)));
+        assert!(!supported_protocol(None));
+        assert!(!supported_protocol(Some("bearer.test-token")));
+        assert!(!supported_protocol(Some(
+            "workspace.events.v1, workspace.events.v1.calls"
+        )));
     }
 
     /// Проверяет, что сигналы готовности и устаревшей позиции обрабатываются отдельно от событий.

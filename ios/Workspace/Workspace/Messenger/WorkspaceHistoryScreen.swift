@@ -562,13 +562,14 @@ private struct WorkspaceHistoryContent: View {
                     openQuote: openQuote,
                     keyAction: performKeyAction,
                     joinCall: { row in
-                        if let id = row.callID {
+                        guard appeared, activeTab, scenePhase == .active else { return }
+                        if row.callID != nil {
+                            guard let id = row.nativeCallID else { return }
                             Task {
                                 await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
                             }
                         }
                     },
-                    videoCallIDs: Set(model.rows.filter { $0.callID != nil }.map(\.id)),
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -907,7 +908,6 @@ private struct WorkspaceHistoryTimeline: View {
     let openQuote: (String, String?) -> Void
     let keyAction: (WorkspaceHistoryRow) -> Void
     let joinCall: (WorkspaceHistoryRow) -> Void
-    let videoCallIDs: Set<String>
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
@@ -975,7 +975,6 @@ private struct WorkspaceHistoryTimeline: View {
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
                             keyAction: { keyAction(row) },
-                            isVideoCall: videoCallIDs.contains(row.id),
                             joinCall: { joinCall(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
@@ -1268,7 +1267,6 @@ private struct WorkspaceHistoryBubble: View {
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
     let keyAction: () -> Void
-    let isVideoCall: Bool
     let joinCall: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
@@ -1494,6 +1492,14 @@ private struct WorkspaceHistoryBubble: View {
         } else if row.protection == .keyAnnounced {
             Label("New encryption key", systemImage: "key.fill")
                 .font(WorkspaceType.messageBody)
+        } else if row.nativeCallID != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Video call", systemImage: "video.fill")
+                    .font(WorkspaceType.label)
+                Button(action: joinCall) { Label("Connect to call", systemImage: "video") }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
         } else if let blocks = row.quoteBlocks {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
@@ -1524,18 +1530,6 @@ private struct WorkspaceHistoryBubble: View {
                         })
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)
-                }
-                // Адрес из сообщения служит подсказкой. Перед входом Core проверяет оригинал.
-                if isVideoCall {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("Video call", systemImage: "video.fill")
-                            .font(WorkspaceType.label)
-                        Button(action: joinCall) { Label("Join call", systemImage: "video") }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(12)
-                    .background(Color(red: 0.13, green: 0.13, blue: 0.15), in: RoundedRectangle(cornerRadius: 12))
                 }
             }
         }

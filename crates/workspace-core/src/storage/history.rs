@@ -2422,6 +2422,25 @@ mod tests {
         }
     }
 
+    /// Типизированная страница заменяет старую заглушку того же сообщения.
+    #[test]
+    fn call_page_replaces_legacy_markdown() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("a");
+        let (_, scope) = scopes();
+        let legacy = message(scope, 18, "2026-01-02T03:04:05Z");
+        new_window(&storage, &owner, scope, std::slice::from_ref(&legacy));
+        let mut call = legacy.clone();
+        call.body = MessageBody::Call(Uuid::from_u128(99));
+        let window = new_window(&storage, &owner, scope, std::slice::from_ref(&call));
+        let saved = storage
+            .history_window(&owner, scope, window)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.messages[0].id, legacy.id);
+        assert_eq!(saved.messages[0].body, call.body);
+    }
+
     /// Чужая тема и удалённый UUID не разрешают повышение тела.
     #[test]
     fn call_promotion_respects_placement_and_deletion() {

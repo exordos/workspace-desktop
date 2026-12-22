@@ -126,7 +126,10 @@ pub struct Camera {
 #[cfg(target_os = "macos")]
 impl Camera {
     /// Запрашивает разрешение и запускает захват через AVFoundation.
-    pub async fn publish(room: &Room) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+    pub async fn publish(
+        room: &Room,
+        preview: watch::Sender<Option<Arc<RenderImage>>>,
+    ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         use livekit::prelude::{LocalTrack, LocalVideoTrack, TrackPublishOptions, TrackSource};
         use livekit::webrtc::video_source::{
             RtcVideoSource, VideoResolution, native::NativeVideoSource,
@@ -183,6 +186,15 @@ impl Camera {
                 };
                 let rgb =
                     image::imageops::resize(&rgb, 640, 480, image::imageops::FilterType::Triangle);
+                // Для окна достаточно нескольких кадров в секунду.
+                if started.elapsed().as_millis() % 200 < 34 {
+                    let pixels = RgbaImage::from_fn(640, 480, |x, y| {
+                        let [r, g, b] = rgb.get_pixel(x, y).0;
+                        image::Rgba([b, g, r, 255])
+                    });
+                    preview
+                        .send_replace(Some(Arc::new(RenderImage::new(vec![Frame::new(pixels)]))));
+                }
                 let buffer: I420Buffer = rgb_to_i420(&rgb);
                 let mut frame = VideoFrame::new(VideoRotation::VideoRotation0, buffer);
                 frame.timestamp_us = started.elapsed().as_micros() as i64;

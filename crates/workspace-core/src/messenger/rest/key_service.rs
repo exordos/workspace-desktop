@@ -196,6 +196,7 @@ impl RestClient {
             .send
             .post(url)
             .header(ACCEPT, "application/json")
+            .header(super::CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .json(&json!({
                 "uuid": canonical_id,

@@ -558,8 +558,10 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.mail.is_some()
             || state.calendar.is_some();
         let user = match protocol {
-            "workspace.events.v1, bearer.local-user" => USER,
-            "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
+            "workspace.events.v1.calls, workspace.events.v1, bearer.local-user" => USER,
+            "workspace.events.v1.calls, workspace.events.v1, bearer.local-peer" if two_accounts => {
+                PEER
+            }
             _ => panic!("WSS должен использовать тестовый вход открытого профиля"),
         };
         let (epoch, base, _) = state

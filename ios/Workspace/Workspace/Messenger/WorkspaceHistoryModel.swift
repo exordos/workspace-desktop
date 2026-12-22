@@ -96,6 +96,13 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     var quoteBlocks: [WorkspaceQuoteBlock]? = nil
     var receivedAttachments: [WorkspaceReceivedAttachment] = []
 
+    /// Возвращает UUID подтверждённой нативной карточки для входа во встречу.
+    var nativeCallID: String? {
+        guard delivery == .confirmed, protection == .plain,
+              let callID, UUID(uuidString: callID) != nil else { return nil }
+        return callID
+    }
+
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.
     func actions(in route: WorkspaceHistoryRoute, enabled: Bool) -> WorkspaceMessageActions? {
         guard delivery == .confirmed, protection == .plain else { return nil }

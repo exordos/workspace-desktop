@@ -65,6 +65,8 @@ const MESSAGES_PATH: &str = "/api/workspace/v1/messenger/messages/";
 const WINDOW_LIMIT: &str = "50";
 const EPOCH_PATH: &str = "/api/workspace/v1/epoch/";
 const EVENTS_PATH: &str = "/api/workspace/v1/events/";
+/// Просит сервер вернуть карточку звонка с UUID встречи.
+const CALL_CARDS_HEADER: &str = "X-Workspace-Call-Cards";
 const SERVER_SETTINGS_PATH: &str = "/api/workspace/v1/messenger/server_settings";
 const ALL_CHATS_FOLDER_ID: &str = "00000000-0000-0000-0000-000000000000";
 const ALL_CHATS_PATH: &str =
@@ -158,6 +160,7 @@ impl RestClient {
             .send
             .get(url)
             .header(ACCEPT, "application/json")
+            .header(CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .send()
             .await
@@ -229,6 +232,7 @@ impl RestClient {
             .send
             .post(url)
             .header(ACCEPT, "application/json")
+            .header(CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "uuid": snapshot.canonical_id,
@@ -290,6 +294,7 @@ impl RestClient {
             .send
             .post(url)
             .header(ACCEPT, "application/json")
+            .header(CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "uuid": snapshot.canonical_id,
@@ -1121,11 +1126,17 @@ impl RestClient {
     ) -> Result<RequestBuilder, SourceError> {
         let mut url = workspace_origin(owner)?;
         url.set_path(path);
-        Ok(self
+        let request = self
             .read
             .get(url)
             .header(ACCEPT, "application/json")
-            .bearer_auth(access_token))
+            .bearer_auth(access_token);
+        // Для истории и журнала сервер иначе возвращает Markdown вместо карточки.
+        Ok(if path.starts_with(MESSAGES_PATH) || path == EVENTS_PATH {
+            request.header(CALL_CARDS_HEADER, "1")
+        } else {
+            request
+        })
     }
 }
 
@@ -2731,6 +2742,7 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(request.url().path(), EVENTS_PATH);
+        assert_eq!(request.headers()[CALL_CARDS_HEADER], "1");
         assert_eq!(
             request.url().query_pairs().into_owned().collect::<Vec<_>>(),
             [
