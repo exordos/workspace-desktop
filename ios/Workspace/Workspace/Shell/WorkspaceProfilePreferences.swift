@@ -7,7 +7,10 @@ final class WorkspaceProfilePreferences {
     private let prefix: String
     private let defaults: UserDefaults
 
-    var language: String { didSet { defaults.set(language, forKey: prefix + "language") } }
+    var language: String { didSet {
+        defaults.set(language, forKey: prefix + "language")
+        WorkspaceLocalization.shared.setLanguage(language)
+    } }
     var theme: String { didSet { defaults.set(theme, forKey: prefix + "theme") } }
     var palette: String { didSet { defaults.set(palette, forKey: prefix + "palette") } }
     var unreadFirst: Bool { didSet { defaults.set(unreadFirst, forKey: prefix + "unreadFirst") } }
@@ -19,7 +22,9 @@ final class WorkspaceProfilePreferences {
         let prefix = "workspace.user.\(accountID)."
         self.prefix = prefix
         self.defaults = defaults
-        language = defaults.string(forKey: prefix + "language") ?? ""
+        let savedLanguage = defaults.string(forKey: prefix + "language") ?? ""
+        language = savedLanguage
+        WorkspaceLocalization.shared.setLanguage(savedLanguage)
         theme = defaults.string(forKey: prefix + "theme") ?? ""
         palette = defaults.string(forKey: prefix + "palette") ?? ""
         unreadFirst = defaults.bool(forKey: prefix + "unreadFirst")
@@ -128,7 +133,7 @@ struct WorkspaceProfileSettingsScreen: View {
                 }
             }
         }
-        .navigationTitle("Settings")
+        .workspaceNavigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -180,7 +185,7 @@ struct WorkspaceProfileAppearanceScreen: View {
                 }
             }
         }
-        .navigationTitle("Appearance")
+        .workspaceNavigationTitle("Appearance")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -215,7 +220,7 @@ struct WorkspaceProfileAboutScreen: View {
                 }
             }
         }
-        .navigationTitle("App version")
+        .workspaceNavigationTitle("App version")
         .navigationBarTitleDisplayMode(.inline)
     }
 }
@@ -261,7 +266,7 @@ private struct WorkspaceProfileFoldersScreen: View {
                 .disabled(pending != nil)
             }
         }
-        .navigationTitle("My folders")
+        .workspaceNavigationTitle("My folders")
         .navigationBarTitleDisplayMode(.inline)
         .sheet(item: $editor) { selection in
             WorkspaceFolderNameSheet(selection: selection) { title in

@@ -199,13 +199,13 @@ enum WorkspaceMessageActionFailure: Error, Equatable {
 
     var message: String {
         switch self {
-        case .unavailable: String(localized: "This action is unavailable for the message.")
-        case .stale: String(localized: "The message changed. Close editing and open it again.")
-        case .unconfirmed: String(localized: "The change couldn’t be confirmed. Check the message in the conversation.")
-        case .failed: String(localized: "Couldn’t update the message. Try again.")
-        case .deleteForbidden: String(localized: "You don’t have permission to delete this message.")
-        case .deleteUnconfirmed: String(localized: "Deletion couldn’t be confirmed. Check the conversation for an update.")
-        case .deleteFailed: String(localized: "Couldn’t delete the message. Open its menu to try again.")
+        case .unavailable: workspaceLocalized("This action is unavailable for the message.")
+        case .stale: workspaceLocalized("The message changed. Close editing and open it again.")
+        case .unconfirmed: workspaceLocalized("The change couldn’t be confirmed. Check the message in the conversation.")
+        case .failed: workspaceLocalized("Couldn’t update the message. Try again.")
+        case .deleteForbidden: workspaceLocalized("You don’t have permission to delete this message.")
+        case .deleteUnconfirmed: workspaceLocalized("Deletion couldn’t be confirmed. Check the conversation for an update.")
+        case .deleteFailed: workspaceLocalized("Couldn’t delete the message. Open its menu to try again.")
         }
     }
 }
@@ -283,7 +283,7 @@ final class WorkspaceHistoryModel {
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
-    private(set) var firstUnreadMessage: String?
+    private(set) var firstUnreadMessage: WorkspaceUnreadNotice?
     /// Читает каталог только для доступного открытого разговора.
     func mentionPeople() async throws -> [WorkspaceMentionPerson] {
         guard status == .ready, !protectedAvailable, let load = subscription?.mentionPeople else {
@@ -537,14 +537,14 @@ final class WorkspaceHistoryModel {
             }
             if accepts(observation), id == nil {
                 firstUnreadMessage = messageID == nil
-                    ? String(localized: "No unread messages")
-                    : String(localized: "Mentioned message is unavailable")
+                    ? .noneFound
+                    : .mentionUnavailable
             }
         } catch {
             if accepts(observation) {
                 firstUnreadMessage = messageID == nil
-                    ? String(localized: "Couldn’t open unread messages")
-                    : String(localized: "Mentioned message is unavailable")
+                    ? .failed
+                    : .mentionUnavailable
             }
         }
     }
@@ -559,7 +559,7 @@ final class WorkspaceHistoryModel {
             return accepts(observation)
         } catch {
             if accepts(observation) {
-                firstUnreadMessage = String(localized: "Couldn’t open unread messages")
+                firstUnreadMessage = .failed
                 // Закрытая подписка не оставляет блокировку отметки прочтения.
                 subscription.close()
             }
@@ -1026,4 +1026,18 @@ struct WorkspaceQuoteJump: Equatable {
     let token = UUID() // Отличает повторное нажатие по той же цитате.
     let messageID: String // UUID оригинала в текущем окне.
     var shouldScroll = true // Загруженное окно уже имеет собственную позицию прокрутки.
+}
+
+/// Причина сообщения о переходе хранится без переведённого текста.
+enum WorkspaceUnreadNotice {
+    case noneFound, failed, mentionUnavailable
+
+    /// Возвращает ключ подписи для языка профиля.
+    var title: LocalizedStringResource {
+        switch self {
+        case .noneFound: "No unread messages"
+        case .failed: "Couldn’t open unread messages"
+        case .mentionUnavailable: "Mentioned message is unavailable"
+        }
+    }
 }

@@ -200,7 +200,7 @@ private struct WorkspaceReceivedAttachmentPreviewSheet: View {
                     }
                 }
             }
-            .navigationTitle("File preview")
+            .workspaceNavigationTitle("File preview")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

@@ -85,10 +85,10 @@ struct WorkspaceSignedInShellPreview: View {
                         let conversation = Conversation(title: "Conversation · \(project.rawValue)")
                         NavigationLink(conversation.title, value: conversation)
                     }
-                    .navigationTitle("Messenger")
+                    .workspaceNavigationTitle("Messenger")
                     .navigationDestination(for: Conversation.self) { conversation in
                         Text(conversation.title)
-                            .navigationTitle("Conversation")
+                            .workspaceNavigationTitle("Conversation")
                     }
                 case .calendar, .mail:
                     EmptyView()

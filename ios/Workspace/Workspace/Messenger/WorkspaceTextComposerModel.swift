@@ -22,15 +22,15 @@ enum WorkspaceTextComposerFailure: Error, Equatable {
     var message: String {
         switch self {
         case .unavailable, .draftDestinationChanged:
-            String(localized: "Sending is unavailable in this conversation.")
+            workspaceLocalized("Sending is unavailable in this conversation.")
         case .openQuoteCodeFence:
-            String(localized: "Close the code block in the earlier reply before sending.")
+            workspaceLocalized("Close the code block in the earlier reply before sending.")
         case .invalidMessage:
-            String(localized: "This message can’t be sent. Edit it and try again.")
+            workspaceLocalized("This message can’t be sent. Edit it and try again.")
         case .quoteUnavailable:
-            String(localized: "The quoted message is unavailable. Try again or remove the quote.")
+            workspaceLocalized("The quoted message is unavailable. Try again or remove the quote.")
         case .queueWriteFailed:
-            String(localized: "Couldn’t queue the message. Try again.")
+            workspaceLocalized("Couldn’t queue the message. Try again.")
         }
     }
 }

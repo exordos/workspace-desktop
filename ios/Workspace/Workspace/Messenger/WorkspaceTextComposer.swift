@@ -151,7 +151,7 @@ struct WorkspaceTextComposer: View {
                     Text(row?.direction == .outgoing ? "Replying to yourself" : "Replying to a message")
                         .font(.footnote.weight(.semibold))
                         .foregroundStyle(WorkspaceColors.accent)
-                    Text(verbatim: model.quoteTabs.first(where: { $0.id == model.activeQuote })?.fragment ?? row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? String(localized: "Original outside the visible history"))
+                    Text(verbatim: model.quoteTabs.first(where: { $0.id == model.activeQuote })?.fragment ?? row?.forwardCard?.text ?? row?.quote?.answer ?? row?.body ?? workspaceLocalized("Original outside the visible history"))
                         .font(.footnote)
                         .foregroundStyle(WorkspaceColors.secondaryText)
                         .lineLimit(1)
@@ -469,7 +469,7 @@ private struct WorkspaceComposerEditor: UIViewRepresentable {
         view.textContainerInset = UIEdgeInsets(top: 12, left: 0, bottom: 12, right: 0)
         view.textContainer.lineFragmentPadding = 0
         view.accessibilityIdentifier = editing ? "workspace.composer.edit" : "workspace.composer.message"
-        view.accessibilityLabel = String(localized: editing ? "Edit message" : "Message")
+        view.accessibilityLabel = workspaceLocalized(editing ? "Edit message" : "Message")
         return view
     }
 

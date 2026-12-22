@@ -14,7 +14,7 @@ struct WorkspaceSessionRoot: View {
             if session.openFailed {
                 status(error("Couldn’t open your Workspace profile", retry: session.retryOpen))
             } else if session.isLoggingOut {
-                status(.loading(title: String(localized: "Signing out")))
+                status(.loading(title: workspaceLocalized("Signing out")))
             } else if let context = session.signedIn {
                 signedIn(context.scope, auth: context.auth, owner: context.owner)
             } else if session.needsBackgroundLogoutRetry {
@@ -22,9 +22,9 @@ struct WorkspaceSessionRoot: View {
             } else if session.hasPendingLogout {
                 status(error("Couldn’t finish signing out", retry: session.retryLogout))
             } else if session.addition != nil {
-                status(.loading(title: String(localized: "Confirming your session")))
+                status(.loading(title: workspaceLocalized("Confirming your session")))
             } else if session.isRestoring {
-                status(.loading(title: String(localized: "Restoring your session")))
+                status(.loading(title: workspaceLocalized("Restoring your session")))
             } else if session.restoreFailed {
                 status(error("Couldn’t restore your session", retry: session.retryRestore))
             } else if let coordinator = session.authFlow {
@@ -147,7 +147,7 @@ struct WorkspaceSessionRoot: View {
                             session.retryAddedSession(addition.id, scope: scope)
                         })
                     } else {
-                        status(.loading(title: String(localized: "Confirming your session")))
+                        status(.loading(title: workspaceLocalized("Confirming your session")))
                     }
                 } else {
                     WorkspaceAuthFlow(coordinator: addition.flow)
@@ -179,7 +179,7 @@ struct WorkspaceSessionRoot: View {
         .error(
             title: String(localized: title),
             message: nil,
-            retryTitle: String(localized: "Try again"),
+            retryTitle: workspaceLocalized("Try again"),
             retry: retry
         )
     }
