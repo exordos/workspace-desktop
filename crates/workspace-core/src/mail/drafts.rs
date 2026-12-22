@@ -374,13 +374,14 @@ impl MailClient {
             }
         }
         let response = self
-            .write_response::<MessageDetailsRow, ()>(
+            .write_response_with_reservation::<MessageDetailsRow, ()>(
                 owner,
                 generation,
                 Method::POST,
                 &format!("{DRAFTS_PATH}{id}/actions/send/invoke"),
                 StatusCode::OK,
                 None,
+                guard.map(|(storage, _)| (storage, mailbox_id, id)),
             )
             .await;
         let uncertainty = match response {

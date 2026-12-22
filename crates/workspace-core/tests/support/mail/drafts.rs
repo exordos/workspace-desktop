@@ -412,3 +412,38 @@ async fn prepares_replies_without_hidden_or_duplicate_recipients() {
     assert!(!html.contains("<script>"));
     server.verify().await;
 }
+
+/// Проверяет повтор после отказа и сохранение резерва при неизвестном результате.
+#[tokio::test]
+async fn guarded_send_releases_only_on_explicit_rejection() {
+    for status in [403, 429, 503] {
+        let draft = format!("mail/drafts/{DRAFT}");
+        let mut steps = vec![
+            Step::get(A, &draft, stored(DRAFT, &fields())),
+            Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+            Step::post(A, format!("{draft}/actions/send/invoke"), None, Value::Null).status(status),
+        ];
+        if status == 503 {
+            steps.push(Step::get(A, format!("mail/messages/{DRAFT}"), Value::Null).status(404));
+            steps.push(Step::get(A, &draft, stored(DRAFT, &fields())));
+        }
+        let server = Server::start(steps).await;
+        let fixture = Fixture::new(|_, _| unreachable!());
+        let (owner, generation) = server.login(&fixture, A);
+        let client = server.client(&fixture);
+        let directory = tempfile::tempdir().unwrap();
+        let storage =
+            workspace_core::storage::Storage::open(directory.path().join("mail.sqlite3")).unwrap();
+        assert!(
+            client
+                .send_draft_guarded(&owner, generation, DRAFT, &fields(), &storage, ACCOUNT)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            storage.mail_send_pending(&owner, ACCOUNT, DRAFT).unwrap(),
+            status == 503
+        );
+        server.verify().await;
+    }
+}
