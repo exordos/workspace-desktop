@@ -2758,6 +2758,10 @@ impl Conversation {
                             palette,
                             peer,
                             viewport::HistoryControls {
+                                call_topic: self.heading.topic.clone().zip(
+                                    self.address.route.scope.topic_id.or(self.heading.default_topic)
+                                ).map(|(name, id)| (id, name)),
+                                call_statuses: self.calls.statuses.clone(),
                                 pending_reads: self.reading.pending(),
                                 read_motion: Some(Motion::from_preference(
                                     Preferences::animations_enabled(cx),

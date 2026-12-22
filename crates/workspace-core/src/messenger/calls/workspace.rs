@@ -1,6 +1,11 @@
 //! Управляет встречами Workspace из темы и проверяет границы текущего входа.
 //! Здесь команды создания, входа и выхода и данные доступа к комнате.
 
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+};
+
 use reqwest::Url;
 use serde::Deserialize;
 use thiserror::Error;
@@ -16,6 +21,52 @@ use crate::{
 };
 
 use super::super::MessengerSource;
+
+/// Хранит завершённые встречи в пределах входа пользователя.
+#[derive(Default)]
+pub(in crate::messenger) struct EndedCalls {
+    entries: Mutex<EndedCallEntries>, // Завершения в порядке добавления.
+}
+
+/// Содержит быстрый поиск и порядок удаления старых завершений.
+#[derive(Default)]
+struct EndedCallEntries {
+    keys: HashSet<(OwnerContext, SessionGeneration, Uuid, Uuid)>, // Владелец, вход, тема и встреча.
+    order: VecDeque<(OwnerContext, SessionGeneration, Uuid, Uuid)>, // Порядок добавления ключей.
+}
+
+impl EndedCalls {
+    /// Запоминает подтверждённое завершение с ограничением размера.
+    fn insert(&self, owner: &OwnerContext, generation: SessionGeneration, topic: Uuid, meet: Uuid) {
+        let mut entries = self.entries.lock().unwrap();
+        let key = (owner.clone(), generation, topic, meet);
+        if entries.keys.contains(&key) {
+            return;
+        }
+        if entries.keys.len() >= 4096 {
+            if let Some(oldest) = entries.order.pop_front() {
+                entries.keys.remove(&oldest);
+            }
+        }
+        entries.keys.insert(key.clone());
+        entries.order.push_back(key);
+    }
+
+    /// Проверяет наличие завершённой встречи в этом входе.
+    fn contains(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+        meet: Uuid,
+    ) -> bool {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys
+            .contains(&(owner.clone(), generation, topic, meet))
+    }
+}
 
 /// Подтверждённая сервером встреча в конкретной теме.
 #[derive(Clone, Debug, Deserialize)]
@@ -53,6 +104,8 @@ pub enum WorkspaceCallError {
     Source(#[from] SourceError), // Сбой HTTP или неверный ответ.
     #[error("invalid call reference")]
     InvalidReference, // Некорректный идентификатор.
+    #[error("call ended")]
+    Ended, // Сервер сообщил об отсутствии встречи.
     #[error("call transition rejected")]
     Rejected, // Сервер отклонил переход.
 }
@@ -160,10 +213,10 @@ impl MessengerSource {
         meet: Uuid,
         device: Uuid,
     ) -> Result<WorkspaceCallGrant, WorkspaceCallError> {
-        self.get_workspace_call(sync, owner, generation, scope, meet)
-            .await?
-            .ok_or(WorkspaceCallError::Rejected)?;
-        self.join_workspace_meet(sync.auth(), owner, generation, meet, device)
+        let topic = self
+            .resolve_workspace_call_topic(sync, owner, generation, scope)
+            .await?;
+        self.join_workspace_topic_meet(sync.auth(), owner, generation, topic, meet, device)
             .await
     }
 
@@ -199,6 +252,80 @@ impl MessengerSource {
         let result = self.rest.workspace_topic_meets(owner, &token, topic).await;
         auth.with_active_generation(owner, generation, || ())?;
         Ok(result?)
+    }
+
+    /// Проверяет сохранённое завершение в текущей сессии.
+    fn workspace_meet_ended(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+        meet: Uuid,
+    ) -> Result<bool, WorkspaceCallError> {
+        if topic.is_nil() || meet.is_nil() {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        Ok(auth.with_active_generation(owner, generation, || {
+            self.ended_calls.contains(owner, generation, topic, meet)
+        })?)
+    }
+
+    /// Проверяет встречу и запоминает ответ об её завершении.
+    pub async fn check_workspace_meet(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+        meet: Uuid,
+    ) -> Result<bool, WorkspaceCallError> {
+        if self.workspace_meet_ended(auth, owner, generation, topic, meet)? {
+            return Ok(true);
+        }
+        let result = self
+            .get_workspace_meet(auth, owner, generation, meet)
+            .await?;
+        match result {
+            Some(card) if card.topic_uuid != topic => Err(SourceError::InvalidResponse.into()),
+            Some(_) => self.workspace_meet_ended(auth, owner, generation, topic, meet),
+            None => {
+                auth.with_active_generation(owner, generation, || {
+                    self.ended_calls.insert(owner, generation, topic, meet)
+                })?;
+                Ok(true)
+            }
+        }
+    }
+
+    /// Входит в проверенную встречу и запоминает завершение при отказе сервера с 404.
+    async fn join_workspace_topic_meet(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        topic: Uuid,
+        meet: Uuid,
+        device: Uuid,
+    ) -> Result<WorkspaceCallGrant, WorkspaceCallError> {
+        if self
+            .check_workspace_meet(auth, owner, generation, topic, meet)
+            .await?
+        {
+            return Err(WorkspaceCallError::Ended);
+        }
+        match self
+            .join_workspace_meet(auth, owner, generation, meet, device)
+            .await
+        {
+            Err(WorkspaceCallError::Ended) => {
+                auth.with_active_generation(owner, generation, || {
+                    self.ended_calls.insert(owner, generation, topic, meet)
+                })?;
+                Err(WorkspaceCallError::Ended)
+            }
+            result => result,
+        }
     }
 
     /// Читает карточку встречи в текущем входе.
@@ -289,5 +416,52 @@ impl MessengerSource {
         let result = completed.await.map_err(|_| WorkspaceCallError::Rejected)?;
         auth.with_active_generation(&grant.owner, grant.generation, || ())?;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Завершение доступно только владельцу исходного входа и темы.
+    #[test]
+    fn ended_calls_are_scoped_to_session_and_topic() {
+        let owner = OwnerContext {
+            account_id: crate::context::AccountId("account".into()),
+            server: "https://example.com".into(),
+            organization_id: "org".into(),
+            project_id: "project".into(),
+            user_id: "user".into(),
+        };
+        let topic = Uuid::new_v4();
+        let meet = Uuid::new_v4();
+        let cache = EndedCalls::default();
+        cache.insert(&owner, SessionGeneration(1), topic, meet);
+        assert!(cache.contains(&owner, SessionGeneration(1), topic, meet));
+        assert!(!cache.contains(&owner, SessionGeneration(2), topic, meet));
+        assert!(!cache.contains(&owner, SessionGeneration(1), Uuid::new_v4(), meet));
+        let mut other = owner.clone();
+        other.project_id = "other".into();
+        assert!(!cache.contains(&other, SessionGeneration(1), topic, meet));
+    }
+    /// При заполнении удаляется только самое старое завершение.
+    #[test]
+    fn ended_calls_evict_oldest_entry() {
+        let owner = OwnerContext {
+            account_id: crate::context::AccountId("account".into()),
+            server: "https://example.com".into(),
+            organization_id: "org".into(),
+            project_id: "project".into(),
+            user_id: "user".into(),
+        };
+        let topic = Uuid::from_u128(1);
+        let generation = SessionGeneration(1);
+        let cache = EndedCalls::default();
+        for id in 1..=4097 {
+            cache.insert(&owner, generation, topic, Uuid::from_u128(id));
+        }
+        assert!(!cache.contains(&owner, generation, topic, Uuid::from_u128(1)));
+        assert!(cache.contains(&owner, generation, topic, Uuid::from_u128(2)));
+        assert!(cache.contains(&owner, generation, topic, Uuid::from_u128(4097)));
     }
 }

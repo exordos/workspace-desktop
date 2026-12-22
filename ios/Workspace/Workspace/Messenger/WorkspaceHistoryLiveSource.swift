@@ -50,6 +50,7 @@ extension WorkspaceHistorySource {
                 },
                 listWorkspaceCalls: { try await history.listWorkspaceCalls() },
                 createWorkspaceCall: { try await history.createWorkspaceCall(id: $0) },
+                workspaceCallEnded: { try await history.workspaceCallEnded(id: $0, topicId: $1) },
                 joinWorkspaceCall: { try await history.joinWorkspaceCall(id: $0) },
                 requestKey: { try await history.requestKey(messageId: $0) },
                 keyCapabilities: {
@@ -304,6 +305,7 @@ private extension WorkspaceHistoryRow {
         self.init(
             id: mobile.id,
             callID: mobile.callId,
+            callTopicID: mobile.callTopicId,
             body: mobile.body,
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,
@@ -351,7 +353,8 @@ private extension WorkspaceMessageActionFailure {
         case .ActionBusy, .ActionFailed, .QueueWriteFailed: .failed
         case .InvalidChat, .InvalidTopic, .ConversationUnavailable, .SessionUnavailable,
              .WorkerUnavailable, .Closed, .InvalidMessage, .OpenQuoteCodeFence, .ComposerUnavailable,
-             .MessageUnavailable, .EditUnavailable, .DeleteForbidden, .DraftDestinationChanged: .unavailable
+             .MessageUnavailable, .EditUnavailable, .DeleteForbidden, .DraftDestinationChanged,
+             .CallEnded: .unavailable
         }
     }
 }

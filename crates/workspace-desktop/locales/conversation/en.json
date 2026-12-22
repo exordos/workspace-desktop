@@ -1,4 +1,5 @@
 {
+  "call.retry": "Retry",
   "call.join": "Join",
   "call.close": "Close",
   "call.ended": "Call ended",

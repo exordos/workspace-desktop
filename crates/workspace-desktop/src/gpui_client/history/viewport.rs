@@ -10,7 +10,7 @@ use std::{
 use gpui::{
     Animation, AnyElement, App, AvailableSpace, Bounds, Div, FocusHandle, FontStyle, FontWeight,
     HighlightStyle, Hsla, ImageSource, IntoElement, ListAlignment, ListOffset, ListState,
-    MouseButton, Pixels, Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas,
+    MouseButton, PathBuilder, Pixels, Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas,
     div, ease_in_out, list, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use uuid::Uuid;
@@ -159,9 +159,19 @@ enum KeyServiceRow {
 /// Готовые подписи входящего аватара и автора для всех баблов окна.
 type PeerLabel = HistoryPerson;
 
+/// Результат проверки серверной карточки звонка в истории.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum CallCardStatus {
+    Available, // Сервер подтвердил возможность входа.
+    Ended,     // Встреча завершилась.
+    Failed,    // Проверку можно повторить.
+}
+
 /// Действия строки, связанные с текущим экраном и выбранным языком.
 #[derive(Default)]
 pub(super) struct HistoryControls {
+    pub call_topic: Option<(Uuid, String)>, // Название открытой темы для карточки.
+    pub call_statuses: HashMap<(Uuid, Uuid), CallCardStatus>, // Результаты проверки встреч.
     pub pending_reads: HashSet<Uuid>, // Строки, до которых сейчас идёт серверная отметка.
     pub read_motion: Option<Motion>,  // Общая настройка импульса, None у стенда без Core.
     pub reply: Option<ReplyControls>, // Выделение текста и меню подтверждённых строк.
@@ -1362,6 +1372,9 @@ impl Viewport {
             let measurement = measurement.clone();
             let measured_line = measured_line.clone();
             let list_state = list_state.clone();
+            let visible_call = row.call.zip(controls.conversation.clone())
+                .filter(|_| row.confirmed())
+                .map(|(meet, target)| (row.topic, meet, target));
             let floating_avatar = (!row.own && row.service.is_none() && call_invitation(row, &controls).is_none()).then(|| {
                 let mut avatar = Avatar::from_initials(
                     row.author_profile(peer.as_ref(), &controls).map(|person| person.initials.clone()).unwrap_or_default(),
@@ -1388,8 +1401,16 @@ impl Viewport {
                 }).child(message).children(
                     controls.read_motion.filter(|_| controls.pending_reads.contains(&id))
                         .map(|motion| read_pending_mark(id, palette, motion)),
-                ).child(canvas(|_, _, _| (), move |bounds, (), _, _| {
+                ).child(canvas(|_, _, _| (), move |bounds, (), window, app| {
                     painted.borrow_mut().insert(id, bounds);
+                    if let Some((topic, meet, target)) = visible_call.clone()
+                        && window.is_window_active()
+                        && bounds.intersects(&list_state.viewport_bounds())
+                    {
+                        app.defer(move |app| {
+                            let _ = target.update(app, |view, cx| view.observe_workspace_meet(topic, meet, cx));
+                        });
+                    }
                     if let Some(layout) = text_layout.layout() {
                         if let Some((_, op_id, target)) = measured_line.get().filter(|(anchor, _, _)| *anchor == id)
                             && let Some(point) = layout.layout.position_for_index(target.byte)
@@ -2698,41 +2719,50 @@ fn message_row(
                 .flatten(),
         };
         let meet = row.call.expect("UUID встречи проверен выше");
-        #[cfg(feature = "livekit-calls")]
-        let join = {
-            let target = controls.conversation.clone();
-            let mut button = Button::new(
-                (gpui::ElementId::Uuid(id), "workspace-call-join"),
-                controls.locale.tr("call.join"),
-            );
-            button.disabled = !row.confirmed() || target.is_none();
-            Some(
-                button
-                    .render(bubble_palette, None, move |_, app| {
-                        if let Some(target) = &target {
-                            let _ = target
-                                .update(app, |view, cx| view.open_workspace_call(id, meet, cx));
-                        }
-                    })
-                    .debug_selector(move || format!("workspace-call-join-{id}"))
-                    .into_any_element(),
-            )
-        };
-        #[cfg(not(feature = "livekit-calls"))]
-        let join = {
-            let _ = meet;
-            None
+        let topic = row.topic;
+        let status = controls.call_statuses.get(&(row.topic, meet)).copied();
+        let join = match status {
+            Some(CallCardStatus::Ended) => Some(div().child(controls.locale.tr("call.ended")).into_any_element()),
+            Some(CallCardStatus::Failed) => Some(div().child(controls.locale.tr("call.retry")).into_any_element()),
+            _ => None,
         };
         let card = call_card(
             bubble_palette,
             &card_bubble,
             controls.locale.tr("call.messageTitle").into(),
-            |_| div(),
-            None,
+            controls.call_topic.as_ref()
+                .filter(|(topic, _)| *topic == row.topic)
+                .map(|(_, name)| name.clone()),
             join,
             message_selected,
         );
+        let card = if row.ends_group {
+            call_card_with_tail(card, row.own, message_selected)
+        } else {
+            card
+        };
         let card = frame_call_card(card, accessory, overlay);
+        #[cfg(feature = "livekit-calls")]
+        let card = if row.confirmed() && controls.conversation.is_some()
+            && controls.selection.is_none()
+            && matches!(status, Some(CallCardStatus::Available | CallCardStatus::Failed))
+        {
+            let target = controls.conversation.clone();
+            let element = card.id((gpui::ElementId::Uuid(id), "workspace-call-card"));
+            crate::gpui_client::ui::activate(element, None, bubble_palette, move |_, app| {
+                if let Some(target) = &target {
+                    let _ = target.update(app, |view, cx| {
+                        if status == Some(CallCardStatus::Failed) {
+                            view.retry_workspace_meet(topic, meet, cx);
+                        } else {
+                            view.open_workspace_call(id, meet, cx);
+                        }
+                    });
+                }
+            }).into_any_element()
+        } else {
+            card.into_any_element()
+        };
         align_call_bubble(row.own, card)
     } else if let Some(sticker) = sticker_content {
         bubble.render_standalone_media(
@@ -2906,12 +2936,62 @@ fn align_call_bubble(own: bool, card: impl IntoElement) -> Div {
         .child(card)
 }
 
+/// Добавляет хвост к карточке последнего сообщения группы.
+pub(super) fn call_card_with_tail(card: Div, own: bool, selected: bool) -> Div {
+    let fill = rgb(0x1c2b20).into();
+    let fill = if selected { selected_bubble_color(fill) } else { fill };
+    let tail = call_bubble_tail(own, fill);
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .when(own, |wrapper| wrapper.pr(px(12.)))
+        .when(!own, |wrapper| wrapper.pl(px(12.)))
+        .child(card)
+        .child(
+            div()
+                .absolute()
+                .bottom_0()
+                .when(own, |tail| tail.right_0())
+                .when(!own, |tail| tail.left_0())
+                .w(px(12.))
+                .h(px(12.))
+                .child(tail),
+        )
+}
+
+/// Рисует нижний хвост последней карточки в группе сообщений.
+fn call_bubble_tail(own: bool, fill: gpui::Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let x = |offset: Pixels| {
+                if own { bounds.right() - offset } else { bounds.left() + offset }
+            };
+            let y = |offset: Pixels| bounds.top() + offset;
+            let mut shape = PathBuilder::fill();
+            shape.move_to(point(x(px(12.)), y(px(0.))));
+            shape.line_to(point(x(px(12.)), y(px(12.))));
+            shape.line_to(point(x(px(0.)), y(px(12.))));
+            shape.cubic_bezier_to(
+                point(x(px(12.)), y(px(0.))),
+                point(x(px(6.)), y(px(12.))),
+                point(x(px(12.)), y(px(7.))),
+            );
+            shape.close();
+            if let Ok(path) = shape.build() {
+                window.paint_path(path, fill);
+            }
+        },
+    )
+    .size_full()
+}
+
 /// Рисует общую лицевую часть карточки звонка и при необходимости действие входа.
-fn call_card(
+pub(super) fn call_card(
     palette: Palette,
     bubble: &MessageBubble,
     title: SharedString,
-    room: impl FnOnce(Palette) -> Div,
     location: Option<String>,
     join: Option<AnyElement>,
     selected: bool,
@@ -2929,79 +3009,89 @@ fn call_card(
     let first_line = div()
         .flex()
         .min_w_0()
+        .flex_1()
         .items_center()
-        .gap_x(px(6.))
+        .gap_x(px(12.))
         .child(
-            label(card_palette, TextRole::Label, title)
-                .text_color(palette.presence_online)
+            label(card_palette, TextRole::Caption, title)
+                .text_size(px(14.))
+                .line_height(px(16.))
+                .text_color(rgb(0x26c038))
                 .flex_none(),
         )
-        .child(room(card_palette).min_w_0().flex_shrink());
-    let location = location
-        .filter(|name| !name.trim().is_empty())
-        .map(|location| {
+        .children(location.filter(|name| !name.trim().is_empty()).map(|name| {
             div()
                 .flex()
                 .min_w_0()
-                .items_start()
+                .flex_1()
+                .items_center()
                 .gap_x(px(6.))
-                .child(
-                    div()
-                        .w(px(3.))
-                        .h(px(16.))
-                        .mt(px(2.))
-                        .rounded(px(2.))
-                        .bg(rgb(0xf458d2))
-                        .flex_none(),
-                )
-                .child(
-                    label(card_palette, TextRole::Caption, location)
-                        .text_color(card_palette.text_muted)
-                        .text_size(px(14.))
-                        .line_height(px(16.))
-                        .whitespace_normal()
-                        .min_w_0()
-                        .flex_1(),
-                )
-        });
-    let first_line = first_line
-        .child(div().flex_1().min_w_0())
-        .child(Icon::Phone.element(px(18.), palette.presence_online));
+                .child(div().w(px(3.)).h(px(14.)).rounded(px(2.)).bg(rgb(0xffcc00)).flex_none())
+                .child(label(card_palette, TextRole::Caption, name)
+                    .text_size(px(14.))
+                    .line_height(px(16.))
+                    .text_color(rgba(0xffffff4d))
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .truncate())
+        }));
+    let header = div()
+        .flex()
+        .min_w_0()
+        .items_start()
+        .justify_between()
+        .gap_x(px(12.))
+        .child(first_line)
+        .child(
+            div()
+                .flex()
+                .w(px(32.))
+                .h(px(32.))
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .child(Icon::Phone.element(px(21.), rgb(0x26c038).into())),
+        );
     let background = rgb(0x1c2b20).into();
     let background = if selected {
         selected_bubble_color(background)
     } else {
         background
     };
-    let mut card = div()
+    div()
         .flex()
         .flex_col()
         .justify_between()
         .gap_y(px(4.))
         .w_full()
         .max_w_full()
-        .min_h(if join.is_some() { px(108.) } else { px(76.) })
+        .min_h(px(76.))
         .min_w_0()
         .p(px(12.))
         .rounded(px(8.))
         .rounded_bl(if bubble.own { px(8.) } else { px(0.) })
         .rounded_br(if bubble.own { px(0.) } else { px(8.) })
         .bg(background)
-        .child(first_line)
-        .children(location)
+        .child(header)
         .child(
             div()
                 .flex()
                 .min_w_0()
                 .items_center()
-                .justify_end()
+                .justify_between()
+                .gap_x(px(8.))
+                .children(join.map(|status| {
+                    div()
+                        .text_size(px(14.))
+                        .line_height(px(16.))
+                        .text_color(rgba(0xffffff80))
+                        .child(status)
+                }))
+                .child(div().flex_1())
                 .children(metadata),
         )
-        .debug_selector(|| "history-workspace-call-card".into());
-    if let Some(join) = join {
-        card = card.child(join);
-    }
-    card
+        .debug_selector(|| "history-workspace-call-card".into())
 }
 
 /// Соединяет плитку с открытием файла и меню изображения по её исходной позиции.

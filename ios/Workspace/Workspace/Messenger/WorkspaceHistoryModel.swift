@@ -67,6 +67,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
 
     let id: String
     var callID: String? = nil
+    var callTopicID: String? = nil
     let body: String
     let sentAt: Date?
     let direction: Direction
@@ -168,6 +169,7 @@ struct WorkspaceHistorySubscription: Sendable {
     var sendPoll: (@Sendable (String, [String]) async throws -> String)? = nil
     var listWorkspaceCalls: (@Sendable () async throws -> [String])? = nil
     var createWorkspaceCall: (@Sendable (String) async throws -> String)? = nil
+    var workspaceCallEnded: (@Sendable (String, String) async throws -> Bool)? = nil
     var joinWorkspaceCall: (@Sendable (String) async throws -> MobileWorkspaceCall)? = nil
     var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
@@ -261,6 +263,7 @@ struct WorkspaceHistorySource: Sendable {
 @MainActor
 @Observable
 final class WorkspaceHistoryModel {
+    private(set) var endedCallsOnJoin: Set<String> = []
     enum Command: Equatable {
         case loadOlder
         case retry
@@ -365,10 +368,24 @@ final class WorkspaceHistoryModel {
         return try await joinWorkspaceCall(create(id))
     }
 
+    /// Читает состояние карточки через текущую подписку истории.
+    func workspaceCallEnded(_ id: String, topic: String) async throws -> Bool {
+        guard let check = subscription?.workspaceCallEnded else { throw WorkspaceMessageActionFailure.unavailable }
+        return try await check(id, topic)
+    }
+
     /// Передаёт подтверждённый вход общему экрану звонка.
     func joinWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
         guard let join = subscription?.joinWorkspaceCall else { throw WorkspaceMessageActionFailure.unavailable }
-        return try await join(id)
+        let observation = currentObservation
+        do {
+            return try await join(id)
+        } catch MobileHistoryError.CallEnded {
+            if currentObservation == observation {
+                endedCallsOnJoin.insert(id)
+            }
+            throw MobileHistoryError.CallEnded
+        }
     }
 
     init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
@@ -388,6 +405,7 @@ final class WorkspaceHistoryModel {
         authorRows = []
         participantNames = [:]
         currentObservation = observation
+        endedCallsOnJoin = []
         closeQuoteSource()
         receivedAttachmentPreview?.setAccess(false)
         receivedAttachmentPreview = nil
