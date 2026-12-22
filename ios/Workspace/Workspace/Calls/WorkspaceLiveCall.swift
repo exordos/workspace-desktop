@@ -29,7 +29,7 @@ final class WorkspaceLiveCall: ObservableObject {
     private var retryScope: WorkspaceSignedInScope.ID?
     private let events = WorkspaceRoomEvents()
     @Published private(set) var deviceBusy = false
-    private var busy = false
+    @Published private(set) var busy = false
     private var stopRequested = false
     private var pending: (() async throws -> MobileWorkspaceCall)?
     private var pendingID: String?
@@ -255,15 +255,16 @@ struct WorkspaceCallPresentation: ViewModifier {
                     Button { Task { await call.toggleMicrophone() } } label: {
                         Image(systemName: call.microphone ? "mic.fill" : "mic.slash.fill")
                     }
+                    .disabled(call.busy || call.deviceBusy || call.room?.connectionState != .connected)
                     Button { Task { await call.toggleCamera() } } label: {
                         Image(systemName: call.camera ? "video.fill" : "video.slash.fill")
                     }
+                    .disabled(call.busy || call.deviceBusy || call.room?.connectionState != .connected)
                     Button(role: .destructive) { Task { await call.leave() } } label: {
                         Image(systemName: "phone.down.fill")
                     }
                 }
                 .font(.title2)
-                .disabled(call.deviceBusy || call.room?.connectionState != .connected)
             }
             .padding(24)
             .foregroundStyle(.white)
