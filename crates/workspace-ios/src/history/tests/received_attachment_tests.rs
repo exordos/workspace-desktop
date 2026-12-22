@@ -214,9 +214,11 @@ async fn file_gallery_pages_and_logout() {
     auth.logout(&alice.account_id).unwrap();
     assert!(history.list_files(true).await.is_err());
     assert!(
-        history
-            .open_gallery_file(item.message_id.clone(), item.file_id.clone())
-            .await
-            .is_err()
+        step(
+            "открытие после выхода",
+            history.open_gallery_file(item.message_id.clone(), item.file_id.clone())
+        )
+        .await
+        .is_err()
     );
 }

@@ -8,6 +8,7 @@ use std::{
     time::Duration,
 };
 
+use futures::StreamExt;
 use tempfile::{Builder as TempBuilder, TempPath};
 use tokio::{
     runtime::Builder,
@@ -372,6 +373,15 @@ impl MobileHistorySubscription {
         use MobileReceivedAttachmentError::{Busy, Failed, Unavailable};
         let message_id: Uuid = message_id.parse().map_err(|_| Unavailable)?;
         let attachment_id: Uuid = file_id.parse().map_err(|_| Unavailable)?;
+        if *self.close.borrow()
+            || self.address.confirmed(&self.auth, || ()).is_none()
+            || !self.address.visible(&self.auth)
+            || self.snapshots.borrow().status != MobileHistoryStatus::Ready
+        {
+            return Err(Unavailable);
+        }
+        let mut sessions = std::pin::pin!(self.auth.subscribe());
+        let mut closed = self.close.subscribe();
         let (reply, grant) = oneshot::channel();
         self.gallery
             .try_send(super::gallery::GalleryRequest::Open {
@@ -383,7 +393,16 @@ impl MobileHistorySubscription {
                 tokio::sync::mpsc::error::TrySendError::Full(_) => Busy,
                 tokio::sync::mpsc::error::TrySendError::Closed(_) => Unavailable,
             })?;
-        let (access, item, epoch) = grant.await.ok().flatten().ok_or(Unavailable)?;
+        let grant = tokio::select! {
+            result = grant => result.ok().flatten(),
+            _ = closed.wait_for(|closed| *closed) => None,
+            _ = async {
+                while self.address.confirmed(&self.auth, || ()).is_some()
+                    && sessions.next().await.is_some()
+                {}
+            } => None,
+        };
+        let (access, item, epoch) = grant.ok_or(Unavailable)?;
         let route = PreviewRoute {
             auth: self.auth.clone(),
             address: self.address.clone(),
