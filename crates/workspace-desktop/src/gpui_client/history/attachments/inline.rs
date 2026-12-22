@@ -1,6 +1,12 @@
 //! Загружает превью видимых фото и видео и держит ограниченный набор кадров ленты и цитат.
 
-use std::{cell::RefCell, collections::VecDeque, io, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    io,
+    rc::Rc,
+    sync::Arc,
+};
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, ImageSource, IntoElement, ObjectFit, Render,
@@ -13,7 +19,7 @@ use workspace_core::{
     storage::media::MediaKind,
 };
 
-use super::super::media_album::Tile;
+use super::super::media_album::{Tile, measured_layout};
 use super::{
     AttachmentKey, Conversation, PictureError, QUOTE_IMAGE_SIZE, decode_original, render_image,
 };
@@ -213,7 +219,8 @@ type Entries = VecDeque<(PreviewKey, Entity<Thumbnail>)>;
 #[derive(Clone)]
 pub(super) struct Thumbnails {
     entries: Rc<RefCell<Entries>>, // Одни и те же сущности между отрисовками виртуального списка.
-    slots: Arc<Semaphore>,         // Не даёт превью занять общую очередь рабочего потока.
+    measurements: Rc<RefCell<HashMap<AttachmentKey, f32>>>, // Пропорции строк остаются после вытеснения пикселей.
+    slots: Arc<Semaphore>, // Не даёт превью занять общую очередь рабочего потока.
 }
 
 impl Default for Thumbnails {
@@ -221,12 +228,18 @@ impl Default for Thumbnails {
     fn default() -> Self {
         Self {
             entries: Rc::default(),
+            measurements: Rc::default(),
             slots: Arc::new(Semaphore::new(3)),
         }
     }
 }
 
 impl Thumbnails {
+    /// Читает пропорции файла, уже измеренные в текущей истории.
+    pub(super) fn measured_ratio(&self, key: AttachmentKey) -> Option<f32> {
+        self.measurements.borrow().get(&key).copied()
+    }
+
     /// Кладёт пиксели локального стенда в тот же кэш, который использует альбом вложений.
     pub(super) fn seed_visual<V: 'static>(
         &self,
@@ -269,13 +282,7 @@ impl Thumbnails {
             let entry = entry.clone();
             let current = entry.read(app).frame.tile;
             let next = frame.tile;
-            if current.ratio != next.ratio
-                || current.crop != next.crop
-                || current.corners.top_left != next.corners.top_left
-                || current.corners.top_right != next.corners.top_right
-                || current.corners.bottom_left != next.corners.bottom_left
-                || current.corners.bottom_right != next.corners.bottom_right
-            {
+            if current != next {
                 entry.update(app, |thumbnail, cx| {
                     thumbnail.frame = frame;
                     cx.notify();
@@ -295,25 +302,39 @@ impl Thumbnails {
             .any(|(_, entry)| matches!(entry.read(app).result, Some(Ok(_))))
     }
 
-    /// Восстанавливает карточку после успешной ручной попытки открыть фото.
-    pub(super) fn fill_failed(&self, key: AttachmentKey, image: Arc<RenderImage>, app: &mut App) {
-        if let Some((_, entry)) = self
-            .entries
-            .borrow()
+    /// Восстанавливает карточку после ручного открытия и сообщает, изменились ли её размеры.
+    pub(super) fn fill_failed(
+        &self,
+        key: AttachmentKey,
+        image: Arc<RenderImage>,
+        original: &RenderImage,
+        app: &mut App,
+    ) -> bool {
+        let entries = self.entries.borrow();
+        let Some((_, entry)) = entries
             .iter()
             .find(|(stored, _)| stored.source == key && !stored.quote)
-        {
-            entry.update(app, |thumbnail, cx| {
-                if matches!(thumbnail.result, Some(Err(_))) {
-                    thumbnail.result = Some(Ok(image));
-                    cx.notify();
-                }
-            });
-        }
+        else {
+            return false;
+        };
+        entry.update(app, |thumbnail, cx| {
+            if !matches!(thumbnail.result, Some(Err(_))) {
+                return false;
+            }
+            thumbnail.result = Some(Ok(image));
+            cx.notify();
+            if thumbnail.frame.tile.measure {
+                let size = original.size(0);
+                let ratio = i32::from(size.width) as f32 / i32::from(size.height) as f32;
+                return self.measurements.borrow_mut().insert(key, ratio) != Some(ratio);
+            }
+            false
+        })
     }
 
     /// Убирает устаревшие кадры и возвращает оригиналы, изменившие превью в цитатах.
     pub(super) fn retain(&self, keep: impl Fn(AttachmentKey) -> bool, app: &mut App) -> Vec<Uuid> {
+        self.measurements.borrow_mut().retain(|key, _| keep(*key));
         let mut changed_quotes = Vec::new();
         self.entries.borrow_mut().retain(|(key, entry)| {
             if keep(key.source) {
@@ -348,10 +369,10 @@ impl Thumbnails {
             && let Some((_, entry)) = entries.remove(index)
         {
             let previous_tile = entry.read(app).frame.tile;
-            if previous_tile.ratio == frame.tile.ratio && previous_tile.crop == frame.tile.crop {
-                if previous_tile.corners != frame.tile.corners {
+            if previous_tile.same_pixels(frame.tile) {
+                if previous_tile != frame.tile {
                     entry.update(app, |thumbnail, cx| {
-                        thumbnail.frame.tile.corners = frame.tile.corners;
+                        thumbnail.frame.tile = frame.tile;
                         cx.notify();
                     });
                 }
@@ -409,8 +430,8 @@ impl Thumbnails {
         }
         let slots = self.slots.clone();
         let kind = frame.kind;
-        let ratio = frame.tile.ratio;
-        let crop = frame.tile.crop;
+        let tile = frame.tile;
+        let measurements = self.measurements.clone();
         let target = cx.entity().downgrade();
         let entry = cx.new(|cx: &mut Context<Thumbnail>| {
             let task = cx.spawn(async move |entry, cx| {
@@ -426,26 +447,41 @@ impl Thumbnails {
                             .open_media(&services.sync, &load.access, key.message, key.file)
                             .await
                             .map_err(|_| PictureError::Unavailable)?;
-                        tokio::task::spawn_blocking(move || decode_frame(file, kind, ratio, crop))
+                        tokio::task::spawn_blocking(move || decode_frame(file, kind, tile))
                             .await
                             .map_err(|_| PictureError::Unavailable)?
                     })
                     .await;
-                let failed = entry.update(cx, |thumbnail, cx| {
-                    if thumbnail.task.is_some() {
-                        thumbnail.result = result
-                            .for_current(Some(&address))
-                            .and_then(Result::ok)
-                            .or(Some(Err(PictureError::Unavailable)));
-                        cx.notify();
-                        return matches!(thumbnail.result, Some(Err(_)));
+                let outcome = entry.update(cx, |thumbnail, cx| {
+                    if thumbnail.task.is_none() {
+                        return None;
                     }
-                    false
-                });
-                if preview.quote && failed.unwrap_or_default() {
-                    let _ = target.update(cx, |view, cx| {
-                        view.quote_thumbnail_changed(key.message, cx);
+                    let result = result
+                        .for_current(Some(&address))
+                        .and_then(Result::ok)
+                        .unwrap_or(Err(PictureError::Unavailable));
+                    let mut changed = false;
+                    let result = result.map(|(image, ratio)| {
+                        if let Some(ratio) = ratio {
+                            changed = measurements.borrow_mut().insert(key, ratio) != Some(ratio);
+                        }
+                        image
                     });
+                    let failed = result.is_err();
+                    thumbnail.result = Some(result);
+                    cx.notify();
+                    Some((failed, changed))
+                });
+                if let Ok(Some((failed, changed))) = outcome {
+                    if changed {
+                        let _ = target.update(cx, |view, cx| {
+                            view.media_size_changed(key.message, cx);
+                        });
+                    } else if preview.quote && failed {
+                        let _ = target.update(cx, |view, cx| {
+                            view.quote_thumbnail_changed(key.message, cx);
+                        });
+                    }
                 }
             });
             Thumbnail {
@@ -464,17 +500,33 @@ impl Thumbnails {
 fn decode_frame(
     mut file: MediaFile,
     kind: MediaKind,
-    ratio: f32,
-    crop: bool,
-) -> Result<Arc<RenderImage>, PictureError> {
+    tile: Tile,
+) -> Result<(Arc<RenderImage>, Option<f32>), PictureError> {
     let image = decode_pixels(&mut file, kind)?;
-    let image = if crop {
-        crop_to_tile(image, ratio)
-    } else {
-        image
-    };
-    file.with_valid_access(|| render_image(image))
+    let (image, ratio) = prepare_preview(image, Some(tile));
+    file.with_valid_access(|| (render_image(image), ratio))
         .map_err(|_| PictureError::Unavailable)
+}
+
+/// Узнаёт пропорции до обрезки и готовит кадр для одиночного медиа или плитки.
+pub(super) fn prepare_preview(
+    image: image::RgbaImage,
+    tile: Option<Tile>,
+) -> (image::RgbaImage, Option<f32>) {
+    let Some(tile) = tile else {
+        return (image, None);
+    };
+    let (ratio, crop) = if tile.measure {
+        let (ratio, crop) = measured_layout(image.width(), image.height());
+        (Some(ratio), crop)
+    } else {
+        (None, tile.crop.then_some(tile.ratio))
+    };
+    let image = match crop {
+        Some(ratio) => crop_to_tile(image, ratio),
+        None => image,
+    };
+    (image, ratio)
 }
 
 /// Убирает лишние края кадра, сохраняя центр и пропорции без растяжения.

@@ -13,6 +13,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::fs::MetadataExt;
 
 use gpui::Image;
+use image::{ImageDecoder, metadata::Orientation};
 use uuid::Uuid;
 use workspace_core::messenger::files::{AttachmentUpload, MAX_ATTACHMENT_UPLOAD_BYTES};
 
@@ -211,8 +212,20 @@ fn detect_attachment(path: &Path, bytes: &[u8]) -> (&'static str, Option<(u32, u
     };
     if let Ok(format) = image::guess_format(bytes) {
         let dimensions = image::ImageReader::with_format(Cursor::new(bytes), format)
-            .into_dimensions()
-            .ok();
+            .into_decoder()
+            .ok()
+            .map(|mut decoder| {
+                let (width, height) = decoder.dimensions();
+                match decoder.orientation() {
+                    Ok(
+                        Orientation::Rotate90
+                        | Orientation::Rotate270
+                        | Orientation::Rotate90FlipH
+                        | Orientation::Rotate270FlipH,
+                    ) => (height, width),
+                    _ => (width, height),
+                }
+            });
         return (declared_image.unwrap_or(format.to_mime_type()), dimensions);
     }
     if let Some(declared_image) = declared_image {
@@ -279,6 +292,29 @@ mod tests {
         assert_eq!(file.bytes, pasted.bytes);
         assert_eq!(file.content_type, pasted.content_type);
         assert_eq!(file.dimensions, pasted.dimensions);
+    }
+
+    /// Записывает в ссылку размеры, которые получатель видит после поворота JPEG.
+    #[test]
+    fn composer_attachment_uses_display_dimensions_for_rotated_jpeg() {
+        use image::ImageEncoder;
+
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut bytes);
+        let exif_orientation = vec![
+            b'I', b'I', 42, 0, 8, 0, 0, 0, // Заголовок TIFF.
+            1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0,
+            0, // Ориентация 6 — поворот на 90°.
+            0, 0, 0, 0,
+        ];
+        encoder.set_exif_metadata(exif_orientation).unwrap();
+        encoder
+            .encode(&[0; 18], 3, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        assert_eq!(
+            detect_attachment(Path::new("photo.jpg"), &bytes),
+            ("image/jpeg", Some((2, 3)))
+        );
     }
 
     /// Повтор загружает тот же файл, пока его версия совпадает с первым чтением.

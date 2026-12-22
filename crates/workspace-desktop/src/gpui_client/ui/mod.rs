@@ -60,8 +60,14 @@ pub use theme::{Palette, TextRole, ThemeMode, label};
 pub(in crate::gpui_client) use theme::{
     ellipsized_label, ellipsized_text, fit_first_text_line, label_width, text_role,
 };
-pub use toast::{Toast, ToastAction, ToastHost, ToastPosition};
+pub use toast::{
+    NotificationKey, NotificationSpec, NotificationTone, Toast, ToastAction, ToastHost,
+    ToastPosition,
+};
 pub use top_bar::{
     TopBar, TopBarAccount, TopBarAction, TopBarNotification, TopBarNotificationAction,
     TopBarSection, TopBarSelection,
 };
+
+mod window_banner;
+pub use window_banner::window_banner;

@@ -73,6 +73,15 @@ impl Api {
         project: Option<&'static str>,
         cache: Option<&std::path::Path>,
     ) -> (Self, Auth, MobileAuth, Arc<CoreSync>, Arc<Storage>) {
+        Self::profile_with_executor(project, cache, false).await
+    }
+
+    /// Позволяет тесту явно предоставить runtime без запуска фонового каталога.
+    async fn profile_with_executor(
+        project: Option<&'static str>,
+        cache: Option<&std::path::Path>,
+        test_executor: bool,
+    ) -> (Self, Auth, MobileAuth, Arc<CoreSync>, Arc<Storage>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let server = format!("https://{}", listener.local_addr().unwrap());
         let tls = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
@@ -119,7 +128,10 @@ impl Api {
                 )),
             ),
             device_id: uuid::Uuid::new_v4(),
-            read_executor: runtime.as_ref().map(|worker| worker.executor.clone()),
+            read_executor: runtime
+                .as_ref()
+                .map(|worker| worker.executor.clone())
+                .or_else(|| test_executor.then(tokio::runtime::Handle::current)),
             previews: cache
                 .map(|path| Arc::new(preview_directory::PreviewDirectory::open(path).unwrap())),
             folders: source.folders(storage.clone()),
@@ -2276,4 +2288,37 @@ async fn protected_composer_recovers_after_destination_connection_drops() {
         }
     );
     assert!(sent.is_ok());
+}
+
+/// Сетевой поиск имени работает, когда вызывающая сторона не имеет Tokio runtime.
+#[tokio::test]
+async fn reaction_participant_lookup_from_foreign_executor() {
+    let (api, auth, mobile, _, _) = Api::profile_with_executor(None, None, true).await;
+    let alice = sign_in(&auth, ALICE);
+    let history = mobile
+        .open_direct_history(alice.clone().into(), generation(&auth, &alice), CHAT.into())
+        .unwrap();
+    api.allow(ALICE).await;
+    let latest = api.request(ALICE, "/messages/", None).await;
+    let incoming =
+        message(FIRST, "02", ALICE, BORIS, "тест").replacen('{', r#"{"source_name":"native","#, 1);
+    Api::reply(latest, "200 OK", Some("prev"), &format!("[{incoming}]")).await;
+    api.allow_target(ALICE, TOPIC, "native").await;
+    composer_state(&history, |shot| {
+        shot.rows
+            .iter()
+            .any(|row| row.forward_author.as_deref() == Some(BORIS))
+    })
+    .await;
+    let lookup = std::thread::spawn(move || {
+        futures::executor::block_on(history.reaction_participant_name(BORIS.into()))
+    });
+    let request = api.request(ALICE, &format!("/users/{BORIS}"), None).await;
+    Api::reply(request, "404 Not Found", None, "{}").await;
+    assert_eq!(
+        tokio::task::spawn_blocking(move || lookup.join().unwrap())
+            .await
+            .unwrap(),
+        None
+    );
 }

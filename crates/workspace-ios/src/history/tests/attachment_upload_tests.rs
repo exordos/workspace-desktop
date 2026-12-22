@@ -57,6 +57,7 @@ impl Fixture {
             "файл.txt".into(),
             "text/plain".into(),
             length,
+            None,
         )
     }
 }
@@ -209,6 +210,57 @@ async fn attachment_receipt_stays_with_draft_until_queue_accepts() {
         timeout(Duration::from_millis(100), api.listener.accept())
             .await
             .is_err()
+    );
+}
+
+/// Сохраняет полученные от платформы размеры в ссылке, которую приняла очередь.
+#[tokio::test]
+async fn attachment_dimensions_reach_queued_media_reference() {
+    let (api, auth, mobile, sync, _) = Api::profile_for_project(None).await;
+    let alice = sign_in(&auth, ALICE);
+    let current = generation(&auth, &alice);
+    let history = ready(&api, &mobile, &alice, current, ALICE).await;
+    let fixture = Fixture::new();
+    fixture.write(BYTES);
+    let upload = history
+        .start_attachment_upload(
+            fixture.payload().to_str().unwrap().into(),
+            "portrait.mov".into(),
+            "video/quicktime".into(),
+            BYTES.len() as u64,
+            Some(MobileAttachmentDimensions {
+                width: 828,
+                height: 1792,
+            }),
+        )
+        .unwrap();
+
+    let response = receive_upload(&api).await;
+    let receipt = format!(
+        r#"{{"uuid":"{FILE}","stream_uuid":"{CHAT}","user_uuid":"{ALICE}","name":"portrait.mov","content_type":"video/quicktime","size_bytes":3,"hash":"{HASH}"}}"#
+    );
+    Api::reply(response, "201 Created", None, &receipt).await;
+    assert_eq!(
+        terminal(&upload).await.status,
+        MobileAttachmentUploadStatus::Ready
+    );
+    let (queued, ()) = tokio::join!(
+        history.send_attachment(upload.clone(), String::new()),
+        api.allow_target(ALICE, TOPIC, "native"),
+    );
+    assert!(queued.is_ok());
+    let queue = sync
+        .outbox(&alice, SessionGeneration(current), history.address.scope)
+        .unwrap();
+    let markdown = queue[0].snapshot.body.markdown().unwrap();
+    let references = workspace_core::messenger::references::media_references(markdown);
+    assert_eq!(references.len(), 1);
+    assert_eq!(
+        references[0]
+            .metadata
+            .width
+            .zip(references[0].metadata.height),
+        Some((828, 1792))
     );
 }
 

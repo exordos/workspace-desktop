@@ -64,6 +64,7 @@ pub struct Cursor {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MessageBody {
     Markdown(String),        // Открытый текст обычного сообщения.
+    Call(Uuid),              // Идентификатор встречи из карточки.
     Poll(serde_json::Value), // Исходный payload опроса, включая устойчивые UUID вопросов и ответов.
     Encrypted {
         key_id: Uuid,       // Поколение ключа, которым зашифровали сообщение.
@@ -80,7 +81,9 @@ impl MessageBody {
     pub fn markdown(&self) -> Option<&str> {
         match self {
             Self::Markdown(text) => Some(text),
-            Self::Encrypted { .. } | Self::KeyService { .. } | Self::Poll(_) => None,
+            Self::Encrypted { .. } | Self::KeyService { .. } | Self::Poll(_) | Self::Call(_) => {
+                None
+            }
         }
     }
 
@@ -90,7 +93,7 @@ impl MessageBody {
             Self::Markdown(text) => (text, None),
             Self::Encrypted { key_id, ciphertext } => (ciphertext, Some(key_id.to_string())),
             Self::KeyService { .. } => ("", None),
-            Self::Poll(_) => ("", None),
+            Self::Poll(_) | Self::Call(_) => ("", None),
         }
     }
 
@@ -105,6 +108,10 @@ impl MessageBody {
                     serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
                 Ok((Some(data), canonical_id.map(|uuid| uuid.to_string())))
             }
+            Self::Call(id) => Ok((
+                Some(serde_json::json!({"kind":"call", "meet_uuid":id}).to_string()),
+                None,
+            )),
             Self::Poll(payload) => {
                 let data =
                     serde_json::to_string(payload).map_err(StorageError::KeyServicePayload)?;
@@ -141,6 +148,17 @@ impl MessageBody {
                         Box::new(error),
                     )
                 })?;
+            if value.get("kind").and_then(serde_json::Value::as_str) == Some("call") {
+                let id: Uuid =
+                    serde_json::from_value(value["meet_uuid"].clone()).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            service,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?;
+                return Ok(Self::Call(id));
+            }
             if value.get("kind").and_then(serde_json::Value::as_str) == Some("poll") {
                 return Ok(Self::Poll(value));
             }
@@ -245,7 +263,7 @@ pub enum ApplyOutcome {
 pub(crate) struct AppliedEvent {
     pub outcome: ApplyOutcome,      // Была ли сохранена позиция источника.
     pub message_inserted: bool,     // Появилась ли новая строка с сообщением.
-    pub created_poll_updated: bool, // Снимок создания обновил уже известный опрос.
+    pub created_body_updated: bool, // Снимок создания обновил уже известное тело.
     pub unread_changed: bool,       // Изменилось ли число непрочитанных.
     pub send_confirmed: bool,       // Закрыта ли строка очереди отправки.
     pub avatar_changed: Vec<Uuid>,  // Пользователи, чьи фото или состояния сверки изменились.
@@ -304,6 +322,54 @@ pub struct Storage {
 }
 
 impl Storage {
+    /// Резервирует отправку до сетевого запроса. Запись переживает перезапуск.
+    pub fn reserve_mail_send(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        let count = connection.execute(
+            "INSERT OR IGNORE INTO mail_send_guards(owner, mailbox, draft) VALUES (?1, ?2, ?3)",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+        )?;
+        Ok(count == 1)
+    }
+
+    /// Удаляет резерв после подтверждённого результата отправки.
+    pub fn finish_mail_send(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<(), StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        connection.execute(
+            "DELETE FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Проверяет незавершённую отправку для списка черновиков.
+    pub fn mail_send_pending(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<bool, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        let count: i64 = connection.query_row(
+            "SELECT COUNT(*) FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string()], |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Читает сохранённый список чатов этого владельца. Отсутствие записи означает первый запуск.
     pub(crate) fn chat_catalog(
         &self,
@@ -413,7 +479,13 @@ impl Storage {
         connection.pragma_update(None, "foreign_keys", true)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(
-            "CREATE TABLE IF NOT EXISTS sync_cursors (
+            "CREATE TABLE IF NOT EXISTS mail_send_guards (
+                owner TEXT NOT NULL,
+                mailbox TEXT NOT NULL,
+                draft TEXT NOT NULL,
+                PRIMARY KEY (owner, mailbox, draft)
+            );
+            CREATE TABLE IF NOT EXISTS sync_cursors (
                 account_id TEXT NOT NULL,
                 server TEXT NOT NULL,
                 organization_id TEXT NOT NULL,
@@ -829,7 +901,7 @@ impl Storage {
                 return Ok(AppliedEvent {
                     outcome: ApplyOutcome::Duplicate,
                     message_inserted: false,
-                    created_poll_updated: false,
+                    created_body_updated: false,
                     unread_changed: false,
                     send_confirmed: false,
                     avatar_changed: Vec::new(),
@@ -988,7 +1060,7 @@ impl Storage {
         } else {
             (false, None)
         };
-        let mut created_poll_updated = false;
+        let mut created_body_updated = false;
         let message_inserted = if let Some(message) = change.message
             && history::before_creation(&transaction, owner, &message.id)?
         {
@@ -1037,10 +1109,17 @@ impl Storage {
                     history::project_media_message(&transaction, owner, &message.id)?;
                 }
             } else if source == crate::messenger::SOURCE_ID {
-                created_poll_updated = matches!(
-                    history::polls::apply_event(&transaction, owner, message, change.placement)?,
-                    Some(history::HistoryEventEffect::PollUpdated)
-                );
+                created_body_updated =
+                    history::promote_call(&transaction, owner, message, change.placement)?
+                        || matches!(
+                            history::polls::apply_event(
+                                &transaction,
+                                owner,
+                                message,
+                                change.placement
+                            )?,
+                            Some(history::HistoryEventEffect::PollUpdated)
+                        );
             }
             inserted
         } else {
@@ -1137,7 +1216,7 @@ impl Storage {
             self.notify_catalog_change();
         } else {
             if source == crate::messenger::SOURCE_ID
-                && (message_inserted || history_changed || created_poll_updated)
+                && (message_inserted || history_changed || created_body_updated)
             {
                 self.notify_catalog_rows();
             }
@@ -1148,7 +1227,7 @@ impl Storage {
         Ok(AppliedEvent {
             outcome: ApplyOutcome::Applied,
             message_inserted,
-            created_poll_updated,
+            created_body_updated,
             unread_changed,
             send_confirmed,
             avatar_changed,

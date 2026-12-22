@@ -36,6 +36,9 @@ async fn calendar_write_trio_uses_internal_endpoints() {
     let source = workspace_core::calendar::CalendarEvent {
         id: SECOND,
         calendar_id: FIRST,
+        owner_user_id: None,
+        participant_ids: None,
+        participants_can_edit: None,
         title: original["payload"]["title"].as_str().unwrap().into(),
         starts_at: START.into(),
         ends_at: END.into(),

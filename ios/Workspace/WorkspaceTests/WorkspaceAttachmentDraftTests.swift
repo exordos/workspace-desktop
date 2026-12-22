@@ -1,4 +1,8 @@
+import AVFoundation
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
+import UIKit
 import XCTest
 @testable import Workspace
 
@@ -15,6 +19,7 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         let staged = try XCTUnwrap(model.draft)
         XCTAssertEqual(staged.filename, "report.txt")
         XCTAssertEqual(staged.contentType, "text/plain")
+        XCTAssertNil(staged.dimensions)
         XCTAssertEqual(staged.byteCount, UInt64(bytes.count))
         XCTAssertEqual(try Data(contentsOf: staged.fileURL), bytes)
         XCTAssertEqual(try files.stagingEntries().count, 1)
@@ -26,6 +31,64 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         XCTAssertNil(model.draft)
         XCTAssertTrue(try files.stagingEntries().isEmpty)
         XCTAssertEqual(try Data(contentsOf: source), bytes)
+    }
+
+    func testRotatedPhotoStagesDisplayDimensionsWithoutChangingBytes() async throws {
+        let files = try Fixture()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 16), format: format)
+            .image { context in
+                UIColor.red.setFill()
+                context.fill(CGRect(x: 0, y: 0, width: 32, height: 16))
+            }
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(
+            CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil)
+        )
+        CGImageDestinationAddImage(
+            destination, try XCTUnwrap(image.cgImage),
+            [kCGImagePropertyOrientation as String: CGImagePropertyOrientation.right.rawValue] as CFDictionary
+        )
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+        let bytes = data as Data
+        let source = try files.source(named: "portrait.jpg", bytes: bytes)
+        let staged = try await files.stager.stage(source, policy: .init(maxBytes: UInt64(bytes.count)))
+        XCTAssertEqual(staged.dimensions?.width, 16)
+        XCTAssertEqual(staged.dimensions?.height, 32)
+        XCTAssertEqual(try Data(contentsOf: staged.fileURL), bytes)
+    }
+
+    func testVideoStagesDisplayDimensionsFromRotatedTrack() async throws {
+        let files = try Fixture()
+        let source = files.root.appendingPathComponent("portrait.mov")
+        let writer = try AVAssetWriter(outputURL: source, fileType: .mov)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 32,
+        ])
+        input.transform = CGAffineTransform(translationX: 32, y: 0).rotated(by: .pi / 2)
+        let frames = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 64,
+            kCVPixelBufferHeightKey as String: 32,
+        ])
+        writer.add(input)
+        guard writer.startWriting() else { return XCTFail("Не удалось создать видео: \(String(describing: writer.error))") }
+        writer.startSession(atSourceTime: .zero)
+        let pool = try XCTUnwrap(frames.pixelBufferPool)
+        var frame: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferPoolCreatePixelBuffer(nil, pool, &frame), kCVReturnSuccess)
+        XCTAssertTrue(frames.append(try XCTUnwrap(frame), withPresentationTime: .zero))
+        writer.endSession(atSourceTime: CMTime(value: 1, timescale: 30))
+        input.markAsFinished()
+        await writer.finishWriting()
+        XCTAssertEqual(writer.status, .completed)
+
+        let staged = try await files.stager.stage(source, policy: .init(maxBytes: 1024 * 1024))
+        XCTAssertEqual(staged.dimensions?.width, 32)
+        XCTAssertEqual(staged.dimensions?.height, 64)
     }
 
     func testOversizeDuringCopyClearsPartialStagingAndAllowsRetry() async throws {
@@ -88,7 +151,7 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         let gate = ReturnGate()
         let stager = files.stager
         let model = WorkspaceAttachmentDraftModel(route: route(), policy: .init(maxBytes: 16)) { url, policy in
-            let staged = try stager.stage(url, policy: policy)
+            let staged = try await stager.stage(url, policy: policy)
             await gate.hold()
             return staged
         }
@@ -117,7 +180,7 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         let gate = ReturnGate()
         let stager = files.stager
         let oldA = WorkspaceAttachmentDraftModel(route: route(), policy: .init(maxBytes: 16)) { url, policy in
-            let staged = try stager.stage(url, policy: policy)
+            let staged = try await stager.stage(url, policy: policy)
             await gate.hold()
             return staged
         }
@@ -245,7 +308,7 @@ final class WorkspaceAttachmentDraftTests: XCTestCase {
         let model = WorkspaceAttachmentDraftModel(
             route: route(generation: generation, accountID: accountID),
             policy: .init(maxBytes: maxBytes),
-            stage: { try stager.stage($0, policy: $1) }
+            stage: { try await stager.stage($0, policy: $1) }
         )
         model.updateAvailability(true)
         return model

@@ -128,6 +128,7 @@ impl RestClient {
             .send
             .post(url)
             .header(ACCEPT, "application/json")
+            .header(super::CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .json(&serde_json::json!({
                 "question_uuid": vote.question_id,
@@ -201,6 +202,7 @@ impl RestClient {
             .send
             .post(url)
             .header(ACCEPT, "application/json")
+            .header(super::CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .send()
             .await
@@ -357,6 +359,7 @@ impl RestClient {
             .send
             .put(url)
             .header(ACCEPT, "application/json")
+            .header(super::CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .json(&serde_json::json!({"payload": payload}))
             .send()
@@ -474,6 +477,7 @@ impl RestClient {
             .send
             .delete(url)
             .header(ACCEPT, "application/json")
+            .header(super::CALL_CARDS_HEADER, "1")
             .bearer_auth(token)
             .send()
             .await

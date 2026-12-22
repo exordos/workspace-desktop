@@ -909,6 +909,9 @@ pub(super) fn ciphertexts<'a>(
 fn encrypted_body(message: &HistoryMessage) -> Option<(Uuid, &str)> {
     match &message.body {
         MessageBody::Encrypted { key_id, ciphertext } => Some((*key_id, ciphertext)),
-        MessageBody::Markdown(_) | MessageBody::KeyService { .. } | MessageBody::Poll(_) => None,
+        MessageBody::Markdown(_)
+        | MessageBody::KeyService { .. }
+        | MessageBody::Poll(_)
+        | MessageBody::Call(_) => None,
     }
 }

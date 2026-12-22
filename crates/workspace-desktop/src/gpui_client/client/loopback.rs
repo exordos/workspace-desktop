@@ -3,7 +3,6 @@
 mod activity_drafts;
 mod activity_stars;
 mod calendar;
-mod calls;
 mod composer_attachments;
 mod drafts;
 mod encryption;
@@ -385,11 +384,7 @@ struct Received {
     encrypted_history: bool,                         // Штатный каталог и история защищённой лички.
     fragment_forward: Option<fragment_forward::Fixture>, // Снимок и отправка защищённого фрагмента.
     protected_wire: Option<encryption::ProtectedWire>, // Служебные сообщения и очередь E2EE.
-    meet_url: Option<&'static str>,                  // Публичный источник Jitsi в сценарии звонка.
-    meet_settings_failure: AtomicBool, // Первый ответ настройки звонка временно недоступен.
-    meet_settings_seen: AtomicBool,    // Сервер действительно вернул временный отказ.
-    plain_call: Option<calls::PlainCallFixture>, // Задерживает подтверждение строки обычного звонка.
-    lifecycle_wire: Option<key_lifecycle::Fixture>, // Создание и ротация ключей нативного канала.
+    lifecycle_wire: Option<key_lifecycle::Fixture>,  // Создание и ротация ключей нативного канала.
     encrypted_edits: Mutex<HashMap<Uuid, &'static str>>, // Текущие REST-версии защищённых сообщений.
     encryption_live: Option<broadcast::Sender<RecoverySignal>>, // Правки шифротекста через настоящий WSS.
     history_position: Option<position::Fixture>, // Длинная личка и управляемая догрузка старой страницы.
@@ -549,15 +544,6 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
     if let Some(media) = &state.media {
         media.observe();
     }
-    if path == "/api/workspace/v1/messenger/server_settings" {
-        assert_eq!(request.method(), Method::GET);
-        assert!(request.headers().get(header::AUTHORIZATION).is_none());
-        if state.meet_settings_failure.swap(false, Ordering::SeqCst) {
-            state.meet_settings_seen.store(true, Ordering::SeqCst);
-            return json_response(StatusCode::SERVICE_UNAVAILABLE, Value::Null);
-        }
-        return json_response(StatusCode::OK, json!({"meet_url": state.meet_url}));
-    }
     if path == "/api/workspace/v1/events/ws" {
         let protocol = request.headers()[header::SEC_WEBSOCKET_PROTOCOL]
             .to_str()
@@ -572,8 +558,10 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.mail.is_some()
             || state.calendar.is_some();
         let user = match protocol {
-            "workspace.events.v1, bearer.local-user" => USER,
-            "workspace.events.v1, bearer.local-peer" if two_accounts => PEER,
+            "workspace.events.v1.calls, workspace.events.v1, bearer.local-user" => USER,
+            "workspace.events.v1.calls, workspace.events.v1, bearer.local-peer" if two_accounts => {
+                PEER
+            }
             _ => panic!("WSS должен использовать тестовый вход открытого профиля"),
         };
         let (epoch, base, _) = state
@@ -838,9 +826,6 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
     if path == MESSAGES && request.method() == Method::POST {
         let bytes = request.into_body().collect().await.unwrap().to_bytes();
         let post: Value = serde_json::from_slice(&bytes).unwrap();
-        if let Some(call) = &state.plain_call {
-            return call.accept(post).await;
-        }
         if let Some(drafting) = &state.drafting {
             return drafting.accept(user, post);
         }

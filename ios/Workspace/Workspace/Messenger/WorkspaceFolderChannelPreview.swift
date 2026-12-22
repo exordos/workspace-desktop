@@ -111,7 +111,7 @@ private extension WorkspaceFolderChannelSource {
                     preview: "It’s ready for review.",
                     lastMessageAt: .now,
                     unreadCount: 7,
-                    author: String(localized: "You"),
+                    author: workspaceLocalized("You"),
                     color: 0xFF8438
                 ),
                 .init(

@@ -9,18 +9,21 @@ struct WorkspaceReceivedAttachmentRow: View {
     var source: WorkspaceReceivedAttachmentPreviewSource? = nil
     let enabled: Bool
     let thumbnailEnabled: Bool
+    var onScreen: Bool = true
     var mediaRatio: CGFloat = 304 / 197
     let open: () -> Void
-    @State private var thumbnail = WorkspaceReceivedAttachmentThumbnailModel()
+    @Environment(\.workspaceInlineMediaCache) private var cache
+    @State private var thumbnail: WorkspaceReceivedAttachmentThumbnailModel?
 
     init(attachment: WorkspaceReceivedAttachment, target: WorkspaceReceivedAttachmentTarget? = nil,
-         source: WorkspaceReceivedAttachmentPreviewSource? = nil, enabled: Bool, thumbnailEnabled: Bool = true, mediaRatio: CGFloat = 304 / 197, open: @escaping () -> Void) {
+         source: WorkspaceReceivedAttachmentPreviewSource? = nil, enabled: Bool, thumbnailEnabled: Bool = true, mediaRatio: CGFloat = 304 / 197, onScreen: Bool = true, open: @escaping () -> Void) {
         self.attachment = attachment
         self.target = target
         self.source = source
         self.enabled = enabled
         self.thumbnailEnabled = thumbnailEnabled
         self.mediaRatio = mediaRatio
+        self.onScreen = onScreen
         self.open = open
     }
 
@@ -30,8 +33,22 @@ struct WorkspaceReceivedAttachmentRow: View {
         let target: WorkspaceReceivedAttachmentTarget?
         let enabled: Bool
         let hasSource: Bool
+        let video: Bool
+        let onScreen: Bool
         let image: Bool
         let retry: Int
+    }
+
+    private var key: WorkspaceInlineMediaKey? {
+        guard enabled, thumbnailEnabled, let target else { return nil }
+        return .init(target: target, video: attachment.kind == .video)
+    }
+
+    private var displayedThumbnail: WorkspaceReceivedAttachmentThumbnailModel? {
+        // Чтение состояния строки обновляет её после создания записи в кэше.
+        _ = thumbnail
+        guard let key else { return nil }
+        return cache?.peek(key)
     }
 
     private var isMedia: Bool { attachment.kind == .image || attachment.kind == .video }
@@ -45,13 +62,14 @@ struct WorkspaceReceivedAttachmentRow: View {
             }
         }
         .task(id: LoadIdentity(target: target, enabled: enabled, hasSource: source != nil,
-                               image: isMedia && thumbnailEnabled, retry: retry)) {
-            thumbnail.stop()
-            if enabled, thumbnailEnabled, isMedia, let target, let source {
-                thumbnail.start(target: target, source: source, video: attachment.kind == .video)
+                               video: attachment.kind == .video, onScreen: onScreen, image: isMedia && thumbnailEnabled, retry: retry)) {
+            if enabled, thumbnailEnabled, isMedia, let target, let source, let cache {
+                thumbnail = cache.model(.init(target: target, video: attachment.kind == .video), source: source)
+            } else {
+                thumbnail = nil
             }
         }
-        .onDisappear { thumbnail.stop() }
+        .onDisappear { thumbnail = nil }
     }
 
     /// Показывает фото или видео в пузыре с ограниченной шириной.
@@ -61,7 +79,7 @@ struct WorkspaceReceivedAttachmentRow: View {
                 Color(.tertiarySystemFill)
                     .aspectRatio(mediaRatio, contentMode: .fit)
                     .overlay {
-                        if let image = thumbnail.image {
+                        if let image = displayedThumbnail?.image {
                             GeometryReader { geometry in
                                 Image(uiImage: image)
                                     .resizable()
@@ -90,10 +108,19 @@ struct WorkspaceReceivedAttachmentRow: View {
             .disabled(!enabled)
             .accessibilityLabel(attachment.displayName)
             .accessibilityHint(Text("Opens file preview"))
-            if thumbnail.unavailable, enabled, thumbnailEnabled {
-                Button("Try again") { retry += 1 }
-                    .font(.footnote)
+            .overlay(alignment: .bottomTrailing) {
+                if displayedThumbnail?.unavailable == true, enabled, thumbnailEnabled, let target {
+                    Button {
+                        cache?.removeForRetry(.init(target: target, video: attachment.kind == .video))
+                        retry += 1
+                    } label: {
+                        Image(systemName: "arrow.clockwise").padding(8)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Text("Try again"))
+                }
             }
+
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -200,7 +227,7 @@ private struct WorkspaceReceivedAttachmentPreviewSheet: View {
                     }
                 }
             }
-            .navigationTitle("File preview")
+            .workspaceNavigationTitle("File preview")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

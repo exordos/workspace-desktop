@@ -197,3 +197,17 @@ final class WorkspaceAudioCallTests: XCTestCase {
 
     private enum TestFailure: Error { case unavailable }
 }
+
+final class WorkspaceCallIdentityTests: XCTestCase {
+    /// Одна встреча в разных поколениях не считается текущим звонком.
+    func testIdentityIncludesSessionGeneration() {
+        let owner = WorkspaceNavigationOwner(
+            accountID: "account", organizationID: "org", server: "https://example.com",
+            projectID: "project", userID: "user"
+        )
+        let first = WorkspaceCallIdentity(id: "meet", scope: .init(owner: owner, generation: 1))
+        let next = WorkspaceCallIdentity(id: "meet", scope: .init(owner: owner, generation: 2))
+        XCTAssertNotEqual(first, next)
+        XCTAssertEqual(first, WorkspaceCallIdentity(id: "meet", scope: .init(owner: owner, generation: 1)))
+    }
+}

@@ -3437,3 +3437,43 @@ fn check_reversed_scroll(cx: &mut TestAppContext, near_newer: bool) {
     let after = ui.read(|app| view.read(app).tested_message_window_y(next_anchor).unwrap());
     assert!((after - before_new_page).abs() <= px(1.));
 }
+
+/// Проверяет вход в комнату из входящей карточки в рабочей истории.
+#[cfg(feature = "livekit-calls")]
+#[gpui::test]
+fn incoming_workspace_call_opens_exact_meeting(cx: &mut TestAppContext) {
+    let address = address(ChatEntry::Latest);
+    let (view, ui, requests) = scenario(cx, &address);
+    let (tx, rx) = mpsc::channel();
+    let _subscription = ui.update(|_, app| {
+        app.subscribe(
+            &view,
+            move |_, event: &super::super::conversation::OpenWorkspaceCall, _| {
+                tx.send((event.address.clone(), event.message, event.meet))
+                    .unwrap();
+            },
+        )
+    });
+    let mut snapshot = window(
+        address.route.scope,
+        1..2,
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let meet = Uuid::from_u128(77);
+    snapshot.messages[0].body = MessageBody::Call(meet);
+    answer(
+        request(&requests, Load::Open(ChatEntry::Latest)),
+        snapshot,
+        ui,
+    );
+    click(
+        ui,
+        "workspace-call-join-00000000-0000-0000-0000-000000000001",
+    );
+    let (actual_address, message, actual_meet) =
+        rx.try_recv().expect("Кнопка отправила запрос входа");
+    assert_eq!(actual_address, address);
+    assert_eq!(message, Uuid::from_u128(1));
+    assert_eq!(actual_meet, meet);
+}

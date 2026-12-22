@@ -236,6 +236,10 @@ impl QuoteOrigin {
                 stamp.update(ciphertext.as_bytes());
             }
             MessageBody::KeyService { .. } => stamp.update([3]),
+            MessageBody::Call(id) => {
+                stamp.update([5]);
+                stamp.update(id.as_bytes());
+            }
             MessageBody::Poll(payload) => {
                 stamp.update([4]);
                 stamp.update(payload.to_string().as_bytes());

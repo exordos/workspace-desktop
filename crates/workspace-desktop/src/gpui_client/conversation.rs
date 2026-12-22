@@ -423,6 +423,25 @@ pub(super) struct DetailsProfileIntent {
 
 impl EventEmitter<DetailsProfileIntent> for Conversation {}
 
+#[cfg(feature = "livekit-calls")]
+/// Запрос входа в подтверждённую встречу из текущего разговора.
+pub(super) struct OpenWorkspaceCall {
+    pub address: ConversationAddress, // Адрес экрана, с которого нажали карточку.
+    pub message: Uuid,                // UUID сообщения для повторной проверки.
+    pub meet: Uuid,                   // UUID встречи из карточки.
+}
+
+#[cfg(feature = "livekit-calls")]
+impl EventEmitter<OpenWorkspaceCall> for Conversation {}
+
+#[cfg(feature = "livekit-calls")]
+impl Conversation {
+    /// Возвращает адрес для проверки действия, пришедшего из истории.
+    pub(super) fn current_address(&self) -> &ConversationAddress {
+        &self.address
+    }
+}
+
 /// Пользователь явно выбрал хвост вместо ожидаемого перехода к сообщению.
 pub(super) struct HistoryTargetCleared;
 
@@ -451,7 +470,7 @@ pub struct Conversation {
     scroll_direction: Option<HistoryDirection>, // Последний жест, до него проверяем заполнение окна.
     attachments: Attachments, // Карточки и одиночный просмотр вложений этого разговора.
     gallery_export: Option<GalleryExport>, // Выбор места и запись одного файла из галереи.
-    calls: calls::Calls,      // Настройки Jitsi и ожидаемая доставка того же разговора.
+    calls: calls::Calls,      // Действия звонка текущего разговора.
     screen_focus: FocusHandle, // Запасной фокус при исчезновении истории и панели.
     history_focus: FocusHandle, // Точка клавиатурной прокрутки в открытом разговоре.
     message_menu: MessageMenu, // Меню выбранного подтверждённого сообщения.
@@ -914,7 +933,7 @@ impl Conversation {
                         } else if editor.is_available() {
                             conversation.server_topic_closed = false;
                         }
-                        conversation.load_call_settings(cx);
+
                         cx.notify();
                     }
                     ComposerEvent::EditPrevious => {
@@ -2077,7 +2096,7 @@ impl Conversation {
         }
         self.resolve_protected_quotes(cx);
         self.attachments.invalidate_revoked(cx);
-        self.load_call_settings(cx);
+
         self.check_key_reply_permissions(cx);
         self.prepare_unresolved_rows(cx);
         if matches!(flight.load, Load::Extend(..)) {
@@ -2802,16 +2821,6 @@ impl Conversation {
                                             .collect()
                                     })
                                     .unwrap_or_default(),
-                                jitsi: self.calls.settings().cloned(),
-                                jitsi_location: if self.heading.direct {
-                                    self.heading.chat.clone()
-                                } else {
-                                    self.heading
-                                        .topic
-                                        .as_ref()
-                                        .map(|topic| format!("# {topic}"))
-                                        .or_else(|| self.heading.chat.clone())
-                                },
                                 fragments,
                                 mention_names: self
                                     .details

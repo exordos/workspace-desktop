@@ -66,6 +66,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     }
 
     let id: String
+    var callID: String? = nil
     let body: String
     let sentAt: Date?
     let direction: Direction
@@ -81,6 +82,7 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     var authorID: String? = nil
     let delivery: Delivery
     var reactions: [WorkspaceMessageReaction] = []
+    var starred: Bool? = nil
     var unread = false
     var editable = false
     var deletable = false
@@ -94,6 +96,13 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
     var quoteBlocks: [WorkspaceQuoteBlock]? = nil
     var receivedAttachments: [WorkspaceReceivedAttachment] = []
 
+    /// Возвращает UUID подтверждённой нативной карточки для входа во встречу.
+    var nativeCallID: String? {
+        guard delivery == .confirmed, protection == .plain,
+              let callID, UUID(uuidString: callID) != nil else { return nil }
+        return callID
+    }
+
     /// Связывает подтверждённую строку с маршрутом, из которого она получена.
     func actions(in route: WorkspaceHistoryRoute, enabled: Bool) -> WorkspaceMessageActions? {
         guard delivery == .confirmed, protection == .plain else { return nil }
@@ -104,7 +113,8 @@ struct WorkspaceHistoryRow: Identifiable, Equatable, Sendable {
             allowsReactions: enabled,
             editableText: enabled && editable ? body : nil,
             canDelete: enabled && deletable,
-            canCopyLink: enabled && copyLink
+            canCopyLink: enabled && copyLink,
+            starred: enabled ? starred : nil
         )
     }
 }
@@ -149,9 +159,16 @@ struct WorkspaceHistorySubscription: Sendable {
     let loadOlder: @Sendable () async throws -> Void
     let retry: @Sendable () async throws -> Void
     let sendText: @Sendable (String) async throws -> String
-    var videoCallIDs: (@Sendable () async throws -> [String])? = nil
-    var joinVideoCall: (@Sendable (String) async throws -> String)? = nil
-    var startVideoCall: (@Sendable () async throws -> String)? = nil
+    var stickerPage: (@Sendable (String, Bool, String?) async throws -> WorkspaceStickerPage)? = nil
+    var stickerImage: (@Sendable (String) async throws -> Data)? = nil
+    var favoriteSticker: (@Sendable (String, Bool) async throws -> Void)? = nil
+    var sendSticker: (@Sendable (String) async throws -> Void)? = nil
+
+    var pollAvailable: (@Sendable () -> Bool)? = nil
+    var sendPoll: (@Sendable (String, [String]) async throws -> String)? = nil
+    var listWorkspaceCalls: (@Sendable () async throws -> [String])? = nil
+    var createWorkspaceCall: (@Sendable (String) async throws -> String)? = nil
+    var joinWorkspaceCall: (@Sendable (String) async throws -> MobileWorkspaceCall)? = nil
     var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var respondKey: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
@@ -166,6 +183,9 @@ struct WorkspaceHistorySubscription: Sendable {
     var openQuoteSource: (@Sendable (String, String?) async throws -> WorkspaceHistoryRow)? = nil
     var openQuotePosition: (@Sendable (String, String) async throws -> String?)? = nil
     var reactionParticipantName: @Sendable (String) async -> String? = { _ in nil }
+    var setStar: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
+    var pollVoters: @Sendable (String, String, String, String?) async throws -> ([String], String?) = { _, _, _, _ in throw WorkspaceMessageActionFailure.unavailable }
+    var votePoll: @Sendable (String, String, String, Bool) async throws -> Void = { _, _, _, _ in throw WorkspaceMessageActionFailure.unavailable }
     var toggleReaction: @Sendable (String, String) async throws -> Void = { _, _ in
         throw WorkspaceMessageActionFailure.unavailable
     }
@@ -196,13 +216,13 @@ enum WorkspaceMessageActionFailure: Error, Equatable {
 
     var message: String {
         switch self {
-        case .unavailable: String(localized: "This action is unavailable for the message.")
-        case .stale: String(localized: "The message changed. Close editing and open it again.")
-        case .unconfirmed: String(localized: "The change couldn’t be confirmed. Check the message in the conversation.")
-        case .failed: String(localized: "Couldn’t update the message. Try again.")
-        case .deleteForbidden: String(localized: "You don’t have permission to delete this message.")
-        case .deleteUnconfirmed: String(localized: "Deletion couldn’t be confirmed. Check the conversation for an update.")
-        case .deleteFailed: String(localized: "Couldn’t delete the message. Open its menu to try again.")
+        case .unavailable: workspaceLocalized("This action is unavailable for the message.")
+        case .stale: workspaceLocalized("The message changed. Close editing and open it again.")
+        case .unconfirmed: workspaceLocalized("The change couldn’t be confirmed. Check the message in the conversation.")
+        case .failed: workspaceLocalized("Couldn’t update the message. Try again.")
+        case .deleteForbidden: workspaceLocalized("You don’t have permission to delete this message.")
+        case .deleteUnconfirmed: workspaceLocalized("Deletion couldn’t be confirmed. Check the conversation for an update.")
+        case .deleteFailed: workspaceLocalized("Couldn’t delete the message. Open its menu to try again.")
         }
     }
 }
@@ -257,6 +277,13 @@ final class WorkspaceHistoryModel {
     }
     private let source: WorkspaceHistorySource
     @ObservationIgnored private var currentObservation: UUID?
+    var stickerSource: WorkspaceStickerSource? {
+        guard status == .ready, !protectedAvailable, let subscription,
+              let page = subscription.stickerPage, let image = subscription.stickerImage,
+              let send = subscription.sendSticker, let favorite = subscription.favoriteSticker else { return nil }
+        return WorkspaceStickerSource(route: route, page: page, image: image, favorite: favorite, send: send)
+    }
+
     @ObservationIgnored private var subscription: WorkspaceHistorySubscription?
 
     private(set) var attempt = UUID()
@@ -280,7 +307,7 @@ final class WorkspaceHistoryModel {
     private var quickReactions: [WorkspaceMessageReactionEmoji] = []
     private(set) var firstUnreadPosition: WorkspaceFirstUnreadPosition?
     private(set) var findingFirstUnread = false
-    private(set) var firstUnreadMessage: String?
+    private(set) var firstUnreadMessage: WorkspaceUnreadNotice?
     /// Читает каталог только для доступного открытого разговора.
     func mentionPeople() async throws -> [WorkspaceMentionPerson] {
         guard status == .ready, !protectedAvailable, let load = subscription?.mentionPeople else {
@@ -289,6 +316,14 @@ final class WorkspaceHistoryModel {
         let people = try await load()
         guard status == .ready, !protectedAvailable else { throw WorkspaceTextComposerFailure.unavailable }
         return people
+    }
+
+    var supportsPoll: Bool { status == .ready && subscription?.pollAvailable?() == true }
+
+    /// Отправляет опрос в текущую тему.
+    func sendPoll(_ question: String, _ options: [String]) async throws {
+        guard supportsPoll, let send = subscription?.sendPoll else { throw WorkspaceMessageActionFailure.unavailable }
+        _ = try await send(question, options)
     }
 
     var supportsFirstUnread: Bool { subscription?.openFirstUnread != nil }
@@ -310,37 +345,30 @@ final class WorkspaceHistoryModel {
     @ObservationIgnored private var editUpdatedAt: String?
 
     /// Начинает с загрузки для указанного чата.
-    /// Открывает только приглашение, заново проверенное ядром.
-    func joinVideoCall(_ id: String) async throws -> URL {
-        guard supportsVideoCall, let join = subscription?.joinVideoCall,
-              let url = URL(string: try await join(id)), url.scheme == "https"
-        else { throw WorkspaceMessageActionFailure.unavailable }
-        return url
+    var supportsWorkspaceCall: Bool {
+        return status == .ready && subscription?.createWorkspaceCall != nil
     }
 
-    private(set) var videoCallIDs: Set<String> = []
-
-    /// Проверяет видимые приглашения по настройкам текущего входа.
-    func refreshVideoCalls() async {
-        guard supportsVideoCall, let observation = currentObservation,
-              let load = subscription?.videoCallIDs else { return }
-        let ids = try? await load()
-        guard !Task.isCancelled, accepts(observation) else { return }
-        videoCallIDs = Set(ids ?? [])
+    /// Загружает доступные встречи открытого разговора.
+    func listWorkspaceCalls() async throws -> [String] {
+        guard status == .ready, let list = subscription?.listWorkspaceCalls else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        return try await list()
     }
 
-    var supportsVideoCall: Bool {
-        guard case .direct = route.conversation else { return false }
-        return status == .ready && subscription?.startVideoCall != nil && !protectedAvailable
+    /// Создаёт встречу и входит в подтверждённую комнату.
+    func createWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
+        guard supportsWorkspaceCall, let create = subscription?.createWorkspaceCall else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        return try await joinWorkspaceCall(create(id))
     }
 
-    /// Отправляет приглашение для открытой лички.
-    func startVideoCall() async throws -> URL {
-        guard supportsVideoCall,
-              let start = subscription?.startVideoCall,
-              let url = URL(string: try await start()), url.scheme == "https"
-        else { throw WorkspaceMessageActionFailure.unavailable }
-        return url
+    /// Передаёт подтверждённый вход общему экрану звонка.
+    func joinWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
+        guard let join = subscription?.joinWorkspaceCall else { throw WorkspaceMessageActionFailure.unavailable }
+        return try await join(id)
     }
 
     init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
@@ -378,7 +406,6 @@ final class WorkspaceHistoryModel {
         status = .loading
         older = .end
         rows = []
-        videoCallIDs = []
         composer.updateAvailability(.checking)
         composer.bindDraftSource(nil)
         attachment?.updateAvailability(false)
@@ -515,14 +542,14 @@ final class WorkspaceHistoryModel {
             }
             if accepts(observation), id == nil {
                 firstUnreadMessage = messageID == nil
-                    ? String(localized: "No unread messages")
-                    : String(localized: "Mentioned message is unavailable")
+                    ? .noneFound
+                    : .mentionUnavailable
             }
         } catch {
             if accepts(observation) {
                 firstUnreadMessage = messageID == nil
-                    ? String(localized: "Couldn’t open unread messages")
-                    : String(localized: "Mentioned message is unavailable")
+                    ? .failed
+                    : .mentionUnavailable
             }
         }
     }
@@ -537,7 +564,7 @@ final class WorkspaceHistoryModel {
             return accepts(observation)
         } catch {
             if accepts(observation) {
-                firstUnreadMessage = String(localized: "Couldn’t open unread messages")
+                firstUnreadMessage = .failed
                 // Закрытая подписка не оставляет блокировку отметки прочтения.
                 subscription.close()
             }
@@ -549,6 +576,18 @@ final class WorkspaceHistoryModel {
     func dismissFirstUnreadMessage() { firstUnreadMessage = nil }
 
     /// Читает имена только для полного состава текущей реакции активной истории.
+    /// Читает голосовавших из текущей истории.
+    func pollVoters(_ row: String, _ question: String, _ option: String, _ marker: String?) async throws -> ([String], String?) {
+        guard status == .ready, let subscription else { throw WorkspaceMessageActionFailure.unavailable }
+        return try await subscription.pollVoters(row, question, option, marker)
+    }
+
+    /// Отправляет выбор только из текущего окна истории.
+    func votePoll(_ row: String, _ question: String, _ option: String, _ selected: Bool) async throws {
+        guard status == .ready, let subscription else { throw WorkspaceMessageActionFailure.unavailable }
+        try await subscription.votePoll(row, question, option, selected)
+    }
+
     func reactionNames(rowID: String, emojiID: String, publish: @MainActor (String, String) -> Void) async {
         guard let observation = currentObservation, accepts(observation), let subscription else { return }
         func currentUsers() -> [String]? {
@@ -808,6 +847,15 @@ final class WorkspaceHistoryModel {
               let actions = actions(for: row) else { return }
 
         switch request.action {
+        case let .star(value):
+            guard actions.starred != nil, !pendingActions.contains(request) else { return }
+            pendingActions.insert(request)
+            defer { if accepts(observation) { pendingActions.remove(request) } }
+            do {
+                try await subscription.setStar(row.id, value)
+            } catch {
+                if accepts(observation) { actionFailure = .failed }
+            }
         case .copyLink:
             return // Буфер меняет экран после проверки его видимости.
         case .delete:
@@ -1004,4 +1052,18 @@ struct WorkspaceQuoteJump: Equatable {
     let token = UUID() // Отличает повторное нажатие по той же цитате.
     let messageID: String // UUID оригинала в текущем окне.
     var shouldScroll = true // Загруженное окно уже имеет собственную позицию прокрутки.
+}
+
+/// Причина сообщения о переходе хранится без переведённого текста.
+enum WorkspaceUnreadNotice {
+    case noneFound, failed, mentionUnavailable
+
+    /// Возвращает ключ подписи для языка профиля.
+    var title: LocalizedStringResource {
+        switch self {
+        case .noneFound: "No unread messages"
+        case .failed: "Couldn’t open unread messages"
+        case .mentionUnavailable: "Mentioned message is unavailable"
+        }
+    }
 }

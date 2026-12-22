@@ -5,6 +5,35 @@ import XCTest
 
 @MainActor
 final class WorkspaceHistoryTests: XCTestCase {
+    func testMediaEligibilityKeepsPartialRowsAndPreparesNearbyPhotos() {
+        let size = CGSize(width: 100, height: 100)
+        let partial = CGRect(x: 0, y: 99, width: 100, height: 200)
+        let nearby = CGRect(x: 0, y: 180, width: 100, height: 50)
+        XCTAssertTrue(WorkspaceHistoryFrames.mediaEligible(partial, size: size, photo: false))
+        XCTAssertFalse(WorkspaceHistoryFrames.visible(["row": partial], in: size).contains("row"))
+        XCTAssertTrue(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: true))
+        XCTAssertFalse(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: false))
+    }
+
+    func testNativeCallCardIdentity() {
+        let meet = UUID().uuidString
+        var incoming = row("incoming")
+        XCTAssertNil(incoming.nativeCallID)
+        incoming.callID = meet
+        XCTAssertEqual(incoming.nativeCallID, meet)
+
+        var outgoing = WorkspaceHistoryRow(id: "outgoing", body: "", sentAt: nil, direction: .outgoing, delivery: .confirmed)
+        outgoing.callID = meet
+        XCTAssertEqual(outgoing.nativeCallID, meet)
+
+        incoming.protection = .locked
+        XCTAssertNil(incoming.nativeCallID)
+        outgoing.callID = "not-a-uuid"
+        XCTAssertNil(outgoing.nativeCallID)
+        let pending = WorkspaceHistoryRow(id: "pending", callID: meet, body: "", sentAt: nil, direction: .incoming, delivery: .waiting)
+        XCTAssertNil(pending.nativeCallID)
+    }
+
     func testHistoryViewportExcludesOffscreenAndPrefetchedRows() {
         let frames: [String: CGRect] = [
             "above": .init(x: 0, y: -50, width: 10, height: 50),

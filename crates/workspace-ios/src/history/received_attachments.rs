@@ -203,8 +203,8 @@ impl PreviewRoute {
 
 /// Приватная копия и читатель Core, который продолжает проверять исходную ссылку.
 struct PreviewCopy {
-    path: TempPath,      // Случайное имя внутри каталога временных файлов приложения.
-    original: MediaFile, // Действующий читатель, удерживает условие доступа после копирования.
+    path: Option<TempPath>, // Случайное имя внутри каталога временных файлов приложения.
+    original: MediaFile,    // Действующий читатель, удерживает условие доступа после копирования.
     _directory: Arc<PreviewDirectory>, // Блокировка сохраняется, пока копия может оставаться на диске.
 }
 
@@ -228,18 +228,32 @@ impl PreviewState {
         if self.route.current() {
             let copy = self.copy.lock().unwrap();
             let copy = copy.as_ref()?;
-            if let Ok(value) = copy.original.with_valid_access(|| read(&copy.path)) {
-                return Some(value);
+            if let Ok(value) = copy
+                .original
+                .with_valid_access(|| copy.path.as_ref().map(read))
+            {
+                return value;
             }
         }
         self.close();
         None
     }
 
+    /// Проверяет доступ даже после удаления временного файла.
+    fn access_current(&self) -> bool {
+        self.route.current()
+            && self
+                .copy
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|copy| copy.original.with_valid_access(|| ()).is_ok())
+    }
+
     /// Наблюдает удаление ссылки, выход, закрытие экрана и изменение файла.
     async fn watch_access(&self) {
         let mut revoked = self.revoked.subscribe();
-        while !*revoked.borrow_and_update() && self.read_path(|_| ()).is_some() {
+        while !*revoked.borrow_and_update() && self.access_current() {
             tokio::select! {
                 _ = revoked.changed() => {},
                 _ = self.route.revoked() => {},
@@ -263,6 +277,13 @@ impl MobileReceivedAttachmentLease {
         self.state
             .read_path(|path| path.to_str().map(str::to_owned))
             .flatten()
+    }
+
+    /// Удаляет временный файл миниатюры, сохраняя наблюдение за правами оригинала.
+    pub fn discard_file(&self) {
+        if let Some(copy) = self.state.copy.lock().unwrap().as_mut() {
+            drop(copy.path.take());
+        }
     }
 
     /// Отзывает разрешение и удаляет временный файл.
@@ -504,7 +525,7 @@ fn prepare_copy(
     preview.flush().map_err(|_| Failed)?;
     original.with_valid_access(|| ()).map_err(|_| Unavailable)?;
     Ok(PreviewCopy {
-        path: preview.into_temp_path(),
+        path: Some(preview.into_temp_path()),
         original,
         _directory: directory,
     })

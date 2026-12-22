@@ -210,6 +210,47 @@ final class WorkspaceReceivedAttachmentPreviewTests: XCTestCase {
         XCTAssertNil(thumbnail.image)
     }
 
+    func testInlineCacheReusesDecodedImageAndDropsRevokedTargets() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let renderer = UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8))
+        let data = try XCTUnwrap(renderer.image { _ in
+            UIColor.red.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }.pngData())
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let source = WorkspaceReceivedAttachmentPreviewSource(acquire: { _ in .init(fileURL: file, release: {}) })
+        let cache = WorkspaceInlineMediaCache()
+        let target = target()
+        let key = WorkspaceInlineMediaKey(target: target, video: false)
+        cache.synchronize([target])
+        let first = try XCTUnwrap(cache.model(key, source: source))
+        try await waitUntil { first.image != nil }
+        XCTAssertTrue(cache.peek(key) === first)
+        XCTAssertTrue(cache.model(key, source: source) === first)
+        cache.synchronize([])
+        XCTAssertNil(cache.peek(key))
+        XCTAssertNil(first.image)
+        XCTAssertNil(cache.model(key, source: source))
+    }
+
+    func testInlineCacheEnforcesDecodedBudget() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        let data = try XCTUnwrap(UIGraphicsImageRenderer(size: CGSize(width: 8, height: 8)).image { _ in
+            UIColor.red.setFill()
+            UIRectFill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        }.pngData())
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let cache = WorkspaceInlineMediaCache(budget: 0)
+        let target = target()
+        let key = WorkspaceInlineMediaKey(target: target, video: false)
+        cache.synchronize([target])
+        let source = WorkspaceReceivedAttachmentPreviewSource(acquire: { _ in .init(fileURL: file, release: {}) })
+        _ = cache.model(key, source: source)
+        try await waitUntil { cache.peek(key) == nil }
+    }
+
     private func target(
         account: String = "current", generation: UInt64 = 1, chat: String = "chat",
         message: String = "message", reference: String = "file"

@@ -16,7 +16,7 @@ use crate::gpui_client::{
         prepare_message_history, resolve_message_target,
     },
     preferences::Preferences,
-    ui::{Button, ConversationNotice, Palette, TopBarSection},
+    ui::{ConversationNotice, Palette, Toast, ToastAction, ToastPosition, TopBarSection},
 };
 
 /// Намерение перейти, привязанное к экрану, входу и версии навигации.
@@ -69,7 +69,7 @@ impl Client {
         let Some(revision) = self.shell.begin_message_navigation(&target.address) else {
             return;
         };
-        self.message_navigation = None;
+        self.clear_message_navigation(cx);
         let already_loaded = origin.read(cx).can_reveal_message(target.id);
         log::debug!(
             "gpui_shell op_id={} event=message_navigation_started already_loaded={already_loaded}",
@@ -182,19 +182,33 @@ impl Client {
                 .is_some()
     }
 
+    /// Снимает карточку перехода и отменяет связанную задачу.
+    fn clear_message_navigation(&mut self, cx: &mut Context<Self>) {
+        if let Some(navigation) = self.message_navigation.take() {
+            let key = crate::gpui_client::ui::NotificationKey::MessageNavigation(
+                navigation.request.revision.0,
+            );
+            self.toasts.update(cx, |host, cx| host.dismiss_key(key, cx));
+        }
+    }
+
     /// Убирает подготовку или ошибку, принадлежавшую закрытому экрану либо прошлому действию.
-    pub(super) fn prune_message_navigation(&mut self, cx: &Context<Self>) {
+    pub(super) fn prune_message_navigation(&mut self, cx: &mut Context<Self>) {
         if self
             .message_navigation
             .as_ref()
             .is_some_and(|navigation| !self.is_message_request_current(&navigation.request, cx))
         {
-            self.message_navigation = None;
+            self.clear_message_navigation(cx);
         }
     }
 
     /// Помечает результаты, которые нужно перечитать после изменения цели или сброса синхронизации.
-    pub(super) fn note_message_navigation_change(&mut self, update: Option<&SyncUpdate>) {
+    pub(super) fn note_message_navigation_change(
+        &mut self,
+        update: Option<&SyncUpdate>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(navigation) = &self.message_navigation else {
             return;
         };
@@ -210,7 +224,7 @@ impl Client {
             if *message_id == request.source.row())
         {
             // Старая разметка ещё может ждать перечитывания строки после правки.
-            self.message_navigation = None;
+            self.clear_message_navigation(cx);
             return;
         }
         let NavigationState::Preparing { changes, .. } = &navigation.state else {
@@ -302,6 +316,42 @@ impl Client {
                 "gpui_shell op_id={} event=message_navigation_finished outcome=failed reason={error:?}",
                 revision.0
             );
+            if !matches!(
+                error,
+                MessageHistoryError::AccessLost | MessageHistoryError::MissingMessage
+            ) {
+                let language =
+                    Preferences::read_for(cx, &request.target.address.route.owner).language;
+                let client = cx.entity().downgrade();
+                let action = ToastAction {
+                    label: language.tr("common.retry").into(),
+                    target: Rc::new(move |_, app| {
+                        let _ = client
+                            .update(app, |view, cx| view.retry_message_navigation(revision, cx));
+                    }),
+                };
+                self.toasts.update(cx, |host, cx| {
+                    host.notify(
+                        crate::gpui_client::ui::NotificationSpec::Toast(
+                            Toast::new(
+                                language.tr("desktop.conversation.history.couldNotOpenMessage"),
+                                ToastPosition::BottomRight,
+                            )
+                            .with_key(crate::gpui_client::ui::NotificationKey::MessageNavigation(
+                                revision.0,
+                            ))
+                            .persistent()
+                            .for_session(crate::gpui_client::contracts::AccountSession {
+                                owner: request.target.address.route.owner.clone(),
+                                generation: request.target.address.generation,
+                            })
+                            .with_tone(crate::gpui_client::ui::NotificationTone::Error)
+                            .with_action(action),
+                        ),
+                        cx,
+                    );
+                });
+            }
             self.message_navigation = Some(MessageNavigation {
                 request,
                 state: NavigationState::Failed(error),
@@ -331,7 +381,7 @@ impl Client {
         self.start_message_navigation(target, cx);
     }
 
-    /// Рисует ошибку перехода рядом с сохранённой лентой и действие для временного сбоя.
+    /// Рисует постоянную ошибку перехода рядом с сохранённой лентой.
     pub(super) fn render_message_navigation_problem(
         &self,
         palette: Palette,
@@ -342,27 +392,22 @@ impl Client {
             return None;
         };
         let request = &navigation.request;
+        if !matches!(
+            error,
+            MessageHistoryError::AccessLost | MessageHistoryError::MissingMessage
+        ) {
+            return None;
+        }
         let language = Preferences::read_for(cx, &request.target.address.route.owner).language;
-        let revision = request.revision;
-        let (key, retry) = match error {
-            MessageHistoryError::AccessLost => {
-                ("desktop.messenger.history.deliveryNoAccess", false)
-            }
-            MessageHistoryError::MissingMessage => (
-                "desktop.conversation.history.thisMessageIsNoLongerAvailable",
-                false,
-            ),
-            _ => ("desktop.conversation.history.couldNotOpenMessage", true),
+        let key = match error {
+            MessageHistoryError::AccessLost => "desktop.messenger.history.deliveryNoAccess",
+            _ => "desktop.conversation.history.thisMessageIsNoLongerAvailable",
         };
-        let client = cx.entity().downgrade();
         let notice = ConversationNotice {
             text: language.tr(key).into(),
-            action: retry
-                .then(|| Button::new("message-navigation-retry", language.tr("common.retry"))),
+            action: None,
         }
-        .render(palette, move |_, app| {
-            let _ = client.update(app, |view, cx| view.retry_message_navigation(revision, cx));
-        })
+        .render(palette, |_, _| {})
         .debug_selector(|| "message-navigation-error".into());
         Some(notice)
     }

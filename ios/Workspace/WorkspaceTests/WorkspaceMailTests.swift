@@ -3,6 +3,46 @@ import XCTest
 
 @MainActor
 final class WorkspaceMailTests: XCTestCase {
+    /// Проверяет адреса до запроса внешних изображений.
+    func testRemoteImageURLs() {
+        XCTAssertNotNil(WorkspaceMailRemoteImages.allowedURL("https://images.example.com/picture.png"))
+        for url in ["http://images.example.com/a", "https://localhost/a",
+                    "https://127.0.0.1/a", "https://user@images.example.com/a",
+                    "https://images.local/a", "https://images.example.com:8443/a"] {
+            XCTAssertNil(WorkspaceMailRemoteImages.allowedURL(url))
+        }
+        XCTAssertNil(WorkspaceMailRemoteImages.rasterPNG(Data("not an image".utf8)))
+    }
+
+    /// Внешние ссылки не вытесняют встроенные картинки из лимита.
+    func testImageLimitsApplyAfterFiltering() {
+        let remote = (0..<20).map {
+            WorkspaceMailImageReference(index: UInt32($0), remoteURL: "https://images.example.com/a", inlinePng: nil)
+        }
+        let inline = WorkspaceMailImageReference(index: 20, remoteURL: nil, inlinePng: { nil })
+        let references = remote + [inline]
+        XCTAssertEqual(WorkspaceMailRemoteImages.inlineReferences(references).map(\.index), [20])
+        XCTAssertEqual(WorkspaceMailRemoteImages.remoteReferences(references).count, 20)
+    }
+
+    /// Согласие и поздний ответ не переходят к следующему письму.
+    func testImageConsentResetsForNextMessage() {
+        var consent = WorkspaceMailImageConsent()
+        XCTAssertFalse(consent.allowed)
+        XCTAssertNil(consent.remoteURL("https://images.example.com/a"))
+        consent.allow()
+        XCTAssertNotNil(consent.remoteURL("https://images.example.com/a"))
+        let first = consent.request
+        XCTAssertTrue(consent.allowed)
+        consent.reset()
+        XCTAssertFalse(consent.allowed)
+        XCTAssertNil(consent.remoteURL("https://images.example.com/a"))
+        XCTAssertFalse(consent.accepts(first))
+        consent.allow()
+        XCTAssertFalse(consent.accepts(first))
+        XCTAssertTrue(consent.accepts(consent.request))
+    }
+
     /// Настроенный пустой ящик отличается от отсутствия настройки и отказа в доступе.
     func testInboxAvailabilityStates() async {
         let scope = makeScope()

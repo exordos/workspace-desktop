@@ -17,6 +17,7 @@ mod login;
 #[cfg(test)]
 mod login_storage;
 mod mail;
+mod mail_compose;
 mod mobile_auth;
 mod organization;
 mod own_profile;
@@ -42,21 +43,25 @@ pub use history::protected_chat::{
     MobileChatKey, MobileChatKeyRequest, MobileChatKeyRequestStatus, MobileProtectedChatInfo,
 };
 pub use history::{
-    MobileAttachmentError, MobileAttachmentUpload, MobileAttachmentUploadSnapshot,
-    MobileAttachmentUploadStatus, MobileComposerAvailability, MobileFileGalleryItem,
-    MobileFileGalleryPage, MobileForwardCard, MobileForwardChat, MobileForwardTopic,
-    MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError, MobileHistoryOlder,
-    MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus, MobileHistorySubscription,
-    MobileKeyCapabilities, MobileMessageProtection, MobileMessageReaction, MobileQuoteHeader,
-    MobileReactionToggle, MobileReceivedAttachment, MobileReceivedAttachmentError,
-    MobileReceivedAttachmentKind, MobileReceivedAttachmentLease, MobileTextDraft,
-    MobileTextDraftVersion, mobile_attachment_max_bytes,
+    MobileAttachmentDimensions, MobileAttachmentError, MobileAttachmentUpload,
+    MobileAttachmentUploadSnapshot, MobileAttachmentUploadStatus, MobileComposerAvailability,
+    MobileFileGalleryItem, MobileFileGalleryPage, MobileForwardCard, MobileForwardChat,
+    MobileForwardTopic, MobileHistoryDelivery, MobileHistoryDirection, MobileHistoryError,
+    MobileHistoryOlder, MobileHistoryRow, MobileHistorySnapshot, MobileHistoryStatus,
+    MobileHistorySubscription, MobileKeyCapabilities, MobileMessageProtection,
+    MobileMessageReaction, MobileQuoteHeader, MobileReactionToggle, MobileReceivedAttachment,
+    MobileReceivedAttachmentError, MobileReceivedAttachmentKind, MobileReceivedAttachmentLease,
+    MobileTextDraft, MobileTextDraftVersion, mobile_attachment_max_bytes,
 };
 pub use incoming_links::MobileWorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject, OwnerContext};
 pub use mail::{
     MobileMailCursor, MobileMailError, MobileMailInbox, MobileMailMessage, MobileMailMessageRef,
     MobileMailPage, MobileMailRow,
+};
+pub use mail_compose::{
+    MobileDraftCursor, MobileDraftPage, MobileMailDraft, MobileMailFields, MobileMailSender,
+    MobileOutgoingCursor, MobileOutgoingMail, MobileOutgoingPage,
 };
 pub use mobile_auth::MobileAuth;
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};

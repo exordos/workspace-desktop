@@ -82,7 +82,7 @@ struct WorkspaceProjectScreen: View {
 
                     WorkspaceProjectRow(
                         title: project.name,
-                        subtitle: String(localized: "ID \(shortID)")
+                        subtitle: workspaceLocalized("ID \(shortID)")
                     ) {
                         onSelect(project.id)
                     }
@@ -115,15 +115,15 @@ struct WorkspaceProjectScreen: View {
         case .ready:
             nil
         case .committing:
-            String(localized: "Signing in to the project")
+            workspaceLocalized("Signing in to the project")
         case .unavailable:
-            String(localized: "Couldn’t sign in to the project")
+            workspaceLocalized("Couldn’t sign in to the project")
         case .expired:
-            String(localized: "Sign-in attempt expired")
+            workspaceLocalized("Sign-in attempt expired")
         case .unknownProject:
-            String(localized: "This project is unavailable")
+            workspaceLocalized("This project is unavailable")
         case .restartRequired:
-            String(localized: "Couldn’t sign in to the project")
+            workspaceLocalized("Couldn’t sign in to the project")
         }
     }
 
@@ -140,15 +140,15 @@ struct WorkspaceProjectScreen: View {
             return .error(
                 title: statusTitle,
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: onRetry
             )
         case .unknownProject:
-            return .empty(title: statusTitle, message: String(localized: "Choose another project."))
+            return .empty(title: statusTitle, message: workspaceLocalized("Choose another project."))
         case .expired, .restartRequired:
             return .empty(
                 title: statusTitle,
-                message: String(localized: "Go back and sign in again.")
+                message: workspaceLocalized("Go back and sign in again.")
             )
         }
     }

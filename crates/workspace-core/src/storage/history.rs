@@ -586,34 +586,6 @@ fn record_revision(
 }
 
 impl Storage {
-    /// Подтверждает точное тело доставленного сообщения по владельцу, автору и размещению.
-    pub(crate) fn matches_delivered_body(
-        &self,
-        owner: &OwnerContext,
-        prepared: &super::PreparedSend,
-    ) -> Result<bool, StorageError> {
-        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        let state = message_revision(&connection, owner, &prepared.public_id.to_string())?;
-        if state.deleted || state.media_projection == MEDIA_PROJECTION_CONFLICT {
-            return Ok(false);
-        }
-        Ok(
-            history_message(&connection, owner, prepared.public_id)?.is_some_and(|message| {
-                message.stream_id == prepared.stream_id
-                    && message.topic_id == prepared.topic_id
-                    && message.metadata.author_id.is_some()
-                    && message.metadata.author_id == owner.user_id.parse().ok()
-                    && match (&prepared.body, &message.body) {
-                        (
-                            super::PreparedSendBody::Markdown(sent),
-                            MessageBody::Markdown(received),
-                        ) => sent == received,
-                        _ => prepared.body.matches_message(&message.body),
-                    }
-            }),
-        )
-    }
-
     /// Закрепляет действующую строку редактора непосредственно перед отправкой PUT.
     pub(crate) fn prepare_message_edit(
         &self,
@@ -1328,7 +1300,23 @@ fn save_snapshot(
     let id = message.id.to_string();
     // У снимков страницы свой порядок для флагов и реакций. Версия опроса защищает только тело.
     let merged = polls::merge_page_body(connection, owner, message)?;
-    let body = merged.as_ref().unwrap_or(&message.body);
+    // Страница REST может содержать Markdown вместо уже подтверждённой WS карточки.
+    let confirmed = if matches!(message.body, MessageBody::Markdown(_))
+        && !message_revision(connection, owner, &id)?.deleted
+    {
+        history_message(connection, owner, message.id)?.filter(|current| {
+            current.stream_id.to_string() == stream
+                && current.topic_id == message.topic_id
+                && matches!(current.body, MessageBody::Call(_))
+        })
+    } else {
+        None
+    };
+    let body = confirmed
+        .as_ref()
+        .map(|current| &current.body)
+        .or(merged.as_ref())
+        .unwrap_or(&message.body);
     let (body_text, key_id) = body.storage_parts();
     let (service, canonical) = body.key_service_parts()?;
     connection.execute(
@@ -1674,6 +1662,43 @@ fn history_message(
         history_record,
     ).optional()?;
     current.map(TryInto::try_into).transpose()
+}
+
+/// Подтверждает карточку из создания WS только для той же открытой строки истории.
+pub(super) fn promote_call(
+    connection: &Connection,
+    owner: &OwnerContext,
+    message: &Message,
+    placement: Option<&super::MessagePlacement>,
+) -> Result<bool, StorageError> {
+    let (MessageBody::Call(_), Ok(id), Some(address)) =
+        (&message.body, message.id.parse::<Uuid>(), placement)
+    else {
+        return Ok(false);
+    };
+    if message_revision(connection, owner, &message.id)?.deleted {
+        return Ok(false);
+    }
+    let Some(current) = history_message(connection, owner, id)? else {
+        return Ok(false);
+    };
+    if !matches!(current.body, MessageBody::Markdown(_))
+        || address.stream_id.parse() != Ok(current.stream_id)
+        || address.topic_id.parse() != Ok(current.topic_id)
+    {
+        return Ok(false);
+    }
+    let (payload, _) = message.body.key_service_parts()?;
+    connection.execute(
+        "UPDATE sync_messages SET text = '', key_service_payload = ?7, key_service_canonical_id = NULL
+         WHERE account_id = ?1 AND server = ?2 AND organization_id = ?3 AND project_id = ?4
+         AND user_id = ?5 AND message_id = ?6",
+        params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id,
+            owner.user_id, message.id, payload],
+    )?;
+    let revision = advance(connection, owner, false)?;
+    record_revision(connection, owner, &message.id, revision, false, None)?;
+    Ok(true)
 }
 
 /// Читает конец известной области по тому же индексу порядка, что и история.
@@ -2350,6 +2375,94 @@ mod tests {
             panic!("новое окно должно сохраниться")
         };
         id
+    }
+
+    /// Карточка сохраняется при обоих порядках REST и WS, сохраняя границы темы.
+    #[test]
+    fn call_creation_survives_rest_in_both_orders() {
+        for rest_first in [true, false] {
+            let storage = Storage::in_memory().unwrap();
+            let owner = owner("a");
+            let (_, scope) = scopes();
+            let row = message(scope, 18, "2026-01-02T03:04:05Z");
+            let call = Message {
+                id: row.id.to_string(),
+                body: MessageBody::Call(Uuid::from_u128(99)),
+            };
+            let placement = MessagePlacement {
+                stream_id: row.stream_id.to_string(),
+                topic_id: row.topic_id.to_string(),
+            };
+            let save_call = || {
+                event(
+                    &storage,
+                    &owner,
+                    1,
+                    EventWrite {
+                        message: Some(&call),
+                        placement: Some(&placement),
+                        metadata: Some(&row.metadata),
+                        ..Default::default()
+                    },
+                )
+            };
+            let window = if rest_first {
+                let window = new_window(&storage, &owner, scope, std::slice::from_ref(&row));
+                save_call();
+                window
+            } else {
+                save_call();
+                new_window(&storage, &owner, scope, std::slice::from_ref(&row))
+            };
+            let saved = storage
+                .history_window(&owner, scope, window)
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.messages[0].body, call.body, "rest_first={rest_first}");
+        }
+    }
+
+    /// Типизированная страница заменяет старую заглушку того же сообщения.
+    #[test]
+    fn call_page_replaces_legacy_markdown() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("a");
+        let (_, scope) = scopes();
+        let legacy = message(scope, 18, "2026-01-02T03:04:05Z");
+        new_window(&storage, &owner, scope, std::slice::from_ref(&legacy));
+        let mut call = legacy.clone();
+        call.body = MessageBody::Call(Uuid::from_u128(99));
+        let window = new_window(&storage, &owner, scope, std::slice::from_ref(&call));
+        let saved = storage
+            .history_window(&owner, scope, window)
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.messages[0].id, legacy.id);
+        assert_eq!(saved.messages[0].body, call.body);
+    }
+
+    /// Чужая тема и удалённый UUID не разрешают повышение тела.
+    #[test]
+    fn call_promotion_respects_placement_and_deletion() {
+        let storage = Storage::in_memory().unwrap();
+        let owner = owner("a");
+        let (_, scope) = scopes();
+        let row = message(scope, 18, "2026-01-02T03:04:05Z");
+        new_window(&storage, &owner, scope, std::slice::from_ref(&row));
+        let call = Message {
+            id: row.id.to_string(),
+            body: MessageBody::Call(Uuid::from_u128(99)),
+        };
+        let mut address = MessagePlacement {
+            stream_id: row.stream_id.to_string(),
+            topic_id: Uuid::from_u128(555).to_string(),
+        };
+        let db = storage.connection.lock().unwrap();
+        assert!(!promote_call(&db, &owner, &call, Some(&address)).unwrap());
+        address.topic_id = row.topic_id.to_string();
+        let revision = advance(&db, &owner, false).unwrap();
+        record_revision(&db, &owner, &call.id, revision, true, None).unwrap();
+        assert!(!promote_call(&db, &owner, &call, Some(&address)).unwrap());
     }
 
     /// Запоздавшая страница сохраняет свежий опрос из журнала и применяет независимые поля.

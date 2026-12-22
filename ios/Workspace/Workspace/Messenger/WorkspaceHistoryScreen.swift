@@ -86,18 +86,16 @@ private struct WorkspaceHistoryContent: View {
     @State private var batchDelete: [WorkspaceMessageActions.Request] = []
     @State private var deletingSelection = false
     @State private var selectionFailed = false
-    @State private var incomingCallID: String?
-    @State private var acceptedCallID: String?
-    @State private var callURL: URL?
-    @State private var callPending = false
-    @State private var callFailed = false
-    @State private var callPermissionDenied = false
-    @State private var callJoined = false
-    @State private var confirmCall = false
+    @State private var showingWorkspaceCalls = false
+    @State private var workspaceCalls: [String] = []
+    @State private var workspaceCallsFailed = false
+    @State private var workspaceCallsLoading = false
+    @State private var workspaceAttempt = UUID().uuidString
     @State private var appeared = false
     @State private var clipboardActive = false
     @State private var clipboardEpoch = UUID()
     @State private var visibleIDs: Set<String> = []
+    @State private var inlineMediaCache = WorkspaceInlineMediaCache()
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
     @State private var messageMenu: WorkspaceMessageMenuSelection?
@@ -117,6 +115,16 @@ private struct WorkspaceHistoryContent: View {
     @State private var displayedRows: [WorkspaceHistoryRow]?
     @State private var scrollMoving = false
 
+    /// Ссылки текущего снимка определяют срок хранения миниатюр.
+    private var mediaTargets: Set<WorkspaceReceivedAttachmentTarget> {
+        guard model.receivedAttachmentPreview?.hasAccess == true else { return [] }
+        return Set(model.rows.flatMap { row in
+            row.receivedAttachments.map {
+                WorkspaceReceivedAttachmentTarget(route: model.routeForFiles, messageID: row.id, referenceID: $0.id)
+            }
+        })
+    }
+
     /// Создаёт новое состояние при смене владельца, поколения или чата.
     init(
         route: WorkspaceHistoryRoute, source: WorkspaceHistorySource,
@@ -134,7 +142,14 @@ private struct WorkspaceHistoryContent: View {
         let command = model.command
 
         timelineWithActions
-        .onAppear { appeared = true }
+        .environment(\.workspaceInlineMediaCache, inlineMediaCache)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            inlineMediaCache.memoryWarning()
+        }
+        .onChange(of: mediaTargets, initial: true) { _, targets in
+            if appeared && activeTab && scenePhase == .active { inlineMediaCache.synchronize(targets) }
+        }
+        .onAppear { appeared = true; if activeTab && scenePhase == .active { inlineMediaCache.synchronize(mediaTargets) } }
         .onDisappear {
             scrollMoving = false
             displayedRows = nil
@@ -150,6 +165,7 @@ private struct WorkspaceHistoryContent: View {
             reactionPickerActions = nil
             showingReactionPicker = false
             appeared = false
+            inlineMediaCache.clear()
             clipboardActive = false
             clipboardEpoch = UUID()
             visibleIDs = []
@@ -159,7 +175,9 @@ private struct WorkspaceHistoryContent: View {
         .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
             clipboardActive = active
             clipboardEpoch = UUID()
+            if active { inlineMediaCache.synchronize(mediaTargets) }
             if !active {
+                inlineMediaCache.clear()
                 scrollMoving = false
                 displayedRows = nil
                 pendingFragmentForward = nil
@@ -212,7 +230,6 @@ private struct WorkspaceHistoryContent: View {
             requestingMention = false
         }
         .task(id: command) { await runCommand() }
-        .task(id: model.rows.map { $0.id + $0.body }) { await model.refreshVideoCalls() }
         .task(id: model.protectedAvailable) {
             if model.protectedAvailable { await model.loadProtectedInfo() }
         }
@@ -224,10 +241,25 @@ private struct WorkspaceHistoryContent: View {
         .overlay { messageMenuOverlay }
         .coordinateSpace(name: "workspace.history.overlay")
         .toolbar {
-            if model.supportsVideoCall {
+            if model.supportsWorkspaceCall {
                 ToolbarItem(placement: .primaryAction) {
-                    Button { confirmCall = true } label: { Label("Video call", systemImage: "video") }
-                        .disabled(callPending || !activeTab)
+                    Button { showingWorkspaceCalls = true } label: {
+                        Label("Join call", systemImage: "phone")
+                    }
+                    .disabled(!activeTab)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        let id = workspaceAttempt
+                        Task {
+                            await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                let call = try await model.createWorkspaceCall(id)
+                                workspaceAttempt = UUID().uuidString
+                                return call
+                            }
+                        }
+                    } label: { Label("Call", systemImage: "video") }
+                    .disabled(!activeTab)
                 }
             }
             if model.protectedAvailable {
@@ -253,109 +285,63 @@ private struct WorkspaceHistoryContent: View {
             get: { model.firstUnreadMessage != nil },
             set: { if !$0 { model.dismissFirstUnreadMessage() } }
         )) { Button("OK", role: .cancel) { model.dismissFirstUnreadMessage() } } message: {
-            Text(verbatim: model.firstUnreadMessage ?? "")
+            if let notice = model.firstUnreadMessage {
+                WorkspaceLocalizedText(notice.title)
+            }
         }
     }
 
     /// Подключает подтверждения и конференцию к тому же окну истории.
     private var timelineWithCalls: some View {
         timelineWithPresentations
-        .confirmationDialog("Video call", isPresented: $confirmCall) {
-            Button("Start video call") {
-                guard !callPending else { return }
-                callPending = true
-                Task { @MainActor in
-                    defer { callPending = false }
-                    do {
-                        guard await WorkspaceCallPermissions.request() else {
-                            callPermissionDenied = true
-                            return
-                        }
-                        guard appeared, activeTab else { return }
-                        let url = try await model.startVideoCall()
-                        guard appeared, activeTab else { return }
-                        callURL = url
-                    } catch {
-                        if appeared { callFailed = true }
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .alert("Couldn’t start the call. Try again.", isPresented: $callFailed) {
-            Button("OK", role: .cancel) {}
-        }
-        .alert("Camera and microphone access required", isPresented: $callPermissionDenied) {
-            Button("Settings") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .sheet(isPresented: Binding(
-            get: { incomingCallID != nil },
-            set: { if !$0 { incomingCallID = nil } }
-        ), onDismiss: {
-            if let id = acceptedCallID {
-                acceptedCallID = nil
-                joinCall(id)
-            }
-        }) {
-            VStack(spacing: 20) {
-                WorkspaceCatalogAvatar(
-                    title: topicTitle,
-                    userID: model.rows.first(where: { $0.id == incomingCallID })?.authorID
-                )
-                .frame(width: 80, height: 80)
-                Text(verbatim: topicTitle).font(.title2.weight(.semibold))
-                Text("Incoming video call").foregroundStyle(.secondary)
-                HStack(spacing: 24) {
-                    Button(role: .destructive) { incomingCallID = nil } label: {
-                        Label("Decline", systemImage: "phone.down.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    Button {
-                        acceptedCallID = incomingCallID
-                        incomingCallID = nil
-                    } label: {
-                        Label("Accept", systemImage: "video.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                }
-            }
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Color(red: 0.13, green: 0.13, blue: 0.15))
-        }
-        .fullScreenCover(isPresented: Binding(
-            get: { callURL != nil }, set: { if !$0 { callJoined = false; callURL = nil } }
-        )) {
-            if let url = callURL {
-                WorkspaceJitsiCall(
-                    url: url, onJoined: { callJoined = true }, onEnded: {
-                        callJoined = false
-                        callURL = nil
-                    }, onFailure: {
-                        callJoined = false
-                        callURL = nil
-                        callFailed = true
-                    }
-                )
-                .ignoresSafeArea()
-                .overlay(alignment: .top) {
-                    if !callJoined { ProgressView().padding() }
-                }
-            }
+    }
+
+    /// Загружает список встреч для открытого разговора.
+    @MainActor private func loadWorkspaceCalls() async {
+        workspaceCallsLoading = true
+        workspaceCallsFailed = false
+        defer { workspaceCallsLoading = false }
+        do {
+            let calls = try await model.listWorkspaceCalls()
+            guard !Task.isCancelled else { return }
+            workspaceCalls = calls
+        } catch {
+            if !Task.isCancelled { workspaceCallsFailed = true }
         }
     }
 
     /// Показывает листы истории поверх настроенной области сообщений.
     private var timelineWithSheets: some View {
         timelineWithCalls
+        .sheet(isPresented: $showingWorkspaceCalls) {
+            NavigationStack {
+                List {
+                    if workspaceCallsLoading {
+                        ProgressView()
+                    } else if workspaceCallsFailed {
+                        Button("Retry") { Task { await loadWorkspaceCalls() } }
+                    } else if workspaceCalls.isEmpty {
+                        Text("No results").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(workspaceCalls, id: \.self) { id in
+                            Button {
+                                showingWorkspaceCalls = false
+                                Task {
+                                    await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                        try await model.joinWorkspaceCall(id)
+                                    }
+                                }
+                            } label: {
+                                Label(String(id.prefix(8)), systemImage: "phone")
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("Join call")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showingWorkspaceCalls = false } } }
+            }
+            .task { await loadWorkspaceCalls() }
+        }
         .sheet(isPresented: $showingProtectedKeys) {
             WorkspaceProtectedKeysScreen(model: model)
         }
@@ -394,7 +380,7 @@ private struct WorkspaceHistoryContent: View {
                     .textSelection(.enabled)
                     .padding()
                 }
-                .navigationTitle("Original message")
+                .workspaceNavigationTitle("Original message")
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -506,26 +492,6 @@ private struct WorkspaceHistoryContent: View {
         Button("Cancel", role: .cancel) {}
     }
 
-    /// Входит в комнату из строки после проверки Core.
-    private func joinCall(_ id: String) {
-        guard !callPending else { return }
-        callPending = true
-        Task { @MainActor in
-            defer { callPending = false }
-            do {
-                guard await WorkspaceCallPermissions.request() else {
-                    callPermissionDenied = true
-                    return
-                }
-                guard appeared, activeTab else { return }
-                let url = try await model.joinVideoCall(id)
-                if appeared && activeTab { callURL = url }
-            } catch {
-                if appeared { callFailed = true }
-            }
-        }
-    }
-
     /// Выполняет действие с ключом только на активном экране.
     private func performKeyAction(_ row: WorkspaceHistoryRow) {
         guard appeared, activeTab, scenePhase == .active else { return }
@@ -557,6 +523,7 @@ private struct WorkspaceHistoryContent: View {
                     WorkspaceScreenStatus(state: status)
                 }
                 WorkspaceHistoryTimeline(
+                    stickerSource: model.stickerSource,
                     rows: timelineRows,
                     position: model.firstUnreadPosition,
                     quoteJump: model.quoteJump,
@@ -567,6 +534,8 @@ private struct WorkspaceHistoryContent: View {
                         && model.canRequestOlder
                         && timelineRows.first?.id == model.rows.first?.id,
                     loadOlder: model.loadOlder,
+                    pollVoters: { try await model.pollVoters($0, $1, $2, $3) },
+                    votePoll: { try await model.votePoll($0, $1, $2, $3) },
                     reactionNames: { row, emoji, publish in await model.reactionNames(rowID: row, emojiID: emoji, publish: publish) },
                     actions: model.actions(for:),
                     authorName: { id in
@@ -593,10 +562,14 @@ private struct WorkspaceHistoryContent: View {
                     openQuote: openQuote,
                     keyAction: performKeyAction,
                     joinCall: { row in
-                        if row.direction == .outgoing { joinCall(row.id) }
-                        else { incomingCallID = row.id }
+                        guard appeared, activeTab, scenePhase == .active else { return }
+                        if row.callID != nil {
+                            guard let id = row.nativeCallID else { return }
+                            Task {
+                                await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
+                            }
+                        }
                     },
-                    videoCallIDs: model.videoCallIDs,
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -609,7 +582,7 @@ private struct WorkspaceHistoryContent: View {
                     },
                     attachmentRoute: model.routeForFiles,
                     attachmentSource: model.receivedAttachmentPreview?.thumbnailSource,
-                    visibleIDs: visibleIDs,
+                    inlineMediaCache: inlineMediaCache,
                     canOpenAttachment: appeared && activeTab && scenePhase == .active
                         && model.receivedAttachmentPreview?.hasAccess == true,
                     openAttachment: model.openReceivedAttachment(_:in:),
@@ -857,26 +830,26 @@ private struct WorkspaceHistoryContent: View {
     private var status: WorkspaceScreenStatus.State? {
         switch model.status {
         case .loading:
-            .loading(title: String(localized: "Loading history"))
+            .loading(title: workspaceLocalized("Loading history"))
         case .ready:
             if model.rows.isEmpty && model.older == .end {
-                .empty(title: String(localized: "No messages yet"), message: nil)
+                .empty(title: workspaceLocalized("No messages yet"), message: nil)
             } else {
                 nil
             }
         case .failed:
             if model.command == .retry {
-                .loading(title: String(localized: "Loading history"))
+                .loading(title: workspaceLocalized("Loading history"))
             } else {
                 .error(
-                    title: String(localized: "Couldn’t load history"),
+                    title: workspaceLocalized("Couldn’t load history"),
                     message: nil,
-                    retryTitle: String(localized: "Try again"),
+                    retryTitle: workspaceLocalized("Try again"),
                     retry: model.retry
                 )
             }
         case .accessLost:
-            .empty(title: String(localized: "Chat access was lost"), message: nil)
+            .empty(title: workspaceLocalized("Chat access was lost"), message: nil)
         }
     }
 }
@@ -916,6 +889,7 @@ private struct WorkspaceTopicHistoryHeader: View {
 
 /// Нативная прокрутка отсчитывает смещение от новых сообщений.
 private struct WorkspaceHistoryTimeline: View {
+    let stickerSource: WorkspaceStickerSource?
     let rows: [WorkspaceHistoryRow]
     let position: WorkspaceFirstUnreadPosition?
     let quoteJump: WorkspaceQuoteJump?
@@ -923,6 +897,8 @@ private struct WorkspaceHistoryTimeline: View {
     let isRequestingOlder: Bool
     let canLoadOlder: Bool
     let loadOlder: () -> Void
+    let pollVoters: (String, String, String, String?) async throws -> ([String], String?)
+    let votePoll: (String, String, String, Bool) async throws -> Void
     let reactionNames: (String, String, @MainActor (String, String) -> Void) async -> Void
     let actions: (WorkspaceHistoryRow) -> WorkspaceMessageActions?
     let authorName: (String) -> String?
@@ -932,14 +908,13 @@ private struct WorkspaceHistoryTimeline: View {
     let openQuote: (String, String?) -> Void
     let keyAction: (WorkspaceHistoryRow) -> Void
     let joinCall: (WorkspaceHistoryRow) -> Void
-    let videoCallIDs: Set<String>
     let canReply: (WorkspaceHistoryRow) -> Bool
     let reply: (WorkspaceHistoryRow) -> Void
     let canForward: (WorkspaceHistoryRow) -> Bool
     let forward: (WorkspaceHistoryRow) -> Void
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
-    let visibleIDs: Set<String>
+    let inlineMediaCache: WorkspaceInlineMediaCache
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
     let selectedMessages: Set<String>?
@@ -956,6 +931,8 @@ private struct WorkspaceHistoryTimeline: View {
     @State private var nearTop: String?
     @State private var settledFirstID: String?
     @Namespace private var viewport
+    @State private var mediaIDs: Set<String> = []
+    @State private var photoIDs: Set<String> = []
     @State private var frames: [String: CGRect] = [:]
     @State private var framesFirstID: String?
 
@@ -976,10 +953,13 @@ private struct WorkspaceHistoryTimeline: View {
                             }
                             WorkspaceHistoryBubble(
                             row: row,
+                            stickerSource: stickerSource,
                             authorName: row.authorID.flatMap(authorName),
                             showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
                             actions: actions(row),
+                            pollVoters: { question, option, marker in try await pollVoters(row.id, question, option, marker) },
+                            votePoll: { question, option, selected in try await votePoll(row.id, question, option, selected) },
                             reactionNames: { emoji, publish in await reactionNames(row.id, emoji, publish) },
                             pendingActions: pendingActions,
                             perform: perform,
@@ -995,7 +975,6 @@ private struct WorkspaceHistoryTimeline: View {
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
                             keyAction: { keyAction(row) },
-                            isVideoCall: videoCallIDs.contains(row.id),
                             joinCall: { joinCall(row) },
                             quoteOriginal: row.quote.flatMap { quote in
                                 byID[quote.sourceID].flatMap { original in
@@ -1005,7 +984,8 @@ private struct WorkspaceHistoryTimeline: View {
                             attachmentRoute: attachmentRoute,
                             attachmentSource: attachmentSource,
                             canOpenAttachment: canOpenAttachment,
-                            thumbnailEnabled: visibleIDs.contains(row.id),
+                            thumbnailEnabled: mediaIDs.contains(row.id),
+                            photoEnabled: photoIDs.contains(row.id),
                             openAttachment: openAttachment
                             )
                             .overlay {
@@ -1047,6 +1027,7 @@ private struct WorkspaceHistoryTimeline: View {
                     }
                 }
             }
+            .contentMargins(.bottom, WorkspaceMetrics.Chat.rowPadding, for: .scrollContent)
             .modifier(WorkspaceHistoryScrollEdges())
             .modifier(WorkspaceHistoryMotion(report: reportMotion))
             .defaultScrollAnchor(.bottom)
@@ -1102,22 +1083,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if request.enabled && (request.nearTop == request.firstID || rows.isEmpty) { loadOlder() }
             }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
-                if #unavailable(iOS 18.0) {
-                    reportMotion(true)
-                    motionTask?.cancel()
-                    motionTask = Task {
-                        try? await Task.sleep(for: .milliseconds(180))
-                        guard !Task.isCancelled else { return }
-                        reportMotion(false)
-                    }
-                }
-                if framesFirstID == nil { framesFirstID = rows.first?.id }
-                if framesFirstID == rows.first?.id { frames = latest }
-                let relevant = latest.filter { id, _ in
-                    guard let row = byID[id] else { return false }
-                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
-                }
-                reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
+                updateVisibility(latest, size: geometry.size, byID: byID)
             }
             .onChange(of: rows.first?.id) { _, firstID in
                 framesFirstID = firstID
@@ -1125,6 +1091,48 @@ private struct WorkspaceHistoryTimeline: View {
             }
         }
         .coordinateSpace(name: viewport)
+    }
+
+    /// Раздельно считает видимость для истории и миниатюр.
+    private func updateVisibility(_ latest: [String: CGRect], size: CGSize, byID: [String: WorkspaceHistoryRow]) {
+        if #unavailable(iOS 18.0) {
+            reportMotion(true)
+            motionTask?.cancel()
+            motionTask = Task {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                reportMotion(false)
+            }
+        }
+        if framesFirstID == nil { framesFirstID = rows.first?.id }
+        if framesFirstID == rows.first?.id { frames = latest }
+        let relevant = latest.filter { id, _ in
+            guard let row = byID[id] else { return false }
+            return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
+        }
+        let overlapping = Set<String>(relevant.compactMap { id, frame -> String? in
+            guard byID[id]?.receivedAttachments.isEmpty == false,
+                  WorkspaceHistoryFrames.mediaEligible(frame, size: size, photo: false) else { return nil }
+            return id
+        })
+        let nearbyPhotos = Set<String>(relevant.compactMap { id, frame -> String? in
+            guard byID[id]?.receivedAttachments.contains(where: { $0.kind == .image }) == true,
+                  WorkspaceHistoryFrames.mediaEligible(frame, size: size, photo: true) else { return nil }
+            return id
+        })
+        photoIDs = nearbyPhotos
+        mediaIDs = overlapping
+        func targets(_ ids: Set<String>, photosOnly: Bool) -> Set<WorkspaceReceivedAttachmentTarget> {
+            Set(ids.compactMap { byID[$0] }.flatMap { row in
+                row.receivedAttachments.filter { !photosOnly || $0.kind == .image }.map {
+                    WorkspaceReceivedAttachmentTarget(route: attachmentRoute, messageID: row.id, referenceID: $0.id)
+                }
+            })
+        }
+        let active = targets(overlapping, photosOnly: false)
+        inlineMediaCache.setActive(active)
+        inlineMediaCache.cancelUnneededLoads(active.union(targets(nearbyPhotos, photosOnly: true)))
+        reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: size))
     }
 
     /// Связывает запрос с измеренной страницей и её готовностью.
@@ -1213,6 +1221,12 @@ struct WorkspaceHistoryFrames: PreferenceKey {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 
+    /// Фото готовится в полосе 120 точек, видео только при пересечении окна.
+    static func mediaEligible(_ frame: CGRect, size: CGSize, photo: Bool) -> Bool {
+        let viewport = CGRect(origin: .zero, size: size).insetBy(dx: 0, dy: photo ? -120 : 0)
+        return !frame.intersection(viewport).isEmpty
+    }
+
     /// Для высокой строки достаточно половины доступного окна.
     static func visible(_ frames: [String: CGRect], in size: CGSize) -> Set<String> {
         let viewport = CGRect(origin: .zero, size: size)
@@ -1238,10 +1252,13 @@ private struct WorkspaceHistoryScrollEdges: ViewModifier {
 /// Пузырь сообщения использует общую типографику и цвета, которые учитывают тему.
 private struct WorkspaceHistoryBubble: View {
     let row: WorkspaceHistoryRow
+    let stickerSource: WorkspaceStickerSource?
     let authorName: String?
     let showsTail: Bool
     let maxWidth: CGFloat
     let actions: WorkspaceMessageActions?
+    let pollVoters: (String, String, String?) async throws -> ([String], String?)
+    let votePoll: (String, String, Bool) async throws -> Void
     let reactionNames: (String, @MainActor (String, String) -> Void) async -> Void
     let pendingActions: Set<WorkspaceMessageActions.Request>
     let perform: (WorkspaceMessageActions.Request) -> Void
@@ -1250,13 +1267,13 @@ private struct WorkspaceHistoryBubble: View {
     let forward: (() -> Void)?
     let openQuote: (String, String?) -> Void
     let keyAction: () -> Void
-    let isVideoCall: Bool
     let joinCall: () -> Void
     let quoteOriginal: WorkspaceHistoryRow?
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
     let canOpenAttachment: Bool
     let thumbnailEnabled: Bool
+    let photoEnabled: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
 
     @State private var bubbleFrame = CGRect.zero
@@ -1293,9 +1310,9 @@ private struct WorkspaceHistoryBubble: View {
                     openQuote(quote.sourceID, row.delivery == .confirmed ? row.id : nil)
                 } label: {
                     quoteCard(
-                        author: quoteOriginal?.direction == .outgoing ? String(localized: "You") : quote.author,
+                        author: quoteOriginal?.direction == .outgoing ? workspaceLocalized("You") : quote.author,
                         fragment: quote.fragment ?? quoteOriginal?.quote?.answer
-                            ?? quoteOriginal?.body ?? String(localized: "Original message")
+                            ?? quoteOriginal?.body ?? workspaceLocalized("Original message")
                     )
                 }
                 .buttonStyle(.plain)
@@ -1432,8 +1449,9 @@ private struct WorkspaceHistoryBubble: View {
             target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
             source: preview ? nil : attachmentSource,
             enabled: canOpenAttachment && row.delivery == .confirmed,
-            thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed,
-            mediaRatio: ratio
+            thumbnailEnabled: !preview && (attachment.kind == .image ? photoEnabled : thumbnailEnabled) && row.delivery == .confirmed,
+            mediaRatio: ratio,
+            onScreen: thumbnailEnabled
         ) {
             openAttachment(attachment, row)
         }
@@ -1474,6 +1492,14 @@ private struct WorkspaceHistoryBubble: View {
         } else if row.protection == .keyAnnounced {
             Label("New encryption key", systemImage: "key.fill")
                 .font(WorkspaceType.messageBody)
+        } else if row.nativeCallID != nil {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Video call", systemImage: "video.fill")
+                    .font(WorkspaceType.label)
+                Button(action: joinCall) { Label("Connect to call", systemImage: "video") }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
         } else if let blocks = row.quoteBlocks {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
@@ -1481,31 +1507,29 @@ private struct WorkspaceHistoryBubble: View {
                     case let .text(text):
                         Text(verbatim: text).font(WorkspaceType.messageBody).foregroundStyle(WorkspaceColors.primaryText)
                     case let .quote(_, author, fragment):
-                        quoteCard(author: author, fragment: fragment ?? String(localized: "Original message"))
+                        quoteCard(author: author, fragment: fragment ?? workspaceLocalized("Original message"))
                     }
                 }
             }
+        } else if let poll = WorkspacePollPayload(json: row.body) {
+            WorkspacePollView(poll: poll, vote: votePoll, voters: pollVoters)
         } else if let card = row.forwardCard {
             WorkspaceForwardMessage(card: card)
         } else {
             let text = row.renderBody ?? row.quote?.answer ?? row.body
             VStack(alignment: .leading, spacing: 6) {
-                if !text.isEmpty || row.receivedAttachments.isEmpty {
-                    Text(verbatim: text)
+                if let stickerSource, let id = workspaceStickerID(text) {
+                    WorkspaceStickerImage(id: id, source: stickerSource)
+                        .frame(width: 150, height: 150)
+                } else if !text.isEmpty || (row.receivedAttachments.isEmpty && row.callID == nil) {
+                    Text(workspaceMessageText(text))
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "https", url.host != nil else { return .discarded }
+                            UIApplication.shared.open(url)
+                            return .handled
+                        })
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)
-                }
-                // Адрес из сообщения служит подсказкой. Перед входом Core проверяет оригинал.
-                if isVideoCall {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Label("Video call", systemImage: "video.fill")
-                            .font(WorkspaceType.label)
-                        Button(action: joinCall) { Label("Join call", systemImage: "video") }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .foregroundStyle(.white)
-                    .padding(12)
-                    .background(Color(red: 0.13, green: 0.13, blue: 0.15), in: RoundedRectangle(cornerRadius: 12))
                 }
             }
         }
@@ -1889,7 +1913,7 @@ private struct WorkspaceHistoryFilesScreen: View {
                         HStack {
                             Image(systemName: "doc")
                             VStack(alignment: .leading) {
-                                Text(verbatim: item.name ?? String(localized: "File"))
+                                Text(verbatim: item.name ?? workspaceLocalized("File"))
                                 if let size = item.sizeBytes {
                                     Text(ByteCountFormatter.string(fromByteCount: Int64(clamping: size), countStyle: .file))
                                         .font(.caption).foregroundStyle(.secondary)
@@ -1905,7 +1929,7 @@ private struct WorkspaceHistoryFilesScreen: View {
                 }
                 if started && items.isEmpty && !loading && !failed { Text("No files yet") }
             }
-            .navigationTitle("Files")
+            .workspaceNavigationTitle("Files")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } } }
         }
@@ -2002,7 +2026,7 @@ private struct WorkspaceProtectedKeysScreen: View {
             }
             .disabled(model.protectedBusy)
             .overlay { if model.protectedBusy { ProgressView() } }
-            .navigationTitle("Encryption key")
+            .workspaceNavigationTitle("Encryption key")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Close") { dismiss() } }
@@ -2144,4 +2168,131 @@ private struct WorkspaceQuoteSelectionText: UIViewRepresentable {
         /// Передаёт диапазон в экран.
         func textViewDidChangeSelection(_ textView: UITextView) { parent.selection = textView.selectedRange }
     }
+}
+
+/// Показывает вопросы и варианты сохранённого опроса.
+private struct WorkspacePollPayload {
+    let questions: [Question]
+    let selected: Set<String>
+    let canInspect: Bool
+    let canVote: Bool
+    struct Question: Decodable { let uuid: String; let text: String; let options: [Option] }
+    struct Option: Decodable { let uuid: String; let text: String }
+    private struct Payload: Decodable {
+        let results_visibility: String?
+        let is_anonymous: Bool?
+        let kind: String
+        let questions: [Question]
+        let multiple_answers: Bool?
+        let allow_revote: Bool?
+        let _poll_state: State?
+    }
+    private struct State: Decodable {
+        let is_closed: Bool?
+        let my_votes: [Vote]?
+    }
+    private struct Vote: Decodable { let option_uuids: [String]? }
+    init?(json: String) {
+        guard let data = json.data(using: .utf8),
+              let payload = try? JSONDecoder().decode(Payload.self, from: data),
+              payload.kind == "poll" else { return nil }
+        let state = payload._poll_state
+        let visible = payload.results_visibility == "always"
+            || (payload.results_visibility == "after_vote"
+                && (state?.is_closed == true || !(state?.my_votes ?? []).isEmpty))
+        canInspect = payload.is_anonymous == false && visible
+        questions = payload.questions
+        selected = Set(payload._poll_state?.my_votes?.flatMap { $0.option_uuids ?? [] } ?? [])
+        canVote = payload._poll_state?.is_closed == false && payload.multiple_answers == false
+            && payload.questions.count == 1 && (selected.isEmpty || payload.allow_revote == true)
+    }
+}
+
+/// Отображает доступный текст опроса в истории.
+private struct WorkspacePollView: View {
+    let poll: WorkspacePollPayload
+    let vote: (String, String, Bool) async throws -> Void
+    let voters: (String, String, String?) async throws -> ([String], String?)
+    @State private var showing = false
+    @State private var questionID = ""
+    @State private var optionID = ""
+    @State private var ids: [String] = []
+    @State private var next: String?
+    @State private var failed = false
+    @State private var voteFailed = false
+
+    /// Связывает отображение с командами текущей истории.
+    init(poll: WorkspacePollPayload, vote: @escaping (String, String, Bool) async throws -> Void,
+         voters: @escaping (String, String, String?) async throws -> ([String], String?)) {
+        self.poll = poll
+        self.vote = vote
+        self.voters = voters
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(poll.questions.indices, id: \.self) { index in
+                Text(verbatim: poll.questions[index].text).font(.headline)
+                ForEach(0..<poll.questions[index].options.count, id: \.self) { option in
+                    let question = poll.questions[index]
+                    let answer = question.options[option]
+                    Button {
+                        Task {
+                            do { try await vote(question.uuid, answer.uuid, !poll.selected.contains(answer.uuid)) }
+                            catch { voteFailed = true }
+                        }
+                    } label: {
+                        Label(answer.text, systemImage: poll.selected.contains(answer.uuid) ? "checkmark.circle.fill" : "circle")
+                    }.disabled(!poll.canVote)
+                    if poll.canInspect {
+                        Button("View voters") {
+                            questionID = question.uuid
+                            optionID = answer.uuid
+                            ids = []
+                            next = nil
+                            failed = false
+                            showing = true
+                        }
+                    }
+                }
+            }
+        }
+        .alert("Couldn’t vote", isPresented: $voteFailed) { Button("OK", role: .cancel) {} }
+        .sheet(isPresented: $showing) {
+            NavigationStack {
+                List {
+                    ForEach(ids, id: \.self) { Text(verbatim: $0) }
+                    if failed || next != nil {
+                        Button(failed ? "Try again" : "Load more") { Task { await loadVoters() } }
+                    }
+                }
+                .navigationTitle("View voters")
+                .task { await loadVoters() }
+            }
+        }
+    }
+
+    /// Загружает следующую страницу для выбранного варианта.
+    private func loadVoters() async {
+        do {
+            let page = try await voters(questionID, optionID, next)
+            ids.append(contentsOf: page.0.filter { !ids.contains($0) })
+            next = page.1
+            failed = false
+        } catch { failed = true }
+    }
+}
+
+/// Делает HTTPS-ссылки сообщения доступными системному браузеру.
+private func workspaceMessageText(_ text: String) -> AttributedString {
+    var result = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    let plain = String(result.characters)
+    guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
+    for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+        guard let url = match.url, url.scheme?.lowercased() == "https",
+              let range = Range(match.range, in: plain),
+              let target = result.range(of: String(plain[range])) else { continue }
+        result[target].link = url
+    }
+    return result
 }

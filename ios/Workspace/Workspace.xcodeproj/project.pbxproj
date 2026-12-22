@@ -7,9 +7,9 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+        A22222222222222222222222 = {isa = PBXBuildFile; productRef = A33333333333333333333333; };
 		6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */; };
-		F00000000000000000000001 /* JitsiMeetSDK in Frameworks */ = {isa = PBXBuildFile; productRef = F00000000000000000000002; };
-		F00000000000000000000003 /* WorkspaceJitsiCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
+		F00000000000000000000003 /* WorkspaceLiveCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
 		E1F000000000000000000008 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000009 /* Localizable.xcstrings */; };
 		E1F000000000000000000001 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000004 /* Inter-Regular.ttf */; };
 		E1F000000000000000000002 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000005 /* Inter-Medium.ttf */; };
@@ -87,6 +87,7 @@
 		1565AAB5460A453BAE7E01F2 /* WorkspaceCallVideoToggleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */; };
 		86E2CC1ECBC44B72922C55A1 /* WorkspaceNotificationRouteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */; };
 		9733F6035D184D21A537DAB5 /* WorkspaceMailSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */; };
+		ACF130F7C4E145BAA1873602 /* WorkspaceMailRemoteImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */; };
 		09669644CCB3420388917E78 /* WorkspaceMailModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */; };
 		9A06730C9894482DBBB3AF3B /* WorkspaceMailScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */; };
 		BE7F05B8D4CA4067A98706C8 /* WorkspaceMailFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */; };
@@ -110,7 +111,7 @@
 
 /* Begin PBXFileReference section */
 		BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProfileScreen.swift; sourceTree = "<group>"; };
-		F00000000000000000000004 /* WorkspaceJitsiCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceJitsiCall.swift; sourceTree = SOURCE_ROOT; };
+		F00000000000000000000004 /* WorkspaceLiveCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceLiveCall.swift; sourceTree = SOURCE_ROOT; };
 		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
@@ -191,6 +192,7 @@
 		626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceCallVideoToggleTests.swift; sourceTree = "<group>"; };
 		CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceNotificationRouteTests.swift; sourceTree = "<group>"; };
 		DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailSource.swift; sourceTree = "<group>"; };
+		ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailRemoteImages.swift; sourceTree = "<group>"; };
 		DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailModel.swift; sourceTree = "<group>"; };
 		7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailScreen.swift; sourceTree = "<group>"; };
 		5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailFixture.swift; sourceTree = "<group>"; };
@@ -207,7 +209,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-                F00000000000000000000001,
+                A22222222222222222222222,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -413,6 +415,7 @@
 			isa = PBXGroup;
 			children = (
 				DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */,
+				ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */,
 				DFBADF2C241A47CEA766F4D8 /* WorkspaceMailModel.swift */,
 				7BED29E903494224AFE3B581 /* WorkspaceMailScreen.swift */,
 				5F7CF48627FB4E8792B78F53 /* WorkspaceMailFixture.swift */,
@@ -447,8 +450,8 @@
 			);
 			dependencies = (
 			);
+			packageProductDependencies = (A33333333333333333333333,);
 			name = Workspace;
-            packageProductDependencies = (F00000000000000000000002,);
 			productName = Workspace;
 			productReference = 8C5695A0746934236604C2E3 /* Workspace.app */;
 			productType = "com.apple.product-type.application";
@@ -492,8 +495,8 @@
 			mainGroup = 135C8E7C807CB07D22F5F48E;
 			minimizedProjectReferenceProxies = 0;
 			preferredProjectObjectVersion = 77;
+			packageReferences = (A11111111111111111111111,);
 			productRefGroup = 5859C6BF1E3FA1879DA1419E /* Products */;
-			packageReferences = (F00000000000000000000005,);
             projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -634,6 +637,7 @@
 				1E24CAB4462B5708BB1EE8BD /* WorkspaceCalendarScreen.swift in Sources */,
 				A00373B324E753F890C22B27 /* WorkspaceCalendarFixture.swift in Sources */,
 				9733F6035D184D21A537DAB5 /* WorkspaceMailSource.swift in Sources */,
+				ACF130F7C4E145BAA1873602 /* WorkspaceMailRemoteImages.swift in Sources */,
 				09669644CCB3420388917E78 /* WorkspaceMailModel.swift in Sources */,
 				9A06730C9894482DBBB3AF3B /* WorkspaceMailScreen.swift in Sources */,
 				BE7F05B8D4CA4067A98706C8 /* WorkspaceMailFixture.swift in Sources */,
@@ -877,10 +881,10 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCRemoteSwiftPackageReference section */
-        F00000000000000000000005 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/jitsi/jitsi-meet-ios-sdk-releases.git"; requirement = {kind = exactVersion; version = 13.4.1; }; };
+        A11111111111111111111111 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/livekit/client-sdk-swift.git"; requirement = {kind = exactVersion; version = 2.8.1; }; };
 /* End XCRemoteSwiftPackageReference section */
 /* Begin XCSwiftPackageProductDependency section */
-        F00000000000000000000002 = {isa = XCSwiftPackageProductDependency; package = F00000000000000000000005; productName = JitsiMeetSDK; };
+        A33333333333333333333333 = {isa = XCSwiftPackageProductDependency; package = A11111111111111111111111; productName = LiveKit; };
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCConfigurationList section */

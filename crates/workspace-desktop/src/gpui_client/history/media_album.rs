@@ -11,16 +11,26 @@ const MAX_GROUP_HEIGHT: Pixels = px(520.);
 const MIN_PREVIEW_SIDE: Pixels = px(96.);
 const MIN_IMAGE_RATIO: f32 = 0.25;
 const MAX_IMAGE_RATIO: f32 = 4.;
+const DEFAULT_RATIO: f32 = 1.5;
 
 /// Пропорции кадра и скругления конкретной плитки.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Tile {
     pub(super) ratio: f32,               // Ширина к высоте рамки кадра.
+    pub(super) measure: bool,            // Берём пропорции из кадра, если в ссылке нет размеров.
     pub(super) crop: bool,               // Нужно ли обрезать исходник, чтобы заполнить рамку.
     pub(super) corners: Corners<Pixels>, // Скругления со стороны внешних краёв пузыря.
 }
 
 impl Tile {
+    /// Проверяет, подходят ли уже декодированные пиксели новой рамке.
+    pub(super) fn same_pixels(self, next: Self) -> bool {
+        if self.measure && next.measure {
+            return true;
+        }
+        self.measure == next.measure && self.crop == next.crop && self.ratio == next.ratio
+    }
+
     /// Применяет одни и те же внешние углы к фону и готовому кадру.
     pub(super) fn round<E: Styled>(self, element: E) -> E {
         element
@@ -32,34 +42,39 @@ impl Tile {
 }
 
 /// Позиция ссылки в исходном сообщении, нужная для действий по плитке.
-type Item = (usize, f32);
+type Item = (usize, Option<f32>);
 
-/// Пределы рамки одиночного фото, вычисленные без размера исходных пикселей.
-struct SingleImageLayout {
+/// Пределы рамки одиночного медиа, вычисленные без размера исходных пикселей.
+struct SingleMediaLayout {
     ratio: f32,        // Пропорции рамки после ограничения крайних значений.
     max_width: Pixels, // Ширина, при которой высота не превысит установленный предел.
     crop: bool,        // Крайние пропорции требуют обрезки исходника.
 }
 
-/// Делит подборку на группы и возвращает заданную ширину рамки для одиночного фото.
+/// Делит подборку на группы и возвращает заданную ширину рамки для одиночного медиа.
 pub(super) fn render(
     items: &[Item],
     corners: Corners<Pixels>,
-    single_image: bool,
+    measured_ratio: Option<f32>,
     mut card: impl FnMut(usize, Tile) -> Stateful<Div>,
 ) -> (Div, Option<Pixels>) {
-    if single_image && let [item] = items {
-        let layout = single_image_layout(item.1);
+    if let [item] = items {
+        let layout = single_media_layout(item.1.or(measured_ratio).unwrap_or(DEFAULT_RATIO));
         let tile = Tile {
             ratio: layout.ratio,
+            measure: item.1.is_none(),
             crop: layout.crop,
             corners,
         };
         let frame = card(item.0, tile).absolute().inset_0();
         let width = layout.max_width;
-        return (sized_single_image(layout, frame), Some(width));
+        return (sized_single_media(layout, frame), Some(width));
     }
 
+    let items: Vec<_> = items
+        .iter()
+        .map(|(position, ratio)| (*position, ratio.unwrap_or(DEFAULT_RATIO)))
+        .collect();
     let mut album = div().w_full().flex().flex_col().gap(GAP);
     let groups = items.chunks(4);
     let last = groups.len().saturating_sub(1);
@@ -129,14 +144,15 @@ pub(super) fn render(
 
 /// Оставляет портрету место слева, остальные кадры складывает справа.
 fn portrait_group(
-    first: Item,
-    rest: &[Item],
+    first: (usize, f32),
+    rest: &[(usize, f32)],
     corners: Corners<Pixels>,
     card: &mut impl FnMut(usize, Tile) -> Stateful<Div>,
 ) -> Div {
     let outer_ratio = (first.1 / 0.6).clamp(min_ratio(MAX_GROUP_HEIGHT), 1.5);
     let left = Tile {
         ratio: outer_ratio * 0.6,
+        measure: false,
         crop: true,
         corners: Corners {
             top_left: corners.top_left,
@@ -164,6 +180,7 @@ fn portrait_group(
                 *position,
                 Tile {
                     ratio: right_ratio,
+                    measure: false,
                     crop: true,
                     corners,
                 },
@@ -187,7 +204,7 @@ fn portrait_group(
 
 /// Выравнивает два кадра по высоте и отдаёт более широкому больше места.
 fn row(
-    items: &[Item; 2],
+    items: &[(usize, f32); 2],
     outer_ratio: f32,
     corners: Corners<Pixels>,
     card: &mut impl FnMut(usize, Tile) -> Stateful<Div>,
@@ -200,6 +217,7 @@ fn row(
         left,
         Tile {
             ratio: a_ratio * scale,
+            measure: false,
             crop: true,
             corners: Corners {
                 top_left: corners.top_left,
@@ -212,6 +230,7 @@ fn row(
         right,
         Tile {
             ratio: b_ratio * scale,
+            measure: false,
             crop: true,
             corners: Corners {
                 top_right: corners.top_right,
@@ -250,7 +269,7 @@ fn row_height_scale(upper: f32, lower: f32) -> f32 {
 
 /// Растягивает одиночный кадр от края до края.
 fn single(
-    (position, _): Item,
+    (position, _): (usize, f32),
     ratio: f32,
     corners: Corners<Pixels>,
     card: &mut impl FnMut(usize, Tile) -> Stateful<Div>,
@@ -261,6 +280,7 @@ fn single(
             position,
             Tile {
                 ratio,
+                measure: false,
                 crop: true,
                 corners,
             },
@@ -270,24 +290,24 @@ fn single(
     )
 }
 
-/// Вычисляет рамку одиночного фото и обрезает только пропорции за пределами 1:4–4:1.
-fn single_image_layout(source_ratio: f32) -> SingleImageLayout {
+/// Вычисляет рамку одиночного медиа и обрезает только пропорции за пределами 1:4–4:1.
+fn single_media_layout(source_ratio: f32) -> SingleMediaLayout {
     let source_ratio = if source_ratio.is_finite() && source_ratio > 0. {
         source_ratio
     } else {
-        1.5
+        DEFAULT_RATIO
     };
     let ratio = source_ratio.clamp(MIN_IMAGE_RATIO, MAX_IMAGE_RATIO);
     let max_width = (f32::from(MAX_SINGLE_HEIGHT) * ratio).min(f32::from(MESSAGE_BUBBLE_MAX_WIDTH));
-    SingleImageLayout {
+    SingleMediaLayout {
         ratio,
         max_width: px(max_width),
         crop: source_ratio != ratio,
     }
 }
 
-/// Ограничивает фото по ширине и высоте, не растягивая его и сохраняя место для узких кадров.
-fn sized_single_image(layout: SingleImageLayout, child: impl IntoElement) -> Div {
+/// Ограничивает медиа по ширине и высоте, не растягивая его и сохраняя место для узких кадров.
+fn sized_single_media(layout: SingleMediaLayout, child: impl IntoElement) -> Div {
     let mut frame = div()
         .w(layout.max_width)
         .max_w_full()
@@ -312,18 +332,18 @@ fn weighted<E: Styled>(mut element: E, weight: f32) -> E {
     element
 }
 
-/// Читает пропорции из URL. Старые ссылки получают стабильное место в альбоме.
-pub(super) fn reference_ratio(reference: &MediaReference) -> f32 {
-    let ratio = reference
-        .metadata
-        .width
-        .zip(reference.metadata.height)
-        .map_or(1.5, |(width, height)| width as f32 / height as f32);
-    if ratio.is_finite() && ratio > 0. {
-        ratio
-    } else {
-        1.5
-    }
+/// Читает пропорции из URL, если в ссылке есть обе стороны.
+pub(super) fn reference_ratio(reference: &MediaReference) -> Option<f32> {
+    let width = reference.metadata.width?;
+    let height = reference.metadata.height?;
+    (width > 0 && height > 0).then(|| width as f32 / height as f32)
+}
+
+/// Возвращает пропорции уменьшенного кадра и границу обрезки для слишком длинной полосы.
+pub(super) fn measured_layout(width: u32, height: u32) -> (f32, Option<f32>) {
+    let ratio = width as f32 / height as f32;
+    let layout = single_media_layout(ratio);
+    (ratio, layout.crop.then_some(layout.ratio))
 }
 
 /// Сохраняет скругления верхнего ряда.
@@ -350,26 +370,26 @@ mod tests {
 
     /// Ограничивает слишком длинные стороны и укладывает рамку в доступный пузырь.
     #[test]
-    fn single_image_layout_limits_extreme_ratios_and_height() {
-        let portrait = single_image_layout(0.5);
+    fn single_media_layout_limits_extreme_ratios_and_height() {
+        let portrait = single_media_layout(0.5);
         assert_eq!(portrait.ratio, 0.5);
         assert_eq!(portrait.max_width, px(215.));
         assert!(!portrait.crop);
 
-        assert!(!single_image_layout(0.25).crop);
-        assert!(!single_image_layout(4.).crop);
+        assert!(!single_media_layout(0.25).crop);
+        assert!(!single_media_layout(4.).crop);
 
-        let panorama = single_image_layout(100.);
+        let panorama = single_media_layout(100.);
         assert_eq!(panorama.ratio, 4.);
         assert_eq!(panorama.max_width, MESSAGE_BUBBLE_MAX_WIDTH);
         assert!(panorama.crop);
 
-        let tall_strip = single_image_layout(0.01);
+        let tall_strip = single_media_layout(0.01);
         assert_eq!(tall_strip.ratio, 0.25);
         assert_eq!(tall_strip.max_width, px(107.5));
         assert!(tall_strip.crop);
 
-        let invalid = single_image_layout(f32::INFINITY);
+        let invalid = single_media_layout(f32::INFINITY);
         assert_eq!(invalid.ratio, 1.5);
         assert_eq!(invalid.max_width, px(645.));
         assert!(!invalid.crop);

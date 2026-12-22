@@ -3,6 +3,8 @@
 
 mod activity;
 mod calendar;
+#[cfg(feature = "livekit-calls")]
+mod calls;
 mod dictation;
 mod encrypted_channel;
 mod history_positions;
@@ -182,6 +184,8 @@ pub(super) struct Client {
     idle: Option<preference_runtime::IdleSession>, // Таймер автовыхода для выбранного входа.
     places: preference_runtime::Places,  // Маршруты навигации назад и вперёд выбранного входа.
     parked_dictations: Vec<dictation::ParkedDictation>, // Композеры с фоновым распознаванием по чатам.
+    #[cfg(feature = "livekit-calls")]
+    call: Option<calls::CallView>, // Активная комната переживает смену разговора.
     conversation: Option<Entity<Conversation>>,         // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
@@ -330,6 +334,7 @@ impl Client {
         .detach();
         let initial_focus = cx.focus_handle();
         let toasts = cx.new(ToastHost::new);
+        cx.observe(&toasts, |_, _, cx| cx.notify()).detach();
         let right_panel = cx.new(|cx| RightPanel::new(initial_focus.clone(), cx));
         cx.observe(&right_panel, |_, _, cx| cx.notify()).detach();
         sidebar.update(cx, |sidebar, _| sidebar.set_action_panel(&right_panel));
@@ -461,6 +466,8 @@ impl Client {
             idle: None,
             places: preference_runtime::Places::default(),
             parked_dictations: Vec::new(),
+            #[cfg(feature = "livekit-calls")]
+            call: None,
             conversation: None,
             pending_sidebar_details: None,
             encrypted_channel: None,
@@ -650,7 +657,7 @@ impl Client {
             }
             RuntimeEvent::Sync(update) => {
                 use workspace_core::sync::{HistoryRevocation, SyncChange};
-                self.note_message_navigation_change(Some(update));
+                self.note_message_navigation_change(Some(update), cx);
                 if let SyncChange::HistoryAccessRevoked(revoked) = update.change {
                     self.places.revoke_reading(update, revoked);
                     self.revoke_dictations(update, Some(revoked), cx);
@@ -713,7 +720,7 @@ impl Client {
             }
             RuntimeEvent::SyncLagged => {
                 self.mark_calendar_for_reconcile(None, cx);
-                self.note_message_navigation_change(None);
+                self.note_message_navigation_change(None, cx);
                 if let Some(session) = self.shell.selected()
                     && let Some((_, activation)) = self.runtime.message_encryption(session)
                 {
@@ -870,6 +877,9 @@ impl Client {
         self.sync_activity(cx);
         self.sync_mail(cx);
         self.sync_calendar(cx);
+        self.toasts.update(cx, |host, cx| {
+            host.retain_session(self.shell.selected(), cx)
+        });
         self.prune_message_navigation(cx);
         self.record_place();
         cx.notify();
@@ -1026,6 +1036,14 @@ impl Client {
                 client.open_details_topic(target, cx)
             },
         ));
+        #[cfg(feature = "livekit-calls")]
+        cx.subscribe(
+            &conversation,
+            |client, _, target: &super::conversation::OpenWorkspaceCall, cx| {
+                client.request_workspace_call(target, cx);
+            },
+        )
+        .detach();
         cx.subscribe(
             &conversation,
             |client, sender, target: &OpenContactDirect, cx| {
@@ -1198,9 +1216,14 @@ impl Client {
                 if client.mail.as_ref() != Some(&source) || !client.workspace_allowed(cx) {
                     return;
                 }
+                let session = source.read(cx).session().clone();
                 client.toasts.update(cx, |host, cx| {
-                    host.show(
-                        Toast::new(feedback.message.clone(), ToastPosition::BottomRight),
+                    host.notify(
+                        crate::gpui_client::ui::NotificationSpec::Toast(
+                            Toast::new(feedback.message.clone(), ToastPosition::BottomRight)
+                                .for_session(session)
+                                .with_tone(crate::gpui_client::ui::NotificationTone::Success),
+                        ),
                         cx,
                     );
                 });
@@ -1827,6 +1850,30 @@ impl Render for Client {
         self.open_requested_encrypted_channel(window, cx);
         self.sync_conversation_read_visibility(window, cx);
         let palette = Palette::for_window(window, cx);
+        #[cfg(feature = "livekit-calls")]
+        if self.call.as_ref().is_some_and(|call| {
+            self.selected_session_status() != Some(SessionStatus::Active)
+                || !self
+                    .shell
+                    .selected()
+                    .is_some_and(|session| call.belongs_to(session))
+        }) {
+            if self
+                .call
+                .as_mut()
+                .is_some_and(|call| call.stop_for_session_change())
+            {
+                if let Some(mut call) = self.call.take() {
+                    call.release_images(cx);
+                }
+            }
+        }
+        #[cfg(feature = "livekit-calls")]
+        if let Some(call) = self.call.as_ref().filter(|call| !call.minimized) {
+            if !call.separate {
+                return WindowHeader::frame(call.render(palette, cx, true), window, cx);
+            }
+        }
         let content = self.render_content(palette, window, cx);
         WindowHeader::frame(content, window, cx)
     }
@@ -1871,8 +1918,34 @@ impl Client {
                     .update(cx, |panel, cx| panel.close_all(window, cx));
             }))
             .children(WindowHeader::render(window, cx, palette));
+        #[cfg(feature = "livekit-calls")]
+        let root = if self.call.as_ref().is_some_and(|call| {
+            call.minimized
+                && self.selected_session_status() == Some(SessionStatus::Active)
+                && self
+                    .shell
+                    .selected()
+                    .is_some_and(|session| call.belongs_to(session))
+        }) {
+            root.child(
+                div()
+                    .id("call-restore")
+                    .child(
+                        super::preferences::Preferences::read(cx)
+                            .language
+                            .tr("call.restore"),
+                    )
+                    .on_click(cx.listener(|client, _, _, cx| {
+                        client.open_call_window(cx);
+                        cx.notify();
+                    })),
+            )
+        } else {
+            root
+        };
         if let Some(sign_in) = &self.sign_in {
             return root
+                .children(self.toasts.read(cx).banner(palette))
                 .children(updates::UpdateCheck::notice(
                     &self.updates,
                     palette,
@@ -2041,6 +2114,7 @@ impl Client {
                 .track_focus(&self.top_zone)
                 .child(self.top_bar.clone()),
         )
+        .children(self.toasts.read(cx).banner(palette))
         .children(updates::UpdateCheck::notice(
             &self.updates,
             palette,

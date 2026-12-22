@@ -309,6 +309,39 @@ impl MailClient {
         id: Uuid,
         expected_fields: &DraftFields,
     ) -> Result<MessageDetails, MailError> {
+        self.send_draft_with_guard(owner, generation, id, expected_fields, None)
+            .await
+    }
+
+    /// Отправляет с устойчивым резервом после проверки полей и перед HTTP.
+    pub async fn send_draft_guarded(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        expected_fields: &DraftFields,
+        storage: &crate::storage::Storage,
+        mailbox: Uuid,
+    ) -> Result<MessageDetails, MailError> {
+        self.send_draft_with_guard(
+            owner,
+            generation,
+            id,
+            expected_fields,
+            Some((storage, mailbox)),
+        )
+        .await
+    }
+
+    /// Выполняет общую проверку отправки и при необходимости сохраняет резерв.
+    async fn send_draft_with_guard(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        expected_fields: &DraftFields,
+        guard: Option<(&crate::storage::Storage, Uuid)>,
+    ) -> Result<MessageDetails, MailError> {
         validate_id(id)?;
         let expected_fields = expected_fields.normalized(id)?;
         let _guard = self.pending_writes.message(owner, generation, id)?;
@@ -329,14 +362,26 @@ impl MailClient {
         if !mailbox.can_send() || mailbox.address.as_deref() != Some(draft.from_address.as_str()) {
             return Err(MailError::Validation);
         }
+        if let Some((storage, expected_mailbox)) = guard {
+            if expected_mailbox != mailbox_id {
+                return Err(MailError::Validation);
+            }
+            if !storage
+                .reserve_mail_send(owner, mailbox_id, id)
+                .map_err(|_| MailError::UnknownWrite)?
+            {
+                return Err(MailError::UnknownWrite);
+            }
+        }
         let response = self
-            .write_response::<MessageDetailsRow, ()>(
+            .write_response_with_reservation::<MessageDetailsRow, ()>(
                 owner,
                 generation,
                 Method::POST,
                 &format!("{DRAFTS_PATH}{id}/actions/send/invoke"),
                 StatusCode::OK,
                 None,
+                guard.map(|(storage, _)| (storage, mailbox_id, id)),
             )
             .await;
         let uncertainty = match response {
@@ -348,6 +393,11 @@ impl MailClient {
                 if let Ok(Ok(message)) = decoded
                     && confirms_send(&message, Some(mailbox_id))
                 {
+                    if let Some((storage, _)) = guard {
+                        storage
+                            .finish_mail_send(owner, mailbox_id, id)
+                            .map_err(|_| MailError::UnknownWrite)?;
+                    }
                     return Ok(message);
                 }
                 MailError::UnknownWrite
@@ -365,7 +415,14 @@ impl MailClient {
             .sent_draft(owner, generation, id, Some(mailbox_id))
             .await
         {
-            Ok(message) => Ok(message),
+            Ok(message) => {
+                if let Some((storage, _)) = guard {
+                    storage
+                        .finish_mail_send(owner, mailbox_id, id)
+                        .map_err(|_| MailError::UnknownWrite)?;
+                }
+                Ok(message)
+            }
             Err(MailError::NotFound) => {
                 // Отсутствие письма ещё не доказывает, что сервер не закончит первую отправку.
                 match self.get_draft(owner, generation, id).await {

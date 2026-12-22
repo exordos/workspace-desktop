@@ -244,7 +244,7 @@ private struct WorkspaceDirectChatSearchScreen: View {
                 }
             }
             .background { WorkspaceColors.background.ignoresSafeArea() }
-            .navigationTitle("Start chat")
+            .workspaceNavigationTitle("Start chat")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(
                 text: $model.query,
@@ -288,16 +288,16 @@ private struct WorkspaceDirectChatSearchScreen: View {
     private var status: WorkspaceScreenStatus.State? {
         switch model.directory {
         case .loading:
-            return .loading(title: String(localized: "Loading people"))
+            return .loading(title: workspaceLocalized("Loading people"))
         case .staleSession:
-            return .empty(title: String(localized: "This session is no longer available"), message: nil)
+            return .empty(title: workspaceLocalized("This session is no longer available"), message: nil)
         case .rejected:
-            return .empty(title: String(localized: "Couldn’t load people"), message: nil)
+            return .empty(title: workspaceLocalized("Couldn’t load people"), message: nil)
         case .failed:
             return .error(
-                title: String(localized: "Couldn’t load people"),
+                title: workspaceLocalized("Couldn’t load people"),
                 message: nil,
-                retryTitle: String(localized: "Try again"),
+                retryTitle: workspaceLocalized("Try again"),
                 retry: model.retryDirectory
             )
         case .ready:
@@ -306,20 +306,20 @@ private struct WorkspaceDirectChatSearchScreen: View {
         if let failure = model.openFailure {
             switch failure.error {
             case .Archived:
-                return .empty(title: String(localized: "This chat is archived"), message: nil)
+                return .empty(title: workspaceLocalized("This chat is archived"), message: nil)
             case .Unavailable:
                 return .error(
-                    title: String(localized: "Couldn’t open chat"),
+                    title: workspaceLocalized("Couldn’t open chat"),
                     message: nil,
-                    retryTitle: String(localized: "Try again"),
+                    retryTitle: workspaceLocalized("Try again"),
                     retry: model.retryOpen
                 )
             case .Rejected, .StaleSession:
-                return .empty(title: String(localized: "Couldn’t open chat"), message: nil)
+                return .empty(title: workspaceLocalized("Couldn’t open chat"), message: nil)
             }
         }
         guard model.results.isEmpty else { return nil }
-        return .empty(title: String(localized: "No people found"), message: nil)
+        return .empty(title: workspaceLocalized("No people found"), message: nil)
     }
 
     /// Выбор профиля показывает прогресс в нажатой строке.
@@ -471,7 +471,7 @@ private struct WorkspaceChannelCreationScreen: View {
                 }
             }
             .disabled(request != nil || failure == .StaleSession)
-            .navigationTitle("New channel")
+            .workspaceNavigationTitle("New channel")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { active = false; dismiss() }.disabled(request != nil) }
@@ -575,7 +575,7 @@ private struct WorkspaceChannelCatalogScreen: View {
                     }
                 }
             }
-            .navigationTitle("Channels")
+            .workspaceNavigationTitle("Channels")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Close") { active = false; dismiss() } } }
         }
@@ -647,21 +647,21 @@ struct WorkspaceChannelDetailsScreen: View {
 
     private func title(_ mode: MobileChannelNotificationMode) -> String {
         switch mode {
-        case .allMessages: String(localized: "All messages")
-        case .mentionsOnly: String(localized: "Mentions only")
-        case .muted: String(localized: "Muted")
+        case .allMessages: workspaceLocalized("All messages")
+        case .mentionsOnly: workspaceLocalized("Mentions only")
+        case .muted: workspaceLocalized("Muted")
         }
     }
 
     /// Переводит известную роль участника для экрана.
     private func roleTitle(_ role: String) -> String {
         switch role {
-        case "Guest": String(localized: "Guest")
-        case "Member": String(localized: "Member")
-        case "Moderator": String(localized: "Moderator")
-        case "Administrator": String(localized: "Administrator")
-        case "Owner": String(localized: "Owner")
-        default: String(localized: "Unknown role")
+        case "Guest": workspaceLocalized("Guest")
+        case "Member": workspaceLocalized("Member")
+        case "Moderator": workspaceLocalized("Moderator")
+        case "Administrator": workspaceLocalized("Administrator")
+        case "Owner": workspaceLocalized("Owner")
+        default: workspaceLocalized("Unknown role")
         }
     }
 
@@ -685,7 +685,7 @@ struct WorkspaceChannelDetailsScreen: View {
                                 .background(WorkspaceColors.Chat.rowFill, in: RoundedRectangle(cornerRadius: 16))
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(verbatim: details.name).font(.title2.weight(.semibold))
-                                Text(verbatim: String(localized: "Members") + " · \(details.members.count)")
+                                Text(verbatim: workspaceLocalized("Members") + " · \(details.members.count)")
                                     .font(.subheadline).foregroundStyle(WorkspaceColors.secondaryText)
                             }
                         }
@@ -718,7 +718,7 @@ struct WorkspaceChannelDetailsScreen: View {
                                         .frame(width: 40, height: 40)
                                         .background(WorkspaceColors.Chat.rowFill, in: Circle())
                                     VStack(alignment: .leading) {
-                                        Text(verbatim: member.name ?? String(localized: "Unknown member"))
+                                        Text(verbatim: member.name ?? workspaceLocalized("Unknown member"))
                                         Text(verbatim: roleTitle(member.role)).font(.caption).foregroundStyle(WorkspaceColors.secondaryText)
                                     }
                                     Spacer()
@@ -970,7 +970,7 @@ private struct WorkspaceEncryptedChannelScreen: View {
                 }
             }
             .disabled(busy || stale)
-            .navigationTitle("New encrypted channel")
+            .workspaceNavigationTitle("New encrypted channel")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

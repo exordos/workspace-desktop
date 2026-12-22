@@ -210,6 +210,12 @@ impl ProfileEncryption {
 }
 
 impl RuntimeClient {
+    /// Возвращает UUID устройства текущего профиля для входа в звонок.
+    #[cfg(feature = "livekit-calls")]
+    pub(super) fn call_device(&self) -> Option<Uuid> {
+        self.encryption.get().map(|profile| profile.device_id)
+    }
+
     /// Готовит каналы и запускает чтение рабочего профиля на отдельном потоке.
     pub fn start() -> io::Result<(Self, RuntimeEvents)> {
         Self::start_using(|| {

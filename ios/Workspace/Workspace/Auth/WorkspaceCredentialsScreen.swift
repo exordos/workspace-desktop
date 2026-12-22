@@ -112,7 +112,7 @@ struct WorkspaceCredentialsScreen: View {
             VStack(alignment: .leading, spacing: 2) {
                 fieldLabel("Email")
                 WorkspaceAuthField(
-                    title: String(localized: "Email"),
+                    title: workspaceLocalized("Email"),
                     text: $email,
                     keyboardType: .emailAddress,
                     textContentType: .username,
@@ -126,7 +126,7 @@ struct WorkspaceCredentialsScreen: View {
                 fieldLabel("Password")
                 HStack(alignment: .top, spacing: WorkspaceMetrics.Auth.rowSpacing) {
                     WorkspaceAuthField(
-                        title: String(localized: "Password"),
+                        title: workspaceLocalized("Password"),
                         text: $password,
                         kind: showsPassword ? .regular : .secure,
                         textContentType: .password,
@@ -180,7 +180,7 @@ struct WorkspaceCredentialsScreen: View {
                 WorkspaceScreenStatus(
                     state: .empty(
                         title: noProjectsTitle,
-                        message: String(localized: "Ask your organization’s administrator for project access.")
+                        message: workspaceLocalized("Ask your organization’s administrator for project access.")
                     )
                 )
             }
@@ -188,18 +188,18 @@ struct WorkspaceCredentialsScreen: View {
             if case let .unavailable(message) = state, hasCredentials {
                 WorkspaceScreenStatus(
                     state: .error(
-                        title: String(localized: "Couldn’t sign in"),
+                        title: workspaceLocalized("Couldn’t sign in"),
                         message: message,
-                        retryTitle: String(localized: "Try again"),
+                        retryTitle: workspaceLocalized("Try again"),
                         retry: submit
                     )
                 )
             } else {
                 WorkspaceAuthButton(
-                    title: String(localized: "Sign in"),
+                    title: workspaceLocalized("Sign in"),
                     isEnabled: hasCredentials,
                     isLoading: state.isSubmitting,
-                    loadingAccessibilityValue: String(localized: "Signing in"),
+                    loadingAccessibilityValue: workspaceLocalized("Signing in"),
                     action: submit
                 )
             }
@@ -222,12 +222,12 @@ struct WorkspaceCredentialsScreen: View {
     }
 
     private var invalidCredentialsMessage: String {
-        String(localized: "Incorrect email or password.")
+        workspaceLocalized("Incorrect email or password.")
     }
 
     /// Использует одинаковый заголовок на экране и в объявлении VoiceOver.
     private var noProjectsTitle: String {
-        String(localized: "No projects available")
+        workspaceLocalized("No projects available")
     }
 
     /// Проверяет заполненность полей. Допустимость данных определяет общее ядро.

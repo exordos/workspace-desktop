@@ -46,13 +46,16 @@ impl CalendarSummary {
 /// Описывает событие календаря с UTC временами из Workspace API.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CalendarEvent {
-    pub id: Uuid,                    // UUID события Workspace.
-    pub calendar_id: Uuid,           // UUID календаря, в котором лежит событие.
-    pub title: String,               // Заголовок события.
-    pub starts_at: String,           // Начало в RFC3339 UTC с точностью до микросекунд.
-    pub ends_at: String,             // Конец в RFC3339 UTC с точностью до микросекунд.
-    pub description: Option<String>, // Описание, если оно задано.
-    pub location: Option<String>,    // Место встречи, если оно задано.
+    pub id: Uuid,                            // UUID события Workspace.
+    pub calendar_id: Uuid,                   // UUID календаря, в котором лежит событие.
+    pub owner_user_id: Option<Uuid>,         // Организатор, если сервер передал его.
+    pub participant_ids: Option<Vec<Uuid>>,  // Приглашённые участники.
+    pub participants_can_edit: Option<bool>, // Разрешение участникам менять встречу.
+    pub title: String,                       // Заголовок события.
+    pub starts_at: String,                   // Начало в RFC3339 UTC с точностью до микросекунд.
+    pub ends_at: String,                     // Конец в RFC3339 UTC с точностью до микросекунд.
+    pub description: Option<String>,         // Описание, если оно задано.
+    pub location: Option<String>,            // Место встречи, если оно задано.
 }
 
 /// Задаёт непустое окно событий с включённым началом и исключённым концом.
@@ -103,6 +106,36 @@ pub struct CalendarClient {
 }
 
 impl CalendarClient {
+    /// Читает доступных для приглашения участников текущего проекта.
+    pub async fn calendar_participants(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<Vec<Uuid>, CalendarError> {
+        #[derive(Deserialize)]
+        struct ParticipantRow {
+            uuid: Uuid, // UUID доступного участника.
+        }
+        let participants = self
+            .read_pages(
+                owner,
+                generation,
+                "/api/workspace/v1/calendar/participants/",
+                Vec::new(),
+                |row: ParticipantRow| {
+                    if row.uuid.is_nil() {
+                        return Err(CalendarError::InvalidResponse);
+                    }
+                    Ok(row.uuid)
+                },
+            )
+            .await?;
+        let unique: HashSet<_> = participants.iter().collect();
+        if unique.len() != participants.len() {
+            return Err(CalendarError::InvalidResponse);
+        }
+        Ok(participants)
+    }
     /// Создаёт клиент для системного сетевого маршрута Workspace.
     pub fn new(auth: Auth) -> Result<Self, CalendarError> {
         Self::with_route(auth, &WorkspaceRoute::default())
@@ -379,8 +412,14 @@ impl CalendarRow {
 
 #[derive(Deserialize)]
 struct EventRow {
-    uuid: Uuid,            // Идентификатор события на сервере.
-    calendar_uuid: Uuid,   // Календарь, в котором хранится событие.
+    uuid: Uuid,          // Идентификатор события на сервере.
+    calendar_uuid: Uuid, // Календарь, в котором хранится событие.
+    #[serde(default)]
+    owner_user_uuid: Option<Uuid>, // Организатор встречи.
+    #[serde(default)]
+    participant_uuids: Option<Vec<Uuid>>, // Приглашённые участники.
+    #[serde(default)]
+    participants_can_edit: Option<bool>, // Право участника на изменение.
     payload: EventPayload, // Поля встречи, показанные экраном.
     #[serde(default)]
     project_id: Option<String>, // Проект-владелец, если поле присутствует в ответе.
@@ -404,6 +443,11 @@ impl EventRow {
         let payload = self.payload;
         if self.uuid.is_nil()
             || self.calendar_uuid.is_nil()
+            || self.owner_user_uuid.is_some_and(|id| id.is_nil())
+            || self.participant_uuids.as_ref().is_some_and(|ids| {
+                let unique: HashSet<_> = ids.iter().collect();
+                ids.iter().any(Uuid::is_nil) || unique.len() != ids.len()
+            })
             || payload.kind != "event"
             || payload.title.is_empty()
             || payload.title.chars().count() > 1024
@@ -422,6 +466,9 @@ impl EventRow {
         Ok(CalendarEvent {
             id: self.uuid,
             calendar_id: self.calendar_uuid,
+            owner_user_id: self.owner_user_uuid,
+            participant_ids: self.participant_uuids,
+            participants_can_edit: self.participants_can_edit,
             title: payload.title,
             starts_at: payload.starts_at,
             ends_at: payload.ends_at,
@@ -524,6 +571,9 @@ mod tests {
         CalendarEvent {
             id: Uuid::from_u128(1),
             calendar_id: Uuid::from_u128(2),
+            owner_user_id: None,
+            participant_ids: None,
+            participants_can_edit: None,
             title: "demo".into(),
             starts_at: starts_at.into(),
             ends_at: ends_at.into(),

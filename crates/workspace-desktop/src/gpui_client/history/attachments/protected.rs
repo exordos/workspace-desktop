@@ -1,12 +1,17 @@
 //! Открывает защищённые вложения и держит маленькие кадры только пока доступны исходные сообщения.
 
-use std::{cell::RefCell, collections::VecDeque, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
+    rc::Rc,
+    sync::Arc,
+};
 
-use gpui::{App, Context, Entity, IntoElement, Render, Task, Window, div, prelude::*};
+use gpui::{App, Context, Entity, IntoElement, Render, Task, WeakEntity, Window, div, prelude::*};
 use workspace_core::{
     messenger::{
         encryption::{EncryptionActivation, ProtectedMessage},
-        files::{MediaFile, OpenMediaError},
+        files::{MediaFile, OpenMediaError, ProtectedPreviewPermit},
         history::MediaAccess,
     },
     storage::media::MediaKind,
@@ -239,20 +244,42 @@ type ThumbnailQueue = VecDeque<((CardAddress, bool), Entity<Thumbnail>)>;
 
 /// Кадры и попытки текущих карточек с независимым временем жизни по месту в списке.
 #[derive(Clone, Default)]
-pub(super) struct ProtectedThumbnails(Rc<RefCell<ThumbnailQueue>>); // Общая очередь видимых карточек.
+pub(super) struct ProtectedThumbnails {
+    entries: Rc<RefCell<ThumbnailQueue>>, // Очередь видимых карточек.
+    measurements: Rc<RefCell<HashMap<AttachmentKey, Measurement>>>, // Размеры разрешённых строк без пикселей.
+}
+
+/// Размер защищённого кадра связан с исходным телом и разрешением Core на показ.
+struct Measurement {
+    ratio: f32,                     // Пропорции до обрезки.
+    source: ProtectedAttachment,    // Точная разрешённая ссылка.
+    permit: ProtectedPreviewPermit, // Проверяет применимость версии файла.
+}
 
 impl ProtectedThumbnails {
+    /// Читает размер только для того же тела и действующего допуска.
+    pub(super) fn measured_ratio(&self, source: &ProtectedAttachment) -> Option<f32> {
+        let measurements = self.measurements.borrow();
+        let value = measurements.get(&source.key)?;
+        (value.source.same_source(source) && source.with_current(|| ()).is_some())
+            .then(|| value.permit.with_current(|| value.ratio))
+            .flatten()
+    }
+
     /// Возвращает число попыток и разрешённых кадров миниатюры.
     #[cfg(all(test, feature = "gpui-test"))]
     pub(super) fn tested_paints(&self, key: CardAddress, app: &App) -> Option<(usize, usize)> {
-        self.0.borrow().iter().find_map(|(address, entry)| {
+        self.entries.borrow().iter().find_map(|(address, entry)| {
             (*address == (key, false)).then(|| entry.read(app).paints.get())
         })
     }
 
     /// Убирает результаты старой версии, снимая сетевую задачу и возможность paint в этом кадре.
     pub(super) fn retain(&self, keep: impl Fn(&ProtectedAttachment) -> bool, app: &mut App) {
-        self.0.borrow_mut().retain(|(_, entry)| {
+        self.measurements
+            .borrow_mut()
+            .retain(|_, value| keep(&value.source) && value.permit.with_current(|| ()).is_some());
+        self.entries.borrow_mut().retain(|(_, entry)| {
             let thumbnail = entry.read(app);
             if keep(&thumbnail.source)
                 && thumbnail
@@ -274,9 +301,10 @@ impl ProtectedThumbnails {
         kind: MediaKind,
         tile: Option<Tile>,
         load: &PreviewLoad,
+        target: WeakEntity<Conversation>,
         app: &mut App,
     ) -> impl IntoElement + use<> {
-        self.render_frame(source, kind, tile, false, load, app)
+        self.render_frame(source, kind, tile, false, load, Some(target), app)
     }
 
     /// Использует тот же защищённый путь чтения для квадратного кадра над полем ввода.
@@ -287,10 +315,11 @@ impl ProtectedThumbnails {
         load: &PreviewLoad,
         app: &mut App,
     ) -> impl IntoElement + use<> {
-        self.render_frame(source, MediaKind::Image, Some(tile), true, load, app)
+        self.render_frame(source, MediaKind::Image, Some(tile), true, load, None, app)
     }
 
     /// Переиспользует готовые пиксели только для того же места и допуска.
+    #[allow(clippy::too_many_arguments)]
     fn render_frame(
         &self,
         source: &ProtectedAttachment,
@@ -298,23 +327,22 @@ impl ProtectedThumbnails {
         tile: Option<Tile>,
         reply: bool,
         load: &PreviewLoad,
+        target: Option<WeakEntity<Conversation>>,
         app: &mut App,
     ) -> Entity<Thumbnail> {
         let key = (source.card_address(), reply);
-        let mut entries = self.0.borrow_mut();
+        let mut entries = self.entries.borrow_mut();
         if let Some(index) = entries.iter().position(|(address, _)| *address == key)
             && let Some((_, entry)) = entries.remove(index)
         {
             let previous_tile = entry.read(app).tile;
             let same_layout = match (previous_tile, tile) {
-                (Some(previous), Some(current)) => {
-                    previous.ratio == current.ratio && previous.crop == current.crop
-                }
+                (Some(previous), Some(current)) => previous.same_pixels(current),
                 (None, None) => true,
                 _ => false,
             };
             if entry.read(app).source.same_source(source) && same_layout {
-                if previous_tile.map(|tile| tile.corners) != tile.map(|tile| tile.corners) {
+                if previous_tile != tile {
                     entry.update(app, |thumbnail, cx| {
                         thumbnail.tile = tile;
                         cx.notify();
@@ -332,6 +360,8 @@ impl ProtectedThumbnails {
         }
         let source = source.clone();
         let load = load.clone();
+        let message = source.key.message;
+        let measurements = self.measurements.clone();
         let entry = app.new(|cx: &mut Context<Thumbnail>| {
             let active = Rc::new(std::cell::Cell::new(true));
             let request = source.clone();
@@ -354,16 +384,44 @@ impl ProtectedThumbnails {
                         .flatten()
                     })
                     .await;
-                let _ = entry.update(cx, |thumbnail, cx| {
-                    if mounted.get() && thumbnail.source.with_current(|| ()).is_some() {
-                        thumbnail.picture = result
-                            .for_current(Some(&address))
-                            .and_then(Result::ok)
-                            .flatten()
-                            .filter(ProtectedPicture::is_current);
-                        cx.notify();
+                let changed = entry.update(cx, |thumbnail, cx| {
+                    if !mounted.get() || thumbnail.source.with_current(|| ()).is_none() {
+                        return false;
                     }
+                    thumbnail.picture = result
+                        .for_current(Some(&address))
+                        .and_then(Result::ok)
+                        .flatten()
+                        .filter(ProtectedPicture::is_current);
+                    cx.notify();
+                    let Some(picture) = &thumbnail.picture else {
+                        return false;
+                    };
+                    let Some(ratio) = picture.measured_ratio else {
+                        return false;
+                    };
+                    let source = thumbnail.source.clone();
+                    let mut measurements = measurements.borrow_mut();
+                    let changed = measurements.get(&source.key).is_none_or(|value| {
+                        value.ratio != ratio || !value.source.same_source(&source)
+                    });
+                    measurements.insert(
+                        source.key,
+                        Measurement {
+                            ratio,
+                            source,
+                            permit: picture.permit.clone(),
+                        },
+                    );
+                    changed
                 });
+                if changed.unwrap_or_default()
+                    && let Some(target) = target
+                {
+                    let _ = target.update(cx, |view, cx| {
+                        view.media_size_changed(message, cx);
+                    });
+                }
             });
             Thumbnail {
                 source,

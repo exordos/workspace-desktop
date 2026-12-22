@@ -19,8 +19,12 @@ use crate::{
 /// Проверенный запрос на создание одного события с клиентским UUID.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CalendarEventDraft {
-    uuid: Uuid,                  // Идентификатор, общий для первой и следующих попыток.
-    calendar_uuid: Uuid,         // UUID личного календаря владельца.
+    uuid: Uuid,          // Идентификатор, общий для первой и следующих попыток.
+    calendar_uuid: Uuid, // UUID личного календаря владельца.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participant_uuids: Option<Vec<Uuid>>, // Приглашённые участники общей встречи.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    participants_can_edit: Option<bool>, // Разрешение участникам редактировать встречу.
     payload: CreateEventPayload, // Содержимое, которое будет записано.
 }
 
@@ -53,6 +57,8 @@ impl CalendarEventDraft {
         Ok(Self {
             uuid: id,
             calendar_uuid: calendar_id,
+            participant_uuids: None,
+            participants_can_edit: None,
             payload: CreateEventPayload {
                 kind: "event",
                 title,
@@ -62,6 +68,24 @@ impl CalendarEventDraft {
         })
     }
 
+    /// Создаёт черновик общей встречи с уникальными участниками.
+    pub fn with_participants(
+        mut self,
+        participants: Vec<Uuid>,
+        participants_can_edit: bool,
+    ) -> Result<Self, CalendarCreateError> {
+        let unique: std::collections::HashSet<_> = participants.iter().collect();
+        if participants.is_empty()
+            || participants.iter().any(Uuid::is_nil)
+            || unique.len() != participants.len()
+        {
+            return Err(CalendarCreateError::Validation);
+        }
+        self.participant_uuids = Some(participants);
+        self.participants_can_edit = Some(participants_can_edit);
+        Ok(self)
+    }
+
     /// Возвращает идентификатор попытки и будущего события.
     pub fn id(&self) -> Uuid {
         self.uuid
@@ -69,11 +93,26 @@ impl CalendarEventDraft {
 
     /// Проверяет возвращённое событие с учётом разной точности представления UTC.
     fn confirm(&self, event: CalendarEvent) -> Result<CalendarEvent, CalendarCreateError> {
+        if self.participant_uuids.is_some()
+            && (event.participant_ids.is_none() || event.participants_can_edit.is_none())
+        {
+            return Err(CalendarCreateError::UnknownOutcome(self.uuid));
+        }
+        let participants_match = self.participant_uuids.as_ref().is_none_or(|expected| {
+            event.participant_ids.as_ref().is_some_and(|actual| {
+                actual.iter().collect::<std::collections::HashSet<_>>()
+                    == expected.iter().collect::<std::collections::HashSet<_>>()
+            })
+        });
         if event.id == self.uuid
             && event.calendar_id == self.calendar_uuid
             && event.title == self.payload.title
             && utc_key(&event.starts_at) == utc_key(&self.payload.starts_at)
             && utc_key(&event.ends_at) == utc_key(&self.payload.ends_at)
+            && participants_match
+            && self
+                .participants_can_edit
+                .is_none_or(|value| event.participants_can_edit == Some(value))
         {
             Ok(event)
         } else {
@@ -127,6 +166,8 @@ impl CalendarClient {
     ) -> Result<CalendarEvent, CalendarCreateError> {
         self.check_personal_calendar(owner, generation, draft.calendar_uuid)
             .await?;
+        self.check_invited_participants(owner, generation, draft)
+            .await?;
         match self.post_personal_event(owner, generation, draft).await {
             Err(CalendarCreateError::UnknownOutcome(_)) => {
                 if let Some(event) = self.confirm_event(owner, generation, draft).await? {
@@ -159,11 +200,36 @@ impl CalendarClient {
             .check_personal_calendar(owner, generation, draft.calendar_uuid)
             .await
         {
-            Ok(()) => self.post_personal_event(owner, generation, draft).await,
+            Ok(()) => match self
+                .check_invited_participants(owner, generation, draft)
+                .await
+            {
+                Ok(()) => self.post_personal_event(owner, generation, draft).await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         self.confirm_repeated_create(owner, generation, draft, repeated)
             .await
+    }
+
+    /// Проверяет, что приглашённые доступны в текущем проекте.
+    async fn check_invited_participants(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        draft: &CalendarEventDraft,
+    ) -> Result<(), CalendarCreateError> {
+        let Some(invited) = &draft.participant_uuids else {
+            return Ok(());
+        };
+        let available = self.calendar_participants(owner, generation).await?;
+        if invited.iter().any(|id| {
+            !available.contains(id) || id.to_string().eq_ignore_ascii_case(&owner.user_id)
+        }) {
+            return Err(CalendarCreateError::Forbidden);
+        }
+        Ok(())
     }
 
     /// Сверяет прежнюю попытку, если повтор не подтвердил запись.
@@ -303,5 +369,52 @@ impl CalendarClient {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod participant_tests {
+    use super::*;
+
+    /// Проверяет состав запроса и подтверждение приглашённых независимо от порядка.
+    #[test]
+    fn shared_draft_requires_matching_participants_and_permission() {
+        let id = Uuid::from_u128(1);
+        let calendar = Uuid::from_u128(2);
+        let first = Uuid::from_u128(3);
+        let second = Uuid::from_u128(4);
+        let draft = || {
+            CalendarEventDraft::new(
+                id,
+                calendar,
+                "Встреча".into(),
+                "2026-01-01T10:00:00Z".into(),
+                "2026-01-01T11:00:00Z".into(),
+            )
+            .unwrap()
+        };
+        assert!(draft().with_participants(vec![first, first], true).is_err());
+        assert!(draft().with_participants(vec![Uuid::nil()], true).is_err());
+        let shared = draft()
+            .with_participants(vec![first, second], true)
+            .unwrap();
+        let json = serde_json::to_value(&shared).unwrap();
+        assert_eq!(json["participants_can_edit"], true);
+        assert_eq!(json["participant_uuids"].as_array().unwrap().len(), 2);
+        let mut event = CalendarEvent {
+            id,
+            calendar_id: calendar,
+            owner_user_id: None,
+            participant_ids: Some(vec![second, first]),
+            participants_can_edit: Some(true),
+            title: "Встреча".into(),
+            starts_at: "2026-01-01T10:00:00Z".into(),
+            ends_at: "2026-01-01T11:00:00Z".into(),
+            description: None,
+            location: None,
+        };
+        assert!(shared.confirm(event.clone()).is_ok());
+        event.participants_can_edit = Some(false);
+        assert_eq!(shared.confirm(event), Err(CalendarCreateError::Conflict));
     }
 }

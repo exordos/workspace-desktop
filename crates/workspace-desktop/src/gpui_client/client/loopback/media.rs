@@ -29,6 +29,7 @@ pub(super) struct Fixture {
     album: bool,                      // Добавляет четыре кадра с портретом первым.
     document: bool,                   // Добавляет отдельный документ после фото.
     quotes: bool, // Показывает обычные цитаты, выделенный фрагмент и отказ чтения файла.
+    omit_dimensions: bool, // В ссылке старого сообщения нет ширины и высоты.
     image_width: u32, // Ширина фото в метаданных ссылки.
     image_height: u32, // Высота фото в метаданных ссылки.
 }
@@ -47,6 +48,7 @@ impl Fixture {
             album: false,
             document: false,
             quotes: false,
+            omit_dimensions: false,
             image_width: 600,
             image_height: 1200,
         }
@@ -146,8 +148,13 @@ impl Fixture {
     /// Готовит одиночное фото с подписью, видео без подписи или подборку из четырёх плиток.
     fn message(&self, name: &str, mime: &str, bytes: usize) -> String {
         let link = |width, height| {
+            let dimensions = if self.omit_dimensions {
+                String::new()
+            } else {
+                format!("&w={width}&h={height}")
+            };
             format!(
-                "[{name}](urn:file:{FILE}?name={name}&content_type={mime}&w={width}&h={height}&size={bytes})"
+                "[{name}](urn:file:{FILE}?name={name}&content_type={mime}{dimensions}&size={bytes})"
             )
         };
         if self.album {
@@ -521,6 +528,56 @@ fn photo_attachment_reopens_through_core_cache(cx: &mut TestAppContext) {
     );
 }
 
+/// Подгоняет бабл старого сообщения под декодированное фото одним скачиванием.
+#[gpui::test]
+fn photo_without_dimensions_uses_decoded_frame(cx: &mut TestAppContext) {
+    let server = Server::serve(Received {
+        media: Some(Fixture {
+            omit_dimensions: true,
+            ..Fixture::new()
+        }),
+        ..Received::default()
+    });
+    let counts = server.state.media.as_ref().unwrap();
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, events) =
+        start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
+    let (client, ui) =
+        cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+    ui.update(|_, app| {
+        let subscription = events.attach(&client, app, Client::handle_runtime);
+        client.update(app, |client, cx| client.attach(subscription, cx));
+    });
+    ui.simulate_resize(size(px(1440.), px(900.)));
+    until(
+        ui,
+        "доступен чат с фото без размеров",
+        |ui| ui.debug_bounds(CHAT_ROW).is_some(),
+    );
+    click(ui, CHAT_ROW);
+    until(
+        ui,
+        "под баблом квадратного фото больше нет боковых полей",
+        |ui| {
+            ui.debug_bounds("history-attachment-preview").is_some()
+                && ui
+                    .debug_bounds(CARD)
+                    .is_some_and(|card| card.size.width == px(430.) && card.size.height == px(430.))
+        },
+    );
+    let media = ui.debug_bounds(CARD).unwrap();
+    let bubble = ui.debug_bounds("history-media-bubble").unwrap();
+    assert_eq!(
+        (media.left(), media.right()),
+        (bubble.left(), bubble.right())
+    );
+    assert_eq!(counts.downloads.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean
+    );
+}
+
 /// Укорачивает панораму до безопасной пропорции и оставляет её в пределах пузыря.
 #[gpui::test]
 fn extreme_photo_ratio_uses_bounded_frame(cx: &mut TestAppContext) {
@@ -634,6 +691,7 @@ fn video_attachment_shows_poster_and_plays_from_core_cache(cx: &mut TestAppConte
     let server = Server::serve(Received {
         media: Some(Fixture {
             video: true,
+            omit_dimensions: true,
             ..Fixture::new()
         }),
         ..Received::default()
@@ -658,7 +716,12 @@ fn video_attachment_shows_poster_and_plays_from_core_cache(cx: &mut TestAppConte
     until(
         ui,
         "первый кадр виден до клика",
-        |ui| ui.debug_bounds("history-video-preview").is_some(),
+        |ui| {
+            ui.debug_bounds("history-video-preview").is_some()
+                && ui
+                    .debug_bounds(CARD)
+                    .is_some_and(|card| (card.size.width / 2. - card.size.height).abs() <= px(1.))
+        },
     );
     let media = ui.debug_bounds(CARD).unwrap();
     let bubble = ui.debug_bounds("history-media-bubble").unwrap();

@@ -34,9 +34,23 @@ extension WorkspaceHistorySource {
                         throw WorkspaceTextComposerFailure(mobile: error)
                     }
                 },
-                videoCallIDs: { try await history.videoCallIds() },
-                joinVideoCall: { try await history.joinVideoCall(messageId: $0) },
-                startVideoCall: { try await history.startVideoCall() },
+                stickerPage: { query, favorite, marker in
+                    let page = try await history.stickerPage(query: query, favorite: favorite, marker: marker)
+                    return WorkspaceStickerPage(rows: page.rows.map {
+                        WorkspaceSticker(id: $0.id, title: $0.title, favorite: $0.favorite)
+                    }, next: page.next)
+                },
+                stickerImage: { Data(try await history.stickerImage(id: $0)) },
+                favoriteSticker: { try await history.favoriteSticker(id: $0, favorite: $1) },
+                sendSticker: { _ = try await history.sendSticker(id: $0) },
+
+                pollAvailable: { history.pollAvailable() },
+                sendPoll: { question, options in
+                    return try await history.sendPoll(question: question, options: options)
+                },
+                listWorkspaceCalls: { try await history.listWorkspaceCalls() },
+                createWorkspaceCall: { try await history.createWorkspaceCall(id: $0) },
+                joinWorkspaceCall: { try await history.joinWorkspaceCall(id: $0) },
                 requestKey: { try await history.requestKey(messageId: $0) },
                 keyCapabilities: {
                     let capabilities = try await history.keyRequestCapabilities(messageId: $0)
@@ -82,6 +96,17 @@ extension WorkspaceHistorySource {
                 },
                 openQuotePosition: { try await history.openQuotePosition(sourceId: $0, quotedId: $1) },
                 reactionParticipantName: { await history.reactionParticipantName(userId: $0) },
+                setStar: { id, value in
+                    do { try await history.setStar(messageId: id, starred: value) }
+                    catch let error as MobileHistoryError { throw WorkspaceMessageActionFailure(mobile: error) }
+                },
+                pollVoters: { id, question, option, marker in
+                    let page = try await history.pollVoters(messageId: id, question: question, option: option, marker: marker)
+                    return (page.ids, page.next)
+                },
+                votePoll: { id, question, option, selected in
+                    try await history.votePoll(messageId: id, question: question, option: option, selected: selected)
+                },
                 toggleReaction: { id, emoji in
                     do {
                         _ = try await history.toggleReaction(messageId: id, emoji: emoji)
@@ -94,7 +119,8 @@ extension WorkspaceHistorySource {
                     do {
                         upload = try history.startAttachmentUpload(
                             filePath: staged.fileURL.path, filename: staged.filename,
-                            contentType: staged.contentType, byteCount: staged.byteCount
+                            contentType: staged.contentType, byteCount: staged.byteCount,
+                            dimensions: staged.dimensions
                         )
                     } catch let error as MobileAttachmentError {
                         throw WorkspaceAttachmentDraftFailure(mobile: error)
@@ -148,6 +174,7 @@ extension WorkspaceHistorySource {
                     return .init(
                         fileURL: URL(fileURLWithPath: path, isDirectory: false),
                         waitForRevocation: { await lease.waitForRevocation() },
+                        discardFile: { lease.discardFile() },
                         release: { lease.close() }
                     )
                 }),
@@ -276,6 +303,7 @@ private extension WorkspaceHistoryRow {
         }
         self.init(
             id: mobile.id,
+            callID: mobile.callId,
             body: mobile.body,
             sentAt: workspaceMessengerDate(mobile.sentAt),
             direction: mobile.direction == .outgoing ? .outgoing : .incoming,
@@ -288,6 +316,7 @@ private extension WorkspaceHistoryRow {
             reactions: mobile.reactions.map {
                 .init(emoji: .init(serverID: $0.emoji), count: Int(clamping: $0.count), isOwn: $0.isOwn, users: $0.users)
             },
+            starred: mobile.starred,
             unread: mobile.unread,
             editable: mobile.editable,
             deletable: mobile.deletable,

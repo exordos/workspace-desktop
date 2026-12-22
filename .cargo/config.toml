@@ -2,3 +2,22 @@
 dev = ["run", "--quiet", "--locked", "--manifest-path", "tools/workspace-dev/Cargo.toml", "--target-dir", "target/dev-launcher", "--"]
 stand = ["run", "--quiet", "--locked", "--manifest-path", "tools/workspace-dev/Cargo.toml", "--target-dir", "target/dev-launcher", "--bin", "workspace-stand", "--"]
 check-architecture = ["run", "--quiet", "--locked", "--manifest-path", "tools/workspace-architecture/Cargo.toml", "--target-dir", "target/architecture-lint", "--"]
+
+# LiveKit WebRTC использует категории Objective-C из статической библиотеки.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "link-args=-ObjC -Wl,-headerpad_max_install_names"]
+rustdocflags = ["-C", "link-args=-ObjC"]
+
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "link-args=-ObjC -Wl,-headerpad_max_install_names"]
+rustdocflags = ["-C", "link-args=-ObjC"]
+
+# LiveKit поставляет WebRTC для MSVC с динамически не подключаемым CRT.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=lld"]

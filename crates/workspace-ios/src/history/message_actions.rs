@@ -41,6 +41,13 @@ impl From<&MessageReaction> for MobileMessageReaction {
     }
 }
 
+/// Страница голосовавших за вариант.
+#[derive(uniffi::Record)]
+pub struct MobilePollVoters {
+    pub ids: Vec<String>,     // Имена участников или UUID при отсутствии профиля.
+    pub next: Option<String>, // Курсор следующей страницы.
+}
+
 /// Результат подтверждённого переключения реакции текущего пользователя.
 #[derive(uniffi::Enum, Clone, Copy, Eq, PartialEq)]
 pub enum MobileReactionToggle {
@@ -50,9 +57,10 @@ pub enum MobileReactionToggle {
 
 /// Действие над сообщением, ожидающее в рабочем потоке открытой истории.
 pub(super) enum MessageAction {
-    JoinCall {
-        message_id: String, // UUID приглашения из открытой истории.
-        reply: oneshot::Sender<Result<String, MobileHistoryError>>, // Проверенный адрес комнаты.
+    SetStar {
+        message_id: String,                                     // UUID строки.
+        starred: bool,                                          // Желаемая личная отметка.
+        reply: oneshot::Sender<Result<(), MobileHistoryError>>, // Итог операции.
     },
     CopyLink {
         message_id: String, // UUID подтверждённой строки.
@@ -62,6 +70,20 @@ pub(super) enum MessageAction {
         source_id: String,         // Публичный UUID оригинала.
         quoted_id: Option<String>, // Подтверждённая строка с цитатой. None для композера.
         reply: oneshot::Sender<Result<MobileHistoryRow, MobileHistoryError>>, // Подтверждённый оригинал.
+    },
+    PollVoters {
+        message_id: String,     // UUID опроса.
+        question: String,       // UUID вопроса.
+        option: String,         // UUID варианта.
+        marker: Option<String>, // Продолжение списка.
+        reply: oneshot::Sender<Result<MobilePollVoters, MobileHistoryError>>, // Страница.
+    },
+    VotePoll {
+        message_id: String,                                     // UUID опроса.
+        question: String,                                       // UUID вопроса.
+        option: String,                                         // UUID варианта.
+        selected: bool,                                         // Желаемый выбор.
+        reply: oneshot::Sender<Result<(), MobileHistoryError>>, // Итог.
     },
     ToggleReaction {
         message_id: String, // Публичный UUID строки из снимка.
@@ -132,7 +154,10 @@ impl Worker {
                 None
             };
         let message = message
-            .filter(|row| row.body.markdown().is_some())
+            .filter(|row| {
+                row.body.markdown().is_some()
+                    || matches!(row.body, workspace_core::storage::MessageBody::Poll(_))
+            })
             .ok_or(MobileHistoryError::MessageUnavailable)?;
         let target = MessageTarget {
             scope: address.scope,
@@ -145,23 +170,25 @@ impl Worker {
     /// Выполняет одно действие и возвращает точный итог владельцу открытого окна.
     pub(super) async fn apply_message_action(&self, action: MessageAction) {
         match action {
-            MessageAction::JoinCall { message_id, reply } => {
+            MessageAction::SetStar {
+                message_id,
+                starred,
+                reply,
+            } => {
                 let result = async {
-                    let (_, message) = self.message_action_target(&message_id)?;
-                    let call = self
-                        .services
+                    let (target, _) = self.message_action_target(&message_id)?;
+                    self.services
                         .source
-                        .confirm_plain_jitsi_join(
+                        .set_message_star(
+                            &self.auth,
                             &self.services.sync,
                             &self.address.owner,
                             self.address.generation,
-                            self.address.scope,
-                            &message,
+                            target,
+                            starred,
                         )
                         .await
-                        .map_err(|_| MobileHistoryError::MessageUnavailable)?;
-                    call.with_url(|url| url.to_owned())
-                        .ok_or(MobileHistoryError::SessionUnavailable)
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)
                 }
                 .await;
                 let _ = reply.send(result);
@@ -179,6 +206,109 @@ impl Worker {
                     let result = self.open_quote(&source_id, quoted_id.as_deref()).await;
                     let _ = reply.send(result);
                 }
+            }
+            MessageAction::PollVoters {
+                message_id,
+                question,
+                option,
+                marker,
+                reply,
+            } => {
+                let result = async {
+                    let (target, row) = self.message_action_target(&message_id)?;
+                    if !matches!(row.body, workspace_core::storage::MessageBody::Poll(_)) {
+                        return Err(MobileHistoryError::MessageUnavailable);
+                    }
+                    let parse = |value: &str| {
+                        value
+                            .parse()
+                            .map_err(|_| MobileHistoryError::MessageUnavailable)
+                    };
+                    let option = workspace_core::messenger::message_actions::PollOption {
+                        question_id: parse(&question)?,
+                        option_id: parse(&option)?,
+                    };
+                    let page = self
+                        .services
+                        .source
+                        .poll_voters(
+                            &self.services.sync,
+                            &self.address.owner,
+                            self.address.generation,
+                            target,
+                            workspace_core::messenger::message_actions::PollVotersQuery {
+                                option,
+                                page_marker: marker.as_deref().map(parse).transpose()?,
+                                limit: None,
+                            },
+                        )
+                        .await
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                    let mut names = Vec::with_capacity(page.voter_ids.len());
+                    for id in page.voter_ids {
+                        let profile = self
+                            .services
+                            .source
+                            .reference_user_profile(
+                                &self.services.sync,
+                                &self.address.owner,
+                                self.address.generation,
+                                id,
+                            )
+                            .await
+                            .ok()
+                            .flatten();
+                        names.push(
+                            profile
+                                .map(|profile| profile.display_name)
+                                .filter(|name| !name.trim().is_empty())
+                                .map_or_else(|| id.to_string(), |name| format!("{name} · {id}")),
+                        );
+                    }
+                    Ok(MobilePollVoters {
+                        ids: names,
+                        next: page.next_page_marker.map(|id| id.to_string()),
+                    })
+                }
+                .await;
+                let _ = reply.send(result);
+            }
+            MessageAction::VotePoll {
+                message_id,
+                question,
+                option,
+                selected,
+                reply,
+            } => {
+                let result = async {
+                    let (target, row) = self.message_action_target(&message_id)?;
+                    if !matches!(row.body, workspace_core::storage::MessageBody::Poll(_)) {
+                        return Err(MobileHistoryError::MessageUnavailable);
+                    }
+                    let question_id = question
+                        .parse()
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                    let option_id = option
+                        .parse()
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)?;
+                    self.services
+                        .source
+                        .vote_in_poll(
+                            &self.services.sync,
+                            &self.address.owner,
+                            self.address.generation,
+                            target,
+                            workspace_core::messenger::message_actions::PollVote {
+                                question_id,
+                                option_id,
+                                selected,
+                            },
+                        )
+                        .await
+                        .map_err(|_| MobileHistoryError::MessageUnavailable)
+                }
+                .await;
+                let _ = reply.send(result);
             }
             MessageAction::ToggleReaction {
                 message_id,

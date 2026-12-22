@@ -43,11 +43,11 @@ struct WorkspaceProfileScreen: View {
                 card(profile)
             } else if failed {
                 WorkspaceScreenStatus(state: .error(
-                    title: String(localized: "Couldn’t load the profile"), message: nil,
-                    retryTitle: String(localized: "Try again"), retry: { attempt = UUID() }
+                    title: workspaceLocalized("Couldn’t load the profile"), message: nil,
+                    retryTitle: workspaceLocalized("Try again"), retry: { attempt = UUID() }
                 ))
             } else {
-                WorkspaceScreenStatus(state: .loading(title: String(localized: "Loading profile")))
+                WorkspaceScreenStatus(state: .loading(title: workspaceLocalized("Loading profile")))
             }
         }
         .background { WorkspaceColors.background.ignoresSafeArea() }
@@ -112,7 +112,7 @@ struct WorkspaceProfileScreen: View {
                     detail("About me", icon: "person.text.rectangle", value: description)
                 }
                 if let created = profile.createdAt, streamID != nil, let date = workspaceMessengerDate(created) {
-                    detail("Joined", icon: "calendar", value: date.formatted(date: .abbreviated, time: .omitted))
+                    detail("Joined", icon: "calendar", value: date.formatted(Date.FormatStyle(date: .abbreviated, time: .omitted, locale: WorkspaceLocalization.shared.locale)))
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -160,14 +160,14 @@ private struct WorkspaceProfileEditor: View {
                     .disabled(submission != nil)
                 } else if failed {
                     WorkspaceScreenStatus(state: .error(
-                        title: String(localized: "Couldn’t load the profile"), message: nil,
-                        retryTitle: String(localized: "Try again"), retry: { attempt = UUID() }
+                        title: workspaceLocalized("Couldn’t load the profile"), message: nil,
+                        retryTitle: workspaceLocalized("Try again"), retry: { attempt = UUID() }
                     ))
                 } else {
                     ProgressView()
                 }
             }
-            .navigationTitle("Edit profile")
+            .workspaceNavigationTitle("Edit profile")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

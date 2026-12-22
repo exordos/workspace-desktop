@@ -307,7 +307,7 @@ impl Conversation {
                     .is_some_and(|presentation| {
                         matches!(presentation, EncryptedPresentation::Ready(access) if access.with_current(|| ()).is_some())
                     }),
-                MessageBody::KeyService { .. } | MessageBody::Poll(_) => false,
+                MessageBody::KeyService { .. } | MessageBody::Poll(_) | MessageBody::Call(_) => false,
             }
     }
 

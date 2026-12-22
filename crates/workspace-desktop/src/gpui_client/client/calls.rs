@@ -1,0 +1,969 @@
+//! Удерживает комнату звонка в окне и закрывает её при выходе или смене входа.
+
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, Instant};
+
+static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
+
+use gpui::{
+    Bounds, Context, Div, Entity, Render, RenderImage, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
+};
+use tokio::sync::{mpsc, watch};
+use uuid::Uuid;
+use workspace_core::context::{OwnerContext, SessionGeneration};
+
+use super::Client;
+use crate::{
+    gpui_client::{
+        conversation::OpenWorkspaceCall,
+        ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode},
+    },
+    livekit_media,
+};
+
+/// Проверяет отмену после подключения, сохраняя комнату для закрытия.
+async fn finish_connect<T>(
+    connection: impl std::future::Future<Output = T>,
+    stop: &watch::Receiver<bool>,
+) -> (T, bool) {
+    let result = connection.await;
+    let stopped = *stop.borrow();
+    (result, stopped)
+}
+
+/// Действие кнопки на экране состояния звонка.
+#[derive(Clone, Copy)]
+enum StatusAction {
+    Close,   // Закрыть завершённую комнату.
+    Replace, // Выйти и перейти в другую комнату.
+    Cancel,  // Остаться в текущей комнате.
+}
+
+/// Действие с устройством текущей комнаты.
+#[derive(Clone, Copy)]
+enum DeviceAction {
+    Microphone, // Переключить микрофон.
+    Camera,     // Переключить камеру.
+}
+
+/// Представление комнаты и сигналы управления фоновым соединением.
+pub(super) struct CallView {
+    pub(super) separate: bool,              // Режим окна фиксируется при входе.
+    shown_local: Option<Arc<RenderImage>>,  // Последний показанный кадр камеры.
+    shown_remote: Option<Arc<RenderImage>>, // Последний показанный кадр собеседника.
+    started: Option<Instant>,               // Время начала попытки для счётчика.
+    _clock: gpui::Task<()>,                 // Обновляет счётчик раз в секунду.
+    window: Option<WindowHandle<CallWindow>>, // Окно звонка, если оно открыто.
+    attempt: u64,                           // Номер конкретной попытки входа.
+    finished: bool,                         // Соединение завершилось без команды пользователя.
+    stopping: bool,                         // Ожидаем освобождения устройств и выхода.
+    owner: OwnerContext,                    // Владелец входа.
+    generation: SessionGeneration,          // Поколение входа.
+    meet: Uuid,                             // Комната текущего звонка.
+    stop: watch::Sender<bool>,              // Закрывает соединение, в том числе во время входа.
+    speakers: watch::Receiver<(bool, bool)>, // Говорят ли локальный и удалённый участники.
+    local_frames: watch::Receiver<Option<Arc<RenderImage>>>, // Последний кадр своей камеры.
+    frames: watch::Receiver<Option<Arc<RenderImage>>>, // Последний удалённый кадр.
+    controls: mpsc::Sender<DeviceAction>,   // Команды включения устройств.
+    devices: watch::Receiver<(bool, bool)>, // Фактическое состояние микрофона и камеры.
+    pub(super) minimized: bool,             // Сохраняет соединение при возврате к истории.
+    pending: Option<OpenWorkspaceCall>,     // Вторая комната ждёт подтверждения.
+    _updates: gpui::Task<()>,               // Будит окно при получении кадра.
+}
+
+/// Отдельное окно показывает состояние комнаты, которым владеет клиент.
+struct CallWindow {
+    client: Entity<Client>, // Клиент удерживает комнату при закрытии окна.
+    attempt: u64,           // Окно относится к одной попытке входа.
+    _observe: Subscription, // Обновляет окно при изменении клиента.
+}
+
+impl Render for CallWindow {
+    /// Рисует комнату с палитрой этого окна.
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = Palette::for_window(window, cx);
+        let content = self.client.update(cx, |client, cx| {
+            client
+                .call
+                .as_ref()
+                .filter(|call| call.attempt == self.attempt && !call.stopping)
+                .map(|call| call.render(palette, cx, false))
+        });
+        if let Some(content) = content {
+            content
+        } else {
+            window.remove_window();
+            div()
+        }
+    }
+}
+
+impl Client {
+    /// Открывает окно текущей комнаты после сворачивания.
+    pub(super) fn open_call_window(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self.call.as_ref() else {
+            return;
+        };
+        let attempt = call.attempt;
+        if !call.separate {
+            if let Some(call) = self.call.as_mut() {
+                call.minimized = false;
+            }
+            cx.notify();
+            return;
+        }
+        let title = crate::gpui_client::preferences::Preferences::read(cx)
+            .language
+            .tr("call.messageTitle");
+        let client = cx.entity();
+        // GPUI рисует окно сразу при открытии. Сначала завершаем обновление клиента.
+        cx.defer(move |app| {
+            let Some(call) = client
+                .read(app)
+                .call
+                .as_ref()
+                .filter(|call| call.attempt == attempt && !call.stopping)
+            else {
+                return;
+            };
+            if let Some(window) = call.window {
+                let _ = window.update(app, |_, window, _| window.activate_window());
+                return;
+            }
+            let bounds = Bounds::centered(None, size(px(800.), px(560.)), app);
+            let weak = client.downgrade();
+            let view_client = client.clone();
+            let result = app.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some(title.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window.on_window_should_close(cx, move |_, cx| {
+                        let _ = weak.update(cx, |client, cx| {
+                            if let Some(call) =
+                                client.call.as_mut().filter(|call| call.attempt == attempt)
+                            {
+                                call.window = None;
+                                call.minimized = true;
+                                cx.notify();
+                            }
+                        });
+                        true
+                    });
+                    cx.new(|cx| {
+                        let observe = cx.observe(&view_client, |_, _, cx| cx.notify());
+                        CallWindow {
+                            client: view_client,
+                            attempt,
+                            _observe: observe,
+                        }
+                    })
+                },
+            );
+            if let Ok(window) = result {
+                client.update(app, |client, cx| {
+                    if let Some(call) = client.call.as_mut().filter(|call| call.attempt == attempt)
+                    {
+                        call.window = Some(window);
+                        call.minimized = false;
+                        cx.notify();
+                    }
+                });
+            }
+        });
+    }
+
+    /// Открывает комнату или просит подтвердить замену текущего звонка.
+    pub(super) fn request_workspace_call(
+        &mut self,
+        target: &OpenWorkspaceCall,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.workspace_allowed(cx)
+            || !self
+                .conversation
+                .as_ref()
+                .is_some_and(|view| view.read(cx).current_address() == &target.address)
+        {
+            return;
+        }
+        if self.call.as_ref().is_some_and(|call| call.finished) {
+            if let Some(mut call) = self.call.take() {
+                call.release_images(cx);
+            }
+        }
+        if let Some(call) = self.call.as_mut() {
+            if call.stopping {
+                call.pending = Some(OpenWorkspaceCall {
+                    address: target.address.clone(),
+                    message: target.message,
+                    meet: target.meet,
+                });
+                cx.notify();
+                return;
+            }
+            if !call.stopping
+                && call.owner == target.address.route.owner
+                && call.generation == target.address.generation
+                && call.meet == target.meet
+            {
+                call.minimized = false;
+            } else {
+                call.pending = Some(OpenWorkspaceCall {
+                    address: target.address.clone(),
+                    message: target.message,
+                    meet: target.meet,
+                });
+                call.minimized = false;
+            }
+            self.open_call_window(cx);
+            cx.notify();
+            return;
+        }
+        self.start_workspace_call(target, cx);
+        self.open_call_window(cx);
+    }
+
+    /// Запускает соединение с проверенной комнатой в рабочем потоке.
+    fn start_workspace_call(&mut self, target: &OpenWorkspaceCall, cx: &mut Context<Self>) {
+        let Some(device) = self.runtime.call_device() else {
+            return;
+        };
+        let address = target.address.clone();
+        let scope = address.route.scope;
+        let meet = target.meet;
+        let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
+        let (done_tx, mut done) = tokio::sync::oneshot::channel::<()>();
+        let (stop, stop_rx) = watch::channel(false);
+        let (frames_tx, mut frames) = watch::channel(None);
+        let (speakers_tx, mut speakers_rx) = watch::channel((false, false));
+        let speakers = speakers_rx.clone();
+        let (preview_tx, mut preview_rx) = watch::channel(None);
+        let local_frames = preview_rx.clone();
+        let (controls, mut commands) = mpsc::channel(8);
+        let (devices_tx, mut devices) = watch::channel((false, false));
+        let view_devices = devices.clone();
+        let runtime = self.runtime.clone();
+        let owner = address.route.owner.clone();
+        let generation = address.generation;
+        let view_frames = frames.clone();
+        let updates = cx.spawn(async move |weak, cx| {
+            let result = runtime.request(move |services| async move {
+                // Задача владеет grant до закрытия комнаты и переживает сворачивание окна.
+                tokio::spawn(async move {
+                    // Закрытие канала означает завершение всех действий, включая ранний выход.
+                    let _done = done_tx;
+                    let auth = services.auth;
+                    let messenger = services.messenger;
+                    if *stop_rx.borrow() { return; }
+                    let Ok(grant) = messenger.join_workspace_call(&services.sync, &owner, generation, scope, meet, device).await else {
+                        log::warn!("event=workspace_call_failed stage=join");
+                        return;
+                    };
+                    if !*stop_rx.borrow() {
+                        let credentials = grant.with_access(|url, token| (url.to_string(), zeroize::Zeroizing::new(token.to_owned())));
+                        let (connection, stopped) = finish_connect(
+                            livekit_media::connect(&credentials.0, &credentials.1), &stop_rx
+                        ).await;
+                        drop(credentials);
+                        if connection.is_err() { log::warn!("event=workspace_call_failed stage=rtc_connect"); }
+                        if let Ok((room, mut events)) = connection {
+                            if stopped {
+                                let _ = room.close().await;
+                            } else {
+                            log::info!("event=workspace_call_rtc_connected");
+                            'media: {
+                            // ADM нужен для воспроизведения и после выключения микрофона.
+                            let Ok(audio) = livekit::PlatformAudio::new() else {
+                                log::warn!("event=workspace_call_failed stage=audio");
+                                let _ = room.close().await;
+                                break 'media;
+                            };
+                            let mut microphone = match livekit_media::Microphone::publish(&room, &audio).await {
+                                Ok(microphone) => {
+                                    log::info!("event=workspace_call_audio_ready");
+                                    Some(microphone)
+                                },
+                                Err(_) => {
+                                    log::warn!("event=workspace_call_failed stage=microphone");
+                                    let _ = room.close().await;
+                                    break 'media;
+                                }
+                            };
+                            #[cfg(target_os = "macos")]
+                            let mut camera: Option<livekit_media::Camera> = None;
+                            devices_tx.send_replace((microphone.is_some(), false));
+                            let mut stop_rx = stop_rx;
+                            let mut streams = tokio::task::JoinSet::new();
+                            let mut selected_video = None;
+                            loop {
+                                tokio::select! {
+                                    _ = stop_rx.changed() => break,
+                                    command = commands.recv() => match command {
+                                        Some(DeviceAction::Microphone) => {
+                                            if let Some(active) = microphone.take() {
+                                                if active.close(&room, &audio).await.is_err() { break; }
+                                            } else {
+                                                match livekit_media::Microphone::publish(&room, &audio).await {
+                                                    Ok(active) => microphone = Some(active),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                            #[cfg(target_os = "macos")]
+                                            let video = camera.is_some();
+                                            #[cfg(not(target_os = "macos"))]
+                                            let video = false;
+                                            devices_tx.send_replace((microphone.is_some(), video));
+                                        }
+                                        Some(DeviceAction::Camera) => {
+                                            #[cfg(target_os = "macos")]
+                                            {
+                                                if let Some(active) = camera.take() {
+                                                    active.close(&room).await;
+                                                    preview_tx.send_replace(None);
+                                                } else {
+                                                    camera = livekit_media::Camera::publish(&room, preview_tx.clone()).await.ok();
+                                                }
+                                                devices_tx.send_replace((microphone.is_some(), camera.is_some()));
+                                            }
+                                        }
+                                        None => break,
+                                    },
+                                    event = events.recv() => match event {
+                                        Some(livekit::RoomEvent::ActiveSpeakersChanged { speakers }) => {
+                                            let local = room.local_participant().identity();
+                                            speakers_tx.send_replace((
+                                                speakers.iter().any(|speaker| speaker.identity() == local),
+                                                speakers.iter().any(|speaker| speaker.identity() != local),
+                                            ));
+                                        }
+                                        Some(livekit::RoomEvent::TrackSubscribed { track: livekit::prelude::RemoteTrack::Video(track), publication, .. }) => {
+                                            if selected_video.is_none() {
+                                                selected_video = Some(publication.sid());
+                                                let frames = frames_tx.clone();
+                                                streams.spawn(livekit_media::receive_video(track, frames));
+                                            }
+                                        }
+                                        Some(livekit::RoomEvent::TrackUnsubscribed { track: livekit::prelude::RemoteTrack::Video(_), publication, .. }) => {
+                                            if selected_video.as_ref() == Some(&publication.sid()) {
+                                                selected_video = None;
+                                                streams.abort_all();
+                                                while streams.join_next().await.is_some() {}
+                                                frames_tx.send_replace(None);
+                                            }
+                                        }
+                                    Some(livekit::RoomEvent::Disconnected { .. }) | None => {
+                                        log::info!("event=workspace_call_disconnected stage=rtc"); break;
+                                    },
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            streams.abort_all();
+                            #[cfg(target_os = "macos")]
+                            if let Some(camera) = camera { camera.close(&room).await; }
+                            if let Some(microphone) = microphone {
+                                let _ = microphone.close(&room, &audio).await;
+                            }
+                            let _ = room.close().await;
+                            drop(audio);
+                            }
+                            }
+                        }
+                    }
+                    let _ = messenger.leave_workspace_meet(&auth, grant).await;
+                });
+            }).await;
+            if result.is_ok() {
+                loop {
+                    tokio::select! {
+                        _ = &mut done => break,
+                        changed = speakers_rx.changed() => if changed.is_err() { break; },
+                        changed = preview_rx.changed() => if changed.is_err() { break; },
+                        changed = frames.changed() => if changed.is_err() { break; },
+                        changed = devices.changed() => if changed.is_err() { break; },
+                    }
+                    if weak.update(cx, |client, cx| {
+                        if let Some(call) = client.call.as_mut().filter(|call| call.attempt == attempt) {
+                            let local = call.local_frames.borrow().clone();
+                            let remote = call.frames.borrow().clone();
+                            for (shown, next) in [(&mut call.shown_local, local), (&mut call.shown_remote, remote)] {
+                                let same = match (shown.as_ref(), next.as_ref()) {
+                                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                                    (None, None) => true,
+                                    _ => false,
+                                };
+                                if !same {
+                                    if let Some(old) = std::mem::replace(shown, next) {
+                                        cx.defer(move |app| app.drop_image(old, None));
+                                    }
+                                }
+                            }
+                            if call.started.is_none() && call.devices.borrow().0 {
+                                call.started = Some(Instant::now());
+                            }
+                        }
+                        cx.notify();
+                    }).is_err() { return; }
+                }
+            }
+            let _ = weak.update(cx, |client, cx| {
+                if client.call.as_ref().is_some_and(|call| call.attempt == attempt) {
+                    if client.call.as_ref().is_some_and(|call| call.stopping) {
+                        let pending = client.call.take().and_then(|mut call| {
+                            call.release_images(cx);
+                            call.pending.take()
+                        });
+                        if let Some(target) = pending {
+                            client.request_workspace_call(&target, cx);
+                        }
+                    } else if let Some(call) = client.call.as_mut() {
+                        call.finished = true;
+                    }
+                    cx.notify();
+                }
+            });
+        });
+        let clock = cx.spawn(async move |weak, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                if weak
+                    .update(cx, |client, cx| {
+                        if client
+                            .call
+                            .as_ref()
+                            .is_some_and(|call| call.attempt == attempt)
+                        {
+                            cx.notify();
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false)
+                    == false
+                {
+                    break;
+                }
+            }
+        });
+        self.call = Some(CallView {
+            separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
+            shown_local: None,
+            shown_remote: None,
+            started: None,
+            _clock: clock,
+            window: None,
+            attempt,
+            finished: false,
+            stopping: false,
+            owner: address.route.owner,
+            generation,
+            meet,
+            stop,
+            speakers,
+            local_frames,
+            frames: view_frames,
+            controls,
+            devices: view_devices,
+            minimized: false,
+            pending: None,
+            _updates: updates,
+        });
+        cx.notify();
+    }
+}
+
+impl CallView {
+    /// Освобождает кадры, загруженные в графический кеш GPUI.
+    pub(super) fn release_images(&mut self, cx: &mut Context<Client>) {
+        for image in [self.shown_local.take(), self.shown_remote.take()]
+            .into_iter()
+            .flatten()
+        {
+            cx.defer(move |app| app.drop_image(image, None));
+        }
+    }
+
+    /// Останавливает комнату при смене входа и скрывает её из окна.
+    pub(super) fn stop_for_session_change(&mut self) -> bool {
+        if self.finished {
+            return true;
+        }
+        if !self.stopping {
+            self.stopping = true;
+            self.minimized = true;
+            self.pending = None;
+            self.stop.send_replace(true);
+        }
+        false
+    }
+
+    /// Проверяет, что окно всё ещё показывает тот же действующий вход.
+    pub(super) fn belongs_to(
+        &self,
+        session: &crate::gpui_client::contracts::AccountSession,
+    ) -> bool {
+        self.owner == session.owner && self.generation == session.generation
+    }
+
+    /// Рисует комнату поверх рабочей области.
+    pub(super) fn render(&self, _palette: Palette, cx: &mut Context<Client>, inline: bool) -> Div {
+        let attempt = self.attempt;
+        let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
+        let dark = Palette::for_mode(ThemeMode::Dark);
+        // Кнопки работают через тот же UI-кит, включая Tab, Enter и пробел.
+        let client = cx.entity().downgrade();
+        let action =
+            |id: &'static str, label: &'static str, primary: bool, operation: StatusAction| {
+                let client = client.clone();
+                let mut button = Button::new(id, label);
+                if primary {
+                    button.appearance = ButtonAppearance::Primary;
+                }
+                button
+                    .render(dark, None, move |_, app| {
+                        let _ = client.update(app, |client, cx| {
+                            let Some(call) =
+                                client.call.as_mut().filter(|call| call.attempt == attempt)
+                            else {
+                                return;
+                            };
+                            match operation {
+                                StatusAction::Close => {
+                                    let mut call = client.call.take().unwrap();
+                                    call.release_images(cx);
+                                }
+                                StatusAction::Replace => {
+                                    call.stopping = true;
+                                    call.stop.send_replace(true);
+                                }
+                                StatusAction::Cancel => {
+                                    call.pending = None;
+                                }
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .debug_selector(move || id.into())
+            };
+        let status = if self.finished {
+            Some((
+                locale.tr(if self.started.is_some() {
+                    "call.ended"
+                } else {
+                    "call.disconnected"
+                }),
+                div().child(action(
+                    "call-close",
+                    locale.tr("call.close"),
+                    true,
+                    StatusAction::Close,
+                )),
+            ))
+        } else if self.pending.is_some() {
+            Some((
+                locale.tr("call.replace"),
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(action(
+                        "call-cancel",
+                        locale.tr("call.cancel"),
+                        false,
+                        StatusAction::Cancel,
+                    ))
+                    .child(action(
+                        "call-replace",
+                        locale.tr("call.leave"),
+                        true,
+                        StatusAction::Replace,
+                    )),
+            ))
+        } else {
+            None
+        };
+        if let Some((message, actions)) = status {
+            return div()
+                .size_full()
+                .bg(rgb(0x202020))
+                .text_color(gpui::white())
+                .flex()
+                .flex_col()
+                .p_5()
+                .gap_5()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(20.))
+                        .child(locale.tr("call.messageTitle")),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(420.))
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_4()
+                                .child(div().text_center().text_size(px(16.)).child(message)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .px_2()
+                        .child(actions),
+                );
+        }
+        let (microphone, camera) = *self.devices.borrow();
+        let tile = |label: &str, active: bool, frame: Option<Arc<RenderImage>>, muted: bool| {
+            div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded_lg()
+                .bg(rgb(0x373737))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(frame.is_none(), |tile| {
+                    tile.child(
+                        Avatar::from_initials(
+                            label
+                                .chars()
+                                .next()
+                                .unwrap_or('?')
+                                .to_uppercase()
+                                .to_string(),
+                        )
+                        .render_at(
+                            dark,
+                            px(72.),
+                            gpui::Hsla::from(rgb(0x505050)),
+                        ),
+                    )
+                })
+                .children(frame.map(|frame| img(frame).absolute().size_full()))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom_2()
+                        .left_2()
+                        .bg(rgb(0x202020))
+                        .rounded_md()
+                        .px_2()
+                        .child(format!("{}{}", label, if muted { " · ×" } else { "" })),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .size_full()
+                        .rounded_lg()
+                        .border_2()
+                        .border_color(rgb(if active { 0x52c878 } else { 0x373737 })),
+                )
+        };
+        let elapsed = self.started.map(|start| start.elapsed().as_secs());
+        div()
+            .size_full()
+            .relative()
+            .bg(rgb(0x202020))
+            .text_color(rgb(0xffffff))
+            .flex()
+            .flex_col()
+            .p_5()
+            .gap_5()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .text_size(px(20.))
+                    .child(locale.tr("call.messageTitle"))
+                    .child(
+                        elapsed
+                            .map(|secs| {
+                                div().text_size(px(14.)).child(format!(
+                                    "{:02}:{:02}",
+                                    secs / 60,
+                                    secs % 60
+                                ))
+                            })
+                            .unwrap_or_else(|| {
+                                div().text_size(px(14.)).child(locale.tr("call.connecting"))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap_5()
+                    .child(tile(
+                        &locale.tr("call.local"),
+                        self.speakers.borrow().0,
+                        self.shown_local.clone(),
+                        !microphone,
+                    ))
+                    .child(tile(
+                        &locale.tr("call.remote"),
+                        self.speakers.borrow().1,
+                        self.shown_remote.clone(),
+                        false,
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(cfg!(target_os = "macos"), |view| {
+                        view.child(
+                            div()
+                                .id("call-camera")
+                                .w(px(72.))
+                                .h(px(52.))
+                                .rounded_md()
+                                .bg(rgb(if camera { 0x53695b } else { 0x373737 }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    (if camera {
+                                        Icon::CallCamera
+                                    } else {
+                                        Icon::CallCameraOff
+                                    })
+                                    .element(px(32.), gpui::white()),
+                                )
+                                .on_click(cx.listener(move |client, _, _, _| {
+                                    if let Some(call) =
+                                        client.call.as_ref().filter(|call| call.attempt == attempt)
+                                    {
+                                        let _ = call.controls.try_send(DeviceAction::Camera);
+                                    }
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("call-microphone")
+                            .w(px(72.))
+                            .h(px(52.))
+                            .rounded_md()
+                            .bg(rgb(if microphone { 0x373737 } else { 0x765050 }))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                (if microphone {
+                                    Icon::CallMicrophone
+                                } else {
+                                    Icon::CallMicrophoneOff
+                                })
+                                .element(px(32.), gpui::white()),
+                            )
+                            .on_click(cx.listener(move |client, _, _, _| {
+                                if let Some(call) =
+                                    client.call.as_ref().filter(|call| call.attempt == attempt)
+                                {
+                                    let _ = call.controls.try_send(DeviceAction::Microphone);
+                                }
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when(inline, |view| {
+                        view.child(
+                            div()
+                                .id("call-minimize")
+                                .child(locale.tr("call.minimize"))
+                                .on_click(cx.listener(move |client, _, _, cx| {
+                                    if let Some(call) =
+                                        client.call.as_mut().filter(|call| call.attempt == attempt)
+                                    {
+                                        call.minimized = true;
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("call-end")
+                            .w(px(72.))
+                            .h(px(52.))
+                            .rounded_md()
+                            .bg(rgb(0xf04c4c))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(Icon::CallHangup.element(px(32.), gpui::white()))
+                            .on_click(cx.listener(move |client, _, _, cx| {
+                                if let Some(call) =
+                                    client.call.as_mut().filter(|call| call.attempt == attempt)
+                                {
+                                    call.stopping = true;
+                                    call.pending = None;
+                                    call.stop.send_replace(true);
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+}
+
+#[cfg(all(test, feature = "gpui-test"))]
+mod tests {
+    //! Проверяет открытие, сворачивание и завершение отдельного окна звонка.
+
+    use super::*;
+    use crate::gpui_client::{
+        Options,
+        contracts::{AccountSession, AccountSnapshot, RuntimeEvent},
+        preferences::Preferences,
+        runtime::RuntimeClient,
+    };
+    use gpui::{TestAppContext, VisualTestContext};
+    use workspace_core::auth::SessionStatus;
+    use workspace_core::context::AccountId;
+
+    /// Проверяет отмену, пока подключение ещё ожидает ответа.
+    #[tokio::test]
+    async fn stop_during_connect_prevents_media_start() {
+        let (stop, receiver) = watch::channel(false);
+        let (connected, wait) = tokio::sync::oneshot::channel();
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            finish_connect(async move {
+                started.send(()).unwrap();
+                wait.await
+            }, &receiver).await
+        });
+        pending.await.unwrap();
+        stop.send_replace(true);
+        connected.send(()).unwrap();
+        let (connection, stopped) = task.await.unwrap();
+        assert!(connection.is_ok());
+        assert!(stopped);
+    }
+
+    /// Проверяет, что закрытие окна сохраняет комнату и позволяет открыть её снова.
+    #[gpui::test]
+    fn closing_call_window_keeps_room_until_end(cx: &mut TestAppContext) {
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| Preferences::install(profile.path(), app));
+        let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
+        let app_context = cx.clone();
+        let (client, main) =
+            cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+        main.update(|_, app| {
+            client.update(app, |client, cx| {
+                let (stop, _) = watch::channel(false);
+                let (_, speakers) = watch::channel((false, false));
+                let (_, local_frames) = watch::channel(None);
+                let (_, frames) = watch::channel(None);
+                let (_, devices) = watch::channel((true, false));
+                let (controls, _) = mpsc::channel(8);
+                let owner = OwnerContext {
+                    account_id: AccountId("test".into()),
+                    server: "https://workspace.test".into(),
+                    organization_id: "org".into(),
+                    project_id: "project".into(),
+                    user_id: "user".into(),
+                };
+                client
+                    .shell
+                    .handle_runtime(RuntimeEvent::Accounts(vec![AccountSnapshot {
+                        session: AccountSession {
+                            owner: owner.clone(),
+                            generation: SessionGeneration(1),
+                        },
+                        status: SessionStatus::Active,
+                        unread: None,
+                    }]));
+                client.call = Some(CallView {
+                    separate: true,
+                    shown_local: None,
+                    shown_remote: None,
+                    started: Some(Instant::now()),
+                    _clock: cx.spawn(async move |_, _| std::future::pending().await),
+                    window: None,
+                    attempt: 1,
+                    finished: false,
+                    stopping: false,
+                    owner,
+                    generation: SessionGeneration(1),
+                    meet: Uuid::from_u128(1),
+                    stop,
+                    speakers,
+                    local_frames,
+                    frames,
+                    controls,
+                    devices,
+                    minimized: false,
+                    pending: None,
+                    _updates: cx.spawn(async move |_, _| std::future::pending().await),
+                });
+                client.open_call_window(cx);
+            })
+        });
+        main.run_until_parked();
+        let handle = main.read(|app| client.read(app).call.as_ref().unwrap().window.unwrap());
+        assert_eq!(app_context.windows().len(), 2);
+        let mut call_ui = VisualTestContext::from_window(handle.into(), &app_context);
+        assert!(call_ui.simulate_close());
+        // Тестовая платформа возвращает решение обработчика, закрытие выполняем явно.
+        call_ui.update(|window, _| window.remove_window());
+        main.run_until_parked();
+        assert!(main.read(|app| client.read(app).call.as_ref().unwrap().minimized));
+        main.update(|_, app| client.update(app, |client, cx| client.open_call_window(cx)));
+        main.run_until_parked();
+        assert_eq!(app_context.windows().len(), 2);
+        let handle = main.read(|app| client.read(app).call.as_ref().unwrap().window.unwrap());
+        let mut call_ui = VisualTestContext::from_window(handle.into(), &app_context);
+        main.update(|_, app| {
+            client.update(app, |client, cx| {
+                let call = client.call.as_mut().unwrap();
+                call.started = None;
+                call.finished = true;
+                cx.notify();
+            })
+        });
+        main.run_until_parked();
+        let close = call_ui
+            .debug_bounds("call-close")
+            .expect("Кнопка закрытия ошибки видна");
+        call_ui.simulate_click(close.center(), gpui::Modifiers::none());
+        main.run_until_parked();
+        assert!(main.read(|app| client.read(app).call.is_none()));
+        assert_eq!(app_context.windows().len(), 1);
+        futures::executor::block_on(runtime.shutdown());
+    }
+}

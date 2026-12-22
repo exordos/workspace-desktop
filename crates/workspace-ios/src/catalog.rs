@@ -20,9 +20,9 @@ use crate::{
 #[derive(uniffi::Record, Debug, Clone, Eq, PartialEq)]
 pub struct MobileChatRow {
     pub peer_id: Option<String>, // UUID собеседника для подписки на фото.
-    pub chat_id: String,                 // UUID чата.
-    pub title: String,                   // Название чата из каталога.
-    pub preview: Option<String>,         // Видимый текст обычного сообщения, если он доступен.
+    pub chat_id: String,         // UUID чата.
+    pub title: String,           // Название чата из каталога.
+    pub preview: Option<String>, // Видимый текст обычного сообщения, если он доступен.
     pub last_message_at: Option<String>, // Момент UTC в RFC 3339, если время сообщения известно.
 }
 
@@ -157,7 +157,11 @@ fn project(
 fn chat_row(chat: &Chat) -> MobileChatRow {
     let preview = chat.metadata.preview.as_ref();
     MobileChatRow {
-        peer_id: chat.metadata.direct_peer_id.filter(|id| !id.is_nil()).map(|id| id.to_string()),
+        peer_id: chat
+            .metadata
+            .direct_peer_id
+            .filter(|id| !id.is_nil())
+            .map(|id| id.to_string()),
         chat_id: chat.id.to_string(),
         title: chat.name.clone(),
         preview: preview.and_then(preview_text),

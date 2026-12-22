@@ -477,6 +477,21 @@ impl MailClient {
         expected: StatusCode,
         body: Option<&B>,
     ) -> Result<Option<T>, MailError> {
+        self.write_response_with_reservation(owner, generation, method, path, expected, body, None)
+            .await
+    }
+
+    /// Снимает резерв только при явном отказе сервера на эту команду.
+    pub(super) async fn write_response_with_reservation<T: DeserializeOwned, B: Serialize>(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        method: Method,
+        path: &str,
+        expected: StatusCode,
+        body: Option<&B>,
+        reservation: Option<(&crate::storage::Storage, Uuid, Uuid)>,
+    ) -> Result<Option<T>, MailError> {
         let op_id = Uuid::new_v4();
         log::debug!(
             "event=mail_write_started op_id={op_id} account={} generation={} path={path}",
@@ -501,7 +516,21 @@ impl MailClient {
             }
             let outcome = async {
                 let response = request.send().await.map_err(|_| MailError::UnknownWrite)?;
-                match response.status() {
+                let status = response.status();
+                if matches!(
+                    status,
+                    StatusCode::UNAUTHORIZED
+                        | StatusCode::FORBIDDEN
+                        | StatusCode::BAD_REQUEST
+                        | StatusCode::UNPROCESSABLE_ENTITY
+                        | StatusCode::TOO_MANY_REQUESTS
+                ) && let Some((storage, mailbox, draft)) = reservation
+                {
+                    storage
+                        .finish_mail_send(owner, mailbox, draft)
+                        .map_err(|_| MailError::UnknownWrite)?;
+                }
+                match status {
                     StatusCode::NO_CONTENT if expected == StatusCode::NO_CONTENT => Ok(None),
                     status if status == expected => response
                         .json()

@@ -10,17 +10,36 @@ struct WorkspaceMessageActionTarget: Hashable, Sendable {
 struct WorkspaceMessageReactionEmoji: Identifiable, Equatable, Sendable {
     let id: String
     let glyph: String
-    let name: String
+    private let fallbackName: String
+
+    /// Сохраняет идентификатор и исходную подпись для поиска.
+    init(id: String, glyph: String, name: String) {
+        self.id = id
+        self.glyph = glyph
+        self.fallbackName = name
+    }
+
+    /// Переводит частые реакции при чтении, даже если меню открыли до смены языка.
+    var name: String {
+        switch id {
+        case "heart": workspaceLocalized("Heart")
+        case "thumbs_up": workspaceLocalized("Thumbs up")
+        case "grin": workspaceLocalized("Beaming face")
+        case "ok_hand": workspaceLocalized("OK hand")
+        case "cry": workspaceLocalized("Crying")
+        default: fallbackName
+        }
+    }
 }
 
 extension WorkspaceMessageReactionEmoji {
     /// Быстрые реакции идут в порядке и с символами из макета меню.
     static let quick: [Self] = [
-        .init(id: "heart", glyph: "❤️", name: String(localized: "Heart")),
-        .init(id: "thumbs_up", glyph: "👍", name: String(localized: "Thumbs up")),
-        .init(id: "grin", glyph: "😁", name: String(localized: "Beaming face")),
-        .init(id: "ok_hand", glyph: "👌", name: String(localized: "OK hand")),
-        .init(id: "cry", glyph: "😢", name: String(localized: "Crying"))
+        .init(id: "heart", glyph: "❤️", name: workspaceLocalized("Heart")),
+        .init(id: "thumbs_up", glyph: "👍", name: workspaceLocalized("Thumbs up")),
+        .init(id: "grin", glyph: "😁", name: workspaceLocalized("Beaming face")),
+        .init(id: "ok_hand", glyph: "👌", name: workspaceLocalized("OK hand")),
+        .init(id: "cry", glyph: "😢", name: workspaceLocalized("Crying"))
     ]
 
     /// Общий каталог содержит только поддерживаемые Core реакции.
@@ -57,9 +76,9 @@ struct WorkspaceMessageReaction: Identifiable, Equatable, Sendable {
 
     var accessibilityValue: String {
         if isOwn {
-            String(localized: "Reactions: \(count). You reacted.")
+            workspaceLocalized("Reactions: \(count). You reacted.")
         } else {
-            String(localized: "Reactions: \(count).")
+            workspaceLocalized("Reactions: \(count).")
         }
     }
 }
@@ -70,6 +89,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
         case reaction(emojiID: String, add: Bool)
         case edit
         case delete
+        case star(Bool)
         case copyLink
     }
 
@@ -87,6 +107,7 @@ struct WorkspaceMessageActions: Equatable, Sendable {
     let editableText: String?
     var canDelete = false
     var canCopyLink = false
+    var starred: Bool? = nil
 
     /// Определяет действие по подтверждённой реакции текущего пользователя.
     func toggle(_ emoji: WorkspaceMessageReactionEmoji) -> Request? {

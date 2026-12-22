@@ -4,6 +4,7 @@ import SwiftUI
 struct WorkspaceApp: App {
     var body: some Scene {
         WindowGroup {
+            Group {
             #if DEBUG
             if ProcessInfo.processInfo.arguments.contains("--design-system") {
                 designSystem
@@ -32,6 +33,8 @@ struct WorkspaceApp: App {
             #else
             WorkspaceSessionRoot()
             #endif
+            }
+            .modifier(WorkspaceCallPresentation())
         }
     }
 
@@ -131,9 +134,9 @@ struct WorkspaceAuthFlow: View {
         case .ready: .ready
         case .checking: .checking
         case .invalidAddress:
-            .invalidAddress(message: String(localized: "Enter a valid organization address."))
+            .invalidAddress(message: workspaceLocalized("Enter a valid organization address."))
         case .unavailable:
-            .unavailable(message: String(localized: "Check the address and try again.")) {
+            .unavailable(message: workspaceLocalized("Check the address and try again.")) {
                 coordinator.retryOrganization()
             }
         }
@@ -146,7 +149,7 @@ struct WorkspaceAuthFlow: View {
         case .invalidCredentials: .invalidCredentials
         case .noProjects: .noProjects
         case .unavailable:
-            .unavailable(message: String(localized: "Couldn’t sign in. Try again."))
+            .unavailable(message: workspaceLocalized("Couldn’t sign in. Try again."))
         }
     }
 }
@@ -157,6 +160,7 @@ struct WorkspaceSignedInContent: View {
     let chatSource: WorkspaceChatListSource
     let historySource: (WorkspaceHistoryRoute) -> WorkspaceHistorySource
     var mentionSource: WorkspaceMentionsSource?
+    var markedSource: WorkspaceMentionsSource?
     var draftsSource: WorkspaceDraftsSource?
     var folderSource: WorkspaceFolderChannelSource?
     var mailSource: WorkspaceMailSource?
@@ -272,6 +276,13 @@ private struct WorkspaceSignedInCatalog: View {
                         }
                     }
                 }
+                if content.markedSource != nil {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        NavigationLink(value: WorkspaceMarkedDestination()) {
+                            Label("Bookmarked messages", systemImage: "bookmark")
+                        }
+                    }
+                }
                 if content.mentionSource != nil {
                     ToolbarItem(placement: .topBarTrailing) {
                         NavigationLink(value: WorkspaceMentionsDestination()) {
@@ -283,6 +294,11 @@ private struct WorkspaceSignedInCatalog: View {
             .navigationDestination(for: WorkspaceDraftsDestination.self) { _ in
                 if let source = content.draftsSource {
                     WorkspaceDraftsScreen(scopeID: scopeID, source: source, folders: folders)
+                }
+            }
+            .navigationDestination(for: WorkspaceMarkedDestination.self) { _ in
+                if let source = content.markedSource {
+                    WorkspaceMentionsScreen(scopeID: scopeID, source: source, folders: folders, marked: true)
                 }
             }
             .navigationDestination(for: WorkspaceMentionsDestination.self) { _ in
@@ -360,7 +376,7 @@ struct LaunchProbe: View {
                     Text("SwiftUI → Rust · Без подключения к серверу")
                 }
             }
-            .navigationTitle("Workspace")
+            .workspaceNavigationTitle("Workspace")
             .navigationDestination(for: WorkspaceRoute.self) { route in
                 switch route {
                 case .serverCheck:
@@ -373,7 +389,7 @@ struct LaunchProbe: View {
                             Text("SwiftUI → Rust · Без подключения к серверу")
                         }
                     }
-                    .navigationTitle("Проверка адреса")
+                    .workspaceNavigationTitle("Проверка адреса")
                     .navigationBarTitleDisplayMode(.inline)
                     .task(id: route) { await navigation.checkServer(for: route) }
                     .onDisappear { navigation.stop(for: route) }
@@ -447,3 +463,70 @@ private extension WorkspaceAuthWorker {
     )
 }
 #endif
+
+/// Хранит язык текущего профиля для строк, создаваемых вне SwiftUI.
+final class WorkspaceLocalization: @unchecked Sendable {
+    static let shared = WorkspaceLocalization()
+    private let lock = NSLock()
+    private var language = ""
+
+    /// Меняет язык при открытии профиля или выборе языка.
+    func setLanguage(_ value: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        language = value
+    }
+
+    /// Возвращает локаль профиля или системную локаль.
+    var locale: Locale {
+        lock.lock()
+        defer { lock.unlock() }
+        return language.isEmpty ? .current : Locale(identifier: language)
+    }
+}
+
+/// Переводит строку с учётом языка текущего профиля.
+func workspaceLocalized(_ resource: LocalizedStringResource) -> String {
+    var resource = resource
+    resource.locale = WorkspaceLocalization.shared.locale
+    return String(localized: resource)
+}
+
+/// Передаёт переведённый заголовок в навигацию, включая системную кнопку назад.
+struct WorkspaceNavigationTitle: ViewModifier {
+    @Environment(\.locale) private var locale
+    let title: LocalizedStringResource
+
+    /// Обновляет заголовок при смене языка профиля.
+    func body(content: Content) -> some View {
+        var localizedTitle = title
+        localizedTitle.locale = locale
+        return content.navigationTitle(Text(verbatim: String(localized: localizedTitle)))
+    }
+}
+
+extension View {
+    /// Задаёт заголовок экрана с учётом языка профиля.
+    func workspaceNavigationTitle(_ title: LocalizedStringResource) -> some View {
+        modifier(WorkspaceNavigationTitle(title: title))
+    }
+}
+
+
+/// Показывает локальную подпись с языком текущего профиля.
+struct WorkspaceLocalizedText: View {
+    @Environment(\.locale) private var locale
+    let resource: LocalizedStringResource
+
+    /// Сохраняет ключ до момента отображения.
+    init(_ resource: LocalizedStringResource) {
+        self.resource = resource
+    }
+
+    /// Разрешает перевод заново при изменении языка.
+    var body: some View {
+        var resource = resource
+        resource.locale = locale
+        return Text(verbatim: String(localized: resource))
+    }
+}
