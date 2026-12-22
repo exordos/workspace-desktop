@@ -159,11 +159,9 @@ struct WorkspaceHistorySubscription: Sendable {
 
     var pollAvailable: (@Sendable () -> Bool)? = nil
     var sendPoll: (@Sendable (String, [String]) async throws -> String)? = nil
+    var listWorkspaceCalls: (@Sendable () async throws -> [String])? = nil
     var createWorkspaceCall: (@Sendable (String) async throws -> String)? = nil
     var joinWorkspaceCall: (@Sendable (String) async throws -> MobileWorkspaceCall)? = nil
-    var videoCallIDs: (@Sendable () async throws -> [String])? = nil
-    var joinVideoCall: (@Sendable (String) async throws -> String)? = nil
-    var startVideoCall: (@Sendable () async throws -> String)? = nil
     var requestKey: @Sendable (String) async throws -> Void = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var keyCapabilities: @Sendable (String) async throws -> (Bool, Bool) = { _ in throw WorkspaceMessageActionFailure.unavailable }
     var respondKey: @Sendable (String, Bool) async throws -> Void = { _, _ in throw WorkspaceMessageActionFailure.unavailable }
@@ -340,28 +338,16 @@ final class WorkspaceHistoryModel {
     @ObservationIgnored private var editUpdatedAt: String?
 
     /// Начинает с загрузки для указанного чата.
-    /// Открывает только приглашение, заново проверенное ядром.
-    func joinVideoCall(_ id: String) async throws -> URL {
-        guard supportsVideoCall, let join = subscription?.joinVideoCall,
-              let url = URL(string: try await join(id)), url.scheme == "https"
-        else { throw WorkspaceMessageActionFailure.unavailable }
-        return url
-    }
-
-    private(set) var videoCallIDs: Set<String> = []
-
-    /// Проверяет видимые приглашения по настройкам текущего входа.
-    func refreshVideoCalls() async {
-        guard supportsVideoCall, let observation = currentObservation,
-              let load = subscription?.videoCallIDs else { return }
-        let ids = try? await load()
-        guard !Task.isCancelled, accepts(observation) else { return }
-        videoCallIDs = Set(ids ?? [])
-    }
-
     var supportsWorkspaceCall: Bool {
-        guard case .topic = route.conversation else { return false }
-        return status == .ready && subscription?.createWorkspaceCall != nil && !protectedAvailable
+        return status == .ready && subscription?.createWorkspaceCall != nil
+    }
+
+    /// Загружает доступные встречи открытого разговора.
+    func listWorkspaceCalls() async throws -> [String] {
+        guard status == .ready, let list = subscription?.listWorkspaceCalls else {
+            throw WorkspaceMessageActionFailure.unavailable
+        }
+        return try await list()
     }
 
     /// Создаёт встречу и входит в подтверждённую комнату.
@@ -376,20 +362,6 @@ final class WorkspaceHistoryModel {
     func joinWorkspaceCall(_ id: String) async throws -> MobileWorkspaceCall {
         guard let join = subscription?.joinWorkspaceCall else { throw WorkspaceMessageActionFailure.unavailable }
         return try await join(id)
-    }
-
-    var supportsVideoCall: Bool {
-        guard case .direct = route.conversation else { return false }
-        return status == .ready && subscription?.startVideoCall != nil && !protectedAvailable
-    }
-
-    /// Отправляет приглашение для открытой лички.
-    func startVideoCall() async throws -> URL {
-        guard supportsVideoCall,
-              let start = subscription?.startVideoCall,
-              let url = URL(string: try await start()), url.scheme == "https"
-        else { throw WorkspaceMessageActionFailure.unavailable }
-        return url
     }
 
     init(route: WorkspaceHistoryRoute, source: WorkspaceHistorySource) {
@@ -427,7 +399,6 @@ final class WorkspaceHistoryModel {
         status = .loading
         older = .end
         rows = []
-        videoCallIDs = []
         composer.updateAvailability(.checking)
         composer.bindDraftSource(nil)
         attachment?.updateAvailability(false)

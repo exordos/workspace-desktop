@@ -48,11 +48,9 @@ extension WorkspaceHistorySource {
                 sendPoll: { question, options in
                     return try await history.sendPoll(question: question, options: options)
                 },
+                listWorkspaceCalls: { try await history.listWorkspaceCalls() },
                 createWorkspaceCall: { try await history.createWorkspaceCall(id: $0) },
                 joinWorkspaceCall: { try await history.joinWorkspaceCall(id: $0) },
-                videoCallIDs: { try await history.videoCallIds() },
-                joinVideoCall: { try await history.joinVideoCall(messageId: $0) },
-                startVideoCall: { try await history.startVideoCall() },
                 requestKey: { try await history.requestKey(messageId: $0) },
                 keyCapabilities: {
                     let capabilities = try await history.keyRequestCapabilities(messageId: $0)

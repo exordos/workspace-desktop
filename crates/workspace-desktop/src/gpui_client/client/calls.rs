@@ -96,9 +96,7 @@ impl Client {
             return;
         };
         let address = target.address.clone();
-        let Some(topic) = address.route.scope.topic_id else {
-            return;
-        };
+        let scope = address.route.scope;
         let meet = target.meet;
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let (done_tx, mut done) = tokio::sync::oneshot::channel::<()>();
@@ -119,10 +117,8 @@ impl Client {
                     let _done = done_tx;
                     let auth = services.auth;
                     let messenger = services.messenger;
-                    let valid = messenger.get_workspace_meet(&auth, &owner, generation, meet).await
-                        .ok().flatten().is_some_and(|card| card.uuid == meet && card.topic_uuid == topic);
-                    if !valid || *stop_rx.borrow() { return; }
-                    let Ok(grant) = messenger.join_workspace_meet(&auth, &owner, generation, meet, device).await else { return; };
+                    if *stop_rx.borrow() { return; }
+                    let Ok(grant) = messenger.join_workspace_call(&services.sync, &owner, generation, scope, meet, device).await else { return; };
                     if !*stop_rx.borrow() {
                         let credentials = grant.with_access(|url, token| (url.to_string(), zeroize::Zeroizing::new(token.to_owned())));
                         let connection = livekit_media::connect(&credentials.0, &credentials.1).await;

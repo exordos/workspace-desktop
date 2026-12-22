@@ -107,7 +107,6 @@ pub(super) struct Api {
     lookup_failure: AtomicBool, // Возвращает временный сбой в GET сообщения.
     lookup_gate: Mutex<Option<LookupGate>>, // Пауза после получения одного точного снимка.
     history: Mutex<Vec<Value>>, // Строки, которые сервер возвращает в актуальной истории B.
-    meet_url: Mutex<Option<String>>, // Публичная настройка Jitsi локального сервера.
     own_reaction: Mutex<Option<Value>>, // Единственная реакция в тесте переключения.
 }
 
@@ -149,7 +148,7 @@ impl Api {
             assert_eq!(method, "GET");
             (
                 "200 OK",
-                json!({"meet_url": *self.meet_url.lock().unwrap()}),
+                json!({}),
             )
         } else if path.ends_with("/epoch/") {
             (
@@ -1230,7 +1229,6 @@ impl Test {
             lookup_failure: AtomicBool::new(false),
             lookup_gate: Mutex::default(),
             history: Mutex::new(Vec::new()),
-            meet_url: Mutex::new(None),
             own_reaction: Mutex::new(None),
         });
         let (address, server) = serve(Arc::new(HistoryApi {
@@ -1866,211 +1864,6 @@ async fn encrypted_send_preserves_envelope_and_fails_closed_when_key_changes() {
     let (stale, ()) = tokio::join!(edit, local_update);
     assert!(matches!(stale, Err(EncryptedMessageError::StaleEdit)));
     test.no_post(Duration::from_millis(100)).await;
-}
-
-/// Приглашение в Jitsi открывается только после доставки того же защищённого конверта.
-#[tokio::test]
-async fn encrypted_call_releases_link_only_after_exact_delivery() {
-    let mut test = Test::new().await;
-    let (keys, activation) = test.enable_encryption();
-    let (storage, sync) = test.open();
-    let generation = test.session().generation;
-    for bad in [
-        None,
-        Some("http://meet.test"),
-        Some("https://user@meet.test"),
-        Some("https://meet.test/room"),
-        Some("https://meet.test/?parameter=true"),
-    ] {
-        *test.api.meet_url.lock().unwrap() = bad.map(str::to_owned);
-        assert!(
-            test.source
-                .jitsi_settings(&sync, &test.b, generation)
-                .await
-                .is_err()
-        );
-    }
-    *test.api.meet_url.lock().unwrap() = Some("https://meet.test".into());
-    let settings = test
-        .source
-        .jitsi_settings(&sync, &test.b, generation)
-        .await
-        .unwrap();
-    assert!(
-        settings
-            .recognize_invitation("https://meet.test.evil.test/room")
-            .is_none()
-    );
-    assert!(
-        settings
-            .recognize_invitation("https://meet.test/path/room")
-            .is_none()
-    );
-    assert!(
-        settings
-            .recognize_invitation("https://meet.test/room?jwt=private")
-            .is_none()
-    );
-    assert!(
-        settings
-            .recognize_invitation("https://meet.jit.si/room")
-            .is_some()
-    );
-    assert!(
-        test.source
-            .prepare_encrypted_call(&sync, &activation, SCOPE, TOPIC)
-            .await
-            .is_err()
-    );
-    assert!(storage.pending_sends(&test.b).unwrap().is_empty());
-    keys.save_key(
-        &activation,
-        CHAT,
-        CURRENT_KEY,
-        &GroupKey::from_bytes([82; 32]),
-    )
-    .unwrap();
-    let pending = test
-        .source
-        .prepare_encrypted_call(&sync, &activation, SCOPE, TOPIC)
-        .await
-        .unwrap();
-    let snapshot = storage.pending_sends(&test.b).unwrap().pop().unwrap();
-    assert_eq!(pending.message_id(), snapshot.public_id);
-    let PreparedSendBody::Encrypted {
-        key_id, ciphertext, ..
-    } = &snapshot.body
-    else {
-        panic!("приглашение должно остаться конвертом");
-    };
-    assert_eq!(*key_id, CURRENT_KEY);
-    let opened = keys
-        .accept(
-            keys.prepare(&activation, CHAT, *key_id)
-                .unwrap()
-                .decrypt(ciphertext),
-        )
-        .unwrap();
-    let url = opened.with_body(str::to_owned).unwrap();
-    assert!(url.starts_with("https://meet.test/workspace-"));
-    assert!(url.contains(&format!("-{CHAT}-{TOPIC}-")));
-    assert_eq!(settings.recognize_invitation(&url).unwrap().as_str(), url);
-    let db = std::fs::read(test.directory.path().join("outbox.sqlite3")).unwrap();
-    assert!(!db.windows(url.len()).any(|bytes| bytes == url.as_bytes()));
-
-    let (stop, runtime) = test.run(sync.clone());
-    test.api.ready.send_replace(true);
-    let post = test.post(&snapshot).await;
-    assert!(!post.body.to_string().contains("meet.test"));
-    assert_eq!(post.body["payload"]["content"], json!(ciphertext));
-    let waiting = test.source.wait_for_call_invitation(&sync, pending);
-    tokio::pin!(waiting);
-    assert!(
-        timeout(Duration::from_millis(50), &mut waiting)
-            .await
-            .is_err()
-    );
-    let remote = delivered(&snapshot);
-    post.reply
-        .send(Some(("201 Created", remote.clone())))
-        .unwrap();
-    let confirmed = timeout(Duration::from_secs(3), waiting)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        confirmed.with_url(str::to_owned).as_deref(),
-        Some(url.as_str())
-    );
-    test.api
-        .lookups
-        .lock()
-        .unwrap()
-        .insert(snapshot.public_id, remote);
-    let expected = test
-        .source
-        .load_quote_original(&sync, &test.b, generation, SCOPE, snapshot.public_id)
-        .await
-        .unwrap();
-    let join = test
-        .source
-        .confirm_jitsi_join(&sync, &activation, SCOPE, &expected)
-        .await
-        .unwrap();
-    assert_eq!(join.with_url(str::to_owned).as_deref(), Some(url.as_str()));
-    let mut stale = expected.clone();
-    stale.metadata.updated_at = HistoryTime::parse("2026-01-01T10:00:00Z");
-    assert!(
-        test.source
-            .confirm_jitsi_join(&sync, &activation, SCOPE, &stale)
-            .await
-            .is_err()
-    );
-    assert!(
-        test.source
-            .confirm_jitsi_join(
-                &sync,
-                &activation,
-                HistoryScope {
-                    stream_id: CHAT,
-                    topic_id: Some(OTHER_TOPIC),
-                },
-                &expected
-            )
-            .await
-            .is_err()
-    );
-
-    keys.remove_key(&activation, CHAT, CURRENT_KEY).unwrap();
-    assert!(
-        confirmed
-            .with_url(|_| panic!("отозванную ссылку нельзя открыть"))
-            .is_none()
-    );
-    assert!(
-        join.with_url(|_| panic!("без исходного ключа вход невозможен"))
-            .is_none()
-    );
-    keys.save_key(
-        &activation,
-        CHAT,
-        CURRENT_KEY,
-        &GroupKey::from_bytes([82; 32]),
-    )
-    .unwrap();
-    let join = test
-        .source
-        .confirm_jitsi_join(&sync, &activation, SCOPE, &expected)
-        .await
-        .unwrap();
-    sync.apply(
-        &test.b,
-        generation,
-        "messenger",
-        Event::HistoryChanged {
-            cursor: Cursor {
-                epoch_generation: "test".into(),
-                epoch_version: 2,
-            },
-            change: HistoryChange::RemoveTopic(MessagePlacement {
-                stream_id: CHAT.to_string(),
-                topic_id: TOPIC.to_string(),
-            }),
-        },
-    )
-    .unwrap();
-    assert!(
-        join.with_url(|_| panic!("с той же сессией отозванная тема не открывается"))
-            .is_none()
-    );
-    assert!(
-        test.source
-            .confirm_jitsi_join(&sync, &activation, SCOPE, &expected)
-            .await
-            .is_err()
-    );
-    stop.send(()).unwrap();
-    runtime.await.unwrap();
 }
 
 /// После перезапуска закрывает повтор по подтверждению, пришедшему до готовности сокета.

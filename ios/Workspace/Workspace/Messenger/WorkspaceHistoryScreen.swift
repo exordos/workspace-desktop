@@ -86,15 +86,11 @@ private struct WorkspaceHistoryContent: View {
     @State private var batchDelete: [WorkspaceMessageActions.Request] = []
     @State private var deletingSelection = false
     @State private var selectionFailed = false
+    @State private var showingWorkspaceCalls = false
+    @State private var workspaceCalls: [String] = []
+    @State private var workspaceCallsFailed = false
+    @State private var workspaceCallsLoading = false
     @State private var workspaceAttempt = UUID().uuidString
-    @State private var incomingCallID: String?
-    @State private var acceptedCallID: String?
-    @State private var callURL: URL?
-    @State private var callPending = false
-    @State private var callFailed = false
-    @State private var callPermissionDenied = false
-    @State private var callJoined = false
-    @State private var confirmCall = false
     @State private var appeared = false
     @State private var clipboardActive = false
     @State private var clipboardEpoch = UUID()
@@ -234,7 +230,6 @@ private struct WorkspaceHistoryContent: View {
             requestingMention = false
         }
         .task(id: command) { await runCommand() }
-        .task(id: model.rows.map { $0.id + $0.body }) { await model.refreshVideoCalls() }
         .task(id: model.protectedAvailable) {
             if model.protectedAvailable { await model.loadProtectedInfo() }
         }
@@ -248,6 +243,12 @@ private struct WorkspaceHistoryContent: View {
         .toolbar {
             if model.supportsWorkspaceCall {
                 ToolbarItem(placement: .primaryAction) {
+                    Button { showingWorkspaceCalls = true } label: {
+                        Label("Join call", systemImage: "phone")
+                    }
+                    .disabled(!activeTab)
+                }
+                ToolbarItem(placement: .primaryAction) {
                     Button {
                         let id = workspaceAttempt
                         Task {
@@ -259,12 +260,6 @@ private struct WorkspaceHistoryContent: View {
                         }
                     } label: { Label("Call", systemImage: "video") }
                     .disabled(!activeTab)
-                }
-            }
-            if model.supportsVideoCall {
-                ToolbarItem(placement: .primaryAction) {
-                    Button { confirmCall = true } label: { Label("Video call", systemImage: "video") }
-                        .disabled(callPending || !activeTab)
                 }
             }
             if model.protectedAvailable {
@@ -299,102 +294,54 @@ private struct WorkspaceHistoryContent: View {
     /// Подключает подтверждения и конференцию к тому же окну истории.
     private var timelineWithCalls: some View {
         timelineWithPresentations
-        .confirmationDialog("Video call", isPresented: $confirmCall) {
-            Button("Start video call") {
-                guard !callPending else { return }
-                callPending = true
-                Task { @MainActor in
-                    defer { callPending = false }
-                    do {
-                        guard await WorkspaceCallPermissions.request() else {
-                            callPermissionDenied = true
-                            return
-                        }
-                        guard appeared, activeTab else { return }
-                        let url = try await model.startVideoCall()
-                        guard appeared, activeTab else { return }
-                        callURL = url
-                    } catch {
-                        if appeared { callFailed = true }
-                    }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .alert("Couldn’t start the call. Try again.", isPresented: $callFailed) {
-            Button("OK", role: .cancel) {}
-        }
-        .alert("Camera and microphone access required", isPresented: $callPermissionDenied) {
-            Button("Settings") {
-                if let url = URL(string: UIApplication.openSettingsURLString) {
-                    UIApplication.shared.open(url)
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        }
-        .sheet(isPresented: Binding(
-            get: { incomingCallID != nil },
-            set: { if !$0 { incomingCallID = nil } }
-        ), onDismiss: {
-            if let id = acceptedCallID {
-                acceptedCallID = nil
-                joinCall(id)
-            }
-        }) {
-            VStack(spacing: 20) {
-                WorkspaceCatalogAvatar(
-                    title: topicTitle,
-                    userID: model.rows.first(where: { $0.id == incomingCallID })?.authorID
-                )
-                .frame(width: 80, height: 80)
-                Text(verbatim: topicTitle).font(.title2.weight(.semibold))
-                Text("Incoming video call").foregroundStyle(.secondary)
-                HStack(spacing: 24) {
-                    Button(role: .destructive) { incomingCallID = nil } label: {
-                        Label("Decline", systemImage: "phone.down.fill")
-                    }
-                    .buttonStyle(.bordered)
-                    Button {
-                        acceptedCallID = incomingCallID
-                        incomingCallID = nil
-                    } label: {
-                        Label("Accept", systemImage: "video.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                }
-            }
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .presentationDetents([.medium])
-            .presentationDragIndicator(.visible)
-            .presentationBackground(Color(red: 0.13, green: 0.13, blue: 0.15))
-        }
-        .fullScreenCover(isPresented: Binding(
-            get: { callURL != nil }, set: { if !$0 { callJoined = false; callURL = nil } }
-        )) {
-            if let url = callURL {
-                WorkspaceJitsiCall(
-                    url: url, onJoined: { callJoined = true }, onEnded: {
-                        callJoined = false
-                        callURL = nil
-                    }, onFailure: {
-                        callJoined = false
-                        callURL = nil
-                        callFailed = true
-                    }
-                )
-                .ignoresSafeArea()
-                .overlay(alignment: .top) {
-                    if !callJoined { ProgressView().padding() }
-                }
-            }
+    }
+
+    /// Загружает список встреч для открытого разговора.
+    @MainActor private func loadWorkspaceCalls() async {
+        workspaceCallsLoading = true
+        workspaceCallsFailed = false
+        defer { workspaceCallsLoading = false }
+        do {
+            let calls = try await model.listWorkspaceCalls()
+            guard !Task.isCancelled else { return }
+            workspaceCalls = calls
+        } catch {
+            if !Task.isCancelled { workspaceCallsFailed = true }
         }
     }
 
     /// Показывает листы истории поверх настроенной области сообщений.
     private var timelineWithSheets: some View {
         timelineWithCalls
+        .sheet(isPresented: $showingWorkspaceCalls) {
+            NavigationStack {
+                List {
+                    if workspaceCallsLoading {
+                        ProgressView()
+                    } else if workspaceCallsFailed {
+                        Button("Retry") { Task { await loadWorkspaceCalls() } }
+                    } else if workspaceCalls.isEmpty {
+                        Text("No results").foregroundStyle(.secondary)
+                    } else {
+                        ForEach(workspaceCalls, id: \.self) { id in
+                            Button {
+                                showingWorkspaceCalls = false
+                                Task {
+                                    await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                        try await model.joinWorkspaceCall(id)
+                                    }
+                                }
+                            } label: {
+                                Label(String(id.prefix(8)), systemImage: "phone")
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("Join call")
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Cancel") { showingWorkspaceCalls = false } } }
+            }
+            .task { await loadWorkspaceCalls() }
+        }
         .sheet(isPresented: $showingProtectedKeys) {
             WorkspaceProtectedKeysScreen(model: model)
         }
@@ -545,26 +492,6 @@ private struct WorkspaceHistoryContent: View {
         Button("Cancel", role: .cancel) {}
     }
 
-    /// Входит в комнату из строки после проверки Core.
-    private func joinCall(_ id: String) {
-        guard !callPending else { return }
-        callPending = true
-        Task { @MainActor in
-            defer { callPending = false }
-            do {
-                guard await WorkspaceCallPermissions.request() else {
-                    callPermissionDenied = true
-                    return
-                }
-                guard appeared, activeTab else { return }
-                let url = try await model.joinVideoCall(id)
-                if appeared && activeTab { callURL = url }
-            } catch {
-                if appeared { callFailed = true }
-            }
-        }
-    }
-
     /// Выполняет действие с ключом только на активном экране.
     private func performKeyAction(_ row: WorkspaceHistoryRow) {
         guard appeared, activeTab, scenePhase == .active else { return }
@@ -639,10 +566,9 @@ private struct WorkspaceHistoryContent: View {
                             Task {
                                 await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
                             }
-                        } else if row.direction == .outgoing { joinCall(row.id) }
-                        else { incomingCallID = row.id }
+                        }
                     },
-                    videoCallIDs: model.videoCallIDs.union(model.rows.filter { $0.callID != nil }.map(\.id)),
+                    videoCallIDs: Set(model.rows.filter { $0.callID != nil }.map(\.id)),
                     canReply: model.canReply(to:),
                     reply: { row in
                         guard appeared, activeTab, scenePhase == .active else { return }
@@ -1590,7 +1516,12 @@ private struct WorkspaceHistoryBubble: View {
                     WorkspaceStickerImage(id: id, source: stickerSource)
                         .frame(width: 150, height: 150)
                 } else if !text.isEmpty || (row.receivedAttachments.isEmpty && row.callID == nil) {
-                    Text(verbatim: text)
+                    Text(workspaceMessageText(text))
+                        .environment(\.openURL, OpenURLAction { url in
+                            guard url.scheme?.lowercased() == "https", url.host != nil else { return .discarded }
+                            UIApplication.shared.open(url)
+                            return .handled
+                        })
                         .font(WorkspaceType.messageBody)
                         .foregroundStyle(WorkspaceColors.primaryText)
                 }
@@ -2356,4 +2287,18 @@ private struct WorkspacePollView: View {
             failed = false
         } catch { failed = true }
     }
+}
+
+/// Делает HTTPS-ссылки сообщения доступными системному браузеру.
+private func workspaceMessageText(_ text: String) -> AttributedString {
+    var result = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+    let plain = String(result.characters)
+    guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
+    for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
+        guard let url = match.url, url.scheme?.lowercased() == "https",
+              let range = Range(match.range, in: plain),
+              let target = result.range(of: String(plain[range])) else { continue }
+        result[target].link = url
+    }
+    return result
 }

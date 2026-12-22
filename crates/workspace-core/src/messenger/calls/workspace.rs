@@ -11,6 +11,8 @@ use crate::{
     auth::{Auth, AuthError, Service},
     context::{OwnerContext, SessionGeneration},
     runtime::SourceError,
+    storage::HistoryScope,
+    sync::Sync,
 };
 
 use super::super::MessengerSource;
@@ -91,6 +93,95 @@ pub(in crate::messenger) fn start_workspace_join(
 }
 
 impl MessengerSource {
+    /// Разрешает тему звонка в доступном стриме, включая тему лички по умолчанию.
+    pub async fn resolve_workspace_call_topic(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+    ) -> Result<Uuid, WorkspaceCallError> {
+        if scope.stream_id.is_nil() || scope.topic_id.is_some_and(|id| id.is_nil()) {
+            return Err(WorkspaceCallError::InvalidReference);
+        }
+        let auth = sync.auth();
+        let token = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let result = self
+            .rest
+            .resolve_workspace_call_topic(owner, &token, scope)
+            .await;
+        auth.with_active_generation(owner, generation, || ())?;
+        result
+    }
+
+    /// Создаёт встречу в проверенной теме. Карточкой владеет Calls API.
+    pub async fn create_workspace_call(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        meet: Uuid,
+    ) -> Result<WorkspaceMeet, WorkspaceCallError> {
+        let topic = self
+            .resolve_workspace_call_topic(sync, owner, generation, scope)
+            .await?;
+        self.create_workspace_meet(sync.auth(), owner, generation, topic, meet)
+            .await
+    }
+
+    /// Загружает встречу только для проверенной темы и проекта.
+    pub async fn get_workspace_call(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        meet: Uuid,
+    ) -> Result<Option<WorkspaceMeet>, WorkspaceCallError> {
+        let topic = self
+            .resolve_workspace_call_topic(sync, owner, generation, scope)
+            .await?;
+        Ok(self
+            .get_workspace_meet(sync.auth(), owner, generation, meet)
+            .await?
+            .filter(|row| row.topic_uuid == topic))
+    }
+
+    /// Входит во встречу после сверки её темы с открытым разговором.
+    pub async fn join_workspace_call(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+        meet: Uuid,
+        device: Uuid,
+    ) -> Result<WorkspaceCallGrant, WorkspaceCallError> {
+        self.get_workspace_call(sync, owner, generation, scope, meet)
+            .await?
+            .ok_or(WorkspaceCallError::Rejected)?;
+        self.join_workspace_meet(sync.auth(), owner, generation, meet, device)
+            .await
+    }
+
+    /// Читает встречи проверенной темы для защищённого разговора без карточки.
+    pub async fn list_workspace_calls(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        scope: HistoryScope,
+    ) -> Result<Vec<WorkspaceMeet>, WorkspaceCallError> {
+        let topic = self
+            .resolve_workspace_call_topic(sync, owner, generation, scope)
+            .await?;
+        self.workspace_topic_meets(sync.auth(), owner, generation, topic)
+            .await
+    }
+
     /// Загружает встречи выбранной темы.
     pub async fn workspace_topic_meets(
         &self,

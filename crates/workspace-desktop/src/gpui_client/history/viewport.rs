@@ -16,7 +16,6 @@ use gpui::{
 use uuid::Uuid;
 use workspace_core::{
     messenger::{
-        calls::JitsiSettings,
         encryption::ProtectedMessage,
         message_actions::PollVote,
         references::{MediaReference, WorkspaceReferenceTarget, media_references},
@@ -31,7 +30,6 @@ use workspace_core::{
 use super::{
     Conversation, ReadingAnchor,
     attachments::{AttachmentKey, Cards, FILE_CARD_WIDTH, ProtectedAttachment, quote_image_key},
-    calls::join_card,
     encryption::{EncryptedPresentation, HistoryEncryption},
     fragments::{FragmentRuntime, FragmentViews},
     inline_references::{
@@ -184,9 +182,7 @@ pub(super) struct HistoryControls {
     pub quotes: HashMap<QuoteSlot, QuotePresentation>, // Отдельный доступ к разрешённым оригиналам.
     pub fragments: Option<FragmentRuntime>, // Рабочая сессия для спойлеров обычного Markdown.
     pub mention_names: MentionNames,        // Уже известные имена старых упоминаний с одним UUID.
-    pub jitsi: Option<Arc<JitsiSettings>>, // Проверенный сервер конференций для карточек этой истории.
-    pub jitsi_location: Option<String>, // Подпись темы, канала или собеседника в карточке звонка.
-    pub locale: Language,               // Язык подписей открытой истории.
+    pub locale: Language,                   // Язык подписей открытой истории.
 }
 
 impl Row {
@@ -269,18 +265,9 @@ impl Row {
     }
 }
 
-/// Проверяет карточку звонка, у которой нет колонки аватара.
-fn call_invitation(row: &Row, controls: &HistoryControls) -> Option<String> {
-    (row.encrypted.is_none() && row.service.is_none())
-        .then(|| {
-            controls
-                .jitsi
-                .as_ref()
-                .and_then(|settings| settings.recognize_invitation(&row.body.text))
-                .or_else(|| JitsiSettings::recognize_public_invitation(&row.body.text))
-                .map(|link| link.as_str().to_owned())
-        })
-        .flatten()
+/// Старые ссылки отображаются обычным текстом со ссылкой.
+fn call_invitation(_row: &Row, _controls: &HistoryControls) -> Option<String> {
+    None
 }
 
 /// Что должен показать список после принятия снимка.
@@ -2252,23 +2239,8 @@ fn message_row(
     let metadata = (!has_reaction_chips)
         .then(|| bubble.metadata_size(bubble_palette, window))
         .flatten();
-    let call_link = call_invitation(row, controls);
-    let is_call_bubble = call_link.is_some();
-    let protected_call = match &row.encrypted {
-        Some(EncryptedPresentation::Ready(access))
-            if access.with_body(|markdown| {
-                controls
-                    .jitsi
-                    .as_deref()
-                    .and_then(|settings| settings.recognize_invitation(markdown))
-                    .or_else(|| JitsiSettings::recognize_public_invitation(markdown))
-                    .is_some()
-            }) == Some(true) =>
-        {
-            Some(access)
-        }
-        _ => None,
-    };
+    let is_call_bubble = false;
+    let protected_call: Option<&Arc<ProtectedMessage>> = None;
     let confirmed = controls.reply.as_ref().filter(|_| confirmed_message);
     let reply = confirmed.filter(|_| row.encrypted.is_none() && !row.body.text.trim().is_empty());
     let protected_album = match &row.encrypted {
@@ -2730,7 +2702,7 @@ fn message_row(
             &card_bubble,
             controls.locale.tr("call.messageTitle").into(),
             |_| div(),
-            controls.jitsi_location.clone(),
+            None,
             None,
             message_selected,
         );
@@ -2757,63 +2729,6 @@ fn message_row(
             card.into_any_element()
         };
         align_call_bubble(row.own, card)
-    } else if let Some(access) = protected_call {
-        let join = join_card(
-            id,
-            access,
-            controls.jitsi.as_deref(),
-            controls.conversation.as_ref(),
-            bubble_palette,
-            controls.locale,
-            row.confirmed(),
-        );
-        let card_bubble = MessageBubble {
-            author: bubble.author.clone(),
-            body: bubble.body.clone(),
-            time: (!special_reaction_footer)
-                .then(|| bubble.time.clone())
-                .flatten(),
-            own: bubble.own,
-            delivery: (!special_reaction_footer)
-                .then_some(bubble.delivery)
-                .flatten(),
-        };
-        let room = GuardedText::call_room(access.clone(), controls.jitsi.clone(), controls.locale);
-        let card = call_card(
-            bubble_palette,
-            &card_bubble,
-            controls.locale.tr("call.messageTitle").into(),
-            |palette| {
-                text_role(palette, TextRole::Label)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .child(room)
-            },
-            controls.jitsi_location.clone(),
-            join,
-            message_selected,
-        );
-        align_call_bubble(row.own, frame_call_card(card, accessory, overlay))
-    } else if let Some(url) = call_link {
-        let room = call_room_name(&url, controls.locale);
-        let expected_body = row.body.text.clone();
-        call_bubble(
-            bubble_palette,
-            row.own,
-            controls.locale.tr("call.messageTitle").into(),
-            room,
-            controls.jitsi_location.clone(),
-            row.time.caption(controls.locale),
-            row.delivery,
-            special_reaction_footer,
-            row.confirmed(),
-            id,
-            expected_body,
-            controls.conversation.clone(),
-            accessory,
-            overlay,
-            message_selected,
-        )
     } else if let Some(sticker) = sticker_content {
         bubble.render_standalone_media(
             (gpui::ElementId::from(id), "sticker").into(),
@@ -2962,60 +2877,6 @@ fn message_star_badge(palette: Palette, language: Language) -> Stateful<Div> {
         .tooltip(move |_, cx| tooltip(palette, caption.clone(), cx))
 }
 
-/// Рисует карточку звонка в сообщении и оставляет метаданные справа в нижней строке.
-fn call_bubble(
-    palette: Palette,
-    own: bool,
-    title: SharedString,
-    room: String,
-    location: Option<String>,
-    time: Option<SharedString>,
-    delivery: Option<DeliveryMark>,
-    metadata_in_footer: bool,
-    confirmed: bool,
-    id: Uuid,
-    expected_body: SharedString,
-    conversation: Option<WeakEntity<Conversation>>,
-    accessory: Option<AnyElement>,
-    overlay: Option<AnyElement>,
-    selected: bool,
-) -> Div {
-    let card_bubble = MessageBubble {
-        author: None,
-        body: SharedString::default(),
-        time: if metadata_in_footer { None } else { time },
-        own,
-        delivery: if metadata_in_footer { None } else { delivery },
-    };
-    let card = call_card(
-        palette,
-        &card_bubble,
-        title,
-        |palette| ellipsized_label(palette, TextRole::Label, room),
-        location,
-        None,
-        selected,
-    );
-    let card = frame_call_card(card, accessory, overlay);
-    let card = if confirmed {
-        let mouse_target = conversation.clone();
-        let mouse_body = expected_body.clone();
-        card.id((gpui::ElementId::Uuid(id), "jitsi-call-card"))
-            .map(|element| element.focusable())
-            .tab_stop(true)
-            .cursor_pointer()
-            .on_click(move |_, _, app| {
-                if let Some(target) = &mouse_target {
-                    let body = mouse_body.clone();
-                    let _ = target.update(app, |view, cx| view.join_plain_call(id, &body, cx));
-                }
-            })
-    } else {
-        card.id((gpui::ElementId::Uuid(id), "jitsi-call-card"))
-    };
-    align_call_bubble(own, card)
-}
-
 /// Ограничивает ширину общей карточки звонка и закрепляет над ней быстрые действия.
 fn frame_call_card(card: Div, accessory: Option<AnyElement>, overlay: Option<AnyElement>) -> Div {
     div()
@@ -3131,33 +2992,11 @@ fn call_card(
                 .justify_end()
                 .children(metadata),
         )
-        .debug_selector(|| "history-jitsi-call-card".into());
+        .debug_selector(|| "history-workspace-call-card".into());
     if let Some(join) = join {
         card = card.child(join);
     }
     card
-}
-
-/// Берёт имя комнаты из проверенного URL и заменяет разделители пробелами.
-fn call_room_name(url: &str, locale: Language) -> String {
-    let room = url
-        .split_once("//")
-        .and_then(|(_, path)| path.split_once('/').map(|(_, path)| path))
-        .unwrap_or_default()
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default()
-        .trim_matches('/');
-    let name = room
-        .replace(['-', '_'], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if name.is_empty() {
-        locale.tr("call.untitledRoom").to_string()
-    } else {
-        name
-    }
 }
 
 /// Соединяет плитку с открытием файла и меню изображения по её исходной позиции.

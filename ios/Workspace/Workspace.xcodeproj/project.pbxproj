@@ -9,8 +9,7 @@
 /* Begin PBXBuildFile section */
         A22222222222222222222222 = {isa = PBXBuildFile; productRef = A33333333333333333333333; };
 		6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */; };
-		F00000000000000000000001 /* JitsiMeetSDK in Frameworks */ = {isa = PBXBuildFile; productRef = F00000000000000000000002; };
-		F00000000000000000000003 /* WorkspaceJitsiCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
+		F00000000000000000000003 /* WorkspaceLiveCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
 		E1F000000000000000000008 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000009 /* Localizable.xcstrings */; };
 		E1F000000000000000000001 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000004 /* Inter-Regular.ttf */; };
 		E1F000000000000000000002 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000005 /* Inter-Medium.ttf */; };
@@ -112,7 +111,7 @@
 
 /* Begin PBXFileReference section */
 		BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProfileScreen.swift; sourceTree = "<group>"; };
-		F00000000000000000000004 /* WorkspaceJitsiCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceJitsiCall.swift; sourceTree = SOURCE_ROOT; };
+		F00000000000000000000004 /* WorkspaceLiveCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceLiveCall.swift; sourceTree = SOURCE_ROOT; };
 		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
@@ -210,7 +209,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-                F00000000000000000000001,
                 A22222222222222222222222,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -452,8 +450,8 @@
 			);
 			dependencies = (
 			);
+			packageProductDependencies = (A33333333333333333333333,);
 			name = Workspace;
-            packageProductDependencies = (F00000000000000000000002, A33333333333333333333333,);
 			productName = Workspace;
 			productReference = 8C5695A0746934236604C2E3 /* Workspace.app */;
 			productType = "com.apple.product-type.application";
@@ -497,8 +495,8 @@
 			mainGroup = 135C8E7C807CB07D22F5F48E;
 			minimizedProjectReferenceProxies = 0;
 			preferredProjectObjectVersion = 77;
+			packageReferences = (A11111111111111111111111,);
 			productRefGroup = 5859C6BF1E3FA1879DA1419E /* Products */;
-			packageReferences = (F00000000000000000000005, A11111111111111111111111,);
             projectDirPath = "";
 			projectRoot = "";
 			targets = (
@@ -884,11 +882,9 @@
 
 /* Begin XCRemoteSwiftPackageReference section */
         A11111111111111111111111 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/livekit/client-sdk-swift.git"; requirement = {kind = exactVersion; version = 2.8.1; }; };
-        F00000000000000000000005 = {isa = XCRemoteSwiftPackageReference; repositoryURL = "https://github.com/jitsi/jitsi-meet-ios-sdk-releases.git"; requirement = {kind = exactVersion; version = 13.4.1; }; };
 /* End XCRemoteSwiftPackageReference section */
 /* Begin XCSwiftPackageProductDependency section */
         A33333333333333333333333 = {isa = XCSwiftPackageProductDependency; package = A11111111111111111111111; productName = LiveKit; };
-        F00000000000000000000002 = {isa = XCSwiftPackageProductDependency; package = F00000000000000000000005; productName = JitsiMeetSDK; };
 /* End XCSwiftPackageProductDependency section */
 
 /* Begin XCConfigurationList section */

@@ -586,34 +586,6 @@ fn record_revision(
 }
 
 impl Storage {
-    /// Подтверждает точное тело доставленного сообщения по владельцу, автору и размещению.
-    pub(crate) fn matches_delivered_body(
-        &self,
-        owner: &OwnerContext,
-        prepared: &super::PreparedSend,
-    ) -> Result<bool, StorageError> {
-        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        let state = message_revision(&connection, owner, &prepared.public_id.to_string())?;
-        if state.deleted || state.media_projection == MEDIA_PROJECTION_CONFLICT {
-            return Ok(false);
-        }
-        Ok(
-            history_message(&connection, owner, prepared.public_id)?.is_some_and(|message| {
-                message.stream_id == prepared.stream_id
-                    && message.topic_id == prepared.topic_id
-                    && message.metadata.author_id.is_some()
-                    && message.metadata.author_id == owner.user_id.parse().ok()
-                    && match (&prepared.body, &message.body) {
-                        (
-                            super::PreparedSendBody::Markdown(sent),
-                            MessageBody::Markdown(received),
-                        ) => sent == received,
-                        _ => prepared.body.matches_message(&message.body),
-                    }
-            }),
-        )
-    }
-
     /// Закрепляет действующую строку редактора непосредственно перед отправкой PUT.
     pub(crate) fn prepare_message_edit(
         &self,

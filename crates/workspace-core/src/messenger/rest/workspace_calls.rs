@@ -74,6 +74,59 @@ fn grant_etag(raw: &str) -> Result<String, SourceError> {
 }
 
 impl RestClient {
+    /// Проверяет видимость нативного стрима и точной темы без отправки сообщения.
+    pub(in crate::messenger) async fn resolve_workspace_call_topic(
+        &self,
+        owner: &OwnerContext,
+        token: &str,
+        scope: crate::storage::HistoryScope,
+    ) -> Result<Uuid, WorkspaceCallError> {
+        let stream = self
+            .stream_access(owner, token, scope.stream_id)
+            .await
+            .map_err(|_| WorkspaceCallError::Rejected)?;
+        super::check_explicit_owner(
+            owner,
+            stream.project_id.as_deref(),
+            stream.user_uuid.as_deref(),
+        )?;
+        if stream.is_archived
+            || stream
+                .source_name
+                .as_deref()
+                .is_some_and(|source| source != "native")
+            || !matches!(stream.encryption, Some(serde_json::Value::Bool(_)))
+            || (stream.direct_user_uuid.is_some() && !stream.is_direct())
+        {
+            return Err(WorkspaceCallError::Rejected);
+        }
+        let direct = stream.is_direct();
+        let topic = scope
+            .topic_id
+            .or_else(|| {
+                direct
+                    .then(|| {
+                        stream
+                            .default_topic_uuid
+                            .as_ref()
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(super::parse_uuid)
+                    })
+                    .flatten()
+            })
+            .filter(|id| !id.is_nil())
+            .ok_or(WorkspaceCallError::InvalidReference)?;
+        let row = self
+            .topic_access(owner, token, scope.stream_id, topic)
+            .await
+            .map_err(|_| WorkspaceCallError::Rejected)?;
+        super::check_explicit_owner(owner, row.project_id.as_deref(), row.user_uuid.as_deref())?;
+        if row.is_done != Some(false) && !(direct && row.is_done.is_none()) {
+            return Err(WorkspaceCallError::Rejected);
+        }
+        Ok(topic)
+    }
+
     /// Загружает встречи выбранной темы.
     pub(in crate::messenger) async fn workspace_topic_meets(
         &self,

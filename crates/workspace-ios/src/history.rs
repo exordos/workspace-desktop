@@ -672,7 +672,6 @@ struct Reader {
 #[derive(uniffi::Object)]
 pub struct MobileHistorySubscription {
     prepared_poll: AsyncMutex<Option<workspace_core::messenger::send::PreparedPoll>>, // Снимок для безопасного повтора.
-    video_settings: Arc<tokio::sync::OnceCell<workspace_core::messenger::calls::JitsiSettings>>, // Настройки Jitsi текущего окна.
     auth: Auth,                // Подтверждает актуальность снимка перед передачей.
     address: Arc<Address>,     // Неизменный адрес этой подписки.
     services: HistoryServices, // Сервисы исходного профиля для загрузки файла.
@@ -864,7 +863,6 @@ impl MobileHistorySubscription {
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
         Ok(Self {
             prepared_poll: AsyncMutex::new(None),
-            video_settings: Arc::new(tokio::sync::OnceCell::new()),
             auth: auth.clone(),
             address,
             services,
@@ -1372,120 +1370,6 @@ impl MobileHistorySubscription {
         self.visible_rows.send_replace(
             message_ids.map(|ids| ids.into_iter().filter_map(|id| id.parse().ok()).collect()),
         );
-    }
-
-    /// Возвращает строки приглашений, распознанные по настройкам организации.
-    pub async fn video_call_ids(&self) -> Result<Vec<String>, MobileHistoryError> {
-        if self.address.scope.topic_id.is_some() || *self.close.borrow() {
-            return Ok(Vec::new());
-        }
-        let executor = self
-            .services
-            .read_executor
-            .as_ref()
-            .ok_or(MobileHistoryError::WorkerUnavailable)?;
-        let services = self.services.clone();
-        let address = Arc::clone(&self.address);
-        let settings = Arc::clone(&self.video_settings);
-        executor
-            .spawn(async move {
-                settings
-                    .get_or_try_init(|| {
-                        services.source.jitsi_settings(
-                            &services.sync,
-                            &address.owner,
-                            address.generation,
-                        )
-                    })
-                    .await
-                    .map(|_| ())
-                    .map_err(|_| MobileHistoryError::ConversationUnavailable)
-            })
-            .await
-            .map_err(|_| MobileHistoryError::WorkerUnavailable)??;
-        self.address
-            .confirmed(&self.auth, || ())
-            .ok_or(MobileHistoryError::SessionUnavailable)?;
-        if *self.close.borrow() {
-            return Err(MobileHistoryError::Closed);
-        }
-        let Some(settings) = self.video_settings.get() else {
-            return Ok(Vec::new());
-        };
-        Ok(self
-            .snapshots
-            .borrow()
-            .rows
-            .iter()
-            .filter(|row| {
-                row.delivery == MobileHistoryDelivery::Confirmed
-                    && row.protection == MobileMessageProtection::Plain
-                    && settings.recognize_invitation(&row.body).is_some()
-            })
-            .map(|row| row.id.clone())
-            .collect())
-    }
-
-    /// Проверяет приглашение из подтверждённой строки перед входом.
-    pub async fn join_video_call(&self, message_id: String) -> Result<String, MobileHistoryError> {
-        if self.address.scope.topic_id.is_some() {
-            return Err(MobileHistoryError::ConversationUnavailable);
-        }
-        self.request_message_action(&message_id, |reply| MessageAction::JoinCall {
-            message_id: message_id.clone(),
-            reply,
-        })
-        .await
-    }
-
-    /// Отправляет приглашение личного звонка и возвращает подтверждённый адрес.
-    pub async fn start_video_call(&self) -> Result<String, MobileHistoryError> {
-        if *self.close.borrow()
-            || self.address.scope.topic_id.is_some()
-            || self.composer.lock().unwrap().encrypted_topic.is_some()
-        {
-            return Err(MobileHistoryError::ConversationUnavailable);
-        }
-        let executor = self
-            .services
-            .read_executor
-            .as_ref()
-            .ok_or(MobileHistoryError::WorkerUnavailable)?;
-        let services = self.services.clone();
-        let address = Arc::clone(&self.address);
-        let auth = self.auth.clone();
-        let result = executor
-            .spawn(async move {
-                let topic = services
-                    .source
-                    .resolve_direct_send(
-                        &services.sync,
-                        &address.owner,
-                        address.generation,
-                        address.scope.stream_id,
-                    )
-                    .await
-                    .map_err(|_| MobileHistoryError::ConversationUnavailable)?;
-                let call = services
-                    .source
-                    .send_jitsi_invitation(
-                        &services.sync,
-                        &address.owner,
-                        address.generation,
-                        address.scope,
-                        topic,
-                    )
-                    .await
-                    .map_err(|_| MobileHistoryError::QueueWriteFailed)?;
-                call.with_url(|url| url.to_owned())
-                    .ok_or(MobileHistoryError::SessionUnavailable)
-            })
-            .await
-            .map_err(|_| MobileHistoryError::WorkerUnavailable)?;
-        if *self.close.borrow() || self.address.confirmed(&auth, || ()).is_none() {
-            return Err(MobileHistoryError::SessionUnavailable);
-        }
-        result
     }
 
     /// Фиксирует текст для проверенной темы. Возвращает публичный UUID после записи Core.
@@ -2850,14 +2734,11 @@ impl MobileHistorySubscription {
         &self,
         id: String,
     ) -> Result<Arc<MobileWorkspaceCall>, MobileHistoryError> {
-        if *self.close.borrow() || self.composer.lock().unwrap().encrypted_topic.is_some() {
-            return Err(MobileHistoryError::ConversationUnavailable);
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
         }
-        let topic = self
-            .address
-            .scope
-            .topic_id
-            .ok_or(MobileHistoryError::InvalidTopic)?;
+        let scope = self.address.scope;
+        let sync = self.services.sync.clone();
         let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
         let executor = self
             .services
@@ -2870,19 +2751,10 @@ impl MobileHistorySubscription {
         let generation = self.address.generation;
         let device = self.services.device_id;
         let task_source = source.clone();
-        let task_auth = auth.clone();
         let grant = executor
             .spawn(async move {
-                let card = task_source
-                    .get_workspace_meet(&task_auth, &owner, generation, meet)
-                    .await
-                    .map_err(|_| MobileHistoryError::ActionFailed)?
-                    .ok_or(MobileHistoryError::MessageUnavailable)?;
-                if card.topic_uuid != topic {
-                    return Err(MobileHistoryError::MessageUnavailable);
-                }
                 task_source
-                    .join_workspace_meet(&task_auth, &owner, generation, meet, device)
+                    .join_workspace_call(&sync, &owner, generation, scope, meet, device)
                     .await
                     .map_err(|_| MobileHistoryError::ActionUnconfirmed)
             })
@@ -2903,14 +2775,11 @@ impl MobileHistorySubscription {
 impl MobileHistorySubscription {
     /// Создаёт встречу с UUID попытки, который сохраняется при повторе.
     pub async fn create_workspace_call(&self, id: String) -> Result<String, MobileHistoryError> {
-        if *self.close.borrow() || self.composer.lock().unwrap().encrypted_topic.is_some() {
-            return Err(MobileHistoryError::ConversationUnavailable);
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
         }
-        let topic = self
-            .address
-            .scope
-            .topic_id
-            .ok_or(MobileHistoryError::InvalidTopic)?;
+        let scope = self.address.scope;
+        let sync = self.services.sync.clone();
         let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
         let executor = self
             .services
@@ -2918,29 +2787,61 @@ impl MobileHistorySubscription {
             .clone()
             .ok_or(MobileHistoryError::WorkerUnavailable)?;
         let source = self.services.source.clone();
-        let auth = self.auth.clone();
         let owner = self.address.owner.clone();
         let generation = self.address.generation;
         executor
             .spawn(async move {
-                // После неопределённого ответа повтор сначала сверяет тот же UUID.
+                // Повтор сверяет исходный UUID в текущем разговоре.
                 if let Some(card) = source
-                    .get_workspace_meet(&auth, &owner, generation, meet)
+                    .get_workspace_call(&sync, &owner, generation, scope, meet)
                     .await
                     .map_err(|_| MobileHistoryError::ActionUnconfirmed)?
                 {
-                    if card.topic_uuid != topic {
-                        return Err(MobileHistoryError::MessageUnavailable);
-                    }
                     return Ok(card.uuid.to_string());
                 }
                 let card = source
-                    .create_workspace_meet(&auth, &owner, generation, topic, meet)
+                    .create_workspace_call(&sync, &owner, generation, scope, meet)
                     .await
                     .map_err(|_| MobileHistoryError::ActionUnconfirmed)?;
                 Ok(card.uuid.to_string())
             })
             .await
             .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+    }
+}
+
+#[uniffi::export]
+impl MobileHistorySubscription {
+    /// Возвращает встречи только текущего разговора для выбора пользователем.
+    pub async fn list_workspace_calls(&self) -> Result<Vec<String>, MobileHistoryError> {
+        if *self.close.borrow() {
+            return Err(MobileHistoryError::Closed);
+        }
+        let executor = self
+            .services
+            .read_executor
+            .clone()
+            .ok_or(MobileHistoryError::WorkerUnavailable)?;
+        let source = self.services.source.clone();
+        let sync = self.services.sync.clone();
+        let owner = self.address.owner.clone();
+        let generation = self.address.generation;
+        let scope = self.address.scope;
+        let calls = executor
+            .spawn(async move {
+                source
+                    .list_workspace_calls(&sync, &owner, generation, scope)
+                    .await
+            })
+            .await
+            .map_err(|_| MobileHistoryError::WorkerUnavailable)?
+            .map_err(|_| MobileHistoryError::ActionFailed)?;
+        if *self.close.borrow() || self.address.confirmed(&self.auth, || ()).is_none() {
+            return Err(MobileHistoryError::SessionUnavailable);
+        }
+        Ok(calls
+            .into_iter()
+            .map(|call| call.uuid.to_string())
+            .collect())
     }
 }
