@@ -123,8 +123,23 @@ async fn received_attachment_preview_matches_window_and_cleans_up() {
     .unwrap();
     let cached_path = std::path::PathBuf::from(cached.file_path().unwrap());
     assert_ne!(cached_path, path);
+    cached.discard_file();
+    assert!(!cached_path.exists());
+    assert!(cached.file_path().is_none());
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            cached.wait_for_revocation()
+        )
+        .await
+        .is_err()
+    );
     auth.logout(&alice.account_id).unwrap();
-    step("удаление копии после выхода", cached.wait_for_revocation()).await;
+    step(
+        "отзыв доступа после удаления файла миниатюры",
+        cached.wait_for_revocation(),
+    )
+    .await;
     assert!(cached.file_path().is_none());
     assert!(!cached_path.exists());
 }

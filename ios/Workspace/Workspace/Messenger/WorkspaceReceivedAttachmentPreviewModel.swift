@@ -4,6 +4,7 @@ import ImageIO
 import UIKit
 import Observation
 import os
+import SwiftUI
 
 /// Метаданные полученного вложения из видимой истории.
 struct WorkspaceReceivedAttachment: Identifiable, Equatable, Sendable {
@@ -26,16 +27,19 @@ struct WorkspaceReceivedAttachmentTarget: Hashable, Sendable {
 final class WorkspaceReceivedAttachmentLease: Sendable {
     let fileURL: URL
     let waitForRevocation: (@Sendable () async -> Void)?
+    let discardFile: @Sendable () -> Void
     private let cleanup: @Sendable () -> Void
     private let released = OSAllocatedUnfairLock(initialState: false)
 
     init(
         fileURL: URL,
         waitForRevocation: (@Sendable () async -> Void)? = nil,
+        discardFile: @escaping @Sendable () -> Void = {},
         release: @escaping @Sendable () -> Void
     ) {
         self.fileURL = fileURL
         self.waitForRevocation = waitForRevocation
+        self.discardFile = discardFile
         cleanup = release
     }
 
@@ -196,6 +200,7 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
     @ObservationIgnored private var revocation: Task<Void, Never>?
     @ObservationIgnored private var lease: WorkspaceReceivedAttachmentLease?
     private var attempt: UUID?
+    @ObservationIgnored var didChange: (() -> Void)?
 
     func start(target: WorkspaceReceivedAttachmentTarget, source: WorkspaceReceivedAttachmentPreviewSource, video: Bool = false) {
         stop()
@@ -244,7 +249,9 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
                 }.value
                 }
                 guard !Task.isCancelled, self.attempt == id else { return }
+                lease.discardFile()
                 self.image = decoded
+                self.didChange?()
                 if decoded == nil {
                     self.stop()
                     self.unavailable = true
@@ -263,6 +270,7 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
             await wait()
             guard !Task.isCancelled, self?.attempt == id else { return }
             self?.stop()
+            self?.didChange?()
         }
     }
     func stop() {
@@ -280,5 +288,112 @@ final class WorkspaceReceivedAttachmentThumbnailModel {
         load?.cancel()
         revocation?.cancel()
         lease?.release()
+    }
+}
+
+/// Ключ включает маршрут и поколение сессии через target.
+struct WorkspaceInlineMediaKey: Hashable {
+    let target: WorkspaceReceivedAttachmentTarget
+    let video: Bool
+}
+
+/// Кэш принадлежит экрану истории и хранит только уменьшенные изображения.
+@MainActor
+@Observable
+final class WorkspaceInlineMediaCache {
+    @ObservationIgnored private var entries: [WorkspaceInlineMediaKey: WorkspaceReceivedAttachmentThumbnailModel] = [:]
+    @ObservationIgnored private var order: [WorkspaceInlineMediaKey] = []
+    @ObservationIgnored private var active: Set<WorkspaceReceivedAttachmentTarget> = []
+    @ObservationIgnored private var allowed: Set<WorkspaceReceivedAttachmentTarget> = []
+    @ObservationIgnored private let budget: Int
+
+    init(budget: Int = 16 * 1024 * 1024) { self.budget = budget }
+
+    /// Возвращает общую попытку загрузки для всех строк с этим ключом.
+    func peek(_ key: WorkspaceInlineMediaKey) -> WorkspaceReceivedAttachmentThumbnailModel? {
+        guard allowed.contains(key.target) else { return nil }
+        return entries[key]
+    }
+
+    /// Отмечает ссылки рядом с окном прокрутки.
+    func setActive(_ targets: Set<WorkspaceReceivedAttachmentTarget>) {
+        active = targets
+        trim()
+    }
+
+    /// Возвращает общую попытку загрузки для всех строк с этим ключом.
+    func model(_ key: WorkspaceInlineMediaKey, source: WorkspaceReceivedAttachmentPreviewSource) -> WorkspaceReceivedAttachmentThumbnailModel? {
+        guard allowed.contains(key.target) else { return nil }
+        if let model = entries[key] {
+            order.removeAll { $0 == key }
+            order.append(key)
+            return model
+        }
+        while order.count >= 64, let oldest = order.first(where: { !active.contains($0.target) }) { remove(oldest) }
+        guard order.count < 64 else { return nil }
+        let model = WorkspaceReceivedAttachmentThumbnailModel()
+        entries[key] = model
+        order.append(key)
+        model.didChange = { [weak self] in self?.trim() }
+        model.start(target: key.target, source: source, video: key.video)
+        return model
+    }
+
+    /// Ограничивает хранение невидимых изображений. Видимые остаются до ухода с экрана.
+    private func trim() {
+        func cost(_ key: WorkspaceInlineMediaKey) -> Int {
+            guard let image = entries[key]?.image?.cgImage else { return 0 }
+            return image.bytesPerRow * image.height
+        }
+        var total = order.filter { !active.contains($0.target) }.reduce(0) { $0 + cost($1) }
+        while total > budget, let oldest = order.first(where: { !active.contains($0.target) }) {
+            total -= cost(oldest)
+            remove(oldest)
+        }
+    }
+
+    /// Останавливает загрузку и наблюдение за доступом.
+    private func remove(_ key: WorkspaceInlineMediaKey) {
+        entries.removeValue(forKey: key)?.stop()
+        order.removeAll { $0 == key }
+    }
+
+    /// Отменяет незавершённые загрузки за пределами окна подготовки.
+    func cancelUnneededLoads(_ nearby: Set<WorkspaceReceivedAttachmentTarget>) {
+        for key in order where !nearby.contains(key.target) && entries[key]?.image == nil {
+            remove(key)
+        }
+    }
+
+    /// Удаляет неудачную попытку перед повтором.
+    func removeForRetry(_ key: WorkspaceInlineMediaKey) { remove(key) }
+
+    /// Удаляет записи исчезнувших ссылок, сохраняя миниатюры при прокрутке.
+    func synchronize(_ targets: Set<WorkspaceReceivedAttachmentTarget>) {
+        allowed = targets
+        for key in order where !targets.contains(key.target) { remove(key) }
+    }
+
+    /// Закрывает все копии при уходе с экрана или потере доступа.
+    func clear() {
+        allowed = []
+        active = []
+        for key in order { remove(key) }
+    }
+
+    /// При нехватке памяти освобождает удержанные миниатюры.
+    func memoryWarning() {
+        for key in order where !active.contains(key.target) { remove(key) }
+    }
+}
+
+private struct WorkspaceInlineMediaCacheKey: EnvironmentKey {
+    static let defaultValue: WorkspaceInlineMediaCache? = nil
+}
+
+extension EnvironmentValues {
+    var workspaceInlineMediaCache: WorkspaceInlineMediaCache? {
+        get { self[WorkspaceInlineMediaCacheKey.self] }
+        set { self[WorkspaceInlineMediaCacheKey.self] = newValue }
     }
 }

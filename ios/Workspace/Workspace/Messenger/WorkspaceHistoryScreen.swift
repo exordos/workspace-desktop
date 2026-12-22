@@ -98,6 +98,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var clipboardActive = false
     @State private var clipboardEpoch = UUID()
     @State private var visibleIDs: Set<String> = []
+    @State private var inlineMediaCache = WorkspaceInlineMediaCache()
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
     @State private var messageMenu: WorkspaceMessageMenuSelection?
@@ -117,6 +118,16 @@ private struct WorkspaceHistoryContent: View {
     @State private var displayedRows: [WorkspaceHistoryRow]?
     @State private var scrollMoving = false
 
+    /// Ссылки текущего снимка определяют срок хранения миниатюр.
+    private var mediaTargets: Set<WorkspaceReceivedAttachmentTarget> {
+        guard model.receivedAttachmentPreview?.hasAccess == true else { return [] }
+        return Set(model.rows.flatMap { row in
+            row.receivedAttachments.map {
+                WorkspaceReceivedAttachmentTarget(route: model.routeForFiles, messageID: row.id, referenceID: $0.id)
+            }
+        })
+    }
+
     /// Создаёт новое состояние при смене владельца, поколения или чата.
     init(
         route: WorkspaceHistoryRoute, source: WorkspaceHistorySource,
@@ -134,7 +145,14 @@ private struct WorkspaceHistoryContent: View {
         let command = model.command
 
         timelineWithActions
-        .onAppear { appeared = true }
+        .environment(\.workspaceInlineMediaCache, inlineMediaCache)
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+            inlineMediaCache.memoryWarning()
+        }
+        .onChange(of: mediaTargets, initial: true) { _, targets in
+            if appeared && activeTab && scenePhase == .active { inlineMediaCache.synchronize(targets) }
+        }
+        .onAppear { appeared = true; if activeTab && scenePhase == .active { inlineMediaCache.synchronize(mediaTargets) } }
         .onDisappear {
             scrollMoving = false
             displayedRows = nil
@@ -150,6 +168,7 @@ private struct WorkspaceHistoryContent: View {
             reactionPickerActions = nil
             showingReactionPicker = false
             appeared = false
+            inlineMediaCache.clear()
             clipboardActive = false
             clipboardEpoch = UUID()
             visibleIDs = []
@@ -159,7 +178,9 @@ private struct WorkspaceHistoryContent: View {
         .onChange(of: appeared && activeTab && scenePhase == .active, initial: true) { _, active in
             clipboardActive = active
             clipboardEpoch = UUID()
+            if active { inlineMediaCache.synchronize(mediaTargets) }
             if !active {
+                inlineMediaCache.clear()
                 scrollMoving = false
                 displayedRows = nil
                 pendingFragmentForward = nil
@@ -609,7 +630,7 @@ private struct WorkspaceHistoryContent: View {
                     },
                     attachmentRoute: model.routeForFiles,
                     attachmentSource: model.receivedAttachmentPreview?.thumbnailSource,
-                    visibleIDs: visibleIDs,
+                    inlineMediaCache: inlineMediaCache,
                     canOpenAttachment: appeared && activeTab && scenePhase == .active
                         && model.receivedAttachmentPreview?.hasAccess == true,
                     openAttachment: model.openReceivedAttachment(_:in:),
@@ -939,7 +960,7 @@ private struct WorkspaceHistoryTimeline: View {
     let forward: (WorkspaceHistoryRow) -> Void
     let attachmentRoute: WorkspaceHistoryRoute
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
-    let visibleIDs: Set<String>
+    let inlineMediaCache: WorkspaceInlineMediaCache
     let canOpenAttachment: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
     let selectedMessages: Set<String>?
@@ -956,6 +977,8 @@ private struct WorkspaceHistoryTimeline: View {
     @State private var nearTop: String?
     @State private var settledFirstID: String?
     @Namespace private var viewport
+    @State private var mediaIDs: Set<String> = []
+    @State private var photoIDs: Set<String> = []
     @State private var frames: [String: CGRect] = [:]
     @State private var framesFirstID: String?
 
@@ -1005,7 +1028,8 @@ private struct WorkspaceHistoryTimeline: View {
                             attachmentRoute: attachmentRoute,
                             attachmentSource: attachmentSource,
                             canOpenAttachment: canOpenAttachment,
-                            thumbnailEnabled: visibleIDs.contains(row.id),
+                            thumbnailEnabled: mediaIDs.contains(row.id),
+                            photoEnabled: photoIDs.contains(row.id),
                             openAttachment: openAttachment
                             )
                             .overlay {
@@ -1102,22 +1126,7 @@ private struct WorkspaceHistoryTimeline: View {
                 if request.enabled && (request.nearTop == request.firstID || rows.isEmpty) { loadOlder() }
             }
             .onPreferenceChange(WorkspaceHistoryFrames.self) { latest in
-                if #unavailable(iOS 18.0) {
-                    reportMotion(true)
-                    motionTask?.cancel()
-                    motionTask = Task {
-                        try? await Task.sleep(for: .milliseconds(180))
-                        guard !Task.isCancelled else { return }
-                        reportMotion(false)
-                    }
-                }
-                if framesFirstID == nil { framesFirstID = rows.first?.id }
-                if framesFirstID == rows.first?.id { frames = latest }
-                let relevant = latest.filter { id, _ in
-                    guard let row = byID[id] else { return false }
-                    return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
-                }
-                reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: geometry.size))
+                updateVisibility(latest, size: geometry.size, byID: byID)
             }
             .onChange(of: rows.first?.id) { _, firstID in
                 framesFirstID = firstID
@@ -1125,6 +1134,48 @@ private struct WorkspaceHistoryTimeline: View {
             }
         }
         .coordinateSpace(name: viewport)
+    }
+
+    /// Раздельно считает видимость для истории и миниатюр.
+    private func updateVisibility(_ latest: [String: CGRect], size: CGSize, byID: [String: WorkspaceHistoryRow]) {
+        if #unavailable(iOS 18.0) {
+            reportMotion(true)
+            motionTask?.cancel()
+            motionTask = Task {
+                try? await Task.sleep(for: .milliseconds(180))
+                guard !Task.isCancelled else { return }
+                reportMotion(false)
+            }
+        }
+        if framesFirstID == nil { framesFirstID = rows.first?.id }
+        if framesFirstID == rows.first?.id { frames = latest }
+        let relevant = latest.filter { id, _ in
+            guard let row = byID[id] else { return false }
+            return id == position?.messageID || row.unread || row.deletable || !row.receivedAttachments.isEmpty || !row.reactions.isEmpty || row.direction == .incoming
+        }
+        let overlapping = Set<String>(relevant.compactMap { id, frame -> String? in
+            guard byID[id]?.receivedAttachments.isEmpty == false,
+                  WorkspaceHistoryFrames.mediaEligible(frame, size: size, photo: false) else { return nil }
+            return id
+        })
+        let nearbyPhotos = Set<String>(relevant.compactMap { id, frame -> String? in
+            guard byID[id]?.receivedAttachments.contains(where: { $0.kind == .image }) == true,
+                  WorkspaceHistoryFrames.mediaEligible(frame, size: size, photo: true) else { return nil }
+            return id
+        })
+        photoIDs = nearbyPhotos
+        mediaIDs = overlapping
+        func targets(_ ids: Set<String>, photosOnly: Bool) -> Set<WorkspaceReceivedAttachmentTarget> {
+            Set(ids.compactMap { byID[$0] }.flatMap { row in
+                row.receivedAttachments.filter { !photosOnly || $0.kind == .image }.map {
+                    WorkspaceReceivedAttachmentTarget(route: attachmentRoute, messageID: row.id, referenceID: $0.id)
+                }
+            })
+        }
+        let active = targets(overlapping, photosOnly: false)
+        inlineMediaCache.setActive(active)
+        inlineMediaCache.cancelUnneededLoads(active.union(targets(nearbyPhotos, photosOnly: true)))
+        reportVisibility(WorkspaceHistoryFrames.visible(relevant, in: size))
     }
 
     /// Связывает запрос с измеренной страницей и её готовностью.
@@ -1213,6 +1264,12 @@ struct WorkspaceHistoryFrames: PreferenceKey {
         value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
     }
 
+    /// Фото готовится в полосе 120 точек, видео только при пересечении окна.
+    static func mediaEligible(_ frame: CGRect, size: CGSize, photo: Bool) -> Bool {
+        let viewport = CGRect(origin: .zero, size: size).insetBy(dx: 0, dy: photo ? -120 : 0)
+        return !frame.intersection(viewport).isEmpty
+    }
+
     /// Для высокой строки достаточно половины доступного окна.
     static func visible(_ frames: [String: CGRect], in size: CGSize) -> Set<String> {
         let viewport = CGRect(origin: .zero, size: size)
@@ -1257,6 +1314,7 @@ private struct WorkspaceHistoryBubble: View {
     let attachmentSource: WorkspaceReceivedAttachmentPreviewSource?
     let canOpenAttachment: Bool
     let thumbnailEnabled: Bool
+    let photoEnabled: Bool
     let openAttachment: (WorkspaceReceivedAttachment, WorkspaceHistoryRow) -> Void
 
     @State private var bubbleFrame = CGRect.zero
@@ -1432,8 +1490,9 @@ private struct WorkspaceHistoryBubble: View {
             target: .init(route: attachmentRoute, messageID: row.id, referenceID: attachment.id),
             source: preview ? nil : attachmentSource,
             enabled: canOpenAttachment && row.delivery == .confirmed,
-            thumbnailEnabled: !preview && thumbnailEnabled && row.delivery == .confirmed,
-            mediaRatio: ratio
+            thumbnailEnabled: !preview && (attachment.kind == .image ? photoEnabled : thumbnailEnabled) && row.delivery == .confirmed,
+            mediaRatio: ratio,
+            onScreen: thumbnailEnabled
         ) {
             openAttachment(attachment, row)
         }

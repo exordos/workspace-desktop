@@ -148,6 +148,7 @@ extension WorkspaceHistorySource {
                     return .init(
                         fileURL: URL(fileURLWithPath: path, isDirectory: false),
                         waitForRevocation: { await lease.waitForRevocation() },
+                        discardFile: { lease.discardFile() },
                         release: { lease.close() }
                     )
                 }),
