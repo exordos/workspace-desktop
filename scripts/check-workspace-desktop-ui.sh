@@ -25,7 +25,7 @@ if [ -n "$status" ]; then
 fi
 mkdir "$output"
 
-CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$output/target"}
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-"$project_dir/target"}
 CARGO_BUILD_BUILD_DIR=$CARGO_TARGET_DIR
 export CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR
 
