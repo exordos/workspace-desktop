@@ -22,46 +22,43 @@ struct WorkspaceMessageReactionChips: View {
     }
 
     var body: some View {
-        if !actions.reactions.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                chips.fixedSize(horizontal: true, vertical: false)
-                ScrollView(.horizontal) { chips }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .scrollIndicators(.hidden)
+        ViewThatFits(in: .horizontal) {
+            chips.fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { chips }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.hidden)
+        }
+        .onChange(of: selectedParticipants) { _, users in
+            if users == nil { selectedReaction = nil }
+        }
+        .sheet(isPresented: Binding(
+            get: { selectedParticipants != nil && selectedReaction != nil },
+            set: { if !$0 { selectedReaction = nil } }
+        )) {
+            NavigationStack {
+                List(selectedParticipants ?? [], id: \.self) { id in
+                    HStack {
+                        WorkspaceCatalogAvatar(title: names[id] ?? workspaceLocalized("Unknown member"), userID: id, initialsSize: 14)
+                            .frame(width: 36, height: 36)
+                        Text(verbatim: names[id] ?? workspaceLocalized("Unknown member"))
+                    }
+                }
+                .workspaceNavigationTitle("Reaction participants")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { selectedReaction = nil }
+                    }
+                }
+            }
+            .task(id: selectedParticipants) {
+                names = [:]
+                guard let selectedReaction else { return }
+                await loadNames(selectedReaction) { id, name in
+                    guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
+                    names[id] = name
+                }
             }
         }
-        Color.clear.frame(width: 0, height: 0)
-            .onChange(of: selectedParticipants) { _, users in
-                if users == nil { selectedReaction = nil }
-            }
-            .sheet(isPresented: Binding(
-                get: { selectedParticipants != nil && selectedReaction != nil },
-                set: { if !$0 { selectedReaction = nil } }
-            )) {
-                NavigationStack {
-                    List(selectedParticipants ?? [], id: \.self) { id in
-                        HStack {
-                            WorkspaceCatalogAvatar(title: names[id] ?? workspaceLocalized("Unknown member"), userID: id, initialsSize: 14)
-                                .frame(width: 36, height: 36)
-                            Text(verbatim: names[id] ?? workspaceLocalized("Unknown member"))
-                        }
-                    }
-                    .workspaceNavigationTitle("Reaction participants")
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { selectedReaction = nil }
-                        }
-                    }
-                }
-                .task(id: selectedParticipants) {
-                    names = [:]
-                    guard let selectedReaction else { return }
-                    await loadNames(selectedReaction) { id, name in
-                        guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
-                        names[id] = name
-                    }
-                }
-            }
     }
 
     /// Укладывает компактные чипы в ряд, который при необходимости можно прокрутить.
@@ -99,8 +96,8 @@ struct WorkspaceMessageReactionChips: View {
             reaction.isOwn ? WorkspaceColors.Chat.accent : WorkspaceColors.Chat.reactionFill,
             in: Capsule()
         )
-        // Сохраняет зону нажатия 44 pt, а капсулу ставит у верхнего края для зазора из макета.
-        .frame(minWidth: 44, minHeight: 44, alignment: .top)
+        // Высота ряда совпадает с капсулой, чтобы следующий пузырь сохранял обычный отступ.
+        .frame(minWidth: 44, alignment: .top)
         .contentShape(Rectangle())
 
         if let request = actions.toggle(reaction.emoji) {

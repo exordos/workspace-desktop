@@ -1299,7 +1299,7 @@ private struct WorkspaceHistoryBubble: View {
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: outgoing ? .trailing : .leading, spacing: 0) {
             if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil || actions.canCopyLink {
                 interactiveBubble
                     .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
@@ -1428,8 +1428,8 @@ private struct WorkspaceHistoryBubble: View {
                     .allowsHitTesting(false)
             }
         }
-        .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
-        .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.leading, !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.trailing, outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .overlay(alignment: .bottomLeading) {
             if !preview, !outgoing, showsTail {
                 WorkspaceCatalogAvatar(title: authorName ?? "", userID: row.authorID, initialsSize: 11)
@@ -1946,15 +1946,16 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
 
     /// Собирает путь фона и хвоста в единый контур для системного превью.
     func path(in rect: CGRect) -> Path {
-        guard showsTail else {
-            return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: rect)
-        }
+        // Полоса для хвоста остаётся и у сообщений без хвоста, чтобы края совпадали.
         let bodyRect = CGRect(
             x: outgoing ? 0 : WorkspaceHistoryBubbleTail.width,
             y: 0,
             width: rect.width - WorkspaceHistoryBubbleTail.width,
             height: rect.height
         )
+        guard showsTail else {
+            return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: bodyRect)
+        }
         var path = UnevenRoundedRectangle(
             topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
             bottomLeadingRadius: outgoing ? WorkspaceMetrics.Chat.cornerRadius : 0,
