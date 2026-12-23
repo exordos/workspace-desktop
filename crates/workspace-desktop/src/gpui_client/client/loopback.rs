@@ -1411,6 +1411,7 @@ fn saved_account(server: &Server, user: &str, nonce: Uuid) -> AccountRecord {
         secret_key: format!("{account_id}:{nonce}"),
         signed_out: false,
         retired_secret_keys: vec![],
+        displaced_push_logins: Vec::new(),
     }
 }
 

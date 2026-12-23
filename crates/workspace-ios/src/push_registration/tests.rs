@@ -4,9 +4,9 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use rustls::{
@@ -22,7 +22,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use workspace_core::auth::{SecretStore, StoreError};
+use workspace_core::auth::{AccountStore, Clock, SecretStore, StoreError};
 
 use super::MobileAuth;
 use crate::{
@@ -31,7 +31,8 @@ use crate::{
     login::OwnerContext,
     login_storage::LoginStorage,
     session::tests::{
-        auth_for_project, auth_for_project_replacement, auth_for_project_with_storage,
+        auth_for_project, auth_for_project_replacement, auth_for_project_replacement_with_storage,
+        auth_for_project_with_storage,
     },
 };
 
@@ -598,6 +599,182 @@ async fn replacing_project_retires_old_push_with_original_credentials() {
 
     let (owner, generation) = login(&mobile, ALICE).await;
     let first = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", &initial_bearer), original);
+    request.respond("204 No Content", None).await;
+    let request = server.next().await;
+    let current = request.registration_id("PUT", &initial_bearer);
+    assert_ne!(current, original);
+    request.confirm("201 Created", current, ALICE).await;
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
+}
+
+/// Часы позволяют истечь токену A между регистрацией и выбором проекта B.
+struct PushClock(Instant, AtomicU64); // Начальный момент и прошедшие секунды.
+
+impl Clock for PushClock {
+    /// Возвращает момент, который тест сдвигает без ожидания истечения токена.
+    fn now(&self) -> Instant {
+        self.0 + Duration::from_secs(self.1.load(Ordering::SeqCst))
+    }
+}
+
+/// Перед заменой проекта обновляется истёкший токен старой push-регистрации.
+#[tokio::test]
+async fn replacement_refreshes_expired_original_project_bearer() {
+    const NEXT_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let clock = Arc::new(PushClock(Instant::now(), AtomicU64::new(0)));
+    let mobile = mobile_with_auth(
+        store.clone(),
+        auth_for_project_replacement_with_storage(
+            server.url(),
+            PROJECT,
+            NEXT_PROJECT,
+            Arc::new(LoginStorage::default()),
+            Some(clock.clone()),
+        ),
+    );
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let first = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", &format!("{ALICE}-{PROJECT}"));
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
+
+    clock.1.store(3601, Ordering::SeqCst);
+    let replacement = mobile
+        .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    let next = mobile
+        .complete_login(replacement.attempt_id, NEXT_PROJECT.into())
+        .await
+        .unwrap();
+    assert_eq!(next.project_id, NEXT_PROJECT);
+    let request = server.next().await;
+    assert_eq!(
+        request.auth.as_deref(),
+        Some(format!("Bearer refreshed-access-{ALICE}-{PROJECT}").as_str())
+    );
+    assert_eq!(
+        request.path,
+        format!("/api/workspace/v1/push_devices/{original}")
+    );
+    assert_eq!(request.method, "DELETE");
+    request.respond("204 No Content", None).await;
+    assert_eq!(store.private_keys(), 0);
+}
+
+/// Неудачная запись B сохраняет A. После успешной записи B перезапуск возобновляет отложенный отзыв.
+#[tokio::test]
+async fn replacement_persists_retirement_with_new_account_and_resumes_after_reopen() {
+    const NEXT_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let accounts = Arc::new(LoginStorage::default());
+    let open = || {
+        mobile_with_auth(
+            store.clone(),
+            auth_for_project_replacement_with_storage(
+                server.url(),
+                PROJECT,
+                NEXT_PROJECT,
+                accounts.clone(),
+                None,
+            ),
+        )
+    };
+    let mobile = open();
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let first = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    let initial_bearer = format!("{ALICE}-{PROJECT}");
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", &initial_bearer);
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
+
+    let replacement = mobile
+        .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    accounts.fail_save.store(true, Ordering::SeqCst);
+    assert!(
+        mobile
+            .complete_login(replacement.attempt_id, NEXT_PROJECT.into())
+            .await
+            .is_err()
+    );
+    accounts.fail_save.store(false, Ordering::SeqCst);
+    let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
+    assert_eq!(saved.context.project_id, PROJECT);
+    assert!(saved.displaced_push_logins.is_empty());
+    assert_eq!(store.private_keys(), 1);
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+
+    let replacement = mobile
+        .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    store.unavailable.store(true, Ordering::SeqCst);
+    mobile
+        .complete_login(replacement.attempt_id, NEXT_PROJECT.into())
+        .await
+        .unwrap();
+    let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
+    assert_eq!(saved.context.project_id, NEXT_PROJECT);
+    assert_eq!(saved.displaced_push_logins.len(), 1);
+    assert_eq!(saved.displaced_push_logins[0].owner.project_id, PROJECT);
+    assert_eq!(store.private_keys(), 1);
+    mobile.close();
+
+    let still_unavailable = open();
+    still_unavailable.restore().await.unwrap();
+    let session = still_unavailable.session_snapshot().unwrap().remove(0);
+    assert_eq!(session.owner.project_id, NEXT_PROJECT);
+    still_unavailable
+        .logout(session.owner, session.generation)
+        .await
+        .unwrap();
+    assert!(still_unavailable.session_snapshot().unwrap().is_empty());
+    let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
+    assert!(saved.signed_out && saved.displaced_push_logins.len() == 1);
+    still_unavailable.close();
+
+    store.unavailable.store(false, Ordering::SeqCst);
+    let reopened = open();
+    reopened.restore().await.unwrap();
+    assert!(AccountStore::load(accounts.as_ref()).unwrap().is_empty());
+    assert_eq!(store.private_keys(), 0);
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+    let (owner, generation) = login(&reopened, ALICE).await;
+    let first = register(
+        &reopened,
+        &owner,
+        generation,
+        MobileApnsEnvironment::Sandbox,
+    );
     server.discovery(true).await;
     let request = server.next().await;
     assert_eq!(request.registration_id("DELETE", &initial_bearer), original);

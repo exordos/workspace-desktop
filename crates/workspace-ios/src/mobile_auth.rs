@@ -172,6 +172,7 @@ impl MobileAuth {
             .map(|runtime| runtime.executor.clone())
         {
             executor.spawn(async move {
+                push.resume_displacements(&auth);
                 futures::future::join_all(
                     auth.snapshot()
                         .into_iter()
@@ -1158,9 +1159,16 @@ impl MobileAuth {
     pub async fn restore(&self) -> Result<(), SessionError> {
         let auth = self.auth().ok_or(SessionError::Closed)?;
         let worker_auth = auth.clone();
-        on_worker(move || block_on(bootstrap::restore_auth(&worker_auth)))
-            .await
-            .ok_or(SessionError::WorkerUnavailable)??;
+        let push = self.push.clone();
+        on_worker(move || {
+            if let Some(push) = push {
+                worker_auth.load_accounts()?;
+                push.resume_displacements(&worker_auth);
+            }
+            block_on(bootstrap::restore_auth(&worker_auth))
+        })
+        .await
+        .ok_or(SessionError::WorkerUnavailable)??;
         self.retry_push_removals(auth);
         Ok(())
     }

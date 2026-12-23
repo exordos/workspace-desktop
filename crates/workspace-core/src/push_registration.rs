@@ -20,12 +20,16 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{Auth, AuthError, IamError, LoginAttemptId, SecretStore, Service, StoreError},
+    auth::{
+        Auth, AuthError, DisplacedPushLogin, DisplacedSession, IamError, LoginAttemptId,
+        SecretStore, Service, StoreError,
+    },
     context::{AccountId, OwnerContext, SessionGeneration},
 };
 
 use self::{http::PushHttp, journal::Journal};
 
+const REPLACEMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_BYTES: usize = 2048; // Сервер принимает не более 4096 шестнадцатеричных символов.
 
@@ -175,28 +179,27 @@ impl PushRegistration {
         self.closed.store(true, Ordering::Relaxed);
     }
 
-    /// Завершает обычный выбор проекта и сразу отзывает ключи успешно заменённого входа.
+    /// Завершает выбор проекта на рабочем потоке и сразу отзывает ключи заменённого входа.
     pub fn complete_login(
         &self,
         auth: &Auth,
         attempt: LoginAttemptId,
         project_id: &str,
     ) -> Result<PushLogin, AuthError> {
-        let (owner, generation, displaced) =
-            auth.complete_login_with_displacement(attempt, project_id)?;
+        let (owner, generation, displaced) = auth.complete_login_inner(
+            attempt,
+            project_id,
+            Some(|previous: &DisplacedSession| {
+                self.refresh_displaced_access(auth, previous);
+            }),
+        )?;
         let retirement = displaced.and_then(|previous| {
-            let _guard = self.coordination.journal.lock().unwrap();
-            self.check_open().ok()?;
-            let mut journal = Journal::load(self.store.as_ref(), &previous.context).ok()?;
-            journal.retire_login(previous.login).ok()?;
-            // Даже если Keychain не удалил ключ, сервер ещё может прекратить доставку.
-            let _ = journal.forget_keys();
-            let ids = journal.pending().to_vec();
+            let ids = self.retire_displacement(auth, &previous.login).ok()?;
             if ids.is_empty() {
                 return None;
             }
             Some(PushRetirement {
-                owner: previous.context,
+                owner: previous.login.owner,
                 access: previous.access?,
                 ids,
             })
@@ -206,6 +209,63 @@ impl PushRegistration {
             generation,
             retirement,
         })
+    }
+
+    /// Повторяет локальный отзыв после сбоя хранилища или перезапуска, без старого токена доступа.
+    pub fn resume_displacements(&self, auth: &Auth) {
+        self.retry_local_displacements(auth, None);
+    }
+
+    /// Повторяет подтверждённые замены одного аккаунта или всего профиля.
+    fn retry_local_displacements(&self, auth: &Auth, account_id: Option<&AccountId>) {
+        for displaced in auth.displaced_push_logins(account_id) {
+            let _ = self.retire_displacement(auth, &displaced);
+        }
+    }
+
+    /// Не удаляет маркер Auth, пока отзыв UUID и удаление локальных ключей не подтверждены.
+    fn retire_displacement(
+        &self,
+        auth: &Auth,
+        displaced: &DisplacedPushLogin,
+    ) -> Result<Vec<Uuid>, PushRegistrationError> {
+        let _guard = self.coordination.journal.lock().unwrap();
+        self.check_open()?;
+        let mut journal = Journal::load(self.store.as_ref(), &displaced.owner)?;
+        journal.retire_login(displaced.login)?;
+        if journal.forget_keys().is_ok() {
+            let _ = auth.confirm_push_displacement(displaced);
+        }
+        // Даже если Keychain не удалил ключ, сервер ещё может прекратить доставку.
+        Ok(journal.pending().to_vec())
+    }
+
+    /// Обновляет токен только у старого входа, у которого есть активный UUID и нет действующего токена.
+    fn refresh_displaced_access(&self, auth: &Auth, previous: &DisplacedSession) {
+        let owner = &previous.login.owner;
+        let active = {
+            let _guard = self.coordination.journal.lock().unwrap();
+            self.check_open().is_ok()
+                && Journal::load(self.store.as_ref(), owner)
+                    .is_ok_and(|journal| journal.has_active_login(previous.login.login))
+        };
+        if active
+            && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+        {
+            runtime.block_on(async {
+                let _ = tokio::time::timeout(
+                    REPLACEMENT_REFRESH_TIMEOUT,
+                    auth.access_token_for_generation(
+                        owner,
+                        Service::Messenger,
+                        previous.generation,
+                    ),
+                )
+                .await;
+            });
+        }
     }
 
     /// Пробует снять уже отозванные регистрации со старым токеном, пока он ещё принимается.
@@ -295,6 +355,7 @@ impl PushRegistration {
         owner: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<(), PushRegistrationError> {
+        self.retry_local_displacements(auth, Some(&owner.account_id));
         let lock = self.lock_for(&owner.account_id);
         let _guard = lock.lock().await;
         self.retry_deletes(auth, owner, generation).await
@@ -307,6 +368,7 @@ impl PushRegistration {
         owner: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<(), AuthError> {
+        self.retry_local_displacements(auth, Some(&owner.account_id));
         let lock = self.lock_for(&owner.account_id);
         let cleanup = async {
             let guard = lock.lock().await;

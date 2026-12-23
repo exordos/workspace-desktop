@@ -214,6 +214,7 @@ fn record(user: &str) -> AccountRecord {
         secret_key: format!("{account_id}:{}", Uuid::nil()),
         signed_out: false,
         retired_secret_keys: Vec::new(),
+        displaced_push_logins: Vec::new(),
     }
 }
 

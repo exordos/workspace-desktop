@@ -135,6 +135,11 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
+    /// Проверяет, есть ли действующая регистрация именно этого входа.
+    pub(super) fn has_active_login(&self, login: Uuid) -> bool {
+        self.entries.login == Some(login) && !self.entries.active.is_empty()
+    }
+
     /// Сверяет UUID входа, чтобы не отозвать новую запись того же владельца.
     pub(super) fn retire_login(&mut self, login: Uuid) -> Result<(), StoreError> {
         if self.entries.login == Some(login) {

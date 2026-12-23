@@ -46,10 +46,10 @@ pub struct Auth {
     inner: Arc<Inner>, // Общие зависимости и состояния сессий.
 }
 
-/// Данные прежнего проекта после успешной замены входа.
+/// Доступ старого проекта, который ещё можно применить при замене.
 pub(crate) struct DisplacedSession {
-    pub(crate) context: OwnerContext, // Точный владелец, чьи данные нужно отозвать.
-    pub(crate) login: Uuid,           // UUID прежней сохранённой записи входа.
+    pub(crate) login: DisplacedPushLogin, // Маркер, который сохраняется вместе с новой сессией.
+    pub(crate) generation: SessionGeneration, // Поколение, которое ещё можно обновить до замены.
     pub(crate) access: Option<zeroize::Zeroizing<String>>, // Действующий токен прежнего проекта в памяти.
 }
 
@@ -374,15 +374,16 @@ impl Auth {
         attempt: LoginAttemptId,
         project_id: &str,
     ) -> Result<(OwnerContext, SessionGeneration), AuthError> {
-        self.complete_login_with_displacement(attempt, project_id)
+        self.complete_login_inner(attempt, project_id, None::<fn(&DisplacedSession)>)
             .map(|(owner, generation, _)| (owner, generation))
     }
 
     /// Возвращает прежний контекст только если подтверждённый новый вход заменил проект.
-    pub(crate) fn complete_login_with_displacement(
+    pub(crate) fn complete_login_inner(
         &self,
         attempt: LoginAttemptId,
         project_id: &str,
+        before_displacement: Option<impl FnOnce(&DisplacedSession)>,
     ) -> Result<(OwnerContext, SessionGeneration, Option<DisplacedSession>), AuthError> {
         let (server, user_id, refresh_token, project) = {
             let mut attempts = self.inner.attempts.lock().unwrap();
@@ -418,62 +419,163 @@ impl Auth {
             .inner
             .iam
             .select_project(&server, &refresh_token, project_id);
-        let mut attempts = self.inner.attempts.lock().unwrap();
-        let login = attempts
-            .get_mut(&attempt)
-            .ok_or(AuthError::AttemptUnavailable)?;
-        if login.expires_at <= self.inner.clock.now() {
-            attempts.remove(&attempt);
+        let selection = selection.map_err(AuthError::from).and_then(|token| {
+            if let (Some(expected), Some(actual)) =
+                (&project.organization_id, &token.organization_id)
+                && expected != actual
+            {
+                return Err(IamError::InvalidResponse.into());
+            }
+            let context = OwnerContext {
+                account_id: Self::account_id(&server, &user_id),
+                organization_id: project
+                    .organization_id
+                    .or_else(|| token.organization_id.clone())
+                    .unwrap_or_else(|| server.clone()),
+                server,
+                project_id: project_id.into(),
+                user_id,
+            };
+            let token = TimedToken::new(token, &context, requested_at)?;
+            Ok((context, token))
+        });
+        {
+            let mut attempts = self.inner.attempts.lock().unwrap();
+            let login = attempts
+                .get_mut(&attempt)
+                .ok_or(AuthError::AttemptUnavailable)?;
+            if login.expires_at <= self.inner.clock.now() {
+                attempts.remove(&attempt);
+                return Err(AuthError::AttemptUnavailable);
+            }
+            match selection {
+                Err(AuthError::Iam(IamError::Temporary)) => login.selecting = false,
+                Err(_) => {
+                    attempts.remove(&attempt);
+                }
+                Ok(_) => {}
+            }
+        }
+        let (context, token) = selection?;
+        let slot = self.slot_or_insert(&context.account_id);
+        let track_displacement = before_displacement.is_some();
+        if let Some(prepare) = before_displacement {
+            let previous = {
+                let state = slot.lock().unwrap();
+                (state.generation.0 <= attempt.0)
+                    .then(|| self.displacement(&state, &context))
+                    .flatten()
+            };
+            if let Some(previous) = previous
+                .as_ref()
+                .filter(|previous| previous.access.is_none())
+            {
+                // Проверяем право старого поколения до запроса. После запроса снова проверяем
+                // попытку входа и поколение до замены записи аккаунта.
+                prepare(previous);
+            }
+        }
+
+        let valid = self
+            .inner
+            .attempts
+            .lock()
+            .unwrap()
+            .remove(&attempt)
+            .is_some_and(|pending| pending.expires_at > self.inner.clock.now());
+        if !valid {
             return Err(AuthError::AttemptUnavailable);
         }
-        if matches!(selection, Err(IamError::Temporary)) {
-            login.selecting = false;
-        } else {
-            attempts.remove(&attempt);
-        }
-        drop(attempts);
-
-        let token = selection?;
-        if let (Some(expected), Some(actual)) = (&project.organization_id, &token.organization_id)
-            && expected != actual
-        {
-            return Err(IamError::InvalidResponse.into());
-        }
-        let account_id = Self::account_id(&server, &user_id);
-        let context = OwnerContext {
-            account_id: account_id.clone(),
-            organization_id: project
-                .organization_id
-                .or_else(|| token.organization_id.clone())
-                .unwrap_or_else(|| server.clone()),
-            server,
-            project_id: project_id.into(),
-            user_id,
-        };
-        let token = TimedToken::new(token, &context, requested_at)?;
-        let slot = self.slot_or_insert(&account_id);
         let mut state = slot.lock().unwrap();
-        // Запоздавший ответ не должен заменить состояние, которое уже изменилось.
         if state.generation.0 > attempt.0 {
             return Err(AuthError::AttemptUnavailable);
         }
-        let displaced = state
+        let displaced = track_displacement
+            .then(|| self.displacement(&state, &context))
+            .flatten();
+        self.commit_login(
+            &mut state,
+            context.clone(),
+            token,
+            refresh_token,
+            displaced.as_ref().map(|previous| previous.login.clone()),
+        )?;
+        Ok((context, state.generation, displaced))
+    }
+
+    /// Считывает прежний контекст и токен под блокировкой до записи нового проекта.
+    fn displacement(
+        &self,
+        state: &AccountState,
+        context: &OwnerContext,
+    ) -> Option<DisplacedSession> {
+        let previous = state
             .record
             .as_ref()
-            .filter(|previous| !previous.signed_out && previous.context != context)
-            .and_then(|previous| {
-                Some(DisplacedSession {
-                    context: previous.context.clone(),
-                    login: Self::login_instance(previous)?,
-                    // Auth проверил проект этого токена при установке. Это тот же
-                    // токен Workspace, который access_token_for_generation выдаёт для Messenger.
-                    access: state
-                        .valid_access(self.inner.clock.now())
-                        .map(zeroize::Zeroizing::new),
-                })
-            });
-        self.commit_login(&mut state, context.clone(), token, refresh_token)?;
-        Ok((context, state.generation, displaced))
+            .filter(|previous| !previous.signed_out && &previous.context != context)?;
+        Some(DisplacedSession {
+            login: DisplacedPushLogin {
+                owner: previous.context.clone(),
+                login: Self::login_instance(previous)?,
+            },
+            generation: state.generation,
+            // Это токен Workspace, который access_token_for_generation выдаёт для Messenger.
+            access: state
+                .valid_access(self.inner.clock.now())
+                .map(zeroize::Zeroizing::new),
+        })
+    }
+
+    /// Читает незавершённые отзывы, включая скрытые записи после выхода.
+    pub(crate) fn displaced_push_logins(
+        &self,
+        account_id: Option<&AccountId>,
+    ) -> Vec<DisplacedPushLogin> {
+        let slots: Vec<_> = self
+            .inner
+            .slots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| account_id.is_none_or(|account| *id == account))
+            .map(|(_, slot)| slot.clone())
+            .collect();
+        slots
+            .into_iter()
+            .flat_map(|slot| {
+                let state = slot.lock().unwrap();
+                state
+                    .record
+                    .as_ref()
+                    .map(|record| record.displaced_push_logins.clone())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    /// Убирает маркер только после локальной очистки, сохраняя новые маркеры и другие поля аккаунта.
+    pub(crate) fn confirm_push_displacement(
+        &self,
+        displaced: &DisplacedPushLogin,
+    ) -> Result<(), AuthError> {
+        let slot = self.account_slot(&displaced.owner.account_id)?;
+        let mut state = slot.lock().unwrap();
+        if let Some(record) = state.record.as_mut()
+            && record.displaced_push_logins.contains(displaced)
+        {
+            let mut updated = record.clone();
+            updated
+                .displaced_push_logins
+                .retain(|pending| pending != displaced);
+            self.inner.accounts.save(&updated)?;
+            *record = updated;
+            if record.signed_out && record.displaced_push_logins.is_empty() {
+                let result = self.finish_logout(&mut state);
+                self.publish(&displaced.owner.account_id, &state);
+                result?;
+            }
+        }
+        Ok(())
     }
 
     /// Загружает сохранённые аккаунты и ждёт обновления сессий или очистки после выхода.
@@ -654,6 +756,12 @@ impl Auth {
                 let context = &record.context;
                 context.account_id != Self::account_id(&context.server, &context.user_id)
                     || !Self::check_secret_key(&context.account_id, &record.secret_key)
+                    || record.displaced_push_logins.iter().any(|entry| {
+                        entry.owner.account_id != context.account_id
+                            || entry.owner.server != context.server
+                            || entry.owner.user_id != context.user_id
+                            || entry.login.is_nil()
+                    })
                     || record
                         .retired_secret_keys
                         .iter()
@@ -681,19 +789,25 @@ impl Auth {
         context: OwnerContext,
         token: TimedToken,
         base_refresh: String,
+        displaced: Option<DisplacedPushLogin>,
     ) -> Result<(), AuthError> {
         let mut record = AccountRecord {
             secret_key: format!("{}:{}", context.account_id.0, Uuid::new_v4()),
             context,
             signed_out: false,
             retired_secret_keys: Vec::new(),
+            displaced_push_logins: Vec::new(),
         };
         if let Some(previous) = &state.record {
+            record
+                .displaced_push_logins
+                .clone_from(&previous.displaced_push_logins);
             record
                 .retired_secret_keys
                 .clone_from(&previous.retired_secret_keys);
             record.retired_secret_keys.push(previous.secret_key.clone());
         }
+        record.displaced_push_logins.extend(displaced);
         // Храним новый секрет под отдельным ключом, чтобы сохранить старый вход при сбое записи.
         let refresh_token = token.replacement_refresh().cloned().unwrap_or(base_refresh);
         self.inner
@@ -723,7 +837,7 @@ impl Auth {
         Ok(())
     }
 
-    /// Помечает запись как вышедшую, удаляет секреты и только потом саму запись.
+    /// Удаляет секреты и запись входа, сохраняя незавершённый локальный отзыв после выхода.
     fn finish_logout(&self, state: &mut AccountState) -> Result<(), AuthError> {
         let Some(record) = &mut state.record else {
             return Ok(());
@@ -748,6 +862,9 @@ impl Auth {
                 .remove(key)
                 .map_err(|_| AuthError::LogoutPending)?;
         }
+        if !record.displaced_push_logins.is_empty() {
+            return Ok(());
+        }
         self.inner
             .accounts
             .remove(&record.context.account_id)
@@ -759,7 +876,11 @@ impl Auth {
     /// Обновляет снимок аккаунта и уведомляет подписчиков об изменении.
     fn publish(&self, account_id: &AccountId, state: &AccountState) {
         let mut publication = self.inner.publication.lock().unwrap();
-        if let Some(record) = &state.record {
+        if let Some(record) = state
+            .record
+            .as_ref()
+            .filter(|record| !record.signed_out || record.displaced_push_logins.is_empty())
+        {
             publication.sessions.insert(
                 account_id.clone(),
                 SessionSnapshot {

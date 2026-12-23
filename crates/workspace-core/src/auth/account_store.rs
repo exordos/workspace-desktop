@@ -215,6 +215,7 @@ mod tests {
             secret_key: format!("key-{id}"),
             signed_out: false,
             retired_secret_keys: Vec::new(),
+            displaced_push_logins: Vec::new(),
         }
     }
 

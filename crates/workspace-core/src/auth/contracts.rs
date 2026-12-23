@@ -16,6 +16,15 @@ pub struct AccountRecord {
     pub signed_out: bool,      // Признак начатого выхода. При запуске нужно продолжить очистку.
     #[serde(default)]
     pub retired_secret_keys: Vec<String>, // Ключи старых токенов, удаление которых ещё нужно подтвердить.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displaced_push_logins: Vec<DisplacedPushLogin>, // Прежние проекты до подтверждения локального отзыва.
+}
+
+/// Вход, чьи пуш-регистрации нужно отозвать после успешного выбора другого проекта.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplacedPushLogin {
+    pub owner: OwnerContext, // Точный владелец прежнего проекта.
+    pub login: uuid::Uuid,   // UUID прежней записи входа. Токены здесь не хранятся.
 }
 
 /// Ошибка чтения, записи или удаления в хранилище авторизации.
