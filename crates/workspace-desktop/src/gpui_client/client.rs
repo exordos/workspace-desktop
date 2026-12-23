@@ -30,6 +30,7 @@ use workspace_core::{
     auth::SessionStatus,
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::UserProfile,
+    messenger::own_profile::OwnProfileUpdate,
     storage::HistoryScope,
 };
 
@@ -100,6 +101,35 @@ fn keeps_session(
                 SessionStatus::Active | SessionStatus::TemporarilyUnavailable
             )
     })
+}
+
+/// Доставляет части профиля из фоновой службы по мере их готовности.
+async fn read_account_profile(
+    runtime: &RuntimeClient,
+    session: &AccountSession,
+    mut receive: impl FnMut(OwnProfileUpdate),
+) {
+    let (publish, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let requested = session.clone();
+    let request = runtime.request(move |services| async move {
+        services
+            .messenger
+            .read_own_profile_updates(
+                &services.sync,
+                &requested.owner,
+                requested.generation,
+                |update| {
+                    let _ = publish.send(update);
+                },
+            )
+            .await
+    });
+    let deliver = async {
+        while let Some(update) = updates.recv().await {
+            receive(update);
+        }
+    };
+    let _ = futures::join!(request, deliver);
 }
 
 /// Куда вернуть клавиатурный фокус после закрытия текущего экрана.
@@ -207,7 +237,8 @@ pub(super) struct Client {
     licenses: Option<Entity<Licenses>>,       // Основная страница лицензий вместо разговора.
     profile_avatar: AvatarImages,             // Фото активного входа для верхней панели.
     profile_subject: Option<AccountSession>,  // Владелец уже запрошенного видимого профиля.
-    profile_details: Option<UserProfile>,     // Подтверждённые имя, статус и почта шапки.
+    profile_read: u64, // Номер чтения шапки для повторного выбора того же входа.
+    profile_details: Option<UserProfile>, // Подтверждённые имя, статус и почта шапки.
     legacy_account_labels: HashMap<AccountSession, Option<String>>, // Подписи старых входов. None означает, что чтение выполняется.
     labels: HashMap<AccountId, String>, // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
@@ -499,6 +530,7 @@ impl Client {
             licenses: None,
             profile_avatar: AvatarImages::default(),
             profile_subject: None,
+            profile_read: 0,
             profile_details: None,
             legacy_account_labels: HashMap::new(),
             labels: options.labels,
@@ -1568,57 +1600,70 @@ impl Client {
             .update(cx, |bar, cx| bar.set_profile_avatar(avatar, cx));
     }
 
-    /// Один раз читает имя, статус и почту для нового поколения, отбрасывая поздние ответы.
+    /// Показывает профиль справочника сразу и принимает почту только для актуального чтения.
     fn sync_profile_details(&mut self, cx: &mut Context<Self>) {
         let session = self
             .shell
             .selected()
             .filter(|session| {
-                self.status().is_none() && self.sign_in.is_none() && session.user_uuid().is_some()
+                self.status().is_none()
+                    && self.sign_in.is_none()
+                    && self.selected_session_status() == Some(SessionStatus::Active)
+                    && session.user_uuid().is_some()
             })
             .cloned();
         if self.profile_subject == session {
             return;
         }
         self.profile_subject = session.clone();
+        self.profile_read = self.profile_read.wrapping_add(1);
         self.profile_details = None;
         self.top_bar
             .update(cx, |bar, cx| bar.set_profile_details(None, cx));
         if let Some(session) = session {
+            let read = self.profile_read;
             let runtime = self.runtime.clone();
             cx.spawn(async move |client, cx| {
-                let requested = session.clone();
-                let result = runtime
-                    .request(move |services| async move {
-                        services
-                            .messenger
-                            .own_profile_summary(
-                                &services.sync,
-                                &requested.owner,
-                                requested.generation,
-                            )
-                            .await
-                    })
-                    .await;
-                if let Ok(Ok(mut profile)) = result {
+                read_account_profile(&runtime, &session, |update| {
                     let _ = client.update(cx, |client, cx| {
-                        if client.profile_subject.as_ref() != Some(&session) {
+                        if client.profile_subject.as_ref() != Some(&session)
+                            || client.profile_read != read
+                        {
                             return;
                         }
-                        if let Some(current) = &client.profile_details {
-                            if current.email.is_some() || profile.email.is_none() {
-                                return;
-                            }
-                            // Пока читали IAM, пользователь мог уже сохранить новый статус.
-                            let email = profile.email;
-                            profile = current.clone();
-                            profile.email = email;
-                        }
-                        client.set_profile_details(&session, profile, cx);
+                        client.apply_profile_update(&session, update, cx);
                     });
-                }
+                })
+                .await;
             })
             .detach();
+        }
+    }
+
+    /// Дополняет уже показанный профиль, сохраняя более свежие имя и статус.
+    fn apply_profile_update(
+        &mut self,
+        session: &AccountSession,
+        update: OwnProfileUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let email = match update {
+            OwnProfileUpdate::Profile(profile) if self.profile_details.is_none() => {
+                self.set_profile_details(session, profile, cx);
+                return;
+            }
+            OwnProfileUpdate::Profile(profile) => profile.email,
+            OwnProfileUpdate::Email(email) => Some(email),
+        };
+        if let Some(email) = email
+            && let Some(mut profile) = self
+                .profile_details
+                .as_ref()
+                .filter(|profile| profile.email.is_none())
+                .cloned()
+        {
+            profile.email = Some(email);
+            self.set_profile_details(session, profile, cx);
         }
     }
 
@@ -1632,6 +1677,7 @@ impl Client {
         if self.shell.selected() == Some(session)
             && self.sign_in.is_none()
             && self.status().is_none()
+            && self.selected_session_status() == Some(SessionStatus::Active)
         {
             // Ответ на сохранение статуса может не содержать почту из профиля.
             if profile.email.is_none() && self.profile_subject.as_ref() == Some(session) {

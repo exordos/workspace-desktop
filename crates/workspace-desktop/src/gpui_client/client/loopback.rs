@@ -356,6 +356,14 @@ struct OwnAvatarFixture {
     status_updates: Mutex<Vec<Value>>, // Запрошенные правки статуса текущего пользователя.
     public_email: Option<&'static str>, // Адрес из справочника Workspace.
     iam_email: Option<&'static str>, // Адрес из личной карточки IAM.
+    iam_gate: Option<watch::Receiver<bool>>, // Удерживает ответ IAM до проверки данных справочника.
+    iam_reads: AtomicUsize, // Число запросов своего профиля IAM.
+}
+
+/// Профили двух старых входов с управляемой задержкой IAM для второго.
+struct LegacyOwnProfiles {
+    reads: Mutex<Vec<&'static str>>, // Какие входы прочитали свой профиль в справочнике.
+    peer_identity_gate: watch::Receiver<bool>, // Разрешает ответ IAM второго входа.
 }
 
 impl DetailsFixture {
@@ -406,9 +414,9 @@ struct Received {
     recovery: Option<Recovery>,   // Сценарий сброса курсора, если тест его включил.
     topic: Option<TopicAcceptance>, // Канал с явной темой для UI-12.
     details: Option<DetailsFixture>, // Ответы для правой панели UI-13.
-    own_label_reads: Option<Mutex<Vec<&'static str>>>, // Какие входы прочитали свой профиль для подписи.
+    legacy_own_profiles: Option<LegacyOwnProfiles>, // Профили для проверки подписей старых входов.
     folders: Mutex<HashMap<(&'static str, Uuid), Value>>, // Папки, созданные в тестовых входах.
-    folder_posts: AtomicUsize, // Число запросов создания, дошедших через HTTPS.
+    folder_posts: AtomicUsize,    // Число запросов создания, дошедших через HTTPS.
     new_chats: Option<new_chats::Fixture>, // Справочник, новые стримы и добавление участников.
     member_direct: Option<member_direct::Fixture>, // Ответы поиска и создания лички из карточки участника.
 }
@@ -560,7 +568,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             || state.new_chats.is_some()
             || state.mail.is_some()
             || state.calendar.is_some()
-            || state.own_label_reads.is_some();
+            || state.legacy_own_profiles.is_some();
         let user = match protocol {
             "workspace.events.v1.calls, workspace.events.v1, bearer.local-user" => USER,
             "workspace.events.v1.calls, workspace.events.v1, bearer.local-peer" if two_accounts => {
@@ -684,7 +692,7 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
                 || state.new_chats.is_some()
                 || state.calendar.is_some()
                 || state.mail.is_some()
-                || state.own_label_reads.is_some() =>
+                || state.legacy_own_profiles.is_some() =>
         {
             (PEER, USER)
         }
@@ -871,20 +879,27 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
         return json_response(StatusCode::CREATED, row);
     }
 
-    if let Some(reads) = &state.own_label_reads
-        && path == format!("/api/workspace/v1/users/{user}")
-    {
-        assert_eq!(request.method(), Method::GET);
-        reads.lock().unwrap().push(user);
-        let email = if user == USER {
-            "first@example.test"
-        } else {
-            "second@example.test"
-        };
-        return json_response(
-            StatusCode::OK,
-            json!({"uuid":user,"username":"own","email":email}),
-        );
+    if let Some(profiles) = &state.legacy_own_profiles {
+        if path == format!("/api/workspace/v1/users/{user}") {
+            assert_eq!(request.method(), Method::GET);
+            profiles.reads.lock().unwrap().push(user);
+            return json_response(
+                StatusCode::OK,
+                json!({"uuid":user,"username":"second","email":(user == USER).then_some("first@example.test")}),
+            );
+        }
+        if user == PEER && path == format!("/api/core/v1/iam/users/{PEER}") {
+            assert_eq!(request.method(), Method::GET);
+            let _ = profiles
+                .peer_identity_gate
+                .clone()
+                .wait_for(|ready| *ready)
+                .await;
+            return json_response(
+                StatusCode::OK,
+                json!({"uuid":PEER,"username":"second","email":"second@example.test"}),
+            );
+        }
     }
 
     if let Some(details) = &state.details {
@@ -911,6 +926,10 @@ async fn response(mut request: Request<Incoming>, state: Arc<Received>) -> Respo
             }
             if path == format!("/api/core/v1/iam/users/{USER}") && user == USER {
                 assert_eq!(request.method(), Method::GET);
+                own.iam_reads.fetch_add(1, Ordering::SeqCst);
+                if let Some(mut gate) = own.iam_gate.clone() {
+                    let _ = gate.wait_for(|ready| *ready).await;
+                }
                 return json_response(
                     StatusCode::OK,
                     json!({"uuid":USER,"username":"own","email":own.iam_email}),
@@ -1465,11 +1484,15 @@ fn start_runtime(
 #[gpui::test]
 fn legacy_account_menu_reads_both_profiles_without_switching(cx: &mut TestAppContext) {
     cx.update(bind_keys);
+    let (release_identity, peer_identity_gate) = watch::channel(false);
     let server = Server::serve(Received {
-        own_label_reads: Some(Mutex::new(Vec::new())),
+        legacy_own_profiles: Some(LegacyOwnProfiles {
+            reads: Mutex::new(Vec::new()),
+            peer_identity_gate,
+        }),
         ..Received::default()
     });
-    let reads = server.state.own_label_reads.as_ref().unwrap();
+    let profiles = server.state.legacy_own_profiles.as_ref().unwrap();
     let profile = tempfile::tempdir().unwrap();
     let a = saved_account(&server, USER, Uuid::nil());
     let b = saved_account(&server, PEER, PEER.parse().unwrap());
@@ -1494,7 +1517,7 @@ fn legacy_account_menu_reads_both_profiles_without_switching(cx: &mut TestAppCon
         client.update(app, |client, cx| client.attach(subscription, cx));
     });
     ui.simulate_resize(size(px(1000.), px(700.)));
-    let labels_match = |ui: &mut gpui::VisualTestContext| {
+    let labels_match = |ui: &mut gpui::VisualTestContext, peer_label: &str| {
         ui.read(|app| {
             let view = client.read(app);
             let accounts = view.shell.accounts();
@@ -1503,26 +1526,36 @@ fn legacy_account_menu_reads_both_profiles_without_switching(cx: &mut TestAppCon
                     let expected = if account.session.owner.user_id == USER {
                         "first@example.test"
                     } else {
-                        "second@example.test"
+                        peer_label
                     };
                     account.login.is_none() && view.known_account_label(account) == Some(expected)
                 })
         })
     };
-    until(ui, "получены подписи обоих старых входов", labels_match);
+    until(
+        ui,
+        "имя второго входа показано до ответа IAM",
+        |ui| labels_match(ui, "second"),
+    );
     for _ in 0..2 {
         click(ui, "workspace-account-menu-trigger");
         assert!(ui.debug_bounds("workspace-account-menu-row-0").is_some());
         assert!(ui.debug_bounds("workspace-account-menu-row-1").is_some());
-        assert!(labels_match(ui));
+        assert!(labels_match(ui, "second"));
         ui.simulate_keystrokes("escape");
         ui.run_until_parked();
     }
+    release_identity.send(true).unwrap();
+    until(
+        ui,
+        "почта второго входа дополнила подпись",
+        |ui| labels_match(ui, "second@example.test"),
+    );
     ui.read(|app| {
         let view = client.read(app);
         assert_eq!(view.shell.selected().unwrap().owner.user_id, USER);
     });
-    let owners = reads.lock().unwrap().clone();
+    let owners = profiles.reads.lock().unwrap().clone();
     assert!(owners.contains(&USER));
     assert_eq!(owners.iter().filter(|&&owner| owner == PEER).count(), 1);
     assert_eq!(
@@ -1605,20 +1638,30 @@ fn own_avatar_is_shared_between_top_bar_and_personal_info(cx: &mut TestAppContex
     );
 }
 
-/// Изменение статуса сохраняет почту из IAM и не делает автоматический idle ручным.
+/// Показывает профиль до ответа IAM и сохраняет более свежий статус после него.
 #[gpui::test]
 fn own_status_modal_posts_normalized_values_to_active_owner(cx: &mut TestAppContext) {
     cx.update(bind_keys);
+    let (release_identity, iam_gate) = watch::channel(false);
     let server = Server::serve(Received {
         details: Some(DetailsFixture {
             profile_avatar: Some(OwnAvatarFixture {
                 iam_email: Some("iam@example.test"),
+                iam_gate: Some(iam_gate),
                 ..OwnAvatarFixture::default()
             }),
             ..DetailsFixture::default()
         }),
         ..Received::default()
     });
+    let own = server
+        .state
+        .details
+        .as_ref()
+        .unwrap()
+        .profile_avatar
+        .as_ref()
+        .unwrap();
     let profile = tempfile::tempdir().unwrap();
     let (runtime, events) =
         start_runtime(profile.path(), saved_account(&server, USER, Uuid::nil()));
@@ -1631,9 +1674,17 @@ fn own_status_modal_posts_normalized_values_to_active_owner(cx: &mut TestAppCont
     ui.simulate_resize(size(px(1440.), px(900.)));
     until(
         ui,
-        "в профиле появился резервный адрес из IAM",
-        |ui| ui.debug_bounds("workspace-profile-email").is_some(),
+        "статус виден, пока ответ IAM удерживается",
+        |ui| {
+            own.iam_reads.load(Ordering::SeqCst) > 0
+                && ui.debug_bounds("workspace-profile-status").is_some()
+        },
     );
+    assert!(ui.debug_bounds("workspace-profile-email").is_none());
+    ui.read(|app| {
+        let view = client.read(app);
+        assert_eq!(view.profile_details.as_ref().unwrap().display_name, "own");
+    });
     click(ui, "workspace-profile-trigger");
     click(ui, "profile-status");
     until(
@@ -1649,19 +1700,17 @@ fn own_status_modal_posts_normalized_values_to_active_owner(cx: &mut TestAppCont
         "ответ закрывает модалку и возвращает панель",
         |ui| !ui.read(|app| client.read(app).right_panel.read(app).has_modal()),
     );
-    let own = server
-        .state
-        .details
-        .as_ref()
-        .unwrap()
-        .profile_avatar
-        .as_ref()
-        .unwrap();
     assert_eq!(
         *own.status_updates.lock().unwrap(),
         [json!({"status":"active","emoji":null,"text":"На встрече"})],
     );
     assert!(ui.debug_bounds("profile-root-page").is_some());
+    release_identity.send(true).unwrap();
+    until(
+        ui,
+        "почта из IAM дополнила профиль",
+        |ui| ui.debug_bounds("workspace-profile-email").is_some(),
+    );
     ui.read(|app| {
         let client = client.read(app);
         let profile = client.profile_details.as_ref().unwrap();

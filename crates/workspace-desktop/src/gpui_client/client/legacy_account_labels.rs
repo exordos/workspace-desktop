@@ -2,9 +2,9 @@
 //! В памяти остаётся только подпись для соответствующего поколения входа.
 
 use gpui::Context;
-use workspace_core::auth::SessionStatus;
+use workspace_core::{auth::SessionStatus, messenger::own_profile::OwnProfileUpdate};
 
-use super::{AccountSession, Client};
+use super::{AccountSession, Client, read_account_profile};
 
 impl Client {
     /// После нового снимка читает подписи старых входов независимо от выбора в окне.
@@ -32,31 +32,39 @@ impl Client {
             let session = session.clone();
             let runtime = self.runtime.clone();
             cx.spawn(async move |client, cx| {
-                let requested = session.clone();
-                let label = runtime
-                    .request(move |services| async move {
-                        services
-                            .messenger
-                            .own_profile_summary(
-                                &services.sync,
-                                &requested.owner,
-                                requested.generation,
-                            )
-                            .await
-                            .map(|profile| profile.email.unwrap_or(profile.display_name))
-                    })
-                    .await;
-                let _ = client.update(cx, |client, cx| {
-                    // Приоритет у видимого профиля, если за время запроса его уже загрузили.
-                    if !matches!(client.legacy_account_labels.get(&session), Some(None)) {
-                        return;
-                    }
-                    if let Ok(Ok(label)) = label
-                        && client.remember_legacy_account_label(&session, label)
-                    {
-                        client.refresh_top_bar_accounts(cx);
-                    } else {
-                        // Следующий снимок может запустить повтор после завершения этого запроса.
+                let mut directory_name = None;
+                read_account_profile(&runtime, &session, |update| {
+                    let _ = client.update(cx, |client, cx| {
+                        let current = client.legacy_account_labels.get(&session);
+                        let label = match update {
+                            OwnProfileUpdate::Profile(profile) => {
+                                if profile.email.is_none() {
+                                    directory_name = Some(profile.display_name.clone());
+                                }
+                                if !matches!(current, Some(None)) {
+                                    return;
+                                }
+                                profile.email.unwrap_or(profile.display_name)
+                            }
+                            // Почта дополняет имя, пока его не заменил новый профиль.
+                            OwnProfileUpdate::Email(email)
+                                if directory_name.as_ref().is_some_and(|name| {
+                                    current.and_then(Option::as_ref) == Some(name)
+                                }) =>
+                            {
+                                email
+                            }
+                            OwnProfileUpdate::Email(_) => return,
+                        };
+                        if client.remember_legacy_account_label(&session, label) {
+                            client.refresh_top_bar_accounts(cx);
+                        }
+                    });
+                })
+                .await;
+                let _ = client.update(cx, |client, _| {
+                    // Снимаем отметку для повтора, когда ни одной подписи получить не удалось.
+                    if matches!(client.legacy_account_labels.get(&session), Some(None)) {
                         client.legacy_account_labels.remove(&session);
                     }
                 });

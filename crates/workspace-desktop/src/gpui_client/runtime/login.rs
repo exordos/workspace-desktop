@@ -5,7 +5,9 @@ use std::sync::{Arc, Weak};
 
 use uuid::Uuid;
 use workspace_core::{
-    auth::{Auth, AuthError, IamClient, IamError, IamProject, LoginAttemptId},
+    auth::{
+        Auth, AuthError, IamClient, IamError, IamProject, LoginAttemptId, SessionRecoveryControl,
+    },
     context::OwnerContext,
     iam_http::WorkspaceIamHttp,
 };
@@ -150,6 +152,7 @@ impl RuntimeClient {
         login: String,
         password: String,
         otp: Option<String>,
+        control: SessionRecoveryControl,
     ) -> Result<OwnerContext, LoginError> {
         let project_id = target.owner.project_id.clone();
         let attempt = self
@@ -158,7 +161,7 @@ impl RuntimeClient {
                 login,
                 password,
                 otp,
-                Some(target),
+                Some((target, control)),
             )
             .await?;
         // Попытка остаётся у формы до ответа. Если форму закрыть, она отменит выбор проекта.
@@ -177,7 +180,7 @@ impl RuntimeClient {
         login: String,
         password: String,
         otp: Option<String>,
-        recovery: Option<AccountSession>,
+        recovery: Option<(AccountSession, SessionRecoveryControl)>,
     ) -> Result<LoginAttempt, LoginError> {
         let op_id = Uuid::new_v4();
         log::debug!("gpui_login op_id={op_id} event=credentials_requested");
@@ -185,12 +188,13 @@ impl RuntimeClient {
             .request(move |services| async move {
                 tokio::task::spawn_blocking(move || {
                     let result = match recovery {
-                        Some(target) => services.auth.begin_session_recovery(
+                        Some((target, control)) => services.auth.begin_session_recovery(
                             &target.owner,
                             target.generation,
                             &login,
                             &password,
                             otp.as_deref(),
+                            control,
                         ),
                         None => {
                             services

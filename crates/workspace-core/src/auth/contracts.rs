@@ -1,7 +1,13 @@
 //! Общие типы и правила обмена между авторизацией, сервером IAM и локальными хранилищами.
 //! Сначала описано хранение аккаунтов, затем запросы к IAM и состояния входа.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -155,6 +161,44 @@ pub struct LoginAttemptId(pub u64); // Порядковый номер, выда
 pub struct LoginAttempt {
     pub id: LoginAttemptId, // Номер попытки, который нужен для выбора проекта или отмены.
     pub projects: Vec<IamProject>, // Проекты, из которых пользователь может выбрать.
+}
+
+/// Даёт форме и авторизации согласовать отмену до начала записи восстановленной сессии.
+#[derive(Clone, Default)]
+pub struct SessionRecoveryControl(Arc<AtomicU8>); // Общее состояние одной отправки формы.
+
+impl SessionRecoveryControl {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    /// Отменяет ожидающую операцию. Возвращает `false`, если авторизация уже начала сохранение.
+    pub fn try_cancel(&self) -> bool {
+        self.0.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) != Err(Self::COMMITTING)
+    }
+
+    /// Сообщает форме, что нужно дождаться окончания записи.
+    pub fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::COMMITTING
+    }
+
+    /// Начинает запись, только если форма ещё не отменила эту операцию.
+    pub(super) fn claim_commit(&self) -> Result<(), AuthError> {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::COMMITTING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .map(|_| ())
+            .map_err(|_| AuthError::AttemptUnavailable)
+    }
 }
 
 /// Сервис Workspace, для которого нужен токен доступа.

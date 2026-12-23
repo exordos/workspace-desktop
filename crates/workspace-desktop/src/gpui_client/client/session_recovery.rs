@@ -50,6 +50,7 @@ impl Client {
             if recovery.visible_over.is_none() {
                 self.restore_focus = Some(ReturnFocus::Workspace);
             }
+            recovery.form.read(cx).try_cancel_recovery();
             self.recovery = None;
             log::debug!("event=workspace_recovery_target_changed");
         }
@@ -94,8 +95,17 @@ impl Client {
                 let opener = window
                     .focused(cx)
                     .unwrap_or_else(|| self.initial_focus.clone());
+                let form_id = form.entity_id();
+                let weak_form = form.downgrade();
                 self.right_panel.update(cx, |panel, cx| {
                     panel.open_modal(visible_over, opener, window, cx, |_, _| form);
+                    if panel.modal_has_entity(form_id) {
+                        panel.set_modal_dismiss(move |app| {
+                            weak_form
+                                .upgrade()
+                                .is_none_or(|form| form.read(app).try_cancel_recovery())
+                        });
+                    }
                 });
                 recovery.modal_open = true;
             } else {
@@ -116,6 +126,9 @@ impl Client {
             .is_some_and(|open| open.target == target)
         {
             return;
+        }
+        if let Some(recovery) = &self.recovery {
+            recovery.form.read(cx).try_cancel_recovery();
         }
         let visible_over = self
             .shell

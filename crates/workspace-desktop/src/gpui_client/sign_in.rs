@@ -6,7 +6,7 @@ use gpui::{
     Subscription, Task, Window, div, prelude::*, px,
 };
 use uuid::Uuid;
-use workspace_core::context::OwnerContext;
+use workspace_core::{auth::SessionRecoveryControl, context::OwnerContext};
 
 use super::{
     contracts::AccountSession,
@@ -66,21 +66,29 @@ enum Purpose {
 
 /// Состояние одной формы. Аккаунты, токены и проверка доступа остаются в авторизации.
 pub(super) struct SignIn {
-    purpose: Purpose,                        // Для какого входа открыта эта форма.
-    runtime: RuntimeClient,                  // Рабочий поток открытого профиля.
-    step: Step,                              // Видимая часть формы.
+    purpose: Purpose,                  // Для какого входа открыта эта форма.
+    runtime: RuntimeClient,            // Рабочий поток открытого профиля.
+    step: Step,                        // Видимая часть формы.
     server: Entity<TextInput>, // Адрес Workspace, после проверки хранится в нормализованном виде.
     login: Entity<TextInput>,  // Логин, сохраняется при возврате к полям учётных данных.
     password: Entity<TextInput>, // Пароль нужен до завершения проверки, включая шаг OTP.
     otp: Entity<TextInput>,    // Одноразовый код, очищается после ответа и при возврате.
     request: Option<(Uuid, Task<()>)>, // Одно ожидание ответа. Удаление отменяет ожидание.
+    recovery_control: Option<SessionRecoveryControl>, // Согласует отмену восстановления с авторизацией.
     registration: Registration, // Ссылка на регистрацию и её отдельный запрос.
-    issue: Option<LoginError>, // Категория ошибки для сообщения и рамки проблемного поля.
-    focus_step: bool,          // Переместить фокус на поле нового шага в ближайшем кадре.
+    issue: Option<LoginError>,  // Категория ошибки для сообщения и рамки проблемного поля.
+    focus_step: bool,           // Переместить фокус на поле нового шага в ближайшем кадре.
     _input_subscriptions: Vec<Subscription>, // Обновляют кнопки при вводе и передают Enter.
 }
 
 impl EventEmitter<SignInAction> for SignIn {}
+
+impl Drop for SignIn {
+    /// При закрытии окна останавливает восстановление, пока авторизация не начала запись.
+    fn drop(&mut self) {
+        self.try_cancel_recovery();
+    }
+}
 
 impl SignIn {
     /// Создаёт форму с пустым адресом или адресом Workspace для повторного входа.
@@ -134,6 +142,7 @@ impl SignIn {
             password,
             otp,
             request: None,
+            recovery_control: None,
             registration: Registration::Hidden,
             issue: None,
             focus_step: true,
@@ -292,14 +301,20 @@ impl SignIn {
         let otp = use_otp.then(|| self.otp.read(cx).text().to_owned());
         let op_id = Uuid::new_v4();
         let recovery = match &self.purpose {
-            Purpose::Recovery { session, .. } => Some(session.clone()),
+            Purpose::Recovery { session, .. } => {
+                let control = SessionRecoveryControl::default();
+                self.recovery_control = Some(control.clone());
+                Some((session.clone(), control))
+            }
             _ => None,
         };
 
         self.set_input_enabled(false, cx);
         let task = cx.spawn(async move |view, cx| {
-            if let Some(session) = recovery {
-                let result = runtime.recover_session(session, login, password, otp).await;
+            if let Some((session, control)) = recovery {
+                let result = runtime
+                    .recover_session(session, login, password, otp, control)
+                    .await;
                 let _ = view.update(cx, |view, cx| view.recovery_received(op_id, result, cx));
             } else {
                 let result = runtime.begin_login(server, login, password, otp).await;
@@ -391,6 +406,7 @@ impl SignIn {
             return false;
         }
         self.request = None;
+        self.recovery_control = None;
         true
     }
 
@@ -463,7 +479,12 @@ impl SignIn {
             Step::Project { .. } if self.request.is_some() => return,
             Step::Project { .. } => Step::Credentials,
         };
+        if !self.try_cancel_recovery() {
+            cx.notify();
+            return;
+        }
         self.request = None;
+        self.recovery_control = None;
         self.set_input_enabled(true, cx);
         self.password.update(cx, TextInput::clear);
         self.otp.update(cx, TextInput::clear);
@@ -479,10 +500,31 @@ impl SignIn {
 
     /// Останавливает ожидание IAM до того, как оболочка снимет диалог.
     fn cancel_recovery(&mut self, cx: &mut Context<Self>) {
+        if !self.try_cancel_recovery() {
+            cx.notify();
+            return;
+        }
         self.request = None;
+        self.recovery_control = None;
         self.password.update(cx, TextInput::clear);
         self.otp.update(cx, TextInput::clear);
         cx.emit(SignInAction::Cancel);
+    }
+
+    /// Запрашивает отмену до начала фиксации входа.
+    pub(super) fn try_cancel_recovery(&self) -> bool {
+        !matches!(self.step, Step::Finished)
+            && self
+                .recovery_control
+                .as_ref()
+                .is_none_or(SessionRecoveryControl::try_cancel)
+    }
+
+    /// Сообщает, что началось сохранение и кнопкам закрытия нужно дождаться результата.
+    fn recovery_is_committing(&self) -> bool {
+        self.recovery_control
+            .as_ref()
+            .is_some_and(SessionRecoveryControl::is_committing)
     }
 
     /// Переносит фокус на видимое поле либо на текущий проект при смене шага.
@@ -553,7 +595,9 @@ impl SignIn {
         };
         (
             language.tr(hint),
-            language.tr(if self.request.is_some() {
+            language.tr(if self.recovery_is_committing() {
+                "desktop.auth.recoverySaving"
+            } else if self.request.is_some() {
                 "auth.loginLoading"
             } else {
                 button
@@ -721,9 +765,11 @@ impl SignIn {
         let mut back = Button::new("sign-in-back", language.tr("common.back"));
         let cancel_target = back_target.clone();
         back.appearance = ButtonAppearance::Ghost;
-        back.disabled = matches!(self.step, Step::Project { .. }) && self.request.is_some();
+        back.disabled = self.recovery_is_committing()
+            || (matches!(self.step, Step::Project { .. }) && self.request.is_some());
         let mut cancel = Button::new("sign-in-cancel-recovery", language.tr("common.cancel"));
         cancel.appearance = ButtonAppearance::Ghost;
+        cancel.disabled = self.recovery_is_committing();
         div()
             .flex()
             .flex_col()
