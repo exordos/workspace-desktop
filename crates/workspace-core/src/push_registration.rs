@@ -20,12 +20,13 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{Auth, AuthError, IamError, SecretStore, Service, StoreError},
+    auth::{Auth, AuthError, IamError, LoginAttemptId, SecretStore, Service, StoreError},
     context::{AccountId, OwnerContext, SessionGeneration},
 };
 
 use self::{http::PushHttp, journal::Journal};
 
+const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_BYTES: usize = 2048; // Сервер принимает не более 4096 шестнадцатеричных символов.
 
 /// Окружение APNs, указанное в профиле подписи приложения.
@@ -109,6 +110,20 @@ impl From<AuthError> for PushRegistrationError {
     }
 }
 
+/// Подтверждённый вход и необязательное продолжение удаления регистраций прежнего проекта.
+pub struct PushLogin {
+    pub owner: OwnerContext,           // Подтверждённый владелец нового входа.
+    pub generation: SessionGeneration, // Поколение нового входа.
+    pub retirement: Option<PushRetirement>, // Сетевое удаление после немедленного локального отзыва.
+}
+
+/// Отозванные регистрации прежнего проекта и временный доступ для одного DELETE-цикла.
+pub struct PushRetirement {
+    owner: OwnerContext,       // Только исходный владелец.
+    access: Zeroizing<String>, // Действующий токен старого проекта. Никогда не сохраняется.
+    ids: Vec<Uuid>,            // Уже отозванные локально UUID.
+}
+
 /// Управляет регистрациями одного системного профиля.
 pub struct PushRegistration {
     http: PushHttp, // HTTPS-клиент, который никогда не переходит по редиректам.
@@ -158,6 +173,67 @@ impl PushRegistration {
     pub fn close(&self) {
         let _journal = self.coordination.journal.lock().unwrap();
         self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Завершает обычный выбор проекта и сразу отзывает ключи успешно заменённого входа.
+    pub fn complete_login(
+        &self,
+        auth: &Auth,
+        attempt: LoginAttemptId,
+        project_id: &str,
+    ) -> Result<PushLogin, AuthError> {
+        let (owner, generation, displaced) =
+            auth.complete_login_with_displacement(attempt, project_id)?;
+        let retirement = displaced.and_then(|previous| {
+            let _guard = self.coordination.journal.lock().unwrap();
+            self.check_open().ok()?;
+            let mut journal = Journal::load(self.store.as_ref(), &previous.context).ok()?;
+            journal.retire_login(previous.login).ok()?;
+            // Даже если Keychain не удалил ключ, сервер ещё может прекратить доставку.
+            let _ = journal.forget_keys();
+            let ids = journal.pending().to_vec();
+            if ids.is_empty() {
+                return None;
+            }
+            Some(PushRetirement {
+                owner: previous.context,
+                access: previous.access?,
+                ids,
+            })
+        });
+        Ok(PushLogin {
+            owner,
+            generation,
+            retirement,
+        })
+    }
+
+    /// Пробует снять уже отозванные регистрации со старым токеном, пока он ещё принимается.
+    pub async fn finish_retirement(&self, retirement: PushRetirement) {
+        let lock = self.lock_for(&retirement.owner.account_id);
+        let cleanup = async {
+            let _guard = lock.lock().await;
+            for id in retirement.ids {
+                if self.check_open().is_err() {
+                    break;
+                }
+                if self
+                    .http
+                    .delete(&retirement.owner, &retirement.access, id)
+                    .await
+                    .is_ok()
+                {
+                    let _journal = self.coordination.journal.lock().unwrap();
+                    if self.check_open().is_ok()
+                        && let Ok(mut journal) =
+                            Journal::load(self.store.as_ref(), &retirement.owner)
+                    {
+                        let _ = journal.confirm_removal(id);
+                    }
+                }
+            }
+        };
+        let _ = tokio::time::timeout(REMOVAL_TIMEOUT, cleanup).await;
     }
 
     /// Создаёт или обновляет запись. Повторный вызов отправляет PUT даже для прежнего адреса APNs.
@@ -244,7 +320,7 @@ impl PushRegistration {
         };
         // Не задерживаем выход при потерянной сети или уже запущенном PUT. После таймаута
         // оставляем UUID в журнале, чтобы удалить его при следующем входе того же владельца.
-        let _guard = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+        let _guard = tokio::time::timeout(REMOVAL_TIMEOUT, cleanup).await;
         let _journal = self.coordination.journal.lock().unwrap();
         self.check_open()
             .map_err(|_| AuthError::SessionUnavailable)?;

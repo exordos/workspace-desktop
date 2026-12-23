@@ -26,7 +26,7 @@ use crate::{
     folders::MobileFolderSubscription,
     history::{HistoryServices, MobileHistoryError, MobileHistorySubscription},
     incoming_links::{MobileWorkspaceTopicLink, resolve_workspace_topic_link},
-    login::{LoginAttempt, LoginError, OwnerContext, begin_with_auth, complete_with_auth},
+    login::{LoginAttempt, LoginError, OwnerContext, begin_with_auth},
     mail::{
         self, MailSession, MobileMailCursor, MobileMailError, MobileMailInbox, MobileMailMessage,
         MobileMailMessageRef, MobileMailPage,
@@ -195,6 +195,31 @@ impl MobileAuth {
         let _ = (push, auth);
     }
 
+    /// Сохраняет вход на рабочем потоке и передаёт серверное снятие прежних пушей фону.
+    async fn complete_project_login(
+        &self,
+        attempt: LoginAttemptId,
+        project: String,
+    ) -> Result<(CoreOwnerContext, SessionGeneration), LoginError> {
+        let auth = self.auth().ok_or(LoginError::Closed)?;
+        let worker_auth = auth.clone();
+        let push = self.push.clone();
+        let result = on_worker(move || {
+            let Some(push) = push else {
+                return worker_auth.complete_login_with_generation(attempt, &project);
+            };
+            let login = push.complete_login(&worker_auth, attempt, &project)?;
+            if let Some(retirement) = login.retirement {
+                crate::push_registration::finish_retirement(push, retirement);
+            }
+            Ok((login.owner, login.generation))
+        })
+        .await
+        .ok_or(LoginError::WorkerUnavailable)??;
+        self.retry_push_removals(auth);
+        Ok(result)
+    }
+
     /// Получает Auth для очередной команды, если профиль ещё открыт.
     fn auth(&self) -> Option<Auth> {
         self.state
@@ -282,13 +307,9 @@ impl MobileAuth {
         attempt_id: u64,
         project_id: String,
     ) -> Result<OwnerContext, LoginError> {
-        let auth = self.auth().ok_or(LoginError::Closed)?;
-        let worker_auth = auth.clone();
-        let owner = on_worker(move || complete_with_auth(&worker_auth, attempt_id, &project_id))
+        self.complete_project_login(LoginAttemptId(attempt_id), project_id)
             .await
-            .ok_or(LoginError::WorkerUnavailable)??;
-        self.retry_push_removals(auth);
-        Ok(owner)
+            .map(|(owner, _)| owner.into())
     }
 
     /// Возвращает поколение, записанное этой попыткой, для проверки снимка перед переходом.
@@ -297,23 +318,14 @@ impl MobileAuth {
         attempt_id: u64,
         project_id: String,
     ) -> Result<SessionSnapshot, LoginError> {
-        let auth = self.auth().ok_or(LoginError::Closed)?;
-        let worker_auth = auth.clone();
-        let session = on_worker(move || {
-            let (owner, generation) = worker_auth.complete_login_with_generation(
-                workspace_core::auth::LoginAttemptId(attempt_id),
-                &project_id,
-            )?;
-            Ok::<_, LoginError>(SessionSnapshot {
-                owner: owner.into(),
-                generation: generation.0,
-                status: crate::session::SessionStatus::Active,
-            })
+        let (owner, generation) = self
+            .complete_project_login(LoginAttemptId(attempt_id), project_id)
+            .await?;
+        Ok(SessionSnapshot {
+            owner: owner.into(),
+            generation: generation.0,
+            status: crate::session::SessionStatus::Active,
         })
-        .await
-        .ok_or(LoginError::WorkerUnavailable)??;
-        self.retry_push_removals(auth);
-        Ok(session)
     }
 
     /// Отменяет незавершённую попытку в открытом профиле.

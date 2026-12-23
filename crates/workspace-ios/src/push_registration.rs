@@ -114,3 +114,20 @@ pub(crate) async fn on_push_worker<T: Send + 'static>(
     .await
     .flatten()
 }
+
+/// Снимает регистрации в фоне и оставляет отметки об отзыве при сбое запуска или сети.
+pub(crate) fn finish_retirement(
+    push: std::sync::Arc<workspace_core::push_registration::PushRegistration>,
+    retirement: workspace_core::push_registration::PushRetirement,
+) {
+    let _ = std::thread::Builder::new()
+        .name("push-retirement".into())
+        .spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(push.finish_retirement(retirement));
+            }
+        });
+}

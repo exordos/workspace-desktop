@@ -17,6 +17,7 @@ use super::*;
 pub(crate) struct TestIam {
     server: Option<String>,        // HTTPS стенд для тестов REST, если задан.
     project: Option<&'static str>, // UUID проекта для фикстур полного каталога.
+    replacement_project: Option<&'static str>, // Второй проект для проверки замены входа.
     refreshes: AtomicUsize,        // Число продлений сохранённой сессии.
 }
 
@@ -36,16 +37,23 @@ impl IamClient for TestIam {
 
     /// Возвращает доступный обоим аккаунтам проект.
     fn projects(&self, _: &str, _: &str) -> Result<Vec<IamProject>, IamError> {
-        Ok(vec![IamProject {
-            id: self.project.unwrap_or("project").into(),
-            name: "Project".into(),
-            organization_id: None,
-        }])
+        Ok(std::iter::once(self.project.unwrap_or("project"))
+            .chain(self.replacement_project)
+            .map(|id| IamProject {
+                id: id.into(),
+                name: "Project".into(),
+                organization_id: None,
+            })
+            .collect())
     }
 
     /// Возвращает токен выбранного проекта для исходного пользователя.
     fn select_project(&self, _: &str, user: &str, project: &str) -> Result<IamToken, IamError> {
-        Ok(token(user, Some(project)))
+        let mut selected = token(user, Some(project));
+        if self.replacement_project.is_some() {
+            selected.access_token = format!("access-{user}-{project}");
+        }
+        Ok(selected)
     }
 
     /// Возвращает токен сохранённого проекта и учитывает вызов.
@@ -91,6 +99,22 @@ pub(crate) fn auth_for_project_with_storage(
     let iam = TestIam {
         server,
         project,
+        ..TestIam::default()
+    };
+    Auth::new(Arc::new(iam), storage.clone(), storage)
+}
+
+/// Даёт одному пользователю два проекта и выдаёт разные bearer-токены для проверки смены.
+pub(crate) fn auth_for_project_replacement(
+    server: String,
+    project: &'static str,
+    replacement_project: &'static str,
+) -> Auth {
+    let storage = Arc::new(LoginStorage::default());
+    let iam = TestIam {
+        server: Some(server),
+        project: Some(project),
+        replacement_project: Some(replacement_project),
         ..TestIam::default()
     };
     Auth::new(Arc::new(iam), storage.clone(), storage)

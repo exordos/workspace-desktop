@@ -30,7 +30,9 @@ use crate::{
     MobilePushRegistrationStatus,
     login::OwnerContext,
     login_storage::LoginStorage,
-    session::tests::{auth_for_project, auth_for_project_with_storage},
+    session::tests::{
+        auth_for_project, auth_for_project_replacement, auth_for_project_with_storage,
+    },
 };
 
 const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
@@ -522,4 +524,90 @@ async fn closing_profile_fences_its_push_requests_after_reopen() {
     logout.await.unwrap().unwrap();
     assert_eq!(store.private_keys(), 0);
     assert!(opened.session_snapshot().unwrap().is_empty());
+}
+
+/// Смена проекта отзывает ключ прежнего входа и удаляет UUID с bearer именно этого проекта.
+#[tokio::test]
+async fn replacing_project_retires_old_push_with_original_credentials() {
+    const NEXT_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let mobile = mobile_with_auth(
+        store.clone(),
+        auth_for_project_replacement(server.url(), PROJECT, NEXT_PROJECT),
+    );
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let first = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    let initial_bearer = format!("{ALICE}-{PROJECT}");
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", &initial_bearer);
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
+
+    let abandoned = mobile
+        .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    assert!(
+        mobile
+            .complete_login_with_generation(abandoned.attempt_id, "missing-project".into())
+            .await
+            .is_err()
+    );
+    mobile.cancel_login(abandoned.attempt_id);
+    assert_eq!(store.private_keys(), 1);
+    assert_eq!(mobile.session_snapshot().unwrap()[0].owner, owner);
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+
+    let replacement = mobile
+        .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    let next = mobile
+        .complete_login(replacement.attempt_id, NEXT_PROJECT.into())
+        .await
+        .unwrap();
+    assert_eq!(next.project_id, NEXT_PROJECT);
+    assert_eq!(store.private_keys(), 0);
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", &initial_bearer), original);
+    request.respond("503 Service Unavailable", None).await;
+    assert_eq!(
+        register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox)
+            .await
+            .unwrap(),
+        Err(MobilePushRegistrationError::StaleSession)
+    );
+
+    // Снятие не повторяется с bearer нового проекта. Оно остаётся за исходным владельцем.
+    let generation = mobile.session_snapshot().unwrap()[0].generation;
+    mobile.logout(next, generation).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let first = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", &initial_bearer), original);
+    request.respond("204 No Content", None).await;
+    let request = server.next().await;
+    let current = request.registration_id("PUT", &initial_bearer);
+    assert_ne!(current, original);
+    request.confirm("201 Created", current, ALICE).await;
+    assert!(matches!(
+        first.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
 }

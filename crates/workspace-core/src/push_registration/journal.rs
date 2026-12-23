@@ -135,6 +135,14 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
+    /// Сверяет UUID входа, чтобы не отозвать новую запись того же владельца.
+    pub(super) fn retire_login(&mut self, login: Uuid) -> Result<(), StoreError> {
+        if self.entries.login == Some(login) {
+            self.retire(None)?;
+        }
+        Ok(())
+    }
+
     /// Удаляет ключи отозванных UUID. Повтор после прерванного выхода безопасен.
     pub(super) fn forget_keys(&self) -> Result<(), StoreError> {
         for id in &self.entries.pending {
@@ -150,6 +158,8 @@ impl<'a> Journal<'a> {
 
     /// Сохраняет подтверждение удаления, полученное от сервера исходного владельца.
     pub(super) fn confirm_removal(&mut self, id: Uuid) -> Result<(), StoreError> {
+        // Если локальное удаление ключа не подтвердилось, UUID остаётся для повторной очистки.
+        self.store.remove(&self.preview_key(id))?;
         self.entries.pending.retain(|pending| *pending != id);
         self.save()
     }

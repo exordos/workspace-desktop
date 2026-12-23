@@ -3,8 +3,10 @@
 
 use std::fmt;
 
+#[cfg(test)]
+use workspace_core::auth::LoginAttemptId;
 use workspace_core::{
-    auth::{Auth, AuthError, IamError, LoginAttemptId},
+    auth::{Auth, AuthError, IamError},
     context::{AccountId, OwnerContext as CoreOwnerContext},
 };
 
@@ -141,6 +143,7 @@ pub(crate) fn begin_with_auth(
 }
 
 /// Просит Auth подтвердить выбор и отдаёт только сведения о владельце готовой сессии.
+#[cfg(test)]
 pub(crate) fn complete_with_auth(
     auth: &Auth,
     attempt_id: u64,

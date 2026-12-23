@@ -46,6 +46,13 @@ pub struct Auth {
     inner: Arc<Inner>, // Общие зависимости и состояния сессий.
 }
 
+/// Данные прежнего проекта после успешной замены входа.
+pub(crate) struct DisplacedSession {
+    pub(crate) context: OwnerContext, // Точный владелец, чьи данные нужно отозвать.
+    pub(crate) login: Uuid,           // UUID прежней сохранённой записи входа.
+    pub(crate) access: Option<zeroize::Zeroizing<String>>, // Действующий токен прежнего проекта в памяти.
+}
+
 /// Разрешение на короткое чтение, которое не удерживает рабочий профиль при закрытии окна.
 pub(crate) struct ActiveGeneration {
     inner: Weak<Inner>,            // Состояние Auth до освобождения рабочего профиля.
@@ -367,6 +374,16 @@ impl Auth {
         attempt: LoginAttemptId,
         project_id: &str,
     ) -> Result<(OwnerContext, SessionGeneration), AuthError> {
+        self.complete_login_with_displacement(attempt, project_id)
+            .map(|(owner, generation, _)| (owner, generation))
+    }
+
+    /// Возвращает прежний контекст только если подтверждённый новый вход заменил проект.
+    pub(crate) fn complete_login_with_displacement(
+        &self,
+        attempt: LoginAttemptId,
+        project_id: &str,
+    ) -> Result<(OwnerContext, SessionGeneration, Option<DisplacedSession>), AuthError> {
         let (server, user_id, refresh_token, project) = {
             let mut attempts = self.inner.attempts.lock().unwrap();
             if attempts
@@ -440,8 +457,23 @@ impl Auth {
         if state.generation.0 > attempt.0 {
             return Err(AuthError::AttemptUnavailable);
         }
+        let displaced = state
+            .record
+            .as_ref()
+            .filter(|previous| !previous.signed_out && previous.context != context)
+            .and_then(|previous| {
+                Some(DisplacedSession {
+                    context: previous.context.clone(),
+                    login: Self::login_instance(previous)?,
+                    // Auth проверил проект этого токена при установке. Это тот же
+                    // токен Workspace, который access_token_for_generation выдаёт для Messenger.
+                    access: state
+                        .valid_access(self.inner.clock.now())
+                        .map(zeroize::Zeroizing::new),
+                })
+            });
         self.commit_login(&mut state, context.clone(), token, refresh_token)?;
-        Ok((context, state.generation))
+        Ok((context, state.generation, displaced))
     }
 
     /// Загружает сохранённые аккаунты и ждёт обновления сессий или очистки после выхода.
@@ -547,13 +579,16 @@ impl Auth {
                     )
             })
             .ok_or(AuthError::SessionUnavailable)?;
-        // UUID в адресе записи Keychain меняется только при сохранении нового входа.
-        let instance = record
+        let instance = Self::login_instance(record).ok_or(StoreError)?;
+        Ok(apply(instance))
+    }
+
+    /// Читает стабильный UUID из имени записи входа в защищённом хранилище.
+    fn login_instance(record: &AccountRecord) -> Option<Uuid> {
+        record
             .secret_key
             .split_once(':')
             .and_then(|(_, id)| Uuid::parse_str(id).ok())
-            .ok_or(StoreError)?;
-        Ok(apply(instance))
     }
 
     /// Публикует отзыв доступа до удаления секретов, пока заблокирован исходный вход.
