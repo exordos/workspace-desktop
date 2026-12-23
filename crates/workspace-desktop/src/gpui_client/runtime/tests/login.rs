@@ -98,6 +98,7 @@ fn start_login(
     project_gate: Option<ProjectGate>,
     writes: Arc<AtomicUsize>,
     stored_secrets: Vec<(String, String)>,
+    before_secret_save: Option<Box<BeforeSecretSave>>,
 ) -> (RuntimeClient, RuntimeEvents) {
     RuntimeClient::start_using(move || {
         let (accounts, released) = ProfileAccounts::open(&directory).unwrap();
@@ -107,6 +108,7 @@ fn start_login(
             Arc::new(TestSecrets {
                 values: Mutex::new(stored_secrets),
                 writes,
+                before_save: before_secret_save,
             }),
         );
         let storage = Storage::open(directory.join("messenger.sqlite3")).unwrap();
@@ -134,27 +136,57 @@ impl RuntimeClient {
     pub(in crate::gpui_client) fn start_sign_in_for_test(
         directory: PathBuf,
     ) -> (RuntimeClient, RuntimeEvents) {
-        start_login(directory, None, Arc::default(), Vec::new())
+        start_login(directory, None, Arc::default(), Vec::new(), None)
     }
 
     /// Открывает профиль с активным A и старой записью B, секрет которой уже недоступен.
     pub(in crate::gpui_client) fn start_recovery_for_test(
         directory: PathBuf,
     ) -> (RuntimeClient, RuntimeEvents, OwnerContext, OwnerContext) {
-        let accounts = workspace_core::auth::JsonAccountStore::open(&directory).unwrap();
-        let active = record(USER);
-        let mut locked = record(OTHER_USER);
-        locked.context.project_id = "another-project".into();
-        accounts.save(&active).unwrap();
-        accounts.save(&locked).unwrap();
-        let (runtime, events) = start_login(
-            directory,
-            None,
-            Arc::default(),
-            vec![(active.secret_key, USER.into())],
-        );
-        (runtime, events, active.context, locked.context)
+        start_recovery(directory, None)
     }
+
+    /// Сообщает тесту о начале записи B и возвращает ошибку, когда тот разрешит её завершить.
+    pub(in crate::gpui_client) fn start_recovery_with_save_failure_for_test(
+        directory: PathBuf,
+        saving: blocking::Sender<()>,
+        release: blocking::Receiver<()>,
+    ) -> (RuntimeClient, RuntimeEvents, OwnerContext, OwnerContext) {
+        let release = Mutex::new(release);
+        start_recovery(
+            directory,
+            Some(Box::new(move |user| {
+                if user != OTHER_USER {
+                    return Ok(());
+                }
+                saving.send(()).unwrap();
+                release.lock().unwrap().recv_timeout(TIMEOUT).unwrap();
+                Err(StoreError)
+            })),
+        )
+    }
+}
+
+/// Готовит сохранённый профиль с действующим секретом A и просроченной записью B.
+#[cfg(feature = "gpui-test")]
+fn start_recovery(
+    directory: PathBuf,
+    before_secret_save: Option<Box<BeforeSecretSave>>,
+) -> (RuntimeClient, RuntimeEvents, OwnerContext, OwnerContext) {
+    let accounts = workspace_core::auth::JsonAccountStore::open(&directory).unwrap();
+    let active = record(USER);
+    let mut locked = record(OTHER_USER);
+    locked.context.project_id = "another-project".into();
+    accounts.save(&active).unwrap();
+    accounts.save(&locked).unwrap();
+    let (runtime, events) = start_login(
+        directory,
+        None,
+        Arc::default(),
+        vec![(active.secret_key, USER.into())],
+        before_secret_save,
+    );
+    (runtime, events, active.context, locked.context)
 }
 
 /// Передаёт диспетчеру данные с формы и ждёт результата с заданным тестом кодом.
@@ -181,7 +213,13 @@ async fn submit_credentials(
 async fn login_requires_otp_then_publishes_saved_project() {
     let profile = tempfile::tempdir().unwrap();
     let writes = Arc::new(AtomicUsize::new(0));
-    let (client, mut events) = start_login(profile.path().into(), None, writes.clone(), Vec::new());
+    let (client, mut events) = start_login(
+        profile.path().into(),
+        None,
+        writes.clone(),
+        Vec::new(),
+        None,
+    );
     assert_eq!(client.ready().await, Ok(()));
     let first = tokio::time::timeout(TIMEOUT, events.recv())
         .await
@@ -258,6 +296,7 @@ async fn dropping_project_selection_discards_late_success() {
         }),
         writes.clone(),
         Vec::new(),
+        None,
     );
     let attempt = submit_credentials(&client, "test-password", Some("123456"))
         .await

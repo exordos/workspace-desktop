@@ -76,6 +76,7 @@
       "recoveryDifferentUser": "Enter the credentials for the account you are restoring.",
       "recoveryHint": "Your session has expired. Sign in again to continue.",
       "recoveryProjectUnavailable": "Your previous project is unavailable. Check your access and try again.",
+      "recoverySaveFailed": "Couldn't save your sign-in for %{account}. Select the account and try again.",
       "recoverySaving": "Saving your sign-in…",
       "required": "Sign-in required",
       "stopped": "Background services have stopped. Restart Workspace.",

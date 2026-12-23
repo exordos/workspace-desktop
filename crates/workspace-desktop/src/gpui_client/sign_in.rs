@@ -1,6 +1,7 @@
 //! Показывает шаги входа в Workspace и передаёт данные рабочему потоку.
 //! Сначала описаны состояние формы и переходы, затем её разметка и действия.
 
+use futures::channel::oneshot;
 use gpui::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, KeyBinding, ScrollHandle, Stateful,
     Subscription, Task, Window, div, prelude::*, px,
@@ -64,20 +65,26 @@ enum Purpose {
     },
 }
 
+/// Согласует отмену восстановления и отдаёт результат записи оболочке при переходе на другой экран.
+struct RecoveryRequest {
+    control: SessionRecoveryControl, // Общая с авторизацией граница начала записи.
+    completion: oneshot::Receiver<Result<(), LoginError>>, // Результат записи после закрытия формы.
+}
+
 /// Состояние одной формы. Аккаунты, токены и проверка доступа остаются в авторизации.
 pub(super) struct SignIn {
-    purpose: Purpose,                  // Для какого входа открыта эта форма.
-    runtime: RuntimeClient,            // Рабочий поток открытого профиля.
-    step: Step,                        // Видимая часть формы.
+    purpose: Purpose,                          // Для какого входа открыта эта форма.
+    runtime: RuntimeClient,                    // Рабочий поток открытого профиля.
+    step: Step,                                // Видимая часть формы.
     server: Entity<TextInput>, // Адрес Workspace, после проверки хранится в нормализованном виде.
     login: Entity<TextInput>,  // Логин, сохраняется при возврате к полям учётных данных.
     password: Entity<TextInput>, // Пароль нужен до завершения проверки, включая шаг OTP.
     otp: Entity<TextInput>,    // Одноразовый код, очищается после ответа и при возврате.
     request: Option<(Uuid, Task<()>)>, // Одно ожидание ответа. Удаление отменяет ожидание.
-    recovery_control: Option<SessionRecoveryControl>, // Согласует отмену восстановления с авторизацией.
+    recovery_request: Option<RecoveryRequest>, // Состояние отправки формы восстановления.
     registration: Registration, // Ссылка на регистрацию и её отдельный запрос.
-    issue: Option<LoginError>,  // Категория ошибки для сообщения и рамки проблемного поля.
-    focus_step: bool,           // Переместить фокус на поле нового шага в ближайшем кадре.
+    issue: Option<LoginError>, // Категория ошибки для сообщения и рамки проблемного поля.
+    focus_step: bool,          // Переместить фокус на поле нового шага в ближайшем кадре.
     _input_subscriptions: Vec<Subscription>, // Обновляют кнопки при вводе и передают Enter.
 }
 
@@ -142,7 +149,7 @@ impl SignIn {
             password,
             otp,
             request: None,
-            recovery_control: None,
+            recovery_request: None,
             registration: Registration::Hidden,
             issue: None,
             focus_step: true,
@@ -303,18 +310,23 @@ impl SignIn {
         let recovery = match &self.purpose {
             Purpose::Recovery { session, .. } => {
                 let control = SessionRecoveryControl::default();
-                self.recovery_control = Some(control.clone());
-                Some((session.clone(), control))
+                let (finished, completion) = oneshot::channel();
+                self.recovery_request = Some(RecoveryRequest {
+                    control: control.clone(),
+                    completion,
+                });
+                Some((session.clone(), control, finished))
             }
             _ => None,
         };
 
         self.set_input_enabled(false, cx);
         let task = cx.spawn(async move |view, cx| {
-            if let Some((session, control)) = recovery {
+            if let Some((session, control, finished)) = recovery {
                 let result = runtime
                     .recover_session(session, login, password, otp, control)
                     .await;
+                let _ = finished.send(result.as_ref().map(|_| ()).map_err(|error| *error));
                 let _ = view.update(cx, |view, cx| view.recovery_received(op_id, result, cx));
             } else {
                 let result = runtime.begin_login(server, login, password, otp).await;
@@ -406,7 +418,7 @@ impl SignIn {
             return false;
         }
         self.request = None;
-        self.recovery_control = None;
+        self.recovery_request = None;
         true
     }
 
@@ -484,7 +496,7 @@ impl SignIn {
             return;
         }
         self.request = None;
-        self.recovery_control = None;
+        self.recovery_request = None;
         self.set_input_enabled(true, cx);
         self.password.update(cx, TextInput::clear);
         self.otp.update(cx, TextInput::clear);
@@ -505,7 +517,7 @@ impl SignIn {
             return;
         }
         self.request = None;
-        self.recovery_control = None;
+        self.recovery_request = None;
         self.password.update(cx, TextInput::clear);
         self.otp.update(cx, TextInput::clear);
         cx.emit(SignInAction::Cancel);
@@ -515,16 +527,30 @@ impl SignIn {
     pub(super) fn try_cancel_recovery(&self) -> bool {
         !matches!(self.step, Step::Finished)
             && self
-                .recovery_control
+                .recovery_request
                 .as_ref()
-                .is_none_or(SessionRecoveryControl::try_cancel)
+                .is_none_or(|request| request.control.try_cancel())
+    }
+
+    /// Передаёт оболочке результат записи, которая продолжается после перехода с формы.
+    pub(super) fn take_recovery_completion(
+        &mut self,
+    ) -> Option<oneshot::Receiver<Result<(), LoginError>>> {
+        if !self.recovery_is_committing() {
+            return None;
+        }
+        let (_, task) = self.request.take()?;
+        task.detach();
+        self.recovery_request
+            .take()
+            .map(|request| request.completion)
     }
 
     /// Сообщает, что началось сохранение и кнопкам закрытия нужно дождаться результата.
     fn recovery_is_committing(&self) -> bool {
-        self.recovery_control
+        self.recovery_request
             .as_ref()
-            .is_some_and(SessionRecoveryControl::is_committing)
+            .is_some_and(|request| request.control.is_committing())
     }
 
     /// Переносит фокус на видимое поле либо на текущий проект при смене шага.

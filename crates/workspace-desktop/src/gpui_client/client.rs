@@ -2063,7 +2063,12 @@ impl Client {
                     locale,
                     cx,
                 ))
-                .child(div().flex().flex_1().min_h_0().child(sign_in.clone()));
+                .child(div().flex().flex_1().min_h_0().child(sign_in.clone()))
+                .child(ToastHost::frame(
+                    self.toasts.clone(),
+                    WindowHeader::height(window, cx).unwrap_or_default() + px(8.),
+                    px(12.),
+                ));
         }
 
         let requires_login = self.selected_requires_recovery();
