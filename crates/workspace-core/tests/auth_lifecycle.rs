@@ -483,11 +483,18 @@ impl Clock for TestClock {
 /// Правило ответа тестового IAM по токену обновления и номеру вызова.
 type RefreshResponse = dyn Fn(&str, usize) -> Result<IamToken, IamError> + Send + Sync;
 
+/// Необязательные ID организации из двух ответов тестового IAM.
+struct OrganizationClaims {
+    listed: Option<&'static str>,   // ID из списка доступных проектов.
+    selected: Option<&'static str>, // ID из токена выбранного проекта.
+}
+
 /// Подмена IAM с предсказуемым входом и настраиваемым обновлением.
 struct TestIam {
-    refreshes: AtomicUsize,         // Счётчик запросов на обновление.
-    selections: AtomicUsize,        // Счётчик готовых ответов на выбор проекта.
-    response: Box<RefreshResponse>, // Функция, которая задаёт ответ на обновление.
+    refreshes: AtomicUsize,                   // Счётчик запросов на обновление.
+    selections: AtomicUsize,                  // Счётчик готовых ответов на выбор проекта.
+    response: Box<RefreshResponse>,           // Функция, которая задаёт ответ на обновление.
+    organizations: Mutex<OrganizationClaims>, // ID организации для запросов выбора проекта.
 }
 
 impl IamClient for TestIam {
@@ -519,7 +526,7 @@ impl IamClient for TestIam {
         Ok(vec![IamProject {
             id: "project".into(),
             name: "Project".into(),
-            organization_id: Some("org".into()),
+            organization_id: self.organizations.lock().unwrap().listed.map(str::to_owned),
         }])
     }
 
@@ -533,6 +540,12 @@ impl IamClient for TestIam {
         let access = if server == SERVER { "sign-in" } else { token };
         let mut issued = project_token(token, access, None);
         issued.project_id = Some(project.into());
+        issued.organization_id = self
+            .organizations
+            .lock()
+            .unwrap()
+            .selected
+            .map(str::to_owned);
         self.selections.fetch_add(1, Ordering::SeqCst);
         Ok(issued)
     }
@@ -573,6 +586,10 @@ impl Fixture {
             refreshes: AtomicUsize::new(0),
             selections: AtomicUsize::new(0),
             response: Box::new(response),
+            organizations: Mutex::new(OrganizationClaims {
+                listed: Some("org"),
+                selected: Some("org"),
+            }),
         });
         let stores = Arc::new(MemoryStores::default());
         let clock = Arc::new(TestClock(Mutex::new(Instant::now())));
@@ -1159,6 +1176,88 @@ fn session_recovery_keeps_owner_and_rejects_cancelled_or_replaced_attempts() {
         block_on(auth.access_token(&b, Service::Messenger)).as_deref(),
         Ok("sign-in")
     );
+}
+
+/// Восстанавливает сохранённую область при изменении полноты метаданных организации.
+#[test]
+fn session_recovery_keeps_saved_organization_when_iam_metadata_changes() {
+    for (saved, listed, selected, expected) in [
+        (None, Some("org"), Some("org"), Ok(())),
+        (None, Some("org"), None, Ok(())),
+        (None, None, Some("org"), Ok(())),
+        (Some("org"), None, None, Ok(())),
+        (
+            Some("org"),
+            Some("another-org"),
+            None,
+            Err(AuthError::UnknownProject),
+        ),
+        (
+            Some("org"),
+            None,
+            Some("another-org"),
+            Err(AuthError::UnknownProject),
+        ),
+        (
+            None,
+            Some("org"),
+            Some("another-org"),
+            Err(AuthError::Iam(IamError::InvalidResponse)),
+        ),
+    ] {
+        let fixture = Fixture::new(|_, _| Err(IamError::ReauthenticationRequired));
+        *fixture.iam.organizations.lock().unwrap() = OrganizationClaims {
+            listed: saved,
+            selected: saved,
+        };
+        let owner = fixture.login("b");
+        assert_eq!(owner.organization_id, saved.unwrap_or(SERVER));
+        fixture.clock.advance(110);
+        let auth = &fixture.auth;
+        assert_eq!(
+            block_on(auth.access_token(&owner, Service::Messenger)),
+            Err(AuthError::ReauthenticationRequired),
+        );
+        let locked = auth.snapshot().pop().unwrap();
+        let original_secret_key = fixture.stores.accounts.lock().unwrap()[&owner.account_id]
+            .secret_key
+            .clone();
+        *fixture.iam.organizations.lock().unwrap() = OrganizationClaims { listed, selected };
+        let attempt = auth
+            .begin_session_recovery(
+                &owner,
+                locked.generation,
+                "b",
+                "password",
+                None,
+                SessionRecoveryControl::default(),
+            )
+            .unwrap();
+        let result = auth.complete_login_with_generation(attempt.id, &owner.project_id);
+        let snapshot = auth.snapshot().pop().unwrap();
+        let stored = fixture.stores.accounts.lock().unwrap()[&owner.account_id].clone();
+        assert_eq!(stored.context, owner);
+        match expected {
+            Ok(()) => {
+                let (restored, generation) = result.unwrap();
+                assert_eq!(restored, owner);
+                assert_eq!(snapshot.context, owner);
+                assert_eq!(snapshot.status, SessionStatus::Active);
+                assert_eq!(snapshot.generation, generation);
+                assert_ne!(generation, locked.generation);
+                assert_ne!(stored.secret_key, original_secret_key);
+                assert_eq!(
+                    block_on(auth.access_token(&owner, Service::Messenger)).as_deref(),
+                    Ok("sign-in")
+                );
+            }
+            Err(error) => {
+                assert_eq!(result, Err(error));
+                assert_eq!(snapshot, locked);
+                assert_eq!(stored.secret_key, original_secret_key);
+            }
+        }
+    }
 }
 
 /// Даёт проверить состояние операции, пока рабочий поток ждёт разрешения теста.

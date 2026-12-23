@@ -24,6 +24,12 @@ use refresh::{RefreshFlight, TimedToken};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Сверяет явный ID организации. Адрес сервера в старой записи означает, что ID тогда не был известен.
+fn owner_organization_matches(owner: &OwnerContext, organization_id: Option<&str>) -> bool {
+    organization_id
+        .is_none_or(|id| owner.organization_id == owner.server || id == owner.organization_id)
+}
+
 /// Источник времени, который в тестах можно заменить управляемыми часами.
 pub trait Clock: Send + Sync + 'static {
     /// Возвращает текущий момент для проверки сроков действия.
@@ -485,12 +491,22 @@ impl Auth {
                 return Err(IamError::InvalidResponse.into());
             }
             let account_id = Self::account_id(&server, &user_id);
+            let organization_id = project
+                .organization_id
+                .or_else(|| token.organization_id.clone());
+            let organization_id = match &recovery {
+                Some(recovery) => {
+                    if !owner_organization_matches(&recovery.owner, organization_id.as_deref()) {
+                        return Err(AuthError::UnknownProject);
+                    }
+                    // Данные профиля и кэша остаются в области сохранённого входа.
+                    recovery.owner.organization_id.clone()
+                }
+                None => organization_id.unwrap_or_else(|| server.clone()),
+            };
             let context = OwnerContext {
                 account_id: account_id.clone(),
-                organization_id: project
-                    .organization_id
-                    .or_else(|| token.organization_id.clone())
-                    .unwrap_or_else(|| server.clone()),
+                organization_id,
                 server,
                 project_id: project_id.into(),
                 user_id,
