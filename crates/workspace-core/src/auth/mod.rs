@@ -505,6 +505,16 @@ impl Auth {
         context: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<(), AuthError> {
+        self.logout_generation_with(context, generation, || ())
+    }
+
+    /// Позволяет отозвать данные модуля под той же блокировкой, что и выход из этого входа.
+    pub(crate) fn logout_generation_with(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+        cleanup: impl FnOnce(),
+    ) -> Result<(), AuthError> {
         let slot = self.account_slot(&context.account_id)?;
         let mut state = slot.lock().unwrap();
         if state.generation != generation
@@ -512,7 +522,38 @@ impl Auth {
         {
             return Err(AuthError::SessionUnavailable);
         }
+        cleanup();
         self.logout_state(&context.account_id, &mut state)
+    }
+
+    /// Передаёт стабильный UUID записи входа. Продление и перезапуск не меняют его.
+    pub(crate) fn with_login_instance<T>(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+        apply: impl FnOnce(Uuid) -> T,
+    ) -> Result<T, AuthError> {
+        let slot = self.account_slot(&context.account_id)?;
+        let state = slot.lock().unwrap();
+        let record = state
+            .record
+            .as_ref()
+            .filter(|record| {
+                &record.context == context
+                    && state.generation == generation
+                    && !matches!(
+                        state.status,
+                        SessionStatus::SigningOut | SessionStatus::ReauthenticationRequired
+                    )
+            })
+            .ok_or(AuthError::SessionUnavailable)?;
+        // UUID в адресе записи Keychain меняется только при сохранении нового входа.
+        let instance = record
+            .secret_key
+            .split_once(':')
+            .and_then(|(_, id)| Uuid::parse_str(id).ok())
+            .ok_or(StoreError)?;
+        Ok(apply(instance))
     }
 
     /// Публикует отзыв доступа до удаления секретов, пока заблокирован исходный вход.

@@ -79,7 +79,15 @@ pub(crate) fn auth_for_server(server: Option<String>) -> Auth {
 
 /// Создаёт Auth с заданным UUID проекта для проверки настоящего каталога.
 pub(crate) fn auth_for_project(server: Option<String>, project: Option<&'static str>) -> Auth {
-    let storage = Arc::new(LoginStorage::default());
+    auth_for_project_with_storage(server, project, Arc::new(LoginStorage::default()))
+}
+
+/// Подключает фиктивный IAM к сохранённым данным повторно открытого тестового профиля.
+pub(crate) fn auth_for_project_with_storage(
+    server: Option<String>,
+    project: Option<&'static str>,
+    storage: Arc<LoginStorage>,
+) -> Auth {
     let iam = TestIam {
         server,
         project,

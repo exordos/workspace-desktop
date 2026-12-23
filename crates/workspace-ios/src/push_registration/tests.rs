@@ -1,0 +1,525 @@
+//! Проверяет регистрацию и выход через экспортируемый MobileAuth и локальный HTTPS.
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use rustls::{
+    ServerConfig,
+    crypto::ring,
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_rustls::{TlsAcceptor, server::TlsStream};
+use workspace_core::auth::{SecretStore, StoreError};
+
+use super::MobileAuth;
+use crate::{
+    MobileApnsEnvironment, MobilePushDelivery, MobilePushRegistrationError,
+    MobilePushRegistrationStatus,
+    login::OwnerContext,
+    login_storage::LoginStorage,
+    session::tests::{auth_for_project, auth_for_project_with_storage},
+};
+
+const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
+const ALICE: &str = "22222222-2222-4222-8222-222222222222";
+const BOB: &str = "33333333-3333-4333-8333-333333333333";
+const APP: &str = "com.example.workspace";
+const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
+const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
+const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
+
+/// Имитирует Keychain, включая недоступность записей пушей при выходе.
+#[derive(Default)]
+struct PushStore {
+    entries: Mutex<HashMap<String, String>>, // Секреты тестового профиля.
+    unavailable: AtomicBool,                 // Имитирует отказ хранилища пушей.
+}
+
+impl PushStore {
+    /// Возвращает число ключей превью без чтения их содержимого.
+    fn private_keys(&self) -> usize {
+        self.entries
+            .lock()
+            .unwrap()
+            .keys()
+            .filter(|key| key.contains(":preview:"))
+            .count()
+    }
+}
+
+impl SecretStore for PushStore {
+    /// Читает запись, пока хранилище доступно.
+    fn load(&self, key: &str) -> Result<Option<String>, StoreError> {
+        if self.unavailable.load(Ordering::SeqCst) {
+            return Err(StoreError);
+        }
+        Ok(self.entries.lock().unwrap().get(key).cloned())
+    }
+
+    /// Сохраняет запись тестового Keychain.
+    fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(key.into(), value.into());
+        Ok(())
+    }
+
+    /// Удаляет запись из тестового Keychain.
+    fn remove(&self, key: &str) -> Result<(), StoreError> {
+        self.entries.lock().unwrap().remove(key);
+        Ok(())
+    }
+}
+
+/// Принимает HTTPS-запросы и позволяет тесту задерживать ответ сервера.
+struct Server {
+    listener: TcpListener, // Тест слушает случайный порт.
+    tls: TlsAcceptor,      // Использует сертификат из фикстуры Workspace.
+}
+
+impl Server {
+    /// Запускает локальный сервер, чьи запросы тест проверяет по очереди.
+    async fn start() -> Self {
+        let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from_pem_slice(CERT).unwrap()],
+                PrivateKeyDer::from_pem_slice(KEY).unwrap(),
+            )
+            .unwrap();
+        Self {
+            listener: TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            tls: TlsAcceptor::from(Arc::new(config)),
+        }
+    }
+
+    /// Возвращает origin, который выдаёт фиктивный IAM.
+    fn url(&self) -> String {
+        format!("https://{}", self.listener.local_addr().unwrap())
+    }
+
+    /// Принимает метод, путь, bearer и JSON. У запроса есть фиксированный срок ожидания.
+    async fn next(&self) -> Request {
+        timeout(Duration::from_secs(8), async {
+            let (socket, _) = self.listener.accept().await.unwrap();
+            let socket = self.tls.accept(socket).await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap().to_owned();
+            let path = parts.next().unwrap().to_owned();
+            let mut auth = None;
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("authorization") {
+                    auth = Some(value.trim().to_owned());
+                }
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            socket.read_exact(&mut body).await.unwrap();
+            let body = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            Request {
+                socket,
+                method,
+                path,
+                auth,
+                body,
+            }
+        })
+        .await
+        .expect("ожидался HTTPS-запрос регистрации")
+    }
+
+    /// Отвечает на публичную проверку поддержки, проверяя отсутствие токена доступа.
+    async fn discovery(&self, enabled: bool) {
+        let request = self.next().await;
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/workspace/v1/messenger/server_settings");
+        assert!(request.auth.is_none());
+        request
+            .respond(
+                "200 OK",
+                Some(json!({"apns_push_notifications_enabled": enabled})),
+            )
+            .await;
+    }
+}
+
+/// HTTP-запрос Workspace, который ещё ждёт ответа.
+struct Request {
+    socket: BufReader<TlsStream<TcpStream>>, // Сокет ответа.
+    method: String,                          // Метод из HTTP.
+    path: String,                            // Путь запроса.
+    auth: Option<String>,                    // Фиктивный токен авторизации.
+    body: Value,                             // Тело регистрации или Null.
+}
+
+impl Request {
+    /// Проверяет метод, владельца bearer и путь, возвращает UUID регистрации.
+    fn registration_id(&self, method: &str, user: &str) -> uuid::Uuid {
+        assert_eq!(self.method, method);
+        assert!(
+            self.auth
+                .as_deref()
+                .is_some_and(|auth| auth == format!("Bearer access-{user}"))
+        );
+        let id = self
+            .path
+            .strip_prefix("/api/workspace/v1/push_devices/")
+            .unwrap();
+        uuid::Uuid::parse_str(id).unwrap()
+    }
+
+    /// Возвращает ответ сервера и закрывает соединение фикстуры.
+    async fn respond(mut self, status: &str, body: Option<Value>) {
+        let body = body.map_or_else(String::new, |body| body.to_string());
+        let reply = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        );
+        self.socket
+            .get_mut()
+            .write_all(reply.as_bytes())
+            .await
+            .unwrap();
+    }
+
+    /// Подтверждает точный UUID, проект и пользователя, как сервер Workspace.
+    async fn confirm(self, status: &str, id: uuid::Uuid, user: &str) {
+        self.respond(
+            status,
+            Some(json!({"uuid": id, "project_id": PROJECT, "user_uuid": user})),
+        )
+        .await;
+    }
+}
+
+/// Создаёт мост с настоящим клиентом PushRegistration и доверием к локальной фикстуре.
+fn mobile(server: &Server, store: Arc<PushStore>) -> Arc<MobileAuth> {
+    mobile_with_auth(store, auth_for_project(Some(server.url()), Some(PROJECT)))
+}
+
+/// Подключает пуши к заданному Auth, чтобы повторно открыть тот же профиль.
+fn mobile_with_auth(store: Arc<PushStore>, auth: workspace_core::auth::Auth) -> Arc<MobileAuth> {
+    let mut mobile = MobileAuth::with_auth(auth);
+    let ca = CertificateDer::from_pem_slice(CA).unwrap();
+    mobile.push = Some(Arc::new(
+        workspace_core::push_registration::PushRegistration::with_private_ca(store, ca.as_ref())
+            .unwrap(),
+    ));
+    Arc::new(mobile)
+}
+
+/// Входит через тот же мост, который вызывает Swift.
+async fn login(mobile: &MobileAuth, user: &str) -> (OwnerContext, u64) {
+    let attempt = mobile
+        .begin_login("fixture".into(), user.into(), "fixture".into(), None)
+        .await
+        .unwrap();
+    let session = mobile
+        .complete_login_with_generation(attempt.attempt_id, PROJECT.into())
+        .await
+        .unwrap();
+    (session.owner, session.generation)
+}
+
+/// Отправляет фиктивный APNs Data через экспортированную UniFFI-операцию.
+fn register(
+    mobile: &Arc<MobileAuth>,
+    owner: &OwnerContext,
+    generation: u64,
+    environment: MobileApnsEnvironment,
+) -> JoinHandle<Result<MobilePushRegistrationStatus, MobilePushRegistrationError>> {
+    let mobile = mobile.clone();
+    let owner = owner.clone();
+    tokio::spawn(async move {
+        mobile
+            .reconcile_push_registration(
+                owner,
+                generation,
+                APP.into(),
+                MobilePushDelivery::Apns {
+                    environment,
+                    token: vec![0x0a, 0x10, 0xff],
+                },
+            )
+            .await
+    })
+}
+
+/// Проверяет форму PUT, повтор, отклонение чужого ответа и отзыв с недоступной сетью.
+#[tokio::test]
+async fn reconciles_apns_and_retries_removal_only_for_original_owner() {
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let mobile = mobile(&server, store.clone());
+    let (alice, generation) = login(&mobile, ALICE).await;
+    let (bob, bob_generation) = login(&mobile, BOB).await;
+    assert_eq!(
+        mobile
+            .reconcile_push_registration(
+                alice.clone(),
+                generation,
+                APP.into(),
+                MobilePushDelivery::Apns {
+                    environment: MobileApnsEnvironment::Sandbox,
+                    token: Vec::new(),
+                }
+            )
+            .await,
+        Err(MobilePushRegistrationError::InvalidInput),
+    );
+    let first = register(&mobile, &alice, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", ALICE);
+    let encryption = request.body["encryption"].clone();
+    assert_eq!(request.body["transport"], "apns_sandbox");
+    assert_eq!(request.body["platform"], "ios");
+    assert_eq!(request.body["registration_token"], "0a10ff");
+    assert_eq!(encryption["kind"], "HPKE");
+    assert_eq!(
+        encryption["algorithm"],
+        "HPKE-v1-BASE-X25519-HKDF-SHA256-AES-256-GCM"
+    );
+    assert_eq!(encryption["public_key"].as_str().unwrap().len(), 43);
+    assert_eq!(encryption.as_object().unwrap().len(), 4);
+    request.respond("503 Service Unavailable", None).await;
+    assert_eq!(
+        first.await.unwrap(),
+        Err(MobilePushRegistrationError::Retryable)
+    );
+
+    let repeat = register(
+        &mobile,
+        &alice,
+        generation,
+        MobileApnsEnvironment::Production,
+    );
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("PUT", ALICE), original);
+    assert_eq!(request.body["transport"], "apns");
+    assert_eq!(request.body["encryption"], encryption);
+    request.confirm("200 OK", original, BOB).await;
+    assert_eq!(
+        repeat.await.unwrap(),
+        Err(MobilePushRegistrationError::Rejected)
+    );
+
+    let repeat = register(
+        &mobile,
+        &alice,
+        generation,
+        MobileApnsEnvironment::Production,
+    );
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("PUT", ALICE), original);
+    assert_eq!(request.body["encryption"], encryption);
+    request.confirm("200 OK", original, ALICE).await;
+    assert_eq!(
+        repeat.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered {
+            registration_id: original.to_string()
+        })
+    );
+
+    let exiting = mobile.clone();
+    let leaving = alice.clone();
+    let logout = tokio::spawn(async move { exiting.logout(leaving, generation).await });
+    let removal = server.next().await;
+    assert_eq!(removal.registration_id("DELETE", ALICE), original);
+    assert_eq!(store.private_keys(), 0);
+    removal.respond("503 Service Unavailable", None).await;
+    logout.await.unwrap().unwrap();
+    assert_eq!(
+        register(&mobile, &alice, generation, MobileApnsEnvironment::Sandbox)
+            .await
+            .unwrap(),
+        Err(MobilePushRegistrationError::StaleSession)
+    );
+
+    let registering_bob = register(
+        &mobile,
+        &bob,
+        bob_generation,
+        MobileApnsEnvironment::Sandbox,
+    );
+    server.discovery(false).await;
+    assert_eq!(
+        registering_bob.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::ServerDisabled)
+    );
+
+    let (alice, generation) = login(&mobile, ALICE).await;
+    let entering = register(&mobile, &alice, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let pending = server.next().await;
+    assert_eq!(pending.registration_id("DELETE", ALICE), original);
+    pending.respond("503 Service Unavailable", None).await;
+    let request = server.next().await;
+    let current = request.registration_id("PUT", ALICE);
+    assert_ne!(current, original);
+    assert_ne!(request.body["encryption"], encryption);
+    request.confirm("201 Created", current, ALICE).await;
+    assert_eq!(
+        entering.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered {
+            registration_id: current.to_string()
+        })
+    );
+
+    let deny = tokio::spawn(async move {
+        mobile
+            .reconcile_push_registration(alice, generation, APP.into(), MobilePushDelivery::Denied)
+            .await
+    });
+    let mut deleted = Vec::new();
+    for _ in 0..2 {
+        let request = server.next().await;
+        deleted.push(request.registration_id("DELETE", ALICE));
+        request.respond("503 Service Unavailable", None).await;
+    }
+    assert!(deleted.contains(&original) && deleted.contains(&current));
+    assert_eq!(
+        deny.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::PermissionDenied)
+    );
+    assert_eq!(store.private_keys(), 0);
+}
+
+/// Поздний PUT не подтверждает регистрацию после выхода и очищается при повторном входе.
+#[tokio::test]
+async fn logout_is_bounded_during_an_unfinished_put() {
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let mobile = mobile(&server, store.clone());
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let delayed = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", ALICE);
+
+    timeout(Duration::from_secs(7), mobile.logout(owner, generation))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(mobile.session_snapshot().unwrap().is_empty());
+    assert_eq!(store.private_keys(), 0);
+    request.confirm("201 Created", original, ALICE).await;
+    assert_eq!(
+        delayed.await.unwrap(),
+        Err(MobilePushRegistrationError::StaleSession)
+    );
+
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let anew = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", ALICE), original);
+    request.respond("204 No Content", None).await;
+    let request = server.next().await;
+    let current = request.registration_id("PUT", ALICE);
+    assert_ne!(current, original);
+    request.confirm("201 Created", current, ALICE).await;
+    assert_eq!(
+        anew.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered {
+            registration_id: current.to_string()
+        })
+    );
+}
+
+/// Недоступность хранилища превью не блокирует обычный выход из Auth.
+#[tokio::test]
+async fn push_storage_failure_does_not_block_normal_logout() {
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let mobile = mobile(&server, store.clone());
+    let (owner, generation) = login(&mobile, ALICE).await;
+    store.unavailable.store(true, Ordering::SeqCst);
+    mobile.logout(owner, generation).await.unwrap();
+    assert!(mobile.session_snapshot().unwrap().is_empty());
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+}
+
+/// При повторном открытии профиля выход ждёт старый PUT и отзывает тот же UUID.
+#[tokio::test]
+async fn closing_profile_fences_its_push_requests_after_reopen() {
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let login_store = Arc::new(LoginStorage::default());
+    let old = mobile_with_auth(
+        store.clone(),
+        auth_for_project_with_storage(Some(server.url()), Some(PROJECT), login_store.clone()),
+    );
+    let (owner, generation) = login(&old, ALICE).await;
+    let delayed = register(&old, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", ALICE);
+    old.close();
+
+    let opened = mobile_with_auth(
+        store.clone(),
+        auth_for_project_with_storage(Some(server.url()), Some(PROJECT), login_store),
+    );
+    opened.restore().await.unwrap();
+    let session = opened.session_snapshot().unwrap().remove(0);
+    assert_eq!(session.owner, owner);
+    let exiting = opened.clone();
+    let logout =
+        tokio::spawn(async move { exiting.logout(session.owner, session.generation).await });
+    assert!(
+        timeout(Duration::from_millis(100), server.listener.accept())
+            .await
+            .is_err()
+    );
+
+    request.confirm("201 Created", original, ALICE).await;
+    assert_eq!(
+        delayed.await.unwrap(),
+        Err(MobilePushRegistrationError::StaleSession)
+    );
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", ALICE), original);
+    request.respond("204 No Content", None).await;
+    logout.await.unwrap().unwrap();
+    assert_eq!(store.private_keys(), 0);
+    assert!(opened.session_snapshot().unwrap().is_empty());
+}

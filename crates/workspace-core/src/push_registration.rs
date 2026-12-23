@@ -1,0 +1,340 @@
+//! Сверяет доставку APNs в контексте входа Workspace.
+//! Хранит UUID регистрации, отзывает ключ превью при отключении и повторяет незавершённое снятие.
+
+mod http;
+mod journal;
+
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use reqwest::Certificate;
+use thiserror::Error;
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::{
+    auth::{Auth, AuthError, IamError, SecretStore, Service, StoreError},
+    context::{AccountId, OwnerContext, SessionGeneration},
+};
+
+use self::{http::PushHttp, journal::Journal};
+
+const MAX_TOKEN_BYTES: usize = 2048; // Сервер принимает не более 4096 шестнадцатеричных символов.
+
+/// Окружение APNs, указанное в профиле подписи приложения.
+#[derive(Clone, Copy)]
+pub enum ApnsEnvironment {
+    Sandbox,    // Профиль для разработки.
+    Production, // Профиль для распространения.
+}
+
+/// Байты адреса устройства; никогда не попадают в сообщения об ошибках.
+pub struct ApnsToken(Zeroizing<Vec<u8>>); // Токен, который выдала ОС.
+
+impl ApnsToken {
+    /// Принимает адрес любой непустой длины в пределах контракта Workspace.
+    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self, PushRegistrationError> {
+        let bytes = Zeroizing::new(bytes);
+        if bytes.is_empty() || bytes.len() > MAX_TOKEN_BYTES {
+            return Err(PushRegistrationError::InvalidInput);
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Кодирует адрес в нижнем регистре для поля registration_token.
+    fn hex(&self) -> Zeroizing<String> {
+        use std::fmt::Write as _;
+        let mut hex = Zeroizing::new(String::with_capacity(self.0.len() * 2));
+        for byte in self.0.iter() {
+            write!(*hex, "{byte:02x}").expect("запись в String");
+        }
+        hex
+    }
+}
+
+/// Состояние доставки, которое оболочка получила от ОС.
+pub enum ApnsDelivery {
+    Denied, // Доставка запрещена на устройстве.
+    Allowed {
+        environment: ApnsEnvironment, // Окружение токена.
+        token: ApnsToken,             // Адрес из APNs.
+    },
+}
+
+/// Итог сверки для одного входа и приложения.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PushRegistrationStatus {
+    Registered(Uuid), // Workspace подтвердил регистрацию с этим UUID.
+    PermissionDenied, // Доставка запрещена на устройстве.
+    ServerDisabled,   // Сервер не объявляет поддержку APNs.
+}
+
+/// Ошибка сверки. Детали HTTP-ответов и секреты остаются внутри ядра.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+pub enum PushRegistrationError {
+    #[error("invalid push registration input")]
+    InvalidInput, // Неподходящий адрес APNs или идентификатор приложения.
+    #[error("push registration belongs to a stale session")]
+    StaleSession, // Вход или его поколение изменились.
+    #[error("push registration storage is unavailable")]
+    Storage, // Журнал или ключ недоступен.
+    #[error("push registration is temporarily unavailable")]
+    Retryable, // Сетевой сбой или временный отказ сервера.
+    #[error("Workspace rejected the push registration")]
+    Rejected, // Сервер вернул ошибку запроса или неверный ответ.
+}
+
+impl From<StoreError> for PushRegistrationError {
+    /// Убирает платформенные детали хранилища.
+    fn from(_: StoreError) -> Self {
+        Self::Storage
+    }
+}
+
+impl From<AuthError> for PushRegistrationError {
+    /// Отличает временный сбой входа от устаревшего контекста.
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::Storage(_) => Self::Storage,
+            AuthError::Iam(IamError::Temporary) | AuthError::WorkerUnavailable => Self::Retryable,
+            _ => Self::StaleSession,
+        }
+    }
+}
+
+/// Управляет регистрациями одного системного профиля.
+pub struct PushRegistration {
+    http: PushHttp, // HTTPS-клиент, который никогда не переходит по редиректам.
+    store: Arc<dyn SecretStore>, // Защищённое хранилище журнала и отдельных ключей превью.
+    coordination: &'static Coordination, // Общие блокировки при закрытии и повторном открытии профиля.
+    closed: AtomicBool,                  // Запрещает работу после закрытия исходного профиля.
+}
+
+/// Общие блокировки нужны, пока старый сетевой запрос может завершаться в другом экземпляре профиля.
+#[derive(Default)]
+struct Coordination {
+    network: Mutex<HashMap<AccountId, Weak<AsyncMutex<()>>>>, // Упорядочивает сетевые операции аккаунта.
+    journal: Mutex<()>, // Не позволяет старому профилю менять записи после закрытия.
+}
+
+impl PushRegistration {
+    /// Подключает защищённое хранилище и обычное доверие HTTPS.
+    pub fn new(store: Arc<dyn SecretStore>) -> Result<Self, PushRegistrationError> {
+        Self::with_certificate(store, None)
+    }
+
+    /// Подключает отдельный корень доверия для сервера частной организации или теста.
+    pub fn with_private_ca(
+        store: Arc<dyn SecretStore>,
+        certificate_der: &[u8],
+    ) -> Result<Self, PushRegistrationError> {
+        let certificate = Certificate::from_der(certificate_der)
+            .map_err(|_| PushRegistrationError::InvalidInput)?;
+        Self::with_certificate(store, Some(certificate))
+    }
+
+    /// Собирает одинаковый клиент для системного и явно заданного доверия.
+    fn with_certificate(
+        store: Arc<dyn SecretStore>,
+        certificate: Option<Certificate>,
+    ) -> Result<Self, PushRegistrationError> {
+        static COORDINATION: OnceLock<Coordination> = OnceLock::new();
+        Ok(Self {
+            http: PushHttp::new(certificate)?,
+            store,
+            coordination: COORDINATION.get_or_init(Coordination::default),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Отзывает разрешение старого профиля менять журнал и подтверждать работу после закрытия.
+    pub fn close(&self) {
+        let _journal = self.coordination.journal.lock().unwrap();
+        self.closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Создаёт или обновляет запись. Повторный вызов отправляет PUT даже для прежнего адреса APNs.
+    pub async fn reconcile(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        application_id: &str,
+        delivery: ApnsDelivery,
+    ) -> Result<PushRegistrationStatus, PushRegistrationError> {
+        if application_id.is_empty()
+            || application_id.len() > 255
+            || !application_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        {
+            return Err(PushRegistrationError::InvalidInput);
+        }
+        let lock = self.lock_for(&owner.account_id);
+        let _guard = lock.lock().await;
+        self.check_open()?;
+        if matches!(delivery, ApnsDelivery::Denied) {
+            self.update_journal(auth, owner, generation, |journal| {
+                journal.retire(Some(application_id))
+            })?;
+            self.retry_deletes(auth, owner, generation).await?;
+            return Ok(PushRegistrationStatus::PermissionDenied);
+        }
+        auth.with_confirmed_generation(owner, generation, || ())?;
+        let supported = self.http.enabled(owner).await;
+        auth.with_confirmed_generation(owner, generation, || ())?;
+        if !supported? {
+            self.update_journal(auth, owner, generation, |journal| {
+                journal.retire(Some(application_id))
+            })?;
+            self.retry_deletes(auth, owner, generation).await?;
+            return Ok(PushRegistrationStatus::ServerDisabled);
+        }
+
+        self.retry_deletes(auth, owner, generation).await?;
+        let access = auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await?;
+        let registration = self.update_journal(auth, owner, generation, |journal| {
+            journal.registration(application_id)
+        })?;
+        let result = self.http.put(owner, &access, &registration, delivery).await;
+        self.check_open()?;
+        auth.with_confirmed_generation(owner, generation, || ())?;
+        result?;
+        Ok(PushRegistrationStatus::Registered(registration.id))
+    }
+
+    /// Повторяет снятие ранее отозванных UUID только при восстановленном входе исходного владельца.
+    pub async fn retry_removals(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), PushRegistrationError> {
+        let lock = self.lock_for(&owner.account_id);
+        let _guard = lock.lock().await;
+        self.retry_deletes(auth, owner, generation).await
+    }
+
+    /// Отзывает локальные ключи, пробует снять регистрации и завершает обычный выход.
+    pub async fn logout(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), AuthError> {
+        let lock = self.lock_for(&owner.account_id);
+        let cleanup = async {
+            let guard = lock.lock().await;
+            if self
+                .update_journal(auth, owner, generation, |journal| journal.retire(None))
+                .is_ok()
+            {
+                let _ = self.retry_deletes(auth, owner, generation).await;
+            }
+            guard
+        };
+        // Не задерживаем выход при потерянной сети или уже запущенном PUT. После таймаута
+        // оставляем UUID в журнале, чтобы удалить его при следующем входе того же владельца.
+        let _guard = tokio::time::timeout(Duration::from_secs(5), cleanup).await;
+        let _journal = self.coordination.journal.lock().unwrap();
+        self.check_open()
+            .map_err(|_| AuthError::SessionUnavailable)?;
+        auth.logout_generation_with(owner, generation, || {
+            // Этот шаг не зависит от сетевой блокировки. Старые операции не смогут
+            // изменить журнал после отзыва поколения, даже если их запрос ещё выполняется.
+            if let Ok(mut journal) = Journal::load(self.store.as_ref(), owner)
+                && journal.retire(None).is_ok()
+            {
+                let _ = journal.forget_keys();
+            }
+        })
+    }
+
+    /// Выполняет чтение и изменение журнала под проверкой действующего входа.
+    fn update_journal<T>(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        update: impl FnOnce(&mut Journal<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, PushRegistrationError> {
+        let _journal = self.coordination.journal.lock().unwrap();
+        self.check_open()?;
+        auth.with_login_instance(owner, generation, |login| {
+            let mut journal = Journal::load(self.store.as_ref(), owner)?;
+            journal.adopt_login(login)?;
+            update(&mut journal)
+        })?
+        .map_err(Into::into)
+    }
+
+    /// Удаляет локальные ключи и отправляет DELETE. Сетевой сбой сохраняет очередь для повтора.
+    async fn retry_deletes(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), PushRegistrationError> {
+        let ids = self.update_journal(auth, owner, generation, |journal| {
+            journal.forget_keys()?;
+            Ok(journal.pending().to_vec())
+        })?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let access = match auth
+            .access_token_for_generation(owner, Service::Messenger, generation)
+            .await
+        {
+            Ok(access) => access,
+            Err(error) => {
+                let error = PushRegistrationError::from(error);
+                return match error {
+                    PushRegistrationError::Retryable => Ok(()),
+                    _ => Err(error),
+                };
+            }
+        };
+        for id in ids {
+            self.check_open()?;
+            auth.with_confirmed_generation(owner, generation, || ())?;
+            if self.http.delete(owner, &access, id).await.is_ok() {
+                self.update_journal(auth, owner, generation, |journal| {
+                    journal.confirm_removal(id)
+                })?;
+            }
+        }
+        self.check_open()?;
+        auth.with_confirmed_generation(owner, generation, || ())
+            .map_err(Into::into)
+    }
+
+    /// После закрытия старый профиль может только дождаться завершения принятого HTTPS-запроса.
+    fn check_open(&self) -> Result<(), PushRegistrationError> {
+        if self.closed.load(Ordering::Relaxed) {
+            return Err(PushRegistrationError::StaleSession);
+        }
+        Ok(())
+    }
+
+    /// Сериализует регистрации и выход исходного аккаунта, не задерживая другие аккаунты.
+    fn lock_for(&self, account_id: &AccountId) -> Arc<AsyncMutex<()>> {
+        let mut locks = self.coordination.network.lock().unwrap();
+        if let Some(lock) = locks.get(account_id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(AsyncMutex::new(()));
+        locks.insert(account_id.clone(), Arc::downgrade(&lock));
+        lock
+    }
+}

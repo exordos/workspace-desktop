@@ -14,6 +14,7 @@ use workspace_core::{
     calendar::{CalendarClient, CalendarRange},
     context::{OwnerContext as CoreOwnerContext, SessionGeneration},
     mail::MailClient,
+    push_registration::PushRegistration,
 };
 
 use crate::{
@@ -31,6 +32,10 @@ use crate::{
         MobileMailMessageRef, MobileMailPage,
     },
     profile_runtime::ProfileRuntime,
+    push_registration::{
+        MobilePushDelivery, MobilePushRegistrationError, MobilePushRegistrationStatus,
+        on_push_worker,
+    },
     session::{SessionError, SessionSnapshot, SessionSubscription},
 };
 
@@ -39,6 +44,7 @@ use crate::{
 pub struct MobileAuth {
     cache_reset: Option<(std::path::PathBuf, Weak<workspace_core::storage::Storage>)>, // База и ссылка для ожидания закрытия перед очисткой.
     state: Arc<Mutex<Option<OpenAuth>>>, // None после закрытия профиля.
+    push: Option<Arc<PushRegistration>>, // Сверка APNs системного профиля. Тесты могут открывать профиль без неё.
     pub(crate) topic_notification_locks: Arc<
         Mutex<
             std::collections::HashSet<(
@@ -82,6 +88,7 @@ impl MobileAuth {
     ) -> Self {
         Self {
             cache_reset: None,
+            push: None,
             topic_notification_locks: Arc::new(Mutex::new(std::collections::HashSet::new())),
             calendar_profile: Arc::new(()),
             #[cfg(test)]
@@ -150,6 +157,44 @@ impl MobileAuth {
         Some((profile.auth.clone(), profile.history.clone()?))
     }
 
+    /// Ставит повтор снятия после восстановления или возвращения приложения.
+    fn retry_push_removals(&self, auth: Auth) {
+        let Some(push) = self.push.clone() else {
+            return;
+        };
+        #[cfg(any(target_os = "ios", test))]
+        if let Some(executor) = self
+            .state
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|profile| profile.runtime.as_ref())
+            .map(|runtime| runtime.executor.clone())
+        {
+            executor.spawn(async move {
+                futures::future::join_all(
+                    auth.snapshot()
+                        .into_iter()
+                        .filter(|session| {
+                            session.status == workspace_core::auth::SessionStatus::Active
+                        })
+                        .map(|session| {
+                            let push = &push;
+                            let auth = &auth;
+                            async move {
+                                let _ = push
+                                    .retry_removals(auth, &session.context, session.generation)
+                                    .await;
+                            }
+                        }),
+                )
+                .await;
+            });
+            return;
+        }
+        let _ = (push, auth);
+    }
+
     /// Получает Auth для очередной команды, если профиль ещё открыт.
     fn auth(&self) -> Option<Auth> {
         self.state
@@ -199,18 +244,22 @@ impl MobileAuth {
         application_support_path: String,
         caches_path: String,
     ) -> Result<Arc<Self>, SessionError> {
-        open_system_profile(&application_support_path, &caches_path).map(
-            |(auth, runtime, history, storage)| {
-                let mut profile = Self::with_profile(auth, Some(runtime), Some(history));
-                profile.cache_reset = Some((
-                    std::path::Path::new(&application_support_path)
-                        .join("Workspace")
-                        .join("messenger.sqlite3"),
-                    Arc::downgrade(&storage),
-                ));
-                Arc::new(profile)
-            },
-        )
+        let SystemProfile {
+            auth,
+            runtime,
+            history,
+            storage,
+            push,
+        } = open_system_profile(&application_support_path, &caches_path)?;
+        let mut profile = Self::with_profile(auth, Some(runtime), Some(history));
+        profile.push = Some(push);
+        profile.cache_reset = Some((
+            std::path::Path::new(&application_support_path)
+                .join("Workspace")
+                .join("messenger.sqlite3"),
+            Arc::downgrade(&storage),
+        ));
+        Ok(Arc::new(profile))
     }
 
     /// Проверяет учётные данные в фоновом потоке и возвращает проекты без токенов.
@@ -234,9 +283,12 @@ impl MobileAuth {
         project_id: String,
     ) -> Result<OwnerContext, LoginError> {
         let auth = self.auth().ok_or(LoginError::Closed)?;
-        on_worker(move || complete_with_auth(&auth, attempt_id, &project_id))
+        let worker_auth = auth.clone();
+        let owner = on_worker(move || complete_with_auth(&worker_auth, attempt_id, &project_id))
             .await
-            .ok_or(LoginError::WorkerUnavailable)?
+            .ok_or(LoginError::WorkerUnavailable)??;
+        self.retry_push_removals(auth);
+        Ok(owner)
     }
 
     /// Возвращает поколение, записанное этой попыткой, для проверки снимка перед переходом.
@@ -246,19 +298,22 @@ impl MobileAuth {
         project_id: String,
     ) -> Result<SessionSnapshot, LoginError> {
         let auth = self.auth().ok_or(LoginError::Closed)?;
-        on_worker(move || {
-            let (owner, generation) = auth.complete_login_with_generation(
+        let worker_auth = auth.clone();
+        let session = on_worker(move || {
+            let (owner, generation) = worker_auth.complete_login_with_generation(
                 workspace_core::auth::LoginAttemptId(attempt_id),
                 &project_id,
             )?;
-            Ok(SessionSnapshot {
+            Ok::<_, LoginError>(SessionSnapshot {
                 owner: owner.into(),
                 generation: generation.0,
                 status: crate::session::SessionStatus::Active,
             })
         })
         .await
-        .ok_or(LoginError::WorkerUnavailable)?
+        .ok_or(LoginError::WorkerUnavailable)??;
+        self.retry_push_removals(auth);
+        Ok(session)
     }
 
     /// Отменяет незавершённую попытку в открытом профиле.
@@ -1010,16 +1065,50 @@ impl MobileAuth {
 
 #[uniffi::export]
 impl MobileAuth {
+    /// Передаёт Core разрешение и байты APNs для точного поколения входа.
+    pub async fn reconcile_push_registration(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        application_id: String,
+        delivery: MobilePushDelivery,
+    ) -> Result<MobilePushRegistrationStatus, MobilePushRegistrationError> {
+        let auth = self.auth().ok_or(MobilePushRegistrationError::Closed)?;
+        let push = self
+            .push
+            .clone()
+            .ok_or(MobilePushRegistrationError::WorkerUnavailable)?;
+        let delivery = delivery.try_into()?;
+        on_push_worker(async move {
+            push.reconcile(
+                &auth,
+                &owner.into(),
+                SessionGeneration(generation),
+                &application_id,
+                delivery,
+            )
+            .await
+            .map(Into::into)
+            .map_err(Into::into)
+        })
+        .await
+        .ok_or(MobilePushRegistrationError::WorkerUnavailable)?
+    }
+
     /// Передаёт возврат приложения открытому профилю. Core сам проверяет актуальные сессии.
     pub fn wake_realtime(&self) -> Result<(), SessionError> {
-        let state = self.state.lock().unwrap();
-        state
-            .as_ref()
-            .ok_or(SessionError::Closed)?
-            .runtime
-            .as_ref()
-            .ok_or(SessionError::WorkerUnavailable)?
-            .wake()
+        let auth = {
+            let state = self.state.lock().unwrap();
+            let profile = state.as_ref().ok_or(SessionError::Closed)?;
+            profile
+                .runtime
+                .as_ref()
+                .ok_or(SessionError::WorkerUnavailable)?
+                .wake()?;
+            profile.auth.clone()
+        };
+        self.retry_push_removals(auth);
+        Ok(())
     }
 
     /// Будит поток профиля и запрашивает сверку каталога и истории выбранного входа.
@@ -1044,20 +1133,24 @@ impl MobileAuth {
             subscription.resume_for(&owner, generation);
         }
         runtime.wake()?;
-        runtime
-            .catalog
-            .refresh(owner, generation)
-            .then_some(())
-            .ok_or(SessionError::WorkerUnavailable)
+        if !runtime.catalog.refresh(owner, generation) {
+            return Err(SessionError::WorkerUnavailable);
+        }
+        let auth = profile.auth.clone();
+        drop(state);
+        self.retry_push_removals(auth);
+        Ok(())
     }
 
     /// Запускает восстановление или его повтор. Итог каждого аккаунта публикуется в снимках.
     pub async fn restore(&self) -> Result<(), SessionError> {
         let auth = self.auth().ok_or(SessionError::Closed)?;
-        on_worker(move || block_on(bootstrap::restore_auth(&auth)))
+        let worker_auth = auth.clone();
+        on_worker(move || block_on(bootstrap::restore_auth(&worker_auth)))
             .await
-            .ok_or(SessionError::WorkerUnavailable)?
-            .map_err(Into::into)
+            .ok_or(SessionError::WorkerUnavailable)??;
+        self.retry_push_removals(auth);
+        Ok(())
     }
 
     /// Повторяет обновление указанной временно недоступной сессии в открытом профиле.
@@ -1067,12 +1160,14 @@ impl MobileAuth {
         generation: u64,
     ) -> Result<(), SessionError> {
         let auth = self.auth().ok_or(SessionError::Closed)?;
+        let worker_auth = auth.clone();
         on_worker(move || {
-            block_on(auth.retry_session(&owner.into(), SessionGeneration(generation)))
+            block_on(worker_auth.retry_session(&owner.into(), SessionGeneration(generation)))
         })
         .await
-        .ok_or(SessionError::WorkerUnavailable)?
-        .map_err(Into::into)
+        .ok_or(SessionError::WorkerUnavailable)??;
+        self.retry_push_removals(auth);
+        Ok(())
     }
 
     /// Завершает указанное поколение. При LogoutPending повторите со свежим снимком SigningOut.
@@ -1080,6 +1175,30 @@ impl MobileAuth {
         let owner: workspace_core::context::OwnerContext = owner.into();
         let generation = SessionGeneration(generation);
         let state = self.state.clone();
+        let push = self.push.clone();
+        if let Some(push) = push {
+            let auth = self.auth().ok_or(SessionError::Closed)?;
+            return on_push_worker(async move {
+                // Регистрация и снятие проходят под одной блокировкой Core. Мьютекс профиля
+                // берём только после сети, чтобы пользователь мог работать с другими входами.
+                let result = push.logout(&auth, &owner, generation).await;
+                if !matches!(
+                    result,
+                    Err(workspace_core::auth::AuthError::SessionUnavailable)
+                ) {
+                    let profile = state.lock().unwrap();
+                    if let Some(history) = profile
+                        .as_ref()
+                        .and_then(|profile| profile.history.as_ref())
+                    {
+                        clear_encryption_selection(history, &owner, generation);
+                    }
+                }
+                result.map_err(Into::into)
+            })
+            .await
+            .ok_or(SessionError::WorkerUnavailable)?;
+        }
         on_worker(move || {
             // Выбор нового входа и выход используют одну блокировку профиля.
             let state = state.lock().unwrap();
@@ -1090,16 +1209,7 @@ impl MobileAuth {
                 let _ = profile
                     .auth
                     .with_confirmed_generation(&owner, generation, || {
-                        if history
-                            .encryption
-                            .current_activation()
-                            .is_some_and(|activation| {
-                                let session = activation.session();
-                                session.owner == owner && session.generation == generation
-                            })
-                        {
-                            history.encryption.select_session(None);
-                        }
+                        clear_encryption_selection(history, &owner, generation);
                     });
             }
             profile
@@ -1143,7 +1253,13 @@ impl MobileAuth {
 
     /// Закрывает подписки и отклоняет новые команды. Уже начатые операции завершаются в Auth.
     pub fn close(&self) {
-        let state = self.state.lock().unwrap().take();
+        let state = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(push) = &self.push {
+                push.close();
+            }
+            state.take()
+        };
         if let Some(state) = state {
             if let Some(history) = &state.history {
                 history.encryption.select_session(None);
@@ -1183,6 +1299,24 @@ impl MobileAuth {
     }
 }
 
+/// Сбрасывает выбор только если подсистема шифрования ещё работает со старым входом.
+fn clear_encryption_selection(
+    history: &HistoryServices,
+    owner: &CoreOwnerContext,
+    generation: SessionGeneration,
+) {
+    if history
+        .encryption
+        .current_activation()
+        .is_some_and(|activation| {
+            let session = activation.session();
+            &session.owner == owner && session.generation == generation
+        })
+    {
+        history.encryption.select_session(None);
+    }
+}
+
 impl Drop for MobileAuth {
     /// Освобождает подписки, если оболочка отпустила объект без явного закрытия.
     fn drop(&mut self) {
@@ -1190,20 +1324,21 @@ impl Drop for MobileAuth {
     }
 }
 
+/// Данные и службы, открытые для рабочего профиля iOS.
+struct SystemProfile {
+    auth: Auth,                                     // Общий владелец сессий.
+    runtime: ProfileRuntime,                        // Фоновые задачи профиля.
+    history: HistoryServices,                       // Синхронизация и чтение истории.
+    storage: Arc<workspace_core::storage::Storage>, // База для проверки закрытия при сбросе кэша.
+    push: Arc<PushRegistration>,                    // Сверка APNs этого профиля.
+}
+
 /// Подключает записи аккаунтов и Keychain к общему Auth для iOS.
 #[cfg(target_os = "ios")]
 fn open_system_profile(
     application_support_path: &str,
     caches_path: &str,
-) -> Result<
-    (
-        Auth,
-        ProfileRuntime,
-        HistoryServices,
-        Arc<workspace_core::storage::Storage>,
-    ),
-    SessionError,
-> {
+) -> Result<SystemProfile, SessionError> {
     use std::path::Path;
     use workspace_core::{
         auth::JsonAccountStore,
@@ -1244,7 +1379,11 @@ fn open_system_profile(
     let auth = Auth::new(
         Arc::new(WorkspaceIamHttp::new()),
         Arc::new(accounts),
-        Arc::new(crate::keychain::IosKeychain),
+        Arc::new(crate::keychain::IosKeychain::auth()),
+    );
+    let push = Arc::new(
+        PushRegistration::new(Arc::new(crate::keychain::IosKeychain::push()))
+            .map_err(|_| SessionError::WorkerUnavailable)?,
     );
     let storage = Arc::new(storage);
     let source = Arc::new(source);
@@ -1267,10 +1406,10 @@ fn open_system_profile(
         Some((source.clone(), sync.clone(), encryption.clone())),
     )?;
     let read_executor = Some(runtime.executor.clone());
-    Ok((
+    Ok(SystemProfile {
         auth,
         runtime,
-        HistoryServices {
+        history: HistoryServices {
             read_executor,
             encryption,
             device_id,
@@ -1280,23 +1419,13 @@ fn open_system_profile(
             folders,
         },
         storage,
-    ))
+        push,
+    })
 }
 
 /// На хосте генерации Swift нет системного профиля iOS.
 #[cfg(not(target_os = "ios"))]
-fn open_system_profile(
-    _: &str,
-    _: &str,
-) -> Result<
-    (
-        Auth,
-        ProfileRuntime,
-        HistoryServices,
-        Arc<workspace_core::storage::Storage>,
-    ),
-    SessionError,
-> {
+fn open_system_profile(_: &str, _: &str) -> Result<SystemProfile, SessionError> {
     Err(SessionError::Storage)
 }
 
@@ -1313,3 +1442,7 @@ pub(crate) async fn on_worker<T: Send + 'static>(
         .ok()?;
     receive.await.ok()
 }
+
+#[cfg(test)]
+#[path = "push_registration/tests.rs"]
+mod push_tests;
