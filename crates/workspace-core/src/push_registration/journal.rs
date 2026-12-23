@@ -135,9 +135,10 @@ impl<'a> Journal<'a> {
         Ok(())
     }
 
-    /// Проверяет, есть ли действующая регистрация именно этого входа.
-    pub(super) fn has_active_login(&self, login: Uuid) -> bool {
-        self.entries.login == Some(login) && !self.entries.active.is_empty()
+    /// Проверяет, нужен ли токен этого владельца, чтобы снять действующие или ожидающие UUID.
+    pub(super) fn needs_removal(&self, login: Uuid) -> bool {
+        !self.entries.pending.is_empty()
+            || (self.entries.login == Some(login) && !self.entries.active.is_empty())
     }
 
     /// Сверяет UUID входа, чтобы не отозвать новую запись того же владельца.

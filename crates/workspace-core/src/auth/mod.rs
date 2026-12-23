@@ -570,7 +570,7 @@ impl Auth {
             self.inner.accounts.save(&updated)?;
             *record = updated;
             if record.signed_out && record.displaced_push_logins.is_empty() {
-                let result = self.finish_logout(&mut state);
+                let result = self.finish_logout(&mut state, None);
                 self.publish(&displaced.owner.account_id, &state);
                 result?;
             }
@@ -609,7 +609,7 @@ impl Auth {
                                 && let Some(record) = record
                             {
                                 let account_id = record.context.account_id.clone();
-                                if auth.finish_logout(&mut state).is_ok() {
+                                if auth.finish_logout(&mut state, None).is_ok() {
                                     auth.publish(&account_id, &state);
                                 }
                             }
@@ -630,7 +630,7 @@ impl Auth {
         self.load_accounts()?;
         let slot = self.slot_or_insert(account_id);
         let mut state = slot.lock().unwrap();
-        self.logout_state(account_id, &mut state)
+        self.logout_state(account_id, &mut state, None)
     }
 
     /// Завершает только поколение, из которого окно подтвердило выход.
@@ -639,25 +639,32 @@ impl Auth {
         context: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<(), AuthError> {
-        self.logout_generation_with(context, generation, || ())
+        self.logout_generation_with(context, generation, || Ok(()))
     }
 
-    /// Позволяет отозвать данные модуля под той же блокировкой, что и выход из этого входа.
+    /// Отзывает данные модуля для точного входа. При сбое сохраняет отметку для повтора.
     pub(crate) fn logout_generation_with(
         &self,
         context: &OwnerContext,
         generation: SessionGeneration,
-        cleanup: impl FnOnce(),
+        cleanup: impl FnOnce() -> Result<(), StoreError>,
     ) -> Result<(), AuthError> {
         let slot = self.account_slot(&context.account_id)?;
         let mut state = slot.lock().unwrap();
-        if state.generation != generation
-            || state.record.as_ref().map(|record| &record.context) != Some(context)
-        {
-            return Err(AuthError::SessionUnavailable);
-        }
-        cleanup();
-        self.logout_state(&context.account_id, &mut state)
+        let record = state
+            .record
+            .as_ref()
+            .filter(|record| &record.context == context && state.generation == generation)
+            .ok_or(AuthError::SessionUnavailable)?;
+        let pending = if cleanup().is_err() {
+            Some(DisplacedPushLogin {
+                owner: context.clone(),
+                login: Self::login_instance(record).ok_or(StoreError)?,
+            })
+        } else {
+            None
+        };
+        self.logout_state(&context.account_id, &mut state, pending)
     }
 
     /// Передаёт стабильный UUID записи входа. Продление и перезапуск не меняют его.
@@ -698,11 +705,12 @@ impl Auth {
         &self,
         account_id: &AccountId,
         state: &mut AccountState,
+        pending: Option<DisplacedPushLogin>,
     ) -> Result<(), AuthError> {
         state.end(SessionStatus::SigningOut);
         state.generation = SessionGeneration(self.next_sequence());
         self.publish(account_id, state);
-        self.finish_logout(state)?;
+        self.finish_logout(state, pending)?;
         self.publish(account_id, state);
         Ok(())
     }
@@ -838,14 +846,20 @@ impl Auth {
     }
 
     /// Удаляет секреты и запись входа, сохраняя незавершённый локальный отзыв после выхода.
-    fn finish_logout(&self, state: &mut AccountState) -> Result<(), AuthError> {
+    fn finish_logout(
+        &self,
+        state: &mut AccountState,
+        pending: Option<DisplacedPushLogin>,
+    ) -> Result<(), AuthError> {
         let Some(record) = &mut state.record else {
             return Ok(());
         };
-        // Сохраняем отметку о выходе до очистки, чтобы после перезапуска не восстановить сессию.
-        if !record.signed_out {
+        let pending = pending.filter(|entry| !record.displaced_push_logins.contains(entry));
+        // Записываем выход и незавершённый локальный отзыв до удаления токенов.
+        if !record.signed_out || pending.is_some() {
             let mut signed_out = record.clone();
             signed_out.signed_out = true;
+            signed_out.displaced_push_logins.extend(pending);
             self.inner
                 .accounts
                 .save(&signed_out)

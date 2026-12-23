@@ -240,16 +240,16 @@ impl PushRegistration {
         Ok(journal.pending().to_vec())
     }
 
-    /// Обновляет токен только у старого входа, у которого есть активный UUID и нет действующего токена.
+    /// Обновляет истёкший токен старого входа, пока для его владельца есть работа по снятию.
     fn refresh_displaced_access(&self, auth: &Auth, previous: &DisplacedSession) {
         let owner = &previous.login.owner;
-        let active = {
+        let needs_removal = {
             let _guard = self.coordination.journal.lock().unwrap();
             self.check_open().is_ok()
                 && Journal::load(self.store.as_ref(), owner)
-                    .is_ok_and(|journal| journal.has_active_login(previous.login.login))
+                    .is_ok_and(|journal| journal.needs_removal(previous.login.login))
         };
-        if active
+        if needs_removal
             && let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -368,7 +368,6 @@ impl PushRegistration {
         owner: &OwnerContext,
         generation: SessionGeneration,
     ) -> Result<(), AuthError> {
-        self.retry_local_displacements(auth, Some(&owner.account_id));
         let lock = self.lock_for(&owner.account_id);
         let cleanup = async {
             let guard = lock.lock().await;
@@ -383,18 +382,20 @@ impl PushRegistration {
         // Не задерживаем выход при потерянной сети или уже запущенном PUT. После таймаута
         // оставляем UUID в журнале, чтобы удалить его при следующем входе того же владельца.
         let _guard = tokio::time::timeout(REMOVAL_TIMEOUT, cleanup).await;
-        let _journal = self.coordination.journal.lock().unwrap();
-        self.check_open()
-            .map_err(|_| AuthError::SessionUnavailable)?;
-        auth.logout_generation_with(owner, generation, || {
-            // Этот шаг не зависит от сетевой блокировки. Старые операции не смогут
-            // изменить журнал после отзыва поколения, даже если их запрос ещё выполняется.
-            if let Ok(mut journal) = Journal::load(self.store.as_ref(), owner)
-                && journal.retire(None).is_ok()
-            {
-                let _ = journal.forget_keys();
-            }
-        })
+        {
+            let _journal = self.coordination.journal.lock().unwrap();
+            self.check_open()
+                .map_err(|_| AuthError::SessionUnavailable)?;
+            auth.logout_generation_with(owner, generation, || {
+                // Проверяем поколение под блокировкой Auth. При сбое хранилища Auth
+                // сохранит UUID самого входа, чтобы позднее отозвать только его ключи.
+                let mut journal = Journal::load(self.store.as_ref(), owner)?;
+                journal.retire(None)?;
+                journal.forget_keys()
+            })?;
+        }
+        self.retry_local_displacements(auth, Some(&owner.account_id));
+        Ok(())
     }
 
     /// Выполняет чтение и изменение журнала под проверкой действующего входа.

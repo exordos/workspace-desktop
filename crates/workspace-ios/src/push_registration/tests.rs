@@ -464,21 +464,74 @@ async fn logout_is_bounded_during_an_unfinished_put() {
     );
 }
 
-/// Недоступность хранилища превью не блокирует обычный выход из Auth.
+/// Обычный выход сохраняет отзыв при недоступном Keychain и не оставляет токен авторизации.
 #[tokio::test]
 async fn push_storage_failure_does_not_block_normal_logout() {
     let server = Server::start().await;
     let store = Arc::new(PushStore::default());
-    let mobile = mobile(&server, store.clone());
+    let accounts = Arc::new(LoginStorage::default());
+    let open = || {
+        mobile_with_auth(
+            store.clone(),
+            auth_for_project_with_storage(Some(server.url()), Some(PROJECT), accounts.clone()),
+        )
+    };
+    let mobile = open();
     let (owner, generation) = login(&mobile, ALICE).await;
+    let registration = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", ALICE);
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(matches!(
+        registration.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
+
     store.unavailable.store(true, Ordering::SeqCst);
     mobile.logout(owner, generation).await.unwrap();
     assert!(mobile.session_snapshot().unwrap().is_empty());
+    let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
+    assert!(saved.signed_out);
+    assert_eq!(saved.displaced_push_logins.len(), 1);
+    assert_eq!(saved.displaced_push_logins[0].owner, saved.context);
+    assert!(
+        SecretStore::load(accounts.as_ref(), &saved.secret_key)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(store.private_keys(), 1);
     assert!(
         timeout(Duration::from_millis(100), server.listener.accept())
             .await
             .is_err()
     );
+    mobile.close();
+
+    store.unavailable.store(false, Ordering::SeqCst);
+    let reopened = open();
+    reopened.restore().await.unwrap();
+    assert!(AccountStore::load(accounts.as_ref()).unwrap().is_empty());
+    assert_eq!(store.private_keys(), 0);
+    let (owner, generation) = login(&reopened, ALICE).await;
+    let registration = register(
+        &reopened,
+        &owner,
+        generation,
+        MobileApnsEnvironment::Sandbox,
+    );
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", ALICE), original);
+    request.respond("204 No Content", None).await;
+    let request = server.next().await;
+    let current = request.registration_id("PUT", ALICE);
+    assert_ne!(current, original);
+    request.confirm("201 Created", current, ALICE).await;
+    assert!(matches!(
+        registration.await.unwrap(),
+        Ok(MobilePushRegistrationStatus::Registered { .. })
+    ));
 }
 
 /// При повторном открытии профиля выход ждёт старый PUT и отзывает тот же UUID.
@@ -626,6 +679,17 @@ impl Clock for PushClock {
 /// Перед заменой проекта обновляется истёкший токен старой push-регистрации.
 #[tokio::test]
 async fn replacement_refreshes_expired_original_project_bearer() {
+    assert_replacement_refreshes_original_bearer(false).await;
+}
+
+/// Обновляет токен и при отсутствии активных регистраций, когда есть ожидающий DELETE.
+#[tokio::test]
+async fn replacement_refreshes_expired_bearer_for_pending_only_project() {
+    assert_replacement_refreshes_original_bearer(true).await;
+}
+
+/// Проверяет, что после истечения токена DELETE получает обновлённый bearer того же проекта.
+async fn assert_replacement_refreshes_original_bearer(pending_only: bool) {
     const NEXT_PROJECT: &str = "44444444-4444-4444-8444-444444444444";
     let server = Server::start().await;
     let store = Arc::new(PushStore::default());
@@ -650,6 +714,32 @@ async fn replacement_refreshes_expired_original_project_bearer() {
         first.await.unwrap(),
         Ok(MobilePushRegistrationStatus::Registered { .. })
     ));
+
+    if pending_only {
+        let denied = mobile.clone();
+        let revoked_owner = owner.clone();
+        let revoke = tokio::spawn(async move {
+            denied
+                .reconcile_push_registration(
+                    revoked_owner,
+                    generation,
+                    APP.into(),
+                    MobilePushDelivery::Denied,
+                )
+                .await
+        });
+        let request = server.next().await;
+        assert_eq!(
+            request.registration_id("DELETE", &format!("{ALICE}-{PROJECT}")),
+            original
+        );
+        request.respond("503 Service Unavailable", None).await;
+        assert_eq!(
+            revoke.await.unwrap(),
+            Ok(MobilePushRegistrationStatus::PermissionDenied)
+        );
+        assert_eq!(store.private_keys(), 0);
+    }
 
     clock.1.store(3601, Ordering::SeqCst);
     let replacement = mobile

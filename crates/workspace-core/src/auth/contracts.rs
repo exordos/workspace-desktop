@@ -17,13 +17,13 @@ pub struct AccountRecord {
     #[serde(default)]
     pub retired_secret_keys: Vec<String>, // Ключи старых токенов, удаление которых ещё нужно подтвердить.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub displaced_push_logins: Vec<DisplacedPushLogin>, // Прежние проекты до подтверждения локального отзыва.
+    pub displaced_push_logins: Vec<DisplacedPushLogin>, // Прежние входы до подтверждения локального отзыва.
 }
 
-/// Вход, чьи пуш-регистрации нужно отозвать после успешного выбора другого проекта.
+/// Вход, чьи пуш-регистрации нужно отозвать после выхода или замены проекта.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplacedPushLogin {
-    pub owner: OwnerContext, // Точный владелец прежнего проекта.
+    pub owner: OwnerContext, // Точный владелец прежнего входа.
     pub login: uuid::Uuid,   // UUID прежней записи входа. Токены здесь не хранятся.
 }
 
