@@ -1290,19 +1290,20 @@ private struct WorkspaceHistoryBubble: View {
 
     @State private var callStatus = CallStatus.checking
     @State private var callRetry = 0
-    @State private var bubbleFrame = CGRect.zero
+    @State private var renderCache = WorkspaceHistoryRenderCache()
 
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
+        let _ = renderCache.prepare(row)
         VStack(alignment: .leading, spacing: 0) {
             if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil || actions.canCopyLink {
                 interactiveBubble
                     .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
                     .contentShape(.interaction, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("workspace.history.overlay")) } action: { bubbleFrame = $0 }
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("workspace.history.overlay")) } action: { renderCache.bubbleFrame = $0 }
                     .onLongPressGesture(minimumDuration: 0.45, maximumDistance: 12) {
-                        openMessageMenu(bubbleFrame, showsTail, AnyView(bubble(preview: true)))
+                        openMessageMenu(renderCache.bubbleFrame, showsTail, AnyView(bubble(preview: true)))
                     }
             } else {
                 interactiveBubble
@@ -1600,7 +1601,7 @@ private struct WorkspaceHistoryBubble: View {
                     }
                 }
             }
-        } else if let poll = WorkspacePollPayload(json: row.body) {
+        } else if let poll = renderCache.poll(json: row.body) {
             WorkspacePollView(poll: poll, vote: votePoll, voters: pollVoters)
         } else if let card = row.forwardCard {
             WorkspaceForwardMessage(card: card)
@@ -1611,7 +1612,7 @@ private struct WorkspaceHistoryBubble: View {
                     WorkspaceStickerImage(id: id, source: stickerSource)
                         .frame(width: 150, height: 150)
                 } else if !text.isEmpty || (row.receivedAttachments.isEmpty && row.callID == nil) {
-                    Text(workspaceMessageText(text))
+                    Text(renderCache.messageText(text))
                         .environment(\.openURL, OpenURLAction { url in
                             guard url.scheme?.lowercased() == "https", url.host != nil else { return .discarded }
                             UIApplication.shared.open(url)
@@ -2260,7 +2261,7 @@ private struct WorkspaceQuoteSelectionText: UIViewRepresentable {
 }
 
 /// Показывает вопросы и варианты сохранённого опроса.
-private struct WorkspacePollPayload {
+struct WorkspacePollPayload {
     let questions: [Question]
     let selected: Set<String>
     let canInspect: Bool
@@ -2372,11 +2373,66 @@ private struct WorkspacePollView: View {
     }
 }
 
+/// Хранит результаты разбора только для живого пузыря сообщения.
+final class WorkspaceHistoryRenderCache {
+    var bubbleFrame = CGRect.zero
+    /// Проверяет точное содержимое строки для ключа разметки.
+    private static func sameText(_ lhs: String?, _ rhs: String?) -> Bool {
+        guard let lhs, let rhs else { return lhs == nil && rhs == nil }
+        return lhs.utf8.elementsEqual(rhs.utf8)
+    }
+
+    private(set) var textKey: String?
+    private var textValue: AttributedString?
+    private(set) var pollKey: String?
+    private var pollValue: WorkspacePollPayload?
+
+    private(set) var cachingEnabled = false
+
+    /// Сбрасывает устаревшие результаты, даже когда новая ветка не показывает текст.
+    func prepare(_ row: WorkspaceHistoryRow) {
+        cachingEnabled = row.protection == .plain
+        let text = row.renderBody ?? row.quote?.answer ?? row.body
+        if !cachingEnabled || !Self.sameText(textKey, text) {
+            textKey = nil
+            textValue = nil
+        }
+        if !cachingEnabled || !Self.sameText(pollKey, row.body) {
+            pollKey = nil
+            pollValue = nil
+        }
+    }
+
+    /// Повторно использует разметку до изменения текста сообщения.
+    func messageText(_ text: String) -> AttributedString {
+        guard cachingEnabled else { return workspaceMessageText(text) }
+        // prepare проверяет ключ перед отрисовкой пузыря.
+        if textKey != nil, let textValue { return textValue }
+        let value = workspaceMessageText(text)
+        textKey = text
+        textValue = value
+        return value
+    }
+
+    /// Запоминает также отсутствие опроса для обычных сообщений.
+    func poll(json: String) -> WorkspacePollPayload? {
+        guard cachingEnabled else { return WorkspacePollPayload(json: json) }
+        if pollKey != nil { return pollValue }
+        let value = WorkspacePollPayload(json: json)
+        pollKey = json
+        pollValue = value
+        return value
+    }
+}
+
+/// Повторно использует неизменяемый поиск ссылок без хранения текста.
+private let workspaceLinkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
 /// Делает HTTPS-ссылки сообщения доступными системному браузеру.
-private func workspaceMessageText(_ text: String) -> AttributedString {
+func workspaceMessageText(_ text: String) -> AttributedString {
     var result = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
     let plain = String(result.characters)
-    guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else { return result }
+    guard let detector = workspaceLinkDetector else { return result }
     for match in detector.matches(in: plain, range: NSRange(plain.startIndex..., in: plain)) {
         guard let url = match.url, url.scheme?.lowercased() == "https",
               let range = Range(match.range, in: plain),

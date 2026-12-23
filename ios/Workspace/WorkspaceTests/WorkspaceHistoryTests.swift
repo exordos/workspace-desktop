@@ -792,3 +792,58 @@ extension WorkspaceHistoryTests {
         XCTAssertEqual(count, 3)
     }
 }
+
+/// Проверяет разметку и сброс данных отдельного пузыря истории.
+@MainActor
+final class WorkspaceHistoryRenderCacheTests: XCTestCase {
+    func testMarkdownAndLinksKeepOriginalAttributes() {
+        let cache = WorkspaceHistoryRenderCache()
+        let text = "**Hello** https://example.com/path and [link](https://example.org)"
+        cache.prepare(WorkspaceHistoryRow(id: "message", body: text, sentAt: nil, direction: .incoming, delivery: .confirmed))
+        XCTAssertTrue(cache.cachingEnabled)
+        let first = cache.messageText(text)
+        XCTAssertEqual(first, workspaceMessageText(text))
+        XCTAssertEqual(cache.messageText(text), first)
+        XCTAssertEqual(cache.textKey, text)
+        XCTAssertTrue(first.runs.contains { $0.link?.host == "example.com" })
+        XCTAssertTrue(first.runs.contains { $0.link?.host == "example.org" })
+    }
+
+    func testEditedAndProtectedMessagesReplaceCachedContent() {
+        let cache = WorkspaceHistoryRenderCache()
+        var row = WorkspaceHistoryRow(id: "message", body: "old", sentAt: nil, direction: .incoming, delivery: .confirmed)
+        cache.prepare(row)
+        XCTAssertEqual(cache.messageText(row.body), AttributedString("old"))
+        row = WorkspaceHistoryRow(id: "message", body: "new", sentAt: nil, direction: .incoming, delivery: .confirmed)
+        cache.prepare(row)
+        XCTAssertEqual(cache.messageText(row.body), AttributedString("new"))
+        row.protection = .locked
+        cache.prepare(row)
+        XCTAssertNil(cache.textKey)
+        XCTAssertNil(cache.pollKey)
+        row.protection = .decrypted
+        cache.prepare(row)
+        XCTAssertFalse(cache.cachingEnabled)
+        XCTAssertEqual(cache.messageText("decrypted"), AttributedString("decrypted"))
+        XCTAssertNil(cache.poll(json: "decrypted"))
+        XCTAssertNil(cache.textKey)
+        XCTAssertNil(cache.pollKey)
+    }
+
+    func testPollAndNonPollAreRefreshedAfterEdit() {
+        let cache = WorkspaceHistoryRenderCache()
+        let poll = #"{"kind":"poll","questions":[{"uuid":"q","text":"Question","options":[{"uuid":"a","text":"Answer"}]}],"multiple_answers":false,"_poll_state":{"is_closed":false}}"#
+        func prepare(_ body: String) {
+            cache.prepare(WorkspaceHistoryRow(id: "message", body: body, sentAt: nil, direction: .incoming, delivery: .confirmed))
+        }
+        prepare("plain text")
+        XCTAssertNil(cache.poll(json: "plain text"))
+        XCTAssertEqual(cache.pollKey, "plain text")
+        prepare(poll)
+        XCTAssertNil(cache.pollKey)
+        XCTAssertEqual(cache.poll(json: poll)?.questions.first?.uuid, "q")
+        XCTAssertEqual(cache.poll(json: poll)?.canVote, true)
+        prepare("edited")
+        XCTAssertNil(cache.poll(json: "edited"))
+    }
+}
