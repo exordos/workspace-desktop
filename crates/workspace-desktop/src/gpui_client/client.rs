@@ -15,11 +15,13 @@ mod new_chats;
 mod notification_groups;
 mod notifications;
 mod preference_runtime;
+mod sidebar_width;
 mod system_badge;
 pub(super) mod updates;
 
 use std::borrow::BorrowMut;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use gpui::{
     AnyView, Context, Div, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
@@ -39,6 +41,7 @@ use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
 use notification_groups::NotificationGroups;
 use notifications::NotificationInbox;
+use sidebar_width::SidebarWidth;
 
 use super::{
     Options,
@@ -69,6 +72,7 @@ use super::{
     ui::{
         Palette, TextRole, Toast, ToastHost, ToastPosition, TopBar, TopBarAccount, TopBarAction,
         TopBarNotificationAction, TopBarSection, TopBarSelection, label,
+        resizable_panel::{PanelResize, PanelResizeHandle, ResizeEdge, resizable_panel},
     },
 };
 
@@ -111,10 +115,8 @@ enum ConversationOpening {
     Prepared(Box<PreparedMessageHistory>), // Подтверждённое окно, уже готовое к первому кадру.
 }
 
-const SIDEBAR_PREFERRED_WIDTH: f32 = 299.;
-const SIDEBAR_MIN_WIDTH: f32 = 240.;
-const SIDEBAR_MAX_WIDTH: f32 = 720.;
 const PANEL_GAP: f32 = 4.;
+const DOCKED_CONVERSATION_MIN_WIDTH: f32 = 340.;
 
 /// Действие после снятия блокировки с учётом того, открыт ли уже профиль.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,14 +152,6 @@ fn restart_app(cx: &mut Context<Client>) {
     app.restart();
 }
 
-/// Ограничивает ширину каталога долей от окна, оставляя место открытому разговору.
-fn sidebar_width(width: gpui::Pixels) -> gpui::Pixels {
-    let maximum = (f32::from(width) * 0.4)
-        .round()
-        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-    px(SIDEBAR_PREFERRED_WIDTH.min(maximum))
-}
-
 /// Корневое состояние одного окна. Долгие операции выполняет RuntimeClient.
 pub(super) struct Client {
     section: TopBarSection, // Видимый раздел окна, сохраняющий маршрут чатов при переходе.
@@ -169,6 +163,8 @@ pub(super) struct Client {
     policy_initial_released: bool, // Начальная проверка уже разрешила чтение профиля.
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
+    sidebar_width: SidebarWidth, // Предпочтительная ширина каталога для всего локального профиля.
+    sidebar_resize: PanelResizeHandle, // Фокус и перетаскивание разделителя каталога.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
     mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
@@ -274,6 +270,7 @@ impl Client {
         .detach();
         let top_bar = cx.new(TopBar::new);
         let initially_gated = profile.is_some() && updates::UpdateCheck::policy_enabled();
+        let sidebar_width = SidebarWidth::load(profile.as_deref());
         let updates = cx.new(|cx| updates::UpdateCheck::new(profile, cx));
         cx.observe(&updates, |client, updates, cx| {
             let pending = updates.read(cx).startup_pending();
@@ -453,6 +450,8 @@ impl Client {
             policy_initial_released: !initially_gated,
             policy_runtime_stopped: false,
             sidebar,
+            sidebar_width,
+            sidebar_resize: PanelResizeHandle::new(cx.focus_handle()),
             mail: None,
             mail_snapshot: None,
             calendar: None,
@@ -1818,6 +1817,9 @@ impl Render for Client {
     /// Показывает форму входа или рабочую область с выбранным аккаунтом.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.notification_groups.window = Some(window.window_handle());
+        if !self.sidebar_visible || self.section != TopBarSection::Chats {
+            self.sidebar_resize.cancel(window, cx);
+        }
         if !self.workspace_allowed(cx) {
             let palette = Palette::for_window(window, cx);
             let locale = super::preferences::Preferences::read(cx).language;
@@ -2028,14 +2030,25 @@ impl Client {
                 .into_any_element()
         } else {
             let viewport_width = window.viewport_size().width;
-            let sidebar_width =
-                sidebar_width(viewport_width) + px(self.sidebar.read(cx).folder_rail_width());
+            let rail = px(self.sidebar.read(cx).folder_rail_width());
+            let dock = self.right_panel.read(cx).docked_width(window);
+            // С пристыкованной правой панелью сохраняем место под редактор, как в узком окне.
+            let docked_maximum = (dock > px(0.)).then_some(
+                viewport_width - rail - px(PANEL_GAP + DOCKED_CONVERSATION_MIN_WIDTH) - dock,
+            );
+            let catalog_bounds = sidebar_width::bounds(viewport_width, docked_maximum);
+            let sidebar_bounds = (*catalog_bounds.start() + rail)..=(*catalog_bounds.end() + rail);
+            let sidebar_width = self
+                .sidebar_resize
+                .preview_width()
+                .unwrap_or_else(|| self.sidebar_width.preferred() + rail)
+                .round()
+                .clamp(*sidebar_bounds.start(), *sidebar_bounds.end());
             let catalog_extent = if self.sidebar_visible {
                 sidebar_width + px(PANEL_GAP)
             } else {
                 px(0.)
             };
-            let dock = self.right_panel.read(cx).docked_width(window);
             let encrypted_history = self.conversation.as_ref().is_some_and(|conversation| {
                 let conversation = conversation.read(cx);
                 conversation.set_view_width(viewport_width - catalog_extent - dock);
@@ -2066,16 +2079,40 @@ impl Client {
                 .overflow_hidden()
                 .gap(px(PANEL_GAP))
                 .when(self.sidebar_visible, |layout| {
-                    layout.child(
+                    let client = cx.weak_entity();
+                    let language = self.shell.selected().map_or(locale, |session| {
+                        super::preferences::Preferences::read_for(cx, &session.owner).language
+                    });
+                    layout.child(resizable_panel(
                         div()
                             .id("workspace-sidebar-and-folders")
-                            .track_focus(&self.sidebar_zone)
-                            .w(sidebar_width)
-                            .h_full()
-                            .flex_none()
-                            .overflow_hidden()
-                            .child(sidebar),
-                    )
+                            .track_focus(&self.sidebar_zone),
+                        sidebar_width,
+                        sidebar,
+                        Some(PanelResize {
+                            id: "workspace-sidebar-resize",
+                            handle: &self.sidebar_resize,
+                            edge: ResizeEdge::Right,
+                            bounds: sidebar_bounds,
+                            label: language.tr("desktop.sidebar.resize").into(),
+                            palette,
+                            on_resize: Rc::new(move |width, commit, _, app| {
+                                let _ = client.update(app, |view, cx| {
+                                    if !view.sidebar_visible || view.section != TopBarSection::Chats
+                                    {
+                                        return;
+                                    }
+                                    if commit {
+                                        // Рейка следует за своим режимом и не входит в настройку ширины.
+                                        let rail = px(view.sidebar.read(cx).folder_rail_width());
+                                        view.sidebar_width.commit(width - rail);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        }),
+                        window,
+                    ))
                 })
                 .child(
                     div()
@@ -2239,6 +2276,193 @@ mod tests {
             status: SessionStatus::Active,
             unread: None,
         }
+    }
+
+    /// Меняет ширину в рабочем окне и восстанавливает выбор после сужения и открытия нового окна.
+    #[gpui::test]
+    fn chat_sidebar_resizes_and_restores_profile_width(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, VisualTestContext, point};
+
+        const HANDLE: &str = "workspace-sidebar-resize";
+        const CATALOG: &str = "workspace-sidebar-panel";
+        const CONVERSATION: &str = "workspace-conversation-panel";
+        const TOGGLE_SIDEBAR: &str = "alt-shift-j";
+
+        /// Открывает рабочее окно с одним готовым входом и тем же путём профиля.
+        fn open<'a>(
+            cx: &'a mut TestAppContext,
+            runtime: &RuntimeClient,
+            profile: &std::path::Path,
+        ) -> (Entity<Client>, &'a mut VisualTestContext) {
+            let (client, ui) = cx.add_window_view(|_, cx| {
+                Client::new_with_profile(Options::default(), runtime.clone(), profile.into(), cx)
+            });
+            ui.update(|_, app| {
+                Client::install_settings_input(&client, app);
+                client.update(app, |view, cx| {
+                    view.handle_ready(Ok(()), cx);
+                    view.handle_runtime(RuntimeEvent::Accounts(vec![account("a")]), cx);
+                });
+                Preferences::update(app, |settings| {
+                    settings
+                        .hotkeys
+                        .insert("interface.sidebar".into(), Some(TOGGLE_SIDEBAR.into()));
+                })
+                .unwrap();
+            });
+            (client, ui)
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            bind_keys(app);
+            Preferences::install(profile.path(), app);
+        });
+        let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
+        let (client, ui) = open(cx, &runtime, profile.path());
+        let layout = |ui: &mut VisualTestContext, width: f32, catalog_width: f32| {
+            let catalog = ui.debug_bounds(CATALOG).unwrap();
+            let conversation = ui.debug_bounds(CONVERSATION).unwrap();
+            assert_eq!(catalog.size.width, px(catalog_width));
+            assert_eq!(conversation.left(), catalog.right() + px(PANEL_GAP));
+            assert_eq!(conversation.right(), px(width));
+            catalog.left()
+        };
+
+        ui.simulate_resize(size(px(1440.), px(900.)));
+        ui.run_until_parked();
+        let rail = layout(ui, 1440., 299.);
+        let handle = ui.debug_bounds(HANDLE).unwrap().center();
+        let outside = point(handle.x + px(100.), px(20.));
+        ui.simulate_mouse_down(handle, MouseButton::Left, Modifiers::none());
+        ui.run_until_parked();
+        for _ in 0..2 {
+            ui.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+            ui.run_until_parked();
+        }
+        assert_eq!(layout(ui, 1440., 399.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(299.)
+        );
+        ui.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        ui.run_until_parked();
+        ui.simulate_mouse_move(
+            point(outside.x + px(70.), outside.y),
+            None,
+            Modifiers::none(),
+        );
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1440., 399.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(399.)
+        );
+
+        assert!(
+            ui.update(|window, app| client.read(app).sidebar_resize.focus().is_focused(window))
+        );
+        press_key(ui, "right");
+        assert_eq!(layout(ui, 1440., 415.), rail);
+        press_key(ui, "shift-right");
+        assert_eq!(layout(ui, 1440., 455.), rail);
+        press_key(ui, "home");
+        assert_eq!(layout(ui, 1440., 240.), rail);
+        press_key(ui, "end");
+        assert_eq!(layout(ui, 1440., 576.), rail);
+
+        ui.simulate_resize(size(px(700.), px(600.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 700., 280.), rail);
+        press_key(ui, TOGGLE_SIDEBAR);
+        assert!(!ui.read(|app| client.read(app).sidebar_visible));
+        assert_eq!(ui.debug_bounds(CONVERSATION).unwrap().size.width, px(700.));
+        press_key(ui, TOGGLE_SIDEBAR);
+        assert_eq!(layout(ui, 700., 280.), rail);
+
+        ui.simulate_resize(size(px(1050.), px(900.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1050., 420.), rail);
+        let profile_button = ui.debug_bounds("workspace-profile-trigger").unwrap();
+        ui.simulate_click(profile_button.center(), Modifiers::none());
+        ui.run_until_parked();
+        let docked_width =
+            ui.update(|window, app| client.read(app).right_panel.read(app).docked_width(window));
+        assert!(docked_width > px(0.));
+        let available = px(1050. - PANEL_GAP - DOCKED_CONVERSATION_MIN_WIDTH) - docked_width - rail;
+        assert_eq!(layout(ui, 1050., available.into()), rail);
+        press_key(ui, "escape");
+        assert_eq!(layout(ui, 1050., 420.), rail);
+
+        ui.simulate_resize(size(px(1440.), px(900.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1440., 576.), rail);
+
+        let (reopened_client, reopened) = open(cx, &runtime, profile.path());
+        reopened.simulate_resize(size(px(1440.), px(900.)));
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 1440., 576.), rail);
+
+        reopened.simulate_resize(size(px(700.), px(600.)));
+        reopened.run_until_parked();
+        let edge = reopened.debug_bounds(HANDLE).unwrap().center();
+        let narrower = point(edge.x - px(30.), edge.y);
+        reopened.simulate_mouse_move(edge, None, Modifiers::none());
+        reopened.simulate_click(edge, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(576.)
+        );
+
+        // Если ручка скрылась до отпускания, при возврате видна подтверждённая ширина.
+        reopened.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        reopened.simulate_mouse_move(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 250.), rail);
+        press_key(reopened, TOGGLE_SIDEBAR);
+        reopened.read(|app| {
+            let view = reopened_client.read(app);
+            assert!(!view.sidebar_visible);
+            assert!(view.sidebar_resize.preview_width().is_none());
+        });
+        assert_eq!(
+            reopened.debug_bounds(CONVERSATION).unwrap().size.width,
+            px(700.)
+        );
+        reopened.simulate_mouse_up(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        press_key(reopened, TOGGLE_SIDEBAR);
+        assert_eq!(layout(reopened, 700., 280.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(576.)
+        );
+
+        // Явное перетаскивание обратно к видимому пределу становится новым выбором.
+        reopened.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        reopened.simulate_mouse_move(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 250.), rail);
+        reopened.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 280.), rail);
+        reopened.simulate_mouse_up(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(280.)
+        );
+
+        reopened.simulate_resize(size(px(1440.), px(900.)));
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 1440., 280.), rail);
+        assert_eq!(
+            futures::executor::block_on(runtime.shutdown()),
+            RuntimeExit::Clean
+        );
     }
 
     /// Проверяет локализацию и точное число для экранного диктора.
