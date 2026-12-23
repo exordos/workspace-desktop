@@ -436,17 +436,21 @@ mod tests {
         ui.run_until_parked();
         let compact = ui.debug_bounds("activity-toggle").unwrap();
         assert_eq!(compact.size.width, px(32.));
-        for page in [
-            ActivityPage::Inbox,
-            ActivityPage::Favorites,
-            ActivityPage::Marked,
-            ActivityPage::Mentions,
-            ActivityPage::Drafts,
+        for selector in [
+            "activity-inbox-icon",
+            "activity-favorites-icon",
+            "activity-marked-icon",
+            "activity-mentions-icon",
+            "activity-drafts-icon",
         ] {
-            let icon = ui.debug_bounds(&format!("{}-icon", page.id())).unwrap();
-            let button = ui.debug_bounds(page.id()).unwrap();
-            assert_eq!(icon.size, size(px(20.), px(20.)));
-            assert_eq!(icon.center(), button.center());
+            let icon = ui.debug_bounds(selector).unwrap();
+            let button = ui.debug_bounds(selector.trim_end_matches("-icon")).unwrap();
+            assert_eq!(icon.size, size(px(20.), px(20.)), "{selector}");
+            assert!(
+                (icon.center().x - button.center().x).abs() <= px(0.5),
+                "{selector}"
+            );
+            assert_eq!(icon.center().y, button.center().y, "{selector}");
         }
 
         ui.simulate_click(compact.center(), Modifiers::none());

@@ -11,20 +11,20 @@ fn toolbar_icons_use_centered_square_slots(cx: &mut TestAppContext) {
     click(ui, "composer-toolbar-toggle");
 
     for selector in [
-        "composer-insert-time",
-        "composer-format-link",
-        "composer-format-bold",
-        "composer-format-italic",
-        "composer-format-strike",
-        "composer-format-numbered",
-        "composer-format-bulleted",
-        "composer-format-quote",
-        "composer-format-block",
-        "composer-format-inline",
-        "composer-format-spoiler",
+        "composer-insert-time-icon",
+        "composer-format-link-icon",
+        "composer-format-bold-icon",
+        "composer-format-italic-icon",
+        "composer-format-strike-icon",
+        "composer-format-numbered-icon",
+        "composer-format-bulleted-icon",
+        "composer-format-quote-icon",
+        "composer-format-block-icon",
+        "composer-format-inline-icon",
+        "composer-format-spoiler-icon",
     ] {
-        let icon = ui.debug_bounds(&format!("{selector}-icon")).unwrap();
-        let button = ui.debug_bounds(selector).unwrap();
+        let icon = ui.debug_bounds(selector).unwrap();
+        let button = ui.debug_bounds(selector.trim_end_matches("-icon")).unwrap();
         assert_eq!(icon.size, size(px(24.), px(24.)), "{selector}");
         assert_eq!(icon.center(), button.center(), "{selector}");
     }

@@ -421,7 +421,7 @@ impl Composer {
         Some(icon_button(
             "composer-create-poll",
             language.tr("desktop.messenger.poll.create"),
-            (Icon::MailComposePoll, [24., 24.]),
+            Icon::MailComposePoll,
             palette,
             focus,
             false,
