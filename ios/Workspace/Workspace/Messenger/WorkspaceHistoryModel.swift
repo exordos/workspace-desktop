@@ -298,7 +298,12 @@ final class WorkspaceHistoryModel {
     var canRequestOlder: Bool { requestedOlderRevision != olderRevision }
     private(set) var receivedAttachmentPreview: WorkspaceReceivedAttachmentPreviewModel?
     private(set) var files: WorkspaceHistoryFilesSource?
-    private(set) var rows: [WorkspaceHistoryRow] = []
+    private(set) var rows: [WorkspaceHistoryRow] = [] {
+        didSet { if rows != oldValue { rebuildHistory() } }
+    }
+    private(set) var displayHistory = WorkspaceHistoryRows()
+    private(set) var displayRevision = 0
+    private(set) var attachmentTargets: Set<WorkspaceReceivedAttachmentTarget> = []
     private var participantNames: [String: String] = [:]
 
     /// Возвращает имя автора из подтверждённого профиля текущего входа.
@@ -341,7 +346,9 @@ final class WorkspaceHistoryModel {
     private(set) var protectedAvailable = false
     private(set) var protectedInfo: MobileProtectedChatInfo?
     private(set) var protectedInfoFailed = false
-    private var requestingKeys: Set<String> = []
+    private var requestingKeys: Set<String> = [] {
+        didSet { rebuildDisplayHistory() }
+    }
     private(set) var protectedBusy = false
     private var protectedRevision = UUID()
     private(set) var protectedFailed = false
@@ -488,8 +495,9 @@ final class WorkspaceHistoryModel {
             subscription.reportVisibleRows(nil)
             return
         }
-        let ids = rows.compactMap { row in
-            row.delivery == .confirmed && row.unread && visible.contains(row.id) ? row.id : nil
+        let ids = visible.compactMap { displayHistory.indices[$0] }.sorted().compactMap { index -> String? in
+            let row = rows[index]
+            return row.delivery == .confirmed && row.unread ? row.id : nil
         }
         subscription.reportVisibleRows(ids)
     }
@@ -511,7 +519,8 @@ final class WorkspaceHistoryModel {
     private func loadVisibleParticipants() {
         guard status == .ready, participantTask == nil,
               let observation = currentObservation, let subscription else { return }
-        let ids = Set(rows.filter { participantVisible.contains($0.id) }.flatMap { row in
+        let ids = Set(participantVisible.compactMap { displayHistory.indices[$0] }.flatMap { index in
+            let row = rows[index]
             let author = authorRows.contains(row.id) ? row.authorID.map { [$0] } ?? [] : []
             return author + row.reactions.flatMap { reaction -> [String] in
                 guard let users = reaction.users, (1...5).contains(users.count),
@@ -697,28 +706,54 @@ final class WorkspaceHistoryModel {
     /// Закрывает сообщение панели после подтверждения пользователем.
     func dismissProtectedFailure() { protectedFailed = false }
 
-    /// Связывает запрос и ответ с точной темой и поколением защищённой строки.
-    var displayRows: [WorkspaceHistoryRow] {
-        rows.map { row in
+    /// Возвращает подготовленные строки текущей истории.
+    var displayRows: [WorkspaceHistoryRow] { displayHistory.rows }
+
+    /// Обновляет индексы только при получении нового снимка.
+    private func rebuildHistory() {
+        attachmentTargets = Set(rows.flatMap { row in
+            row.receivedAttachments.map {
+                WorkspaceReceivedAttachmentTarget(route: route, messageID: row.id, referenceID: $0.id)
+            }
+        })
+        rebuildDisplayHistory()
+    }
+
+    /// Связывает запросы и ответы с точным ключом и темой за один проход.
+    private func rebuildDisplayHistory() {
+        struct Key: Hashable {
+            let key: String
+            let topic: String
+        }
+        var requests: [Key: WorkspaceHistoryRow] = [:]
+        var responses: [String: WorkspaceHistoryRow.Protection] = [:]
+        for row in rows {
+            if row.protection == .keyRequested, let key = row.protectionKeyID,
+               let topic = row.protectionTopicID {
+                requests[Key(key: key, topic: topic)] = row
+            } else if (row.protection == .keyRejected || row.protection == .keyGranted),
+                      let request = row.keyRequestID {
+                responses[request] = row.protection
+            }
+        }
+        let display = rows.map { row in
             guard row.protection == .locked else { return row }
             var result = row
             if requestingKeys.contains(row.id) {
                 result.keyRequestState = .sending
             } else if let key = row.protectionKeyID, let topic = row.protectionTopicID,
-                      let request = rows.last(where: {
-                          $0.protection == .keyRequested && $0.protectionKeyID == key && $0.protectionTopicID == topic
-                      }), let requestID = request.keyRequestID {
-                let response = rows.last {
-                    $0.keyRequestID == requestID && ($0.protection == .keyRejected || $0.protection == .keyGranted)
-                }
-                if response?.protection == .keyRejected {
+                      let request = requests[Key(key: key, topic: topic)]?.keyRequestID {
+                if responses[request] == .keyRejected {
                     result.keyRequestState = .rejected
-                } else if response == nil {
+                } else if responses[request] == nil {
                     result.keyRequestState = .requested
                 }
             }
             return result
         }
+        guard display != displayHistory.rows else { return }
+        displayHistory = WorkspaceHistoryRows(display)
+        displayRevision += 1
     }
 
     /// Запрашивает ключ только для строки текущего экрана.
@@ -755,7 +790,9 @@ final class WorkspaceHistoryModel {
     func canForward(_ id: String) -> Bool {
         guard status == .ready, subscription?.forward != nil,
               let observation = currentObservation, accepts(observation) else { return false }
-        return rows.contains { $0.id == id && $0.delivery == .confirmed && $0.protection == .plain && $0.forwardable }
+        guard let index = displayHistory.indices[id] else { return false }
+        let row = rows[index]
+        return row.delivery == .confirmed && row.protection == .plain && row.forwardable
     }
 
     /// Связывает лист с выбранными строками и операциями той же подписки.
@@ -1064,6 +1101,24 @@ final class WorkspaceHistoryModel {
     }
 }
 
+
+/// Строки снимка и индексы для поиска без обхода истории при прокрутке.
+struct WorkspaceHistoryRows {
+    let rows: [WorkspaceHistoryRow]
+    let indices: [String: Int]
+
+    /// Строит индексы один раз при смене снимка.
+    init(_ rows: [WorkspaceHistoryRow] = []) {
+        self.rows = rows
+        self.indices = Dictionary(rows.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Находит строку по идентификатору в этом снимке.
+    subscript(id: String) -> WorkspaceHistoryRow? {
+        guard let index = indices[id] else { return nil }
+        return rows[index]
+    }
+}
 
 /// Одно подтверждённое перемещение к оригиналу цитаты.
 struct WorkspaceQuoteJump: Equatable {

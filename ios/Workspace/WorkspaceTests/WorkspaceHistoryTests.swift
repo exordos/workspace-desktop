@@ -15,6 +15,32 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertFalse(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: false))
     }
 
+    func testHistoryIndexTracksPrependAndAccessLoss() async throws {
+        let feed = HistoryTestFeed()
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        let recent = row("recent")
+        feed.send(.init(route: route(), status: .ready, older: .available, composer: .ready, rows: [recent]))
+        try await feed.waitUntilWaiting()
+        let revision = model.displayRevision
+        XCTAssertEqual(model.displayHistory.indices["recent"], 0)
+
+        feed.send(.init(route: route(), status: .ready, older: .available, composer: .ready, rows: [recent]))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayRevision, revision)
+
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .ready, rows: [row("older"), recent]))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayHistory.indices["recent"], 1)
+        XCTAssertEqual(model.displayHistory["older"]?.id, "older")
+
+        feed.send(.init(route: route(), status: .accessLost, older: .end, composer: .unavailable, rows: []))
+        await task.value
+        XCTAssertTrue(model.displayHistory.rows.isEmpty)
+    }
+
     func testNativeCallCardIdentity() {
         let meet = UUID().uuidString
         var incoming = row("incoming")
