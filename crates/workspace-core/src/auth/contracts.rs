@@ -20,7 +20,7 @@ pub struct AccountRecord {
     pub displaced_push_logins: Vec<DisplacedPushLogin>, // Прежние входы до подтверждения локального отзыва.
 }
 
-/// Вход, чьи пуш-регистрации нужно отозвать после выхода или замены проекта.
+/// Вход, чьи пуш-регистрации нужно отозвать после выхода или повторного входа.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct DisplacedPushLogin {
     pub owner: OwnerContext, // Точный владелец прежнего входа.
