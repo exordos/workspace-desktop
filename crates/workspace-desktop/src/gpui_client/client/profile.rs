@@ -394,7 +394,7 @@ impl Profile {
         } else {
             language.tr_with(
                 "auth.logoutFromOrgConfirm",
-                &[("server", self.server_host())],
+                &[("server", self.session.server_host())],
             )
         };
         let prompt = window.prompt(
@@ -529,7 +529,7 @@ impl Profile {
 
     /// Показывает адрес организации и подпись входа в одной строке меню.
     fn server(&self, palette: Palette, language: Language) -> Div {
-        let server = self.server_host().to_owned();
+        let server = self.session.server_host().to_owned();
         let muted = Palette {
             text: palette.text_muted,
             ..palette
@@ -558,19 +558,6 @@ impl Profile {
                         self.account_label.clone(),
                     )),
             )
-    }
-
-    /// Убирает схему и служебный порт из подписи текущего сервера.
-    fn server_host(&self) -> &str {
-        let origin = &self.session.owner.server;
-        let host = origin
-            .split_once("://")
-            .map_or(origin.as_str(), |(_, host)| host);
-        if let Some(ipv6) = host.strip_prefix('[').and_then(|host| host.find(']')) {
-            &host[..ipv6 + 2]
-        } else {
-            host.split(['/', ':']).next().unwrap_or_default()
-        }
     }
 
     /// Для статуса показывает серверный текст, эмодзи или текущее присутствие.

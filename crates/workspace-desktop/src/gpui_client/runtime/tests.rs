@@ -159,9 +159,13 @@ impl SecretStore for TestSecrets {
         Ok(())
     }
 
-    /// Тестовые аккаунты не удаляются во время этого прогона.
-    fn remove(&self, _: &str) -> Result<(), StoreError> {
-        unreachable!()
+    /// Убирает старый секрет, если он ещё есть в тестовом хранилище.
+    fn remove(&self, key: &str) -> Result<(), StoreError> {
+        self.values
+            .lock()
+            .unwrap()
+            .retain(|(stored, _)| stored != key);
+        Ok(())
     }
 }
 
@@ -211,6 +215,7 @@ fn record(user: &str) -> AccountRecord {
             project_id: "test-project".into(),
             user_id: user.into(),
         },
+        login: None,
         secret_key: format!("{account_id}:{}", Uuid::nil()),
         signed_out: false,
         retired_secret_keys: Vec::new(),

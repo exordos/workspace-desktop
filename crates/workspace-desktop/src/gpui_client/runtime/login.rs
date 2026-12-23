@@ -11,6 +11,7 @@ use workspace_core::{
 };
 
 use super::{RequestError, RuntimeClient};
+use crate::gpui_client::contracts::AccountSession;
 
 /// Причина отказа, которую форма может показать без данных профиля и ответов сервера.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +23,7 @@ pub enum LoginError {
     TemporarilyUnavailable, // Сбой IAM допускает повтор.
     AttemptUnavailable,     // Попытка истекла, отменена либо уже завершена.
     UnknownProject,         // Попытка не содержит выбранного проекта.
+    RecoveryOwnerMismatch,  // Учётные данные относятся к другому аккаунту.
     NoProjects,             // IAM не вернул ни одного доступного проекта.
     InvalidResponse,        // IAM прислал неполные или несогласованные данные.
     Storage,                // Не удалось прочитать или сохранить данные профиля.
@@ -43,6 +45,7 @@ impl From<AuthError> for LoginError {
             | AuthError::ReauthenticationRequired
             | AuthError::SessionUnavailable => Self::AttemptUnavailable,
             AuthError::UnknownProject => Self::UnknownProject,
+            AuthError::RecoveryOwnerMismatch => Self::RecoveryOwnerMismatch,
             AuthError::Storage(_) | AuthError::LogoutPending => Self::Storage,
             AuthError::WorkerUnavailable => Self::Stopped,
         }
@@ -137,15 +140,64 @@ impl RuntimeClient {
         password: String,
         otp: Option<String>,
     ) -> Result<LoginAttempt, LoginError> {
+        self.request_login(server, login, password, otp, None).await
+    }
+
+    /// Восстанавливает вход, подтверждая прежний проект без отдельного шага в форме.
+    pub async fn recover_session(
+        &self,
+        target: AccountSession,
+        login: String,
+        password: String,
+        otp: Option<String>,
+    ) -> Result<OwnerContext, LoginError> {
+        let project_id = target.owner.project_id.clone();
+        let attempt = self
+            .request_login(
+                target.owner.server.clone(),
+                login,
+                password,
+                otp,
+                Some(target),
+            )
+            .await?;
+        // Попытка остаётся у формы до ответа. Если форму закрыть, она отменит выбор проекта.
+        let result = self.complete_login(attempt.id(), project_id).await;
+        drop(attempt);
+        match result {
+            Err(LoginError::OtpRequired) => Err(LoginError::InvalidResponse),
+            result => result,
+        }
+    }
+
+    /// Готовит обычную или целевую попытку входа на управляемом исполнителе.
+    async fn request_login(
+        &self,
+        server: String,
+        login: String,
+        password: String,
+        otp: Option<String>,
+        recovery: Option<AccountSession>,
+    ) -> Result<LoginAttempt, LoginError> {
         let op_id = Uuid::new_v4();
         log::debug!("gpui_login op_id={op_id} event=credentials_requested");
         let result = self
             .request(move |services| async move {
                 tokio::task::spawn_blocking(move || {
-                    let result =
-                        services
-                            .auth
-                            .begin_login(&server, &login, &password, otp.as_deref());
+                    let result = match recovery {
+                        Some(target) => services.auth.begin_session_recovery(
+                            &target.owner,
+                            target.generation,
+                            &login,
+                            &password,
+                            otp.as_deref(),
+                        ),
+                        None => {
+                            services
+                                .auth
+                                .begin_login(&server, &login, &password, otp.as_deref())
+                        }
+                    };
                     let attempt = match result {
                         Ok(attempt) => attempt,
                         Err(AuthError::Iam(IamError::OtpRequired))

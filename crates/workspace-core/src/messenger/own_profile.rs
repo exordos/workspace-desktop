@@ -115,6 +115,63 @@ impl MessengerSource {
         result?.ok_or(DetailsError::ProfileUnavailable)
     }
 
+    /// Читает данные для кнопки профиля и дополняет их адресом или именем из IAM.
+    pub async fn own_profile_summary(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<UserProfile, DetailsError> {
+        let profile = self.own_profile(sync, owner, generation).await;
+        if matches!(&profile, Err(DetailsError::Auth(_)))
+            || profile
+                .as_ref()
+                .is_ok_and(|profile| profile.email.is_some())
+        {
+            return profile;
+        }
+        let identity = self.own_identity(sync, owner, generation).await;
+        sync.auth()
+            .with_active_generation(owner, generation, || ())?;
+        let Ok(identity) = identity else {
+            return profile;
+        };
+        let email = identity
+            .email
+            .as_deref()
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned);
+        if let Ok(mut profile) = profile {
+            profile.email = email;
+            return Ok(profile);
+        }
+
+        let name = [
+            identity.first_name.as_deref(),
+            identity.last_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+        Ok(UserProfile {
+            display_name: if name.is_empty() {
+                identity.username.trim().to_owned()
+            } else {
+                name
+            },
+            email,
+            presence: None,
+            status_text: None,
+            status_emoji: None,
+            avatar: None,
+            created_at: None,
+        })
+    }
+
     /// Загружает редактируемые поля из IAM и проверяет владельца ответа.
     pub async fn own_identity(
         &self,

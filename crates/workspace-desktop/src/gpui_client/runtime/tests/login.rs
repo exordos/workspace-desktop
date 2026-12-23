@@ -74,9 +74,9 @@ impl IamClient for LoginIam {
         Ok(token_for(refresh_token, Some(project_id)))
     }
 
-    /// В этих сценариях нет сохранённой сессии для восстановления.
-    fn refresh(&self, _: &str, _: &str) -> Result<IamToken, IamError> {
-        unreachable!()
+    /// Продлевает вход активного тестового аккаунта при открытии сохранённого профиля.
+    fn refresh(&self, _: &str, user: &str) -> Result<IamToken, IamError> {
+        Ok(token_for(user, Some(PROJECT)))
     }
 }
 
@@ -92,11 +92,12 @@ fn token_for(user: &str, project_id: Option<&str>) -> IamToken {
     }
 }
 
-/// Запускает рабочий диспетчер с пустым профилем, отдельным IAM и секретами в памяти.
+/// Запускает диспетчер с тестовым IAM и переданными секретами в памяти.
 fn start_login(
     directory: PathBuf,
     project_gate: Option<ProjectGate>,
     writes: Arc<AtomicUsize>,
+    stored_secrets: Vec<(String, String)>,
 ) -> (RuntimeClient, RuntimeEvents) {
     RuntimeClient::start_using(move || {
         let (accounts, released) = ProfileAccounts::open(&directory).unwrap();
@@ -104,7 +105,7 @@ fn start_login(
             Arc::new(LoginIam { project_gate }),
             Arc::new(accounts),
             Arc::new(TestSecrets {
-                values: Mutex::default(),
+                values: Mutex::new(stored_secrets),
                 writes,
             }),
         );
@@ -133,7 +134,26 @@ impl RuntimeClient {
     pub(in crate::gpui_client) fn start_sign_in_for_test(
         directory: PathBuf,
     ) -> (RuntimeClient, RuntimeEvents) {
-        start_login(directory, None, Arc::default())
+        start_login(directory, None, Arc::default(), Vec::new())
+    }
+
+    /// Открывает профиль с активным A и старой записью B, секрет которой уже недоступен.
+    pub(in crate::gpui_client) fn start_recovery_for_test(
+        directory: PathBuf,
+    ) -> (RuntimeClient, RuntimeEvents, OwnerContext, OwnerContext) {
+        let accounts = workspace_core::auth::JsonAccountStore::open(&directory).unwrap();
+        let active = record(USER);
+        let mut locked = record(OTHER_USER);
+        locked.context.project_id = "another-project".into();
+        accounts.save(&active).unwrap();
+        accounts.save(&locked).unwrap();
+        let (runtime, events) = start_login(
+            directory,
+            None,
+            Arc::default(),
+            vec![(active.secret_key, USER.into())],
+        );
+        (runtime, events, active.context, locked.context)
     }
 }
 
@@ -161,7 +181,7 @@ async fn submit_credentials(
 async fn login_requires_otp_then_publishes_saved_project() {
     let profile = tempfile::tempdir().unwrap();
     let writes = Arc::new(AtomicUsize::new(0));
-    let (client, mut events) = start_login(profile.path().into(), None, writes.clone());
+    let (client, mut events) = start_login(profile.path().into(), None, writes.clone(), Vec::new());
     assert_eq!(client.ready().await, Ok(()));
     let first = tokio::time::timeout(TIMEOUT, events.recv())
         .await
@@ -237,6 +257,7 @@ async fn dropping_project_selection_discards_late_success() {
             release: Mutex::new(held),
         }),
         writes.clone(),
+        Vec::new(),
     );
     let attempt = submit_credentials(&client, "test-password", Some("123456"))
         .await

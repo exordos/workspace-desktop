@@ -877,9 +877,17 @@ fn restore_is_independent_and_detects_rejected_credentials() {
         block_on(restarted.access_token(&b, Service::Messenger)),
         Err(AuthError::ReauthenticationRequired)
     );
-    assert!(restarted.snapshot().into_iter().any(|session| {
-        session.context == b && session.status == SessionStatus::ReauthenticationRequired
+    let restored = restarted.snapshot();
+    assert!(restored.iter().any(|session| {
+        session.context == b
+            && session.status == SessionStatus::ReauthenticationRequired
+            && session.login.as_deref() == Some("b")
     }));
+    assert!(
+        restored
+            .iter()
+            .any(|session| { session.context == a && session.login.as_deref() == Some("a") })
+    );
     let mut wrong_context = a;
     wrong_context.project_id = "tampered".into();
     assert_eq!(
@@ -1056,6 +1064,80 @@ fn failed_account_save_preserves_previous_session_and_secret() {
     assert_eq!(fixture.auth.snapshot(), prior_sessions);
     assert_eq!(*fixture.stores.secrets.lock().unwrap(), prior_secrets);
     assert!(block_on(fixture.auth.access_token(&account, Service::Messenger)).is_ok());
+}
+
+/// Восстанавливает прежний контекст B, отклоняет чужой вход и оставляет сессию A действующей.
+#[test]
+fn session_recovery_keeps_owner_and_rejects_cancelled_or_replaced_attempts() {
+    let fixture = Fixture::new(|user, _| {
+        if user == "b" {
+            Err(IamError::ReauthenticationRequired)
+        } else {
+            Ok(project_token(user, "renewed-a", None))
+        }
+    });
+    let a = fixture.login("a");
+    let b = fixture.login("b");
+    fixture.clock.advance(110);
+    let auth = &fixture.auth;
+    assert_eq!(
+        block_on(auth.access_token(&b, Service::Messenger)),
+        Err(AuthError::ReauthenticationRequired)
+    );
+    let original = auth.snapshot();
+    let locked_b = original.iter().find(|saved| saved.context == b).unwrap();
+    let generation = locked_b.generation;
+    assert_eq!(locked_b.status, SessionStatus::ReauthenticationRequired);
+    assert_eq!(
+        auth.begin_session_recovery(&b, generation, "a", "password", None)
+            .err(),
+        Some(AuthError::RecoveryOwnerMismatch)
+    );
+
+    let begin = || {
+        auth.begin_session_recovery(&b, generation, "b", "password", None)
+            .unwrap()
+    };
+    let cancelled = begin();
+    auth.cancel_login(cancelled.id);
+    assert_eq!(
+        auth.complete_login(cancelled.id, "project"),
+        Err(AuthError::AttemptUnavailable)
+    );
+    assert_eq!(auth.snapshot(), original);
+
+    let old = begin();
+    let recovery = begin();
+    assert_eq!(
+        auth.complete_login(recovery.id, "other-project"),
+        Err(AuthError::UnknownProject)
+    );
+    let (owner, recovered_generation) = auth
+        .complete_login_with_generation(recovery.id, "project")
+        .unwrap();
+    assert_eq!(owner, b);
+    assert_ne!(generation, recovered_generation);
+    assert_eq!(
+        auth.complete_login(old.id, "project"),
+        Err(AuthError::AttemptUnavailable)
+    );
+
+    let snapshot = auth.snapshot();
+    let recovered = snapshot.iter().find(|saved| saved.context == b).unwrap();
+    assert_eq!(recovered.status, SessionStatus::Active);
+    assert_eq!(recovered.generation, recovered_generation);
+    assert_eq!(
+        snapshot.iter().find(|saved| saved.context == a),
+        original.iter().find(|saved| saved.context == a)
+    );
+    assert_eq!(
+        block_on(auth.access_token(&a, Service::Messenger)).as_deref(),
+        Ok("renewed-a")
+    );
+    assert_eq!(
+        block_on(auth.access_token(&b, Service::Messenger)).as_deref(),
+        Ok("sign-in")
+    );
 }
 
 /// Проверяет продолжение очистки после перезапуска без восстановления сессии.

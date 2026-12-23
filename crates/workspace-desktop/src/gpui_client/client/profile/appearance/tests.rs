@@ -65,6 +65,7 @@ fn appearance_changes_live_window_and_persists_background(cx: &mut TestAppContex
             view.handle_runtime(
                 RuntimeEvent::Accounts(vec![AccountSnapshot {
                     session: session.clone(),
+                    login: None,
                     status: SessionStatus::Active,
                     unread: None,
                 }]),

@@ -283,8 +283,13 @@ impl Client {
         if self.sign_in.is_some() || self.status().is_some() || panel.has_modal() {
             return;
         }
-        let mut areas = vec![(self.top_zone.clone(), self.top_bar.read(cx).profile_focus())];
-        let chat = self.section == TopBarSection::Chats && self.licenses.is_none();
+        let mut areas = vec![(
+            self.top_zone.clone(),
+            self.top_bar.read(cx).workspace_focus(),
+        )];
+        let chat = self.section == TopBarSection::Chats
+            && self.licenses.is_none()
+            && !self.selected_requires_recovery();
         if chat
             && self.sidebar_visible
             && let Some(search) = self.sidebar.read(cx).search_focus(cx)
@@ -403,7 +408,11 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         self.idle_activity(cx);
-        if self.sign_in.is_some() || self.status().is_some() || self.shell.selected().is_none() {
+        if self.sign_in.is_some()
+            || self.status().is_some()
+            || self.shell.selected().is_none()
+            || self.selected_requires_recovery()
+        {
             return;
         }
         let Some(shortcut) = matching(

@@ -12,8 +12,10 @@ use crate::context::{AccountId, OwnerContext, SessionGeneration};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub context: OwnerContext, // Пользователь, сервер и выбранный проект.
-    pub secret_key: String,    // Ключ, по которому в защищённом хранилище лежит токен обновления.
-    pub signed_out: bool,      // Признак начатого выхода. При запуске нужно продолжить очистку.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>, // Логин последнего успешного входа. У старых записей его может не быть.
+    pub secret_key: String, // Ключ, по которому в защищённом хранилище лежит токен обновления.
+    pub signed_out: bool,   // Признак начатого выхода. При запуске нужно продолжить очистку.
     #[serde(default)]
     pub retired_secret_keys: Vec<String>, // Ключи старых токенов, удаление которых ещё нужно подтвердить.
 }
@@ -133,6 +135,8 @@ pub enum AuthError {
     AttemptUnavailable, // Попытка входа истекла, отменена или уже занята выбором проекта.
     #[error("the project is not available for this sign-in attempt")]
     UnknownProject, // Этого проекта нет среди доступных для попытки входа.
+    #[error("the credentials belong to a different account")]
+    RecoveryOwnerMismatch, // По этим данным нельзя восстановить выбранный аккаунт.
     #[error("no active session matches this context")]
     SessionUnavailable, // Нет действующей сессии для указанного пользователя и проекта.
     #[error("the account must sign in again")]
@@ -175,6 +179,7 @@ pub enum SessionStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionSnapshot {
     pub context: OwnerContext,         // Владелец и проект сессии.
+    pub login: Option<String>, // Логин, сохранённый для подписи аккаунта и повторного входа.
     pub generation: SessionGeneration, // Номер сессии, по которому отсеивается работа от старого входа.
     pub status: SessionStatus,         // Текущее состояние сессии.
     pub token_version: u64, // Версия токена доступа. Меняется при установке нового токена.
