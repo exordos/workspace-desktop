@@ -845,7 +845,15 @@ async fn replacement_persists_retirement_with_new_account_and_resumes_after_reop
         .unwrap();
     assert!(still_unavailable.session_snapshot().unwrap().is_empty());
     let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
-    assert!(saved.signed_out && saved.displaced_push_logins.len() == 1);
+    assert!(saved.signed_out);
+    assert_eq!(
+        saved
+            .displaced_push_logins
+            .iter()
+            .map(|pending| pending.owner.project_id.as_str())
+            .collect::<Vec<_>>(),
+        [PROJECT, NEXT_PROJECT],
+    );
     still_unavailable.close();
 
     store.unavailable.store(false, Ordering::SeqCst);
