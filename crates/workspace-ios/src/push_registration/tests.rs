@@ -467,6 +467,17 @@ async fn logout_is_bounded_during_an_unfinished_put() {
 /// Обычный выход сохраняет отзыв при недоступном Keychain и не оставляет токен авторизации.
 #[tokio::test]
 async fn push_storage_failure_does_not_block_normal_logout() {
+    assert_logout_recovers_push_store(false).await;
+}
+
+/// Повторный вход того же владельца сохраняет отзыв прежней регистрации даже без повторного PUT.
+#[tokio::test]
+async fn same_owner_relogin_retires_previous_login_without_reconcile() {
+    assert_logout_recovers_push_store(true).await;
+}
+
+/// Проверяет, что после выхода старый UUID будет снят даже при сбое Keychain.
+async fn assert_logout_recovers_push_store(relogin: bool) {
     let server = Server::start().await;
     let store = Arc::new(PushStore::default());
     let accounts = Arc::new(LoginStorage::default());
@@ -477,7 +488,8 @@ async fn push_storage_failure_does_not_block_normal_logout() {
         )
     };
     let mobile = open();
-    let (owner, generation) = login(&mobile, ALICE).await;
+    let (mut owner, mut generation) = login(&mobile, ALICE).await;
+    let original_account = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
     let registration = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
     server.discovery(true).await;
     let request = server.next().await;
@@ -488,13 +500,52 @@ async fn push_storage_failure_does_not_block_normal_logout() {
         Ok(MobilePushRegistrationStatus::Registered { .. })
     ));
 
+    if relogin {
+        let canceled = mobile
+            .begin_login("fixture".into(), ALICE.into(), "fixture".into(), None)
+            .await
+            .unwrap();
+        mobile.cancel_login(canceled.attempt_id);
+        assert!(
+            mobile
+                .complete_login(canceled.attempt_id, PROJECT.into())
+                .await
+                .is_err()
+        );
+        assert_eq!(store.private_keys(), 1);
+        assert!(
+            AccountStore::load(accounts.as_ref()).unwrap()[0]
+                .displaced_push_logins
+                .is_empty()
+        );
+    }
     store.unavailable.store(true, Ordering::SeqCst);
+    if relogin {
+        let (next_owner, next_generation) = login(&mobile, ALICE).await;
+        assert_eq!(next_owner, owner);
+        assert_ne!(next_generation, generation);
+        owner = next_owner;
+        generation = next_generation;
+        let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
+        assert_eq!(saved.displaced_push_logins.len(), 1);
+        assert_ne!(saved.secret_key, original_account.secret_key);
+        assert!(
+            original_account
+                .secret_key
+                .ends_with(&saved.displaced_push_logins[0].login.to_string())
+        );
+    }
     mobile.logout(owner, generation).await.unwrap();
     assert!(mobile.session_snapshot().unwrap().is_empty());
     let saved = AccountStore::load(accounts.as_ref()).unwrap().remove(0);
     assert!(saved.signed_out);
-    assert_eq!(saved.displaced_push_logins.len(), 1);
-    assert_eq!(saved.displaced_push_logins[0].owner, saved.context);
+    assert_eq!(saved.displaced_push_logins.len(), 1 + usize::from(relogin));
+    assert!(
+        saved
+            .displaced_push_logins
+            .iter()
+            .all(|pending| pending.owner == saved.context)
+    );
     assert!(
         SecretStore::load(accounts.as_ref(), &saved.secret_key)
             .unwrap()

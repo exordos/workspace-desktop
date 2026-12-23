@@ -46,11 +46,11 @@ pub struct Auth {
     inner: Arc<Inner>, // Общие зависимости и состояния сессий.
 }
 
-/// Доступ старого проекта, который ещё можно применить при замене.
+/// Доступ прежнего входа, который ещё можно применить при замене.
 pub(crate) struct DisplacedSession {
     pub(crate) login: DisplacedPushLogin, // Маркер, который сохраняется вместе с новой сессией.
     pub(crate) generation: SessionGeneration, // Поколение, которое ещё можно обновить до замены.
-    pub(crate) access: Option<zeroize::Zeroizing<String>>, // Действующий токен прежнего проекта в памяти.
+    pub(crate) access: Option<zeroize::Zeroizing<String>>, // Действующий токен прежнего входа в памяти.
 }
 
 /// Разрешение на короткое чтение, которое не удерживает рабочий профиль при закрытии окна.
@@ -378,7 +378,7 @@ impl Auth {
             .map(|(owner, generation, _)| (owner, generation))
     }
 
-    /// Возвращает прежний контекст только если подтверждённый новый вход заменил проект.
+    /// Возвращает прежний вход при подтверждённой замене, в том числе в том же проекте.
     pub(crate) fn complete_login_inner(
         &self,
         attempt: LoginAttemptId,
@@ -463,7 +463,7 @@ impl Auth {
             let previous = {
                 let state = slot.lock().unwrap();
                 (state.generation.0 <= attempt.0)
-                    .then(|| self.displacement(&state, &context))
+                    .then(|| self.displacement(&state))
                     .flatten()
             };
             if let Some(previous) = previous
@@ -491,7 +491,7 @@ impl Auth {
             return Err(AuthError::AttemptUnavailable);
         }
         let displaced = track_displacement
-            .then(|| self.displacement(&state, &context))
+            .then(|| self.displacement(&state))
             .flatten();
         self.commit_login(
             &mut state,
@@ -503,16 +503,12 @@ impl Auth {
         Ok((context, state.generation, displaced))
     }
 
-    /// Считывает прежний контекст и токен под блокировкой до записи нового проекта.
-    fn displacement(
-        &self,
-        state: &AccountState,
-        context: &OwnerContext,
-    ) -> Option<DisplacedSession> {
+    /// Считывает прежний вход до того, как явный вход запишет новый UUID.
+    fn displacement(&self, state: &AccountState) -> Option<DisplacedSession> {
         let previous = state
             .record
             .as_ref()
-            .filter(|previous| !previous.signed_out && &previous.context != context)?;
+            .filter(|previous| !previous.signed_out)?;
         Some(DisplacedSession {
             login: DisplacedPushLogin {
                 owner: previous.context.clone(),
