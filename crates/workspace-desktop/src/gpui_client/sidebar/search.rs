@@ -47,7 +47,7 @@ pub(super) fn render(
         button.icon = Some(Icon::Close);
         control = control.child(
             button
-                .render(palette, None, move |window, app| {
+                .render_with_icon_size(palette, None, SEARCH_ICON_SIZE, move |window, app| {
                     clear(&clear_button_input, window, app);
                 })
                 .h(px(24.))

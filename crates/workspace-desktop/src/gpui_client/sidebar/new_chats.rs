@@ -25,8 +25,8 @@ use crate::gpui_client::{
     preferences::{Language, Preferences},
     runtime::RuntimeClient,
     ui::{
-        Button, ButtonAppearance, FilterGroup, Icon, Palette, TextInput, TextRole, label,
-        popup::tooltip,
+        Button, ButtonAppearance, FilterGroup, Icon, Palette, SEARCH_ICON_SIZE, TextInput,
+        TextRole, label, popup::tooltip,
     },
 };
 
@@ -195,9 +195,14 @@ impl NewChats {
         button.icon = Some(Icon::Add);
         let focus = &view.read(app).opener;
         button
-            .render(palette, Some(focus), move |window, app| {
-                let _ = weak.update(app, |view, cx| view.open(window, cx));
-            })
+            .render_with_icon_size(
+                palette,
+                Some(focus),
+                SEARCH_ICON_SIZE,
+                move |window, app| {
+                    let _ = weak.update(app, |view, cx| view.open(window, cx));
+                },
+            )
             // Во время фильтрации Tab после очистки должен вести к результатам.
             .track_focus(&focus.clone().tab_stop(!searching))
             .tooltip(move |_, app| {

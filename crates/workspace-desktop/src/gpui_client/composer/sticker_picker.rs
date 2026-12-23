@@ -136,7 +136,7 @@ impl Composer {
         let button = icon_button(
             "composer-stickers",
             language.tr("desktop.messenger.emoji.openPicker"),
-            (Icon::Smile, [24.; 2]),
+            Icon::Smile,
             palette,
             &self.media_focus,
             !self.can_insert_emoji(),

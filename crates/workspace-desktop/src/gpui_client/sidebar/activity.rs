@@ -198,16 +198,15 @@ fn item(
             )
             .children(badge)
     } else {
-        let size = if matches!(page, ActivityPage::Inbox | ActivityPage::Mentions) {
-            20.
-        } else {
-            18.
-        };
         button
             .h(px(32.))
             .flex_1()
             .justify_center()
-            .child(compact_icon.element(px(size), palette.text))
+            .child(
+                compact_icon
+                    .element(px(20.), palette.text)
+                    .debug_selector(move || format!("{selector}-icon")),
+            )
             .children(badge.map(|badge| {
                 badge
                     .absolute()

@@ -15,28 +15,20 @@ use crate::gpui_client::{
     ui::{Button, ButtonAppearance, Icon, Palette, popup},
 };
 
-/// Команда ряда с подписью и размерами иконки из референса.
+/// Команда ряда с иконкой и подписью для подсказки.
 struct Command {
     format: Format,          // Изменение Markdown в редакторе.
     icon: Icon,              // Глиф для кнопки команды.
-    glyph: [f32; 2],         // Ширина и высота глифа в логических пикселях.
     id: &'static str,        // Устойчивое имя кнопки для маршрута фокуса и тестов.
     title_key: &'static str, // Ключ названия действия в подсказке.
 }
 
 impl Command {
     /// Описывает вид одной команды без состояния редактора.
-    const fn new(
-        format: Format,
-        icon: Icon,
-        glyph: [f32; 2],
-        id: &'static str,
-        title_key: &'static str,
-    ) -> Self {
+    const fn new(format: Format, icon: Icon, id: &'static str, title_key: &'static str) -> Self {
         Self {
             format,
             icon,
-            glyph,
             id,
             title_key,
         }
@@ -47,70 +39,60 @@ const COMMANDS: [Command; 10] = [
     Command::new(
         Format::Link,
         Icon::ComposerLink,
-        [24., 14.769],
         "composer-format-link",
         "desktop.messenger.composer.insertLink",
     ),
     Command::new(
         Format::Bold,
         Icon::ComposerBold,
-        [10.93, 16.667],
         "composer-format-bold",
         "composer.bold",
     ),
     Command::new(
         Format::Italic,
         Icon::ComposerItalic,
-        [15.448, 16.747],
         "composer-format-italic",
         "composer.italic",
     ),
     Command::new(
         Format::Strike,
         Icon::ComposerStrike,
-        [25.333, 19.79],
         "composer-format-strike",
         "composer.strikethrough",
     ),
     Command::new(
         Format::NumberedList,
         Icon::ComposerNumberedList,
-        [21.333, 24.],
         "composer-format-numbered",
         "composer.numberedList",
     ),
     Command::new(
         Format::BulletedList,
         Icon::ComposerBulletedList,
-        [21.328, 19.533],
         "composer-format-bulleted",
         "composer.bulletedList",
     ),
     Command::new(
         Format::Quote,
         Icon::ComposerQuote,
-        [24., 21.38],
         "composer-format-quote",
         "composer.quote",
     ),
     Command::new(
         Format::CodeBlock,
         Icon::ComposerCodeBlock,
-        [21.333, 21.333],
         "composer-format-block",
         "composer.codeBlock",
     ),
     Command::new(
         Format::InlineCode,
         Icon::ComposerInlineCode,
-        [22., 18.],
         "composer-format-inline",
         "composer.code",
     ),
     Command::new(
         Format::Spoiler,
         Icon::ComposerSpoiler,
-        [25.834, 17.333],
         "composer-format-spoiler",
         "composer.spoiler",
     ),
@@ -174,7 +156,7 @@ impl Toolbar {
         icon_button(
             "composer-toolbar-toggle",
             language.tr(key),
-            (icon, [COMPOSER_ACTION_ICON_SIZE; 2]),
+            icon,
             palette,
             &self.toggle,
             false,
@@ -230,7 +212,7 @@ impl Toolbar {
             let button = icon_button(
                 command.id,
                 language.tr(command.title_key),
-                (command.icon, command.glyph),
+                command.icon,
                 palette,
                 focus,
                 !can_format,
@@ -309,11 +291,11 @@ fn separator(palette: Palette) -> Div {
         .bg(palette.border)
 }
 
-/// Рисует доступную клавиатуре кнопку, используя общие состояния и подсказку.
+/// Рисует доступную клавиатуре кнопку с общим квадратным слотом иконки.
 pub(super) fn icon_button(
     id: &'static str,
     title: &'static str,
-    (icon, [width, height]): (Icon, [f32; 2]),
+    icon: Icon,
     palette: Palette,
     focus: &FocusHandle,
     disabled: bool,
@@ -339,8 +321,8 @@ pub(super) fn icon_button(
         .flex_none()
         .p(px(0.))
         .child(
-            icon.element(px(width), color)
-                .h(px(height))
+            icon.element(px(COMPOSER_ACTION_ICON_SIZE), color)
+                .debug_selector(move || format!("{id}-icon"))
                 .when(!disabled, |glyph| {
                     glyph.group_hover(id, |style| style.text_color(palette.icon_hover))
                 }),

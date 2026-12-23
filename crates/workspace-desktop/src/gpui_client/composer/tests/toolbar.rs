@@ -2,6 +2,34 @@
 
 use super::*;
 
+/// Проверяет размер и положение SVG в раскрытой панели, включая буквенные значки.
+#[gpui::test]
+fn toolbar_icons_use_centered_square_slots(cx: &mut TestAppContext) {
+    let (_, ui, requests) = start(cx);
+    publish(&requests, Load::Open(ChatEntry::Latest), vec![], vec![], ui);
+    allow(&requests, Ok(TOPIC), ui);
+    click(ui, "composer-toolbar-toggle");
+
+    for selector in [
+        "composer-insert-time",
+        "composer-format-link",
+        "composer-format-bold",
+        "composer-format-italic",
+        "composer-format-strike",
+        "composer-format-numbered",
+        "composer-format-bulleted",
+        "composer-format-quote",
+        "composer-format-block",
+        "composer-format-inline",
+        "composer-format-spoiler",
+    ] {
+        let icon = ui.debug_bounds(&format!("{selector}-icon")).unwrap();
+        let button = ui.debug_bounds(selector).unwrap();
+        assert_eq!(icon.size, size(px(24.), px(24.)), "{selector}");
+        assert_eq!(icon.center(), button.center(), "{selector}");
+    }
+}
+
 /// Раскрытие сохраняет размеры поля, а форматирование сохраняет Unicode и защищает IME.
 #[gpui::test]
 fn toolbar_formats_text_without_submitting_or_disturbing_ime(cx: &mut TestAppContext) {

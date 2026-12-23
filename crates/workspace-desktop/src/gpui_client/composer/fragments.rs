@@ -159,7 +159,7 @@ impl Composer {
         Some(icon_button(
             "composer-format-encrypted-spoiler",
             locale.tr("desktop.messenger.composer.protectBeforeTyping"),
-            (Icon::EncryptedSpoiler, [32.; 2]),
+            Icon::EncryptedSpoiler,
             palette,
             focus,
             !can_format,

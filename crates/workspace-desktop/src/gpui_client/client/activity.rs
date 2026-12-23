@@ -436,6 +436,18 @@ mod tests {
         ui.run_until_parked();
         let compact = ui.debug_bounds("activity-toggle").unwrap();
         assert_eq!(compact.size.width, px(32.));
+        for page in [
+            ActivityPage::Inbox,
+            ActivityPage::Favorites,
+            ActivityPage::Marked,
+            ActivityPage::Mentions,
+            ActivityPage::Drafts,
+        ] {
+            let icon = ui.debug_bounds(&format!("{}-icon", page.id())).unwrap();
+            let button = ui.debug_bounds(page.id()).unwrap();
+            assert_eq!(icon.size, size(px(20.), px(20.)));
+            assert_eq!(icon.center(), button.center());
+        }
 
         ui.simulate_click(compact.center(), Modifiers::none());
         ui.run_until_parked();
