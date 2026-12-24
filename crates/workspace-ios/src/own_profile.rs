@@ -110,26 +110,14 @@ impl MobileAuth {
         generation: u64,
         text: String,
         emoji: String,
-        presence: Option<MobileProfilePresence>,
     ) -> Result<MobileOwnProfile, MobileDirectChatError> {
         self.run_direct_chat(
             owner,
             generation,
             move |services, owner, generation| async move {
-                let presence = match presence {
-                    Some(MobileProfilePresence::Active) | None => ProfilePresence::Active,
-                    Some(MobileProfilePresence::Idle) => ProfilePresence::Idle,
-                    Some(MobileProfilePresence::Offline) => ProfilePresence::Offline,
-                    Some(MobileProfilePresence::DoNotDisturb) => ProfilePresence::DoNotDisturb,
-                };
-                let edit = StatusEdit {
-                    text: Some(text),
-                    emoji: Some(emoji),
-                    presence,
-                };
                 let profile = services
                     .source
-                    .edit_own_status(&services.sync, &owner, generation, edit)
+                    .edit_own_status_text(&services.sync, &owner, generation, text, emoji)
                     .await?;
                 Ok(MobileOwnProfile::from_core(profile, &owner))
             },

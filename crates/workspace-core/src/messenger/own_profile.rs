@@ -231,6 +231,31 @@ impl MessengerSource {
         Ok(result?)
     }
 
+    /// Перед записью текста читает актуальное присутствие, чтобы не вернуть старое значение.
+    pub async fn edit_own_status_text(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        text: String,
+        emoji: String,
+    ) -> Result<UserProfile, DetailsError> {
+        let profile = self.own_profile(sync, owner, generation).await?;
+        let presence = profile.presence.ok_or(DetailsError::ProfileUnavailable)?;
+        // Сервер требует присутствие в запросе. Между чтением и записью оно всё ещё может измениться.
+        self.edit_own_status(
+            sync,
+            owner,
+            generation,
+            StatusEdit {
+                text: Some(text),
+                emoji: Some(emoji),
+                presence,
+            },
+        )
+        .await
+    }
+
     /// Обновляет текущий пользовательский статус через действие присутствия.
     pub async fn edit_own_status(
         &self,

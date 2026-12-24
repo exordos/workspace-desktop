@@ -7,7 +7,7 @@ struct WorkspaceOwnProfileSource {
     let profile: () async throws -> MobileOwnProfile
     let avatar: () async throws -> Data?
     let identity: () async throws -> MobileOwnIdentity
-    let saveStatus: (String, String, MobileProfilePresence?) async throws -> MobileOwnProfile
+    let saveStatus: (String, String) async throws -> MobileOwnProfile
     let saveAway: (Bool) async throws -> MobileOwnProfile
     let saveIdentity: (MobileOwnIdentity, MobileOwnIdentity) async throws -> MobileOwnIdentity
     let saveAvatar: (Data?) async throws -> MobileOwnProfile
@@ -17,8 +17,8 @@ struct WorkspaceOwnProfileSource {
             profile: { try await auth.loadOwnProfile(owner: owner, generation: generation) },
             avatar: { try await auth.loadOwnAvatar(owner: owner, generation: generation) },
             identity: { try await auth.loadOwnIdentity(owner: owner, generation: generation) },
-            saveStatus: { text, emoji, presence in
-                try await auth.setOwnStatus(owner: owner, generation: generation, text: text, emoji: emoji, presence: presence)
+            saveStatus: { text, emoji in
+                try await auth.setOwnStatus(owner: owner, generation: generation, text: text, emoji: emoji)
             },
             saveAway: { away in
                 try await auth.setOwnAway(owner: owner, generation: generation, away: away)
@@ -76,7 +76,7 @@ final class WorkspaceProfileModel {
 
     func saveStatus(text: String, emoji: String) async throws {
         guard let source else { return }
-        let profile = try await source.saveStatus(text, emoji, details?.presence)
+        let profile = try await source.saveStatus(text, emoji)
         try Task.checkCancellation()
         applyStatus(profile)
     }
