@@ -209,9 +209,7 @@ private struct WorkspaceHistoryContent: View {
         .background {
             WorkspaceHistoryVisibilityObserver(
                 visibility: visibility, model: model, history: timelineHistory,
-                active: !positioning && !requestingMention && (mentionID == nil || openedMention)
-                    && appeared && activeTab && scenePhase == .active && model.status == .ready
-                    && model.receivedAttachmentPreview?.presentation == nil && model.openedQuote == nil,
+                active: visibilityActive,
                 deleteRequest: deleteConfirmation,
                 canConfirmDelete: canConfirmDelete,
                 closeDelete: { deleteConfirmation = nil }
@@ -683,7 +681,8 @@ private struct WorkspaceHistoryContent: View {
             if await model.finishFirstUnread(position, cancel: !confirm) {
                 if confirm {
                     positioning = false
-                    model.reportVisibleRows(Set(visibility.ids.filter { timelineHistory[$0]?.unread == true }))
+                    model.reportVisibleRows(visibilityActive
+                        ? Set(visibility.ids.filter { timelineHistory[$0]?.unread == true }) : nil)
                 } else {
                     visibility.clear()
                     viewportRevision = UUID()
@@ -700,6 +699,13 @@ private struct WorkspaceHistoryContent: View {
     }
 
     /// Проверяет активный экран и тот же адрес строки при открытии и подтверждении.
+    /// Разрешает отчёты о видимости только для активной истории без открытого превью.
+    private var visibilityActive: Bool {
+        !positioning && !requestingMention && (mentionID == nil || openedMention)
+            && appeared && activeTab && scenePhase == .active && model.status == .ready
+            && model.receivedAttachmentPreview?.presentation == nil && model.openedQuote == nil
+    }
+
     private func canConfirmDelete(_ request: WorkspaceMessageActions.Request) -> Bool {
         appeared && activeTab && scenePhase == .active && visibility.contains(request.target.messageID)
             && model.rows.first(where: { $0.id == request.target.messageID })
