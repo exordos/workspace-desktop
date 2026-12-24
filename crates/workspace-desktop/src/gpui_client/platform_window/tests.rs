@@ -50,6 +50,7 @@ mod gpui_tests {
                 },
                 generation: SessionGeneration(generation),
             },
+            login: None,
             status: SessionStatus::Active,
             unread: None,
         }

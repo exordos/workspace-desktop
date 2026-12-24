@@ -134,6 +134,7 @@ impl MailPreview {
                         generation: SessionGeneration(1),
                     },
                     label: "Workspace".into(),
+                    status: None,
                     detail: "workspace.test · demo".into(),
                     selected: true,
                     unread: None,

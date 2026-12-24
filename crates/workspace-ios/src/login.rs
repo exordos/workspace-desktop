@@ -91,7 +91,9 @@ impl From<AuthError> for LoginError {
         match error {
             AuthError::Iam(IamError::InvalidServer) => Self::InvalidServer,
             AuthError::Iam(IamError::OtpRequired) => Self::OtpRequired,
-            AuthError::Iam(IamError::InvalidCredentials) => Self::InvalidCredentials,
+            AuthError::Iam(IamError::InvalidCredentials) | AuthError::RecoveryOwnerMismatch => {
+                Self::InvalidCredentials
+            }
             AuthError::Iam(IamError::Temporary) => Self::TemporarilyUnavailable,
             AuthError::Iam(IamError::InvalidResponse) => Self::InvalidResponse,
             AuthError::Iam(IamError::ReauthenticationRequired)

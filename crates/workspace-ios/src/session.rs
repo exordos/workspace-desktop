@@ -80,6 +80,7 @@ impl From<AuthError> for SessionError {
             AuthError::LogoutPending => Self::LogoutPending,
             AuthError::SessionUnavailable
             | AuthError::AttemptUnavailable
+            | AuthError::RecoveryOwnerMismatch
             | AuthError::ReauthenticationRequired
             | AuthError::UnknownProject
             | AuthError::Iam(_) => Self::SessionUnavailable,

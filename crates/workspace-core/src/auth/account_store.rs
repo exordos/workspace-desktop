@@ -212,6 +212,7 @@ mod tests {
                 project_id: "test-project".to_owned(),
                 user_id: id.to_owned(),
             },
+            login: Some(id.to_owned()),
             secret_key: format!("key-{id}"),
             signed_out: false,
             retired_secret_keys: Vec::new(),
@@ -222,7 +223,8 @@ mod tests {
     #[test]
     fn persists_account_updates_and_removal_across_opens() {
         let directory = tempfile::tempdir().unwrap();
-        let first = account("first");
+        let mut first = account("first");
+        first.login = None; // У старой записи такого поля ещё нет.
         let mut second = account("second");
 
         {
