@@ -4,7 +4,7 @@ use reqwest::{Method, header::CONTENT_TYPE};
 
 use super::*;
 use crate::{
-    directory::{AvatarFormat, ProfileRow, UserProfile},
+    directory::{AvatarFormat, ProfilePresence, ProfileRow, UserProfile},
     messenger::own_profile::{MAX_OWN_AVATAR_BYTES, PersonalEdit, PersonalIdentity, StatusEdit},
 };
 
@@ -41,8 +41,7 @@ impl RestClient {
         edit: StatusEdit,
     ) -> Result<UserProfile, SourceError> {
         let path = format!("/api/workspace/v1/users/{user}/actions/presence/invoke");
-        let status = if edit.away { "idle" } else { "active" };
-        let body = serde_json::json!({"status": status, "emoji": nonempty(&edit.emoji, 64), "text": nonempty(&edit.text, 256)});
+        let body = status_body(edit);
         let request = self
             .profile_mutation(owner, token, Method::POST, &path)?
             .json(&body);
@@ -146,4 +145,52 @@ fn nonempty(value: &str, limit: usize) -> Option<String> {
         })
         .collect();
     (!result.is_empty()).then_some(result)
+}
+
+/// Строит запрос присутствия, пропуская поля, которые пользователь не менял.
+fn status_body(edit: StatusEdit) -> serde_json::Value {
+    let status = match edit.presence {
+        ProfilePresence::Active => "active",
+        ProfilePresence::Idle => "idle",
+        ProfilePresence::Offline => "offline",
+        ProfilePresence::DoNotDisturb => "do_not_disturb",
+    };
+    let mut body = serde_json::json!({ "status": status });
+    if let Some(text) = edit.text {
+        body["text"] = serde_json::json!(nonempty(&text, 256));
+    }
+    if let Some(emoji) = edit.emoji {
+        body["emoji"] = serde_json::json!(nonempty(&emoji, 64));
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Переключение присутствия не перезаписывает статус другого клиента.
+    #[test]
+    fn presence_only_omits_status_fields() {
+        let body = status_body(StatusEdit {
+            text: None,
+            emoji: None,
+            presence: ProfilePresence::Idle,
+        });
+        assert_eq!(body, serde_json::json!({ "status": "idle" }));
+    }
+
+    /// Очистка передаёт null и сохраняет выбранное присутствие.
+    #[test]
+    fn status_clear_preserves_presence() {
+        let body = status_body(StatusEdit {
+            text: Some(String::new()),
+            emoji: Some(String::new()),
+            presence: ProfilePresence::DoNotDisturb,
+        });
+        assert_eq!(
+            body,
+            serde_json::json!({ "status": "do_not_disturb", "text": null, "emoji": null })
+        );
+    }
 }

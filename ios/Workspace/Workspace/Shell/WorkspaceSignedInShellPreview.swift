@@ -28,9 +28,15 @@ private actor WorkspacePreviewProfile {
     func currentIdentity() -> MobileOwnIdentity { identity }
 
     /// Сохраняет статус в памяти.
-    func saveStatus(_ text: String, _ emoji: String, _ away: Bool) -> MobileOwnProfile {
+    func saveStatus(_ text: String, _ emoji: String, _ presence: MobileProfilePresence?) -> MobileOwnProfile {
         profile.statusText = text
         profile.statusEmoji = emoji
+        profile.presence = presence
+        return profile
+    }
+
+    /// Меняет присутствие без изменения статуса.
+    func saveAway(_ away: Bool) -> MobileOwnProfile {
         profile.presence = away ? .idle : .active
         return profile
     }
@@ -120,6 +126,7 @@ struct WorkspaceSignedInShellPreview: View {
             avatar: { await fixture.currentPhoto() },
             identity: { await fixture.currentIdentity() },
             saveStatus: { await fixture.saveStatus($0, $1, $2) },
+            saveAway: { await fixture.saveAway($0) },
             saveIdentity: { _, fields in await fixture.saveIdentity(fields) },
             saveAvatar: { await fixture.savePhoto($0) }
         ))

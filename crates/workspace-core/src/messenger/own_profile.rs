@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     auth::Service,
     context::{OwnerContext, SessionGeneration},
-    directory::UserProfile,
+    directory::{ProfilePresence, UserProfile},
     runtime::SourceError,
     sync::Sync,
 };
@@ -130,11 +130,11 @@ impl PersonalEdit {
     }
 }
 
-/// Выбор статуса и ручного отсутствия в окне.
+/// Изменение присутствия и, при необходимости, пользовательского статуса.
 pub struct StatusEdit {
-    pub text: String,  // Текст пользовательского статуса.
-    pub emoji: String, // Один знак или пустая строка для удаления.
-    pub away: bool,    // Пользователь сам включил отсутствие.
+    pub text: Option<String>, // None сохраняет текст на сервере; пустая строка очищает его.
+    pub emoji: Option<String>, // None сохраняет эмодзи на сервере; пустая строка очищает его.
+    pub presence: ProfilePresence, // Присутствие, которое требует сервер.
 }
 
 impl MessengerSource {
