@@ -22,7 +22,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::{TlsAcceptor, server::TlsStream};
-use workspace_core::auth::{AccountStore, Clock, SecretStore, StoreError};
+use workspace_core::auth::{
+    AccountStore, Auth, Clock, IamClient, IamError, IamProject, IamToken, SecretStore,
+    SessionRecoveryControl, SessionStatus, StoreError,
+};
 
 use super::MobileAuth;
 use crate::{
@@ -31,8 +34,8 @@ use crate::{
     login::OwnerContext,
     login_storage::LoginStorage,
     session::tests::{
-        auth_for_project, auth_for_project_replacement, auth_for_project_replacement_with_storage,
-        auth_for_project_with_storage,
+        TestIam, auth_for_project, auth_for_project_replacement,
+        auth_for_project_replacement_with_storage, auth_for_project_with_storage,
     },
 };
 
@@ -43,6 +46,52 @@ const APP: &str = "com.example.workspace";
 const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
+
+/// Возвращает отказ при восстановлении сессии, сохраняя обычный вход через IAM.
+struct RecoveryIam {
+    server: String, // Адрес локального сервера.
+    inner: TestIam, // Ответы входа и выбора проекта.
+}
+
+impl IamClient for RecoveryIam {
+    /// Использует адрес тестового сервера.
+    fn normalize_server(&self, _: &str) -> Result<String, IamError> {
+        Ok(self.server.clone())
+    }
+
+    /// Возвращает токен пользователя.
+    fn login(
+        &self,
+        server: &str,
+        user: &str,
+        password: &str,
+        otp: Option<&str>,
+    ) -> Result<IamToken, IamError> {
+        self.inner.login(server, user, password, otp)
+    }
+
+    /// Подставляет UUID проекта для запросов push.
+    fn projects(&self, server: &str, token: &str) -> Result<Vec<IamProject>, IamError> {
+        let mut projects = self.inner.projects(server, token)?;
+        projects[0].id = PROJECT.into();
+        Ok(projects)
+    }
+
+    /// Подтверждает проект при новом входе.
+    fn select_project(
+        &self,
+        server: &str,
+        token: &str,
+        project: &str,
+    ) -> Result<IamToken, IamError> {
+        self.inner.select_project(server, token, project)
+    }
+
+    /// Имитирует окончательный отказ для сохранённого входа.
+    fn refresh(&self, _: &str, _: &str) -> Result<IamToken, IamError> {
+        Err(IamError::ReauthenticationRequired)
+    }
+}
 
 /// Имитирует Keychain, включая недоступность записей пушей при выходе.
 #[derive(Default)]
@@ -474,6 +523,83 @@ async fn push_storage_failure_does_not_block_normal_logout() {
 #[tokio::test]
 async fn same_owner_relogin_retires_previous_login_without_reconcile() {
     assert_logout_recovers_push_store(true).await;
+}
+
+/// Восстановление сохраняет UUID регистрации, а явный вход отзывает его.
+#[tokio::test]
+async fn recovery_keeps_push_until_explicit_same_owner_login() {
+    let server = Server::start().await;
+    let store = Arc::new(PushStore::default());
+    let accounts = Arc::new(LoginStorage::default());
+    let open_auth = || {
+        Auth::new(
+            Arc::new(RecoveryIam {
+                server: server.url(),
+                inner: TestIam::default(),
+            }),
+            accounts.clone(),
+            accounts.clone(),
+        )
+    };
+    let first = mobile_with_auth(store.clone(), open_auth());
+    let (owner, _) = login(&first, ALICE).await;
+    let generation = first.session_snapshot().unwrap()[0].generation;
+    let registration = register(&first, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let original = request.registration_id("PUT", ALICE);
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(registration.await.unwrap().is_ok());
+    first.close();
+
+    let auth = open_auth();
+    auth.restore().await.unwrap();
+    let expired = auth.snapshot().remove(0);
+    assert_eq!(expired.status, SessionStatus::ReauthenticationRequired);
+    let attempt = auth
+        .begin_session_recovery(
+            &expired.context,
+            expired.generation,
+            ALICE,
+            "fixture",
+            None,
+            SessionRecoveryControl::default(),
+        )
+        .unwrap();
+    let mobile = mobile_with_auth(store.clone(), auth);
+    let recovered = mobile
+        .complete_login_with_generation(attempt.id.0, PROJECT.into())
+        .await
+        .unwrap();
+    assert_eq!(recovered.owner, owner);
+    assert!(
+        AccountStore::load(accounts.as_ref()).unwrap()[0]
+            .displaced_push_logins
+            .is_empty()
+    );
+    let registration = register(
+        &mobile,
+        &owner,
+        recovered.generation,
+        MobileApnsEnvironment::Sandbox,
+    );
+    server.discovery(true).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("PUT", ALICE), original);
+    request.confirm("201 Created", original, ALICE).await;
+    assert!(registration.await.unwrap().is_ok());
+
+    let (owner, generation) = login(&mobile, ALICE).await;
+    let request = server.next().await;
+    assert_eq!(request.registration_id("DELETE", ALICE), original);
+    request.respond("204 No Content", None).await;
+    let registration = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let replacement = request.registration_id("PUT", ALICE);
+    assert_ne!(replacement, original);
+    request.confirm("201 Created", replacement, ALICE).await;
+    assert!(registration.await.unwrap().is_ok());
 }
 
 /// Проверяет, что после выхода старый UUID будет снят даже при сбое Keychain.

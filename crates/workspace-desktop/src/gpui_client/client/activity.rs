@@ -359,6 +359,7 @@ mod tests {
                 },
                 generation: SessionGeneration(1),
             },
+            login: None,
             status: SessionStatus::Active,
             unread: Some(3),
         }

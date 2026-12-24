@@ -1,19 +1,22 @@
 //! Показывает шаги входа в Workspace и передаёт данные рабочему потоку.
 //! Сначала описаны состояние формы и переходы, затем её разметка и действия.
 
+use futures::channel::oneshot;
 use gpui::{
     App, Context, Div, Entity, EventEmitter, FocusHandle, KeyBinding, ScrollHandle, Stateful,
     Subscription, Task, Window, div, prelude::*, px,
 };
 use uuid::Uuid;
-use workspace_core::context::OwnerContext;
+use workspace_core::{auth::SessionRecoveryControl, context::OwnerContext};
 
 use super::{
+    contracts::AccountSession,
+    platform_window::header::WindowHeader,
     preferences::{Language, Preferences},
     runtime::{LoginAttempt, LoginError, RuntimeClient},
     ui::{
         Button, ButtonAppearance, Icon, Palette, TextInput, TextInputChanged, TextInputSubmitted,
-        TextRole, label,
+        TextRole, dialog_card, label,
     },
 };
 
@@ -48,27 +51,51 @@ enum Registration {
 
 /// Результат формы, который меняет маршрут окна.
 pub(super) enum SignInAction {
-    Cancel,              // Пользователь вернулся с первого шага добавления аккаунта.
+    Cancel,              // Пользователь закрыл форму входа, открытую поверх рабочего контекста.
     Saved(OwnerContext), // Auth сохранил вход для этого сервера, пользователя и проекта.
+}
+
+/// Причина появления формы, от которой зависят её первый шаг и возможность отмены.
+enum Purpose {
+    First,      // В профиле пока нет сохранённых аккаунтов.
+    AddAccount, // Вход добавляется из рабочего окна.
+    Recovery {
+        session: AccountSession, // Точный просроченный вход и его прежний проект.
+        dialog: bool,            // Восстановление другого аккаунта показано в диалоге.
+    },
+}
+
+/// Согласует отмену восстановления и отдаёт результат записи оболочке при переходе на другой экран.
+struct RecoveryRequest {
+    control: SessionRecoveryControl, // Общая с авторизацией граница начала записи.
+    completion: oneshot::Receiver<Result<(), LoginError>>, // Результат записи после закрытия формы.
 }
 
 /// Состояние одной формы. Аккаунты, токены и проверка доступа остаются в авторизации.
 pub(super) struct SignIn {
-    adding_account: bool, // Первый шаг дополнительного входа позволяет вернуться в мессенджер.
-    runtime: RuntimeClient, // Рабочий поток открытого профиля.
-    step: Step,           // Видимая часть формы.
+    purpose: Purpose,                          // Для какого входа открыта эта форма.
+    runtime: RuntimeClient,                    // Рабочий поток открытого профиля.
+    step: Step,                                // Видимая часть формы.
     server: Entity<TextInput>, // Адрес Workspace, после проверки хранится в нормализованном виде.
-    login: Entity<TextInput>, // Логин, сохраняется при возврате к полям учётных данных.
+    login: Entity<TextInput>,  // Логин, сохраняется при возврате к полям учётных данных.
     password: Entity<TextInput>, // Пароль нужен до завершения проверки, включая шаг OTP.
-    otp: Entity<TextInput>, // Одноразовый код, очищается после ответа и при возврате.
+    otp: Entity<TextInput>,    // Одноразовый код, очищается после ответа и при возврате.
     request: Option<(Uuid, Task<()>)>, // Одно ожидание ответа. Удаление отменяет ожидание.
+    recovery_request: Option<RecoveryRequest>, // Состояние отправки формы восстановления.
     registration: Registration, // Ссылка на регистрацию и её отдельный запрос.
     issue: Option<LoginError>, // Категория ошибки для сообщения и рамки проблемного поля.
-    focus_step: bool,     // Переместить фокус на поле нового шага в ближайшем кадре.
+    focus_step: bool,          // Переместить фокус на поле нового шага в ближайшем кадре.
     _input_subscriptions: Vec<Subscription>, // Обновляют кнопки при вводе и передают Enter.
 }
 
 impl EventEmitter<SignInAction> for SignIn {}
+
+impl Drop for SignIn {
+    /// При закрытии окна останавливает восстановление, пока авторизация не начала запись.
+    fn drop(&mut self) {
+        self.try_cancel_recovery();
+    }
+}
 
 impl SignIn {
     /// Создаёт форму с пустым адресом или адресом Workspace для повторного входа.
@@ -114,7 +141,7 @@ impl SignIn {
         }
 
         Self {
-            adding_account: false,
+            purpose: Purpose::First,
             runtime,
             step: Step::Server,
             server,
@@ -122,6 +149,7 @@ impl SignIn {
             password,
             otp,
             request: None,
+            recovery_request: None,
             registration: Registration::Hidden,
             issue: None,
             focus_step: true,
@@ -132,7 +160,24 @@ impl SignIn {
     /// Начинает дополнительный вход с пустым адресом и кнопкой возврата.
     pub(super) fn add_account(runtime: RuntimeClient, cx: &mut Context<Self>) -> Self {
         let mut form = Self::new(runtime, None, cx);
-        form.adding_account = true;
+        form.purpose = Purpose::AddAccount;
+        form
+    }
+
+    /// Начинает повторный вход с известным сервером и, если он сохранён, логином.
+    pub(super) fn recover(
+        runtime: RuntimeClient,
+        session: AccountSession,
+        login: Option<&str>,
+        dialog: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut form = Self::new(runtime, Some(&session.owner.server), cx);
+        if let Some(login) = login {
+            form.login.update(cx, |input, cx| input.set_text(login, cx));
+        }
+        form.purpose = Purpose::Recovery { session, dialog };
+        form.step = Step::Credentials;
         form
     }
 
@@ -183,8 +228,8 @@ impl SignIn {
         self.set_issue(None, cx);
         match &self.step {
             Step::Server => self.confirm_server(cx),
-            Step::Credentials => self.request_projects(false, cx),
-            Step::Otp => self.request_projects(true, cx),
+            Step::Credentials => self.submit_credentials(false, cx),
+            Step::Otp => self.submit_credentials(true, cx),
             Step::Project {
                 attempt, selected, ..
             } => {
@@ -255,20 +300,63 @@ impl SignIn {
     }
 
     /// Проверяет логин и пароль либо подтверждает уже запрошенный OTP.
-    fn request_projects(&mut self, use_otp: bool, cx: &mut Context<Self>) {
+    fn submit_credentials(&mut self, use_otp: bool, cx: &mut Context<Self>) {
         let runtime = self.runtime.clone();
         let server = self.server.read(cx).text().to_owned();
         let login = self.login.read(cx).text().trim().to_owned();
         let password = self.password.read(cx).text().to_owned();
         let otp = use_otp.then(|| self.otp.read(cx).text().to_owned());
         let op_id = Uuid::new_v4();
+        let recovery = match &self.purpose {
+            Purpose::Recovery { session, .. } => {
+                let control = SessionRecoveryControl::default();
+                let (finished, completion) = oneshot::channel();
+                self.recovery_request = Some(RecoveryRequest {
+                    control: control.clone(),
+                    completion,
+                });
+                Some((session.clone(), control, finished))
+            }
+            _ => None,
+        };
 
         self.set_input_enabled(false, cx);
         let task = cx.spawn(async move |view, cx| {
-            let result = runtime.begin_login(server, login, password, otp).await;
-            let _ = view.update(cx, |view, cx| view.projects_received(op_id, result, cx));
+            if let Some((session, control, finished)) = recovery {
+                let result = runtime
+                    .recover_session(session, login, password, otp, control)
+                    .await;
+                let _ = finished.send(result.as_ref().map(|_| ()).map_err(|error| *error));
+                let _ = view.update(cx, |view, cx| view.recovery_received(op_id, result, cx));
+            } else {
+                let result = runtime.begin_login(server, login, password, otp).await;
+                let _ = view.update(cx, |view, cx| view.projects_received(op_id, result, cx));
+            }
         });
         self.request = Some((op_id, task));
+    }
+
+    /// Принимает результат восстановления, сохраняя возможность повторить ввод или ввести OTP.
+    fn recovery_received(
+        &mut self,
+        op_id: Uuid,
+        result: Result<OwnerContext, LoginError>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.finish_request(op_id) {
+            return;
+        }
+        self.set_input_enabled(true, cx);
+        self.otp.update(cx, TextInput::clear);
+        match result {
+            Ok(_) => {
+                self.password.update(cx, TextInput::clear);
+                self.step = Step::Finished;
+            }
+            Err(error) => self.credentials_error(error, cx),
+        }
+        self.focus_step = true;
+        cx.notify();
     }
 
     /// Открывает следующий шаг либо восстанавливает возможность повторить проверку.
@@ -299,21 +387,25 @@ impl SignIn {
                     focused: None,
                 };
             }
-            Err(LoginError::OtpRequired) => self.step = Step::Otp,
-            Err(error) => {
-                let can_retry =
-                    matches!(error, LoginError::TemporarilyUnavailable | LoginError::Busy)
-                        || (matches!(self.step, Step::Otp) && error == LoginError::InvalidOtp);
-                // Для повтора этой проверки IAM снова потребует пароль.
-                if !can_retry {
-                    self.password.update(cx, TextInput::clear);
-                    self.step = Step::Credentials;
-                }
-                self.set_issue(Some(error), cx);
-            }
+            Err(error) => self.credentials_error(error, cx),
         }
         self.focus_step = true;
         cx.notify();
+    }
+
+    /// Показывает отказ проверки и оставляет пароль только для допустимого повтора того же шага.
+    fn credentials_error(&mut self, error: LoginError, cx: &mut Context<Self>) {
+        if error == LoginError::OtpRequired {
+            self.step = Step::Otp;
+            return;
+        }
+        let can_retry = matches!(error, LoginError::TemporarilyUnavailable | LoginError::Busy)
+            || (matches!(self.step, Step::Otp) && error == LoginError::InvalidOtp);
+        if !can_retry {
+            self.password.update(cx, TextInput::clear);
+            self.step = Step::Credentials;
+        }
+        self.set_issue(Some(error), cx);
     }
 
     /// Принимает только ответ операции, которая всё ещё относится к открытому шагу.
@@ -326,6 +418,7 @@ impl SignIn {
             return false;
         }
         self.request = None;
+        self.recovery_request = None;
         true
     }
 
@@ -380,19 +473,30 @@ impl SignIn {
     fn back(&mut self, cx: &mut Context<Self>) {
         let previous = match self.step {
             Step::Server => {
-                if self.adding_account {
+                if matches!(self.purpose, Purpose::AddAccount) {
                     cx.emit(SignInAction::Cancel);
                 }
                 return;
             }
             Step::Finished => return,
+            Step::Credentials if matches!(self.purpose, Purpose::Recovery { .. }) => {
+                if matches!(self.purpose, Purpose::Recovery { dialog: true, .. }) {
+                    self.cancel_recovery(cx);
+                }
+                return;
+            }
             Step::Credentials => Step::Server,
             Step::Otp => Step::Credentials,
             // Фиксация сессии уже могла начаться, поэтому ждём её итог.
             Step::Project { .. } if self.request.is_some() => return,
             Step::Project { .. } => Step::Credentials,
         };
+        if !self.try_cancel_recovery() {
+            cx.notify();
+            return;
+        }
         self.request = None;
+        self.recovery_request = None;
         self.set_input_enabled(true, cx);
         self.password.update(cx, TextInput::clear);
         self.otp.update(cx, TextInput::clear);
@@ -404,6 +508,49 @@ impl SignIn {
         self.set_issue(None, cx);
         self.focus_step = true;
         cx.notify();
+    }
+
+    /// Останавливает ожидание IAM до того, как оболочка снимет диалог.
+    fn cancel_recovery(&mut self, cx: &mut Context<Self>) {
+        if !self.try_cancel_recovery() {
+            cx.notify();
+            return;
+        }
+        self.request = None;
+        self.recovery_request = None;
+        self.password.update(cx, TextInput::clear);
+        self.otp.update(cx, TextInput::clear);
+        cx.emit(SignInAction::Cancel);
+    }
+
+    /// Запрашивает отмену до начала фиксации входа.
+    pub(super) fn try_cancel_recovery(&self) -> bool {
+        !matches!(self.step, Step::Finished)
+            && self
+                .recovery_request
+                .as_ref()
+                .is_none_or(|request| request.control.try_cancel())
+    }
+
+    /// Передаёт оболочке результат записи, которая продолжается после перехода с формы.
+    pub(super) fn take_recovery_completion(
+        &mut self,
+    ) -> Option<oneshot::Receiver<Result<(), LoginError>>> {
+        if !self.recovery_is_committing() {
+            return None;
+        }
+        let (_, task) = self.request.take()?;
+        task.detach();
+        self.recovery_request
+            .take()
+            .map(|request| request.completion)
+    }
+
+    /// Сообщает, что началось сохранение и кнопкам закрытия нужно дождаться результата.
+    fn recovery_is_committing(&self) -> bool {
+        self.recovery_request
+            .as_ref()
+            .is_some_and(|request| request.control.is_committing())
     }
 
     /// Переносит фокус на видимое поле либо на текущий проект при смене шага.
@@ -444,10 +591,29 @@ impl SignIn {
         }
     }
 
+    /// Использует язык восстанавливаемого аккаунта, даже когда на фоне открыт другой вход.
+    pub(super) fn language(&self, app: &App) -> Language {
+        match &self.purpose {
+            Purpose::Recovery { session, .. } => {
+                Preferences::read_for(app, &session.owner).language
+            }
+            _ => Preferences::read(app).language,
+        }
+    }
+
+    /// Даёт сценарию проверки шаг OTP и текущую ошибку после ответа IAM.
+    #[cfg(all(test, feature = "gpui-test"))]
+    pub(super) fn verification_state_for_test(&self) -> (bool, Option<LoginError>) {
+        (matches!(self.step, Step::Otp), self.issue)
+    }
+
     /// Возвращает подсказку и текст кнопки независимо от геометрии формы.
     fn copy(&self, language: Language) -> (&'static str, &'static str) {
         let (hint, button) = match self.step {
             Step::Server => ("auth.organizationStepHint", "common.next"),
+            Step::Credentials if matches!(self.purpose, Purpose::Recovery { .. }) => {
+                ("desktop.auth.recoveryHint", "desktop.auth.recover")
+            }
             Step::Credentials => ("desktop.auth.credentialsHint", "common.next"),
             Step::Otp => ("desktop.auth.otpHint", "desktop.auth.confirm"),
             Step::Project { .. } => ("auth.projectStepHint", "auth.login"),
@@ -455,7 +621,9 @@ impl SignIn {
         };
         (
             language.tr(hint),
-            language.tr(if self.request.is_some() {
+            language.tr(if self.recovery_is_committing() {
+                "desktop.auth.recoverySaving"
+            } else if self.request.is_some() {
                 "auth.loginLoading"
             } else {
                 button
@@ -466,6 +634,19 @@ impl SignIn {
     /// Рисует только поля видимого шага, чтобы Tab не попадал в скрытые поля.
     fn fields(&self, palette: Palette, language: Language, cx: &Context<Self>) -> Div {
         let body = div().flex().flex_col().gap_4();
+        let context = || {
+            let server = self.server.read(cx).text();
+            let caption = match &self.purpose {
+                Purpose::Recovery { session, .. } => {
+                    format!("{server} · {}", session.owner.project_id)
+                }
+                _ => server.to_owned(),
+            };
+            label(palette, TextRole::Caption, caption)
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
+        };
         match &self.step {
             Step::Server => body.child(form_field(
                 palette,
@@ -473,16 +654,7 @@ impl SignIn {
                 self.server.clone(),
             )),
             Step::Credentials => body
-                .child(
-                    label(
-                        palette,
-                        TextRole::Caption,
-                        self.server.read(cx).text().to_owned(),
-                    )
-                    .w_full()
-                    .min_w_0()
-                    .overflow_hidden(),
-                )
+                .child(context())
                 .child(form_field(
                     palette,
                     language.tr("auth.emailOrLogin"),
@@ -493,11 +665,13 @@ impl SignIn {
                     language.tr("auth.password"),
                     self.password.clone(),
                 )),
-            Step::Otp => body.child(form_field(
-                palette,
-                language.tr("desktop.auth.otpLabel"),
-                self.otp.clone(),
-            )),
+            Step::Otp => body
+                .children(matches!(self.purpose, Purpose::Recovery { .. }).then(context))
+                .child(form_field(
+                    palette,
+                    language.tr("desktop.auth.otpLabel"),
+                    self.otp.clone(),
+                )),
             Step::Project {
                 attempt,
                 selected,
@@ -606,9 +780,22 @@ impl SignIn {
         let mut submit = Button::new("sign-in-submit", caption);
         submit.appearance = ButtonAppearance::Primary;
         submit.disabled = !self.can_submit(cx);
+        let recovery = matches!(self.purpose, Purpose::Recovery { .. });
+        let modal = matches!(self.purpose, Purpose::Recovery { dialog: true, .. });
+        let can_go_back = matches!(self.purpose, Purpose::AddAccount)
+            || if recovery {
+                matches!(self.step, Step::Otp)
+            } else {
+                !matches!(self.step, Step::Server)
+            };
         let mut back = Button::new("sign-in-back", language.tr("common.back"));
+        let cancel_target = back_target.clone();
         back.appearance = ButtonAppearance::Ghost;
-        back.disabled = matches!(self.step, Step::Project { .. }) && self.request.is_some();
+        back.disabled = self.recovery_is_committing()
+            || (matches!(self.step, Step::Project { .. }) && self.request.is_some());
+        let mut cancel = Button::new("sign-in-cancel-recovery", language.tr("common.cancel"));
+        cancel.appearance = ButtonAppearance::Ghost;
+        cancel.disabled = self.recovery_is_committing();
         div()
             .flex()
             .flex_col()
@@ -621,17 +808,44 @@ impl SignIn {
                     .debug_selector(|| "sign-in-submit".into()),
             )
             .children(self.registration_action(palette, language, cx))
-            .when(
-                self.adding_account || !matches!(self.step, Step::Server),
-                |actions| {
-                    actions.child(
-                        back.render(palette, None, move |_, app| {
-                            let _ = back_target.update(app, SignIn::back);
+            .when(can_go_back, |actions| {
+                actions.child(
+                    back.render(palette, None, move |_, app| {
+                        let _ = back_target.update(app, SignIn::back);
+                    })
+                    .debug_selector(|| "sign-in-back".into()),
+                )
+            })
+            .when(modal, |actions| {
+                actions.child(
+                    cancel
+                        .render(palette, None, move |_, app| {
+                            let _ = cancel_target.update(app, SignIn::cancel_recovery);
                         })
-                        .debug_selector(|| "sign-in-back".into()),
-                    )
-                },
-            )
+                        .debug_selector(|| "sign-in-cancel-recovery".into()),
+                )
+            })
+    }
+
+    /// Показывает ошибку рядом с полями и использует подсказку для прежнего проекта при восстановлении.
+    fn issue_view(&self, palette: Palette, language: Language) -> Option<Stateful<Div>> {
+        self.issue.map(|issue| {
+            let message = if matches!(self.purpose, Purpose::Recovery { .. })
+                && issue == LoginError::UnknownProject
+            {
+                language.tr("desktop.auth.recoveryProjectUnavailable")
+            } else {
+                error_message(issue, language)
+            };
+            label(palette, TextRole::Body, message)
+                .id("sign-in-error")
+                .debug_selector(|| "sign-in-error".into())
+                .p_2()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(palette.danger)
+                .text_color(palette.danger)
+        })
     }
 }
 
@@ -641,7 +855,7 @@ impl Render for SignIn {
         self.focus_current_step(window, cx);
         self.keep_project_in_view(window);
         let palette = Palette::for_window(window, cx);
-        let language = Preferences::read(cx).language;
+        let language = self.language(cx);
         self.login.update(cx, |input, cx| {
             input.set_placeholder(language.tr("desktop.auth.loginPlaceholder"), cx);
         });
@@ -649,25 +863,58 @@ impl Render for SignIn {
             input.set_placeholder(language.tr("desktop.auth.passwordPlaceholder"), cx);
         });
         let (hint, submit) = self.copy(language);
-        let title = language.tr(if self.adding_account {
-            "desktop.auth.addAccount"
-        } else {
-            "desktop.auth.title"
+        let title = language.tr(match self.purpose {
+            Purpose::First => "desktop.auth.title",
+            Purpose::AddAccount => "desktop.auth.addAccount",
+            Purpose::Recovery { .. } => "desktop.auth.recover",
         });
-        div()
+        let root = div()
             .id("workspace-sign-in")
             .debug_selector(|| "workspace-sign-in".into())
-            .size_full()
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(|view, _: &Back, _, cx| {
+                view.back(cx);
+                cx.stop_propagation();
+            }));
+        let hint = label(palette, TextRole::Body, hint).text_color(palette.text_secondary);
+        let in_progress = !matches!(self.step, Step::Finished);
+        let fields = in_progress.then(|| self.fields(palette, language, cx));
+        let issue = self.issue_view(palette, language);
+        let actions = in_progress.then(|| self.actions(submit, palette, language, cx));
+
+        if matches!(self.purpose, Purpose::Recovery { dialog: true, .. }) {
+            return root.child(dialog_card(
+                "session-recovery-dialog",
+                title,
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(hint)
+                    .children(fields)
+                    .children(issue),
+                div().w_full().children(actions),
+                palette,
+                window,
+            ));
+        }
+
+        let viewport_height = window.viewport_size().height;
+        let min_height = if matches!(self.purpose, Purpose::Recovery { .. }) {
+            let header_height = WindowHeader::height(window, cx).unwrap_or_default();
+            (viewport_height - px(super::ui::TopBar::HEIGHT) - header_height).max(px(0.))
+        } else {
+            viewport_height
+        };
+        root.size_full()
             .min_h_0()
             .overflow_x_hidden()
             .overflow_y_scroll()
-            .key_context(KEY_CONTEXT)
-            .on_action(cx.listener(|view, _: &Back, _, cx| view.back(cx)))
             .child(
                 div()
                     .w_full()
                     // В прокручиваемом слое процентная высота не даёт места для центрирования.
-                    .min_h(window.viewport_size().height)
+                    .min_h(min_height)
                     .p_4()
                     .flex()
                     .flex_col()
@@ -691,29 +938,11 @@ impl Render for SignIn {
                                             .text_size(px(20.))
                                             .line_height(px(28.)),
                                     )
-                                    .child(
-                                        label(palette, TextRole::Body, hint)
-                                            .text_color(palette.text_secondary),
-                                    ),
+                                    .child(hint),
                             )
-                            .when(!matches!(self.step, Step::Finished), |form| {
-                                form.child(self.fields(palette, language, cx))
-                                    .children(self.issue.map(|issue| {
-                                        label(
-                                            palette,
-                                            TextRole::Body,
-                                            error_message(issue, language),
-                                        )
-                                        .id("sign-in-error")
-                                        .debug_selector(|| "sign-in-error".into())
-                                        .p_2()
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(palette.danger)
-                                        .text_color(palette.danger)
-                                    }))
-                                    .child(self.actions(submit, palette, language, cx))
-                            }),
+                            .children(fields)
+                            .children(issue)
+                            .children(actions),
                     ),
             )
     }
@@ -739,6 +968,7 @@ fn error_message(error: LoginError, language: Language) -> &'static str {
         LoginError::TemporarilyUnavailable => "desktop.auth.temporarilyUnavailable",
         LoginError::AttemptUnavailable => "desktop.auth.attemptUnavailable",
         LoginError::UnknownProject => "desktop.auth.unknownProject",
+        LoginError::RecoveryOwnerMismatch => "desktop.auth.recoveryDifferentUser",
         LoginError::NoProjects => "auth.noProjectsAvailable",
         LoginError::InvalidResponse => "app.invalidResponse",
         LoginError::Storage => "desktop.auth.storageError",

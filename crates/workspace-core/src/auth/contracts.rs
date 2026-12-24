@@ -1,7 +1,13 @@
 //! Общие типы и правила обмена между авторизацией, сервером IAM и локальными хранилищами.
 //! Сначала описано хранение аккаунтов, затем запросы к IAM и состояния входа.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -12,8 +18,12 @@ use crate::context::{AccountId, OwnerContext, SessionGeneration};
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountRecord {
     pub context: OwnerContext, // Пользователь, сервер и выбранный проект.
-    pub secret_key: String,    // Ключ, по которому в защищённом хранилище лежит токен обновления.
-    pub signed_out: bool,      // Признак начатого выхода. При запуске нужно продолжить очистку.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login: Option<String>, // Логин последнего успешного входа. У старых записей его может не быть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_login: Option<uuid::Uuid>, // UUID входа для push после восстановления; иначе берём его из ключа секрета.
+    pub secret_key: String, // Ключ, по которому в защищённом хранилище лежит токен обновления.
+    pub signed_out: bool,   // Признак начатого выхода. При запуске нужно продолжить очистку.
     #[serde(default)]
     pub retired_secret_keys: Vec<String>, // Ключи старых токенов, удаление которых ещё нужно подтвердить.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -142,6 +152,8 @@ pub enum AuthError {
     AttemptUnavailable, // Попытка входа истекла, отменена или уже занята выбором проекта.
     #[error("the project is not available for this sign-in attempt")]
     UnknownProject, // Этого проекта нет среди доступных для попытки входа.
+    #[error("the credentials belong to a different account")]
+    RecoveryOwnerMismatch, // По этим данным нельзя восстановить выбранный аккаунт.
     #[error("no active session matches this context")]
     SessionUnavailable, // Нет действующей сессии для указанного пользователя и проекта.
     #[error("the account must sign in again")]
@@ -160,6 +172,44 @@ pub struct LoginAttemptId(pub u64); // Порядковый номер, выда
 pub struct LoginAttempt {
     pub id: LoginAttemptId, // Номер попытки, который нужен для выбора проекта или отмены.
     pub projects: Vec<IamProject>, // Проекты, из которых пользователь может выбрать.
+}
+
+/// Даёт форме и авторизации согласовать отмену до начала записи восстановленной сессии.
+#[derive(Clone, Default)]
+pub struct SessionRecoveryControl(Arc<AtomicU8>); // Общее состояние одной отправки формы.
+
+impl SessionRecoveryControl {
+    const PENDING: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const COMMITTING: u8 = 2;
+
+    /// Отменяет ожидающую операцию. Возвращает `false`, если авторизация уже начала сохранение.
+    pub fn try_cancel(&self) -> bool {
+        self.0.compare_exchange(
+            Self::PENDING,
+            Self::CANCELLED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) != Err(Self::COMMITTING)
+    }
+
+    /// Сообщает форме, что нужно дождаться окончания записи.
+    pub fn is_committing(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::COMMITTING
+    }
+
+    /// Начинает запись, только если форма ещё не отменила эту операцию.
+    pub(super) fn claim_commit(&self) -> Result<(), AuthError> {
+        self.0
+            .compare_exchange(
+                Self::PENDING,
+                Self::COMMITTING,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .map(|_| ())
+            .map_err(|_| AuthError::AttemptUnavailable)
+    }
 }
 
 /// Сервис Workspace, для которого нужен токен доступа.
@@ -184,6 +234,7 @@ pub enum SessionStatus {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionSnapshot {
     pub context: OwnerContext,         // Владелец и проект сессии.
+    pub login: Option<String>, // Логин, сохранённый для подписи аккаунта и повторного входа.
     pub generation: SessionGeneration, // Номер сессии, по которому отсеивается работа от старого входа.
     pub status: SessionStatus,         // Текущее состояние сессии.
     pub token_version: u64, // Версия токена доступа. Меняется при установке нового токена.

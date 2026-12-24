@@ -10,6 +10,7 @@ use futures::future::{BoxFuture, FutureExt, Shared};
 
 use super::{
     AccountState, Auth, AuthError, IamError, IamToken, Service, SessionStatus, StoreError,
+    owner_organization_matches,
 };
 use crate::context::{OwnerContext, SessionGeneration};
 
@@ -35,9 +36,7 @@ impl TimedToken {
     ) -> Result<Self, AuthError> {
         if token.user_id != context.user_id
             || token.project_id.as_deref() != Some(&context.project_id)
-            || token.organization_id.as_ref().is_some_and(|id| {
-                context.organization_id != context.server && id != &context.organization_id
-            })
+            || !owner_organization_matches(context, token.organization_id.as_deref())
         {
             return Err(AuthError::ReauthenticationRequired);
         }

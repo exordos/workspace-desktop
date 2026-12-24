@@ -57,8 +57,9 @@ pub struct TopBarNotificationAction(pub SharedString); // Идентификат
 /// Строка аккаунта, подготовленная оболочкой для отображения.
 pub struct TopBarAccount {
     pub session: AccountSession, // Вход, который выберет оболочка при нажатии.
-    pub label: SharedString,     // Имя аккаунта с состоянием входа, если есть ошибка.
+    pub label: SharedString,     // Логин или резервная подпись аккаунта.
     pub detail: SharedString,    // Сервер и проект.
+    pub status: Option<SharedString>, // Причина недоступности, если вход пока не готов.
     pub selected: bool,          // Этот вход сейчас открыт в окне.
     pub unread: Option<u32>,     // Подтверждённый счётчик, None до первого ответа.
 }
@@ -138,6 +139,7 @@ enum MenuRow {
 /// Самостоятельный компонент верхней панели; меню живёт вместе с окном.
 pub struct TopBar {
     section: TopBarSection,       // Выбранный раздел из состояния окна.
+    recovery_required: bool,      // Выбранный аккаунт просрочен. Доступен выбор аккаунтов.
     mail_preview: bool,           // В галерее почты видны три раздела из макета.
     mail_unread: Option<u64>,     // Подтверждённая сводка почты выбранного входа.
     accounts: Vec<TopBarAccount>, // Последний снимок из оболочки.
@@ -168,6 +170,7 @@ impl TopBar {
     pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
             section: TopBarSection::default(),
+            recovery_required: false,
             mail_preview: false,
             mail_unread: None,
             accounts: Vec::new(),
@@ -264,6 +267,21 @@ impl TopBar {
         cx.notify();
     }
 
+    /// Скрывает кнопки рабочей области до восстановления выбранного аккаунта.
+    pub(in crate::gpui_client) fn set_recovery_required(
+        &mut self,
+        required: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.recovery_required != required {
+            self.recovery_required = required;
+            if required {
+                self.notifications_menu.dismiss();
+            }
+            cx.notify();
+        }
+    }
+
     /// Обновляет снимок уведомлений и не перерисовывает панель без изменений.
     pub fn set_notifications(
         &mut self,
@@ -299,7 +317,7 @@ impl TopBar {
         if self.notifications_focus.is_focused(window)
             || (self.notifications_menu.is_open() && self.menu_focus.contains_focused(window, cx))
         {
-            if self.accounts.iter().any(|account| account.selected) {
+            if !self.recovery_required && self.accounts.iter().any(|account| account.selected) {
                 window.focus(&self.profile_focus);
             } else if !self.accounts.is_empty() {
                 window.focus(&self.trigger_focus);
@@ -633,6 +651,15 @@ impl TopBar {
         self.profile_focus.clone()
     }
 
+    /// Даёт клавиатурному обходу видимую точку входа в шапку.
+    pub(in crate::gpui_client) fn workspace_focus(&self) -> FocusHandle {
+        if self.recovery_required {
+            self.trigger_focus.clone()
+        } else {
+            self.profile_focus()
+        }
+    }
+
     /// Находит подсвеченную строку, включая действие под списком входов.
     fn highlight_index(&self) -> Option<usize> {
         match self.highlight.as_ref()? {
@@ -687,7 +714,14 @@ impl TopBar {
     ) -> Stateful<Div> {
         let session = account.session.clone();
         let target = cx.entity().downgrade();
-        let description = account.label.clone();
+        let label = self
+            .profile_for(account)
+            .map(|profile| profile.display_name.as_str())
+            .unwrap_or(&account.label);
+        let description: SharedString = match &account.status {
+            Some(status) => format!("{label} · {status}").into(),
+            None => label.to_owned().into(),
+        };
         let focus = self
             .quick_focus
             .iter()
@@ -742,7 +776,12 @@ impl TopBar {
     ) -> Stateful<Div> {
         let session = account.session.clone();
         let highlighted = self.highlight.as_ref() == Some(&MenuRow::Account(session.clone()));
-        let description: SharedString = format!("{} · {}", account.label, account.detail).into();
+        let mut description = format!("{} · {}", account.label, account.detail);
+        if let Some(status) = &account.status {
+            description.push_str(" · ");
+            description.push_str(status);
+        }
+        let description: SharedString = description.into();
         div()
             .id(account_element_id("menu", &session))
             .debug_selector(move || format!("workspace-account-menu-row-{index}"))
@@ -797,7 +836,13 @@ impl TopBar {
                         palette,
                         TextRole::Caption,
                         account.detail.clone(),
-                    )),
+                    ))
+                    .children(
+                        account
+                            .status
+                            .clone()
+                            .map(|status| ellipsized_label(palette, TextRole::Caption, status)),
+                    ),
             )
     }
 
@@ -974,6 +1019,14 @@ impl TopBar {
         })
     }
 
+    /// Использует загруженный профиль только для того входа, которому он принадлежит.
+    fn profile_for(&self, account: &TopBarAccount) -> Option<&UserProfile> {
+        self.profile_details
+            .as_ref()
+            .filter(|(session, _)| *session == account.session)
+            .map(|(_, profile)| profile)
+    }
+
     /// Показывает активный аккаунт и открывает его панель профиля.
     fn active_identity(
         &self,
@@ -983,33 +1036,29 @@ impl TopBar {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let profile = self
-            .profile_details
-            .as_ref()
-            .filter(|(session, _)| *session == account.session)
-            .map(|(_, profile)| profile);
+        let profile = self.profile_for(account);
         let name: SharedString = profile
             .map(|profile| profile.display_name.clone().into())
             .unwrap_or_else(|| account.label.clone());
         let language = crate::gpui_client::preferences::Preferences::read(cx).language;
-        let detail: SharedString = profile
-            .map(|profile| {
-                profile
-                    .status_label()
-                    .unwrap_or_else(|| {
-                        match profile.presence {
-                            Some(ProfilePresence::Active) => language.tr("a11y.online"),
-                            Some(ProfilePresence::Idle | ProfilePresence::DoNotDisturb) => {
-                                language.tr("a11y.away")
-                            }
-                            Some(ProfilePresence::Offline) => language.tr("presence.offline"),
-                            None => "",
-                        }
-                        .to_owned()
-                    })
-                    .into()
-            })
-            .unwrap_or_else(|| account.detail.clone());
+        let status: Option<SharedString> = profile.and_then(|profile| {
+            if let Some(label) = profile.status_label() {
+                return Some(label.into());
+            }
+            let key = match profile.presence? {
+                ProfilePresence::Active => "a11y.online",
+                ProfilePresence::Idle => "a11y.away",
+                ProfilePresence::Offline => "presence.offline",
+                ProfilePresence::DoNotDisturb => "presence.doNotDisturb",
+            };
+            Some(language.tr(key).into())
+        });
+        let email = profile.and_then(|profile| profile.email.clone().map(SharedString::from));
+        let description: SharedString = std::iter::once(name.as_ref())
+            .chain(status.iter().chain(email.iter()).map(SharedString::as_ref))
+            .collect::<Vec<_>>()
+            .join(" · ")
+            .into();
         let initials: String = name.chars().next().into_iter().collect();
         let mut avatar = Avatar::from_initials(initials);
         avatar.presence = match profile.and_then(|profile| profile.presence) {
@@ -1023,12 +1072,15 @@ impl TopBar {
             .filter(|(session, _)| *session == account.session)
             .map(|(_, image)| ImageSource::Render(image.clone()));
         let has_image = avatar.image.is_some();
-        let label_width = label_width(palette, TextRole::Label, &name, window).max(label_width(
-            palette,
-            TextRole::Caption,
-            &detail,
-            window,
-        ));
+        let identity_width = status.iter().chain(email.iter()).fold(
+            label_width(palette, TextRole::Label, &name, window),
+            |width, text| width.max(label_width(palette, TextRole::Caption, text, window)),
+        );
+        let height = if status.is_some() && email.is_some() {
+            68.
+        } else {
+            48.
+        };
         let target = cx.weak_entity();
         div()
             .w(side)
@@ -1045,7 +1097,7 @@ impl TopBar {
                 activate(
                     div()
                         .id("workspace-profile-trigger")
-                        .h(px(48.))
+                        .h(px(height))
                         .min_w_0()
                         // С учётом границы фокуса отступ от края до аватара равен 6 px.
                         .p(px(5.))
@@ -1067,10 +1119,17 @@ impl TopBar {
                         .child(
                             div()
                                 .min_w_0()
-                                .w(label_width)
+                                .w(identity_width)
                                 .max_w(px(164.))
                                 .child(ellipsized_label(palette, TextRole::Label, name))
-                                .child(ellipsized_label(palette, TextRole::Caption, detail)),
+                                .children(status.map(|status| {
+                                    ellipsized_label(palette, TextRole::Caption, status)
+                                        .debug_selector(|| "workspace-profile-status".into())
+                                }))
+                                .children(email.map(|email| {
+                                    ellipsized_label(palette, TextRole::Caption, email)
+                                        .debug_selector(|| "workspace-profile-email".into())
+                                })),
                         )
                         .child(Icon::ChevronDown.element(px(16.), palette.text_muted)),
                     Some(&self.profile_focus),
@@ -1079,7 +1138,8 @@ impl TopBar {
                         let _ = target.update(app, |_, cx| cx.emit(TopBarAction::OpenProfile));
                     },
                 )
-                .debug_selector(|| "workspace-profile-trigger".into()),
+                .debug_selector(|| "workspace-profile-trigger".into())
+                .tooltip(move |_, app| tooltip(palette, description.clone(), app)),
             )
     }
 }
@@ -1108,7 +1168,11 @@ impl Render for TopBar {
         } else {
             section_size * count
         };
-        let side = (width - (sections_width + gaps)) / 2.;
+        let side = if self.recovery_required {
+            width
+        } else {
+            (width - (sections_width + gaps)) / 2.
+        };
         let quick = quick_count(self.accounts.len(), side);
         let hidden = self.accounts.len() - quick;
         let quick_width = quick as f32 * (QUICK_SIZE + GAP);
@@ -1178,50 +1242,55 @@ impl Render for TopBar {
                         )
                     }),
             )
-            .child(
-                div()
-                    .id("workspace-top-bar-sections")
-                    .debug_selector(|| "workspace-top-bar-sections".into())
-                    .flex_none()
-                    .flex()
-                    .gap(px(section_gap))
-                    .children(sections.iter().copied().map(|section| {
-                        let size = if self.mail_preview {
-                            (if section == TopBarSection::Mail {
-                                64.
+            .when(!self.recovery_required, |bar| {
+                bar.child(
+                    div()
+                        .id("workspace-top-bar-sections")
+                        .debug_selector(|| "workspace-top-bar-sections".into())
+                        .flex_none()
+                        .flex()
+                        .gap(px(section_gap))
+                        .children(sections.iter().copied().map(|section| {
+                            let size = if self.mail_preview {
+                                (if section == TopBarSection::Mail {
+                                    64.
+                                } else {
+                                    40.
+                                }) * preview_scale
                             } else {
-                                40.
-                            }) * preview_scale
-                        } else {
-                            section_size
-                        };
-                        self.section_button(section, size, palette, cx)
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(side))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .map(|right| {
-                        if let Some(account) = self.accounts.iter().find(|account| account.selected)
-                        {
-                            right.child(self.active_identity(
-                                account,
-                                px(side),
-                                palette,
-                                window,
-                                cx,
-                            ))
-                        } else {
-                            right
-                                .pr(px(END_INSET))
-                                .children(self.notifications_trigger(palette, cx))
-                        }
-                    }),
-            )
+                                section_size
+                            };
+                            self.section_button(section, size, palette, cx)
+                        })),
+                )
+            })
+            .when(!self.recovery_required, |bar| {
+                bar.child(
+                    div()
+                        .w(px(side))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .map(|right| {
+                            if let Some(account) =
+                                self.accounts.iter().find(|account| account.selected)
+                            {
+                                right.child(self.active_identity(
+                                    account,
+                                    px(side),
+                                    palette,
+                                    window,
+                                    cx,
+                                ))
+                            } else {
+                                right
+                                    .pr(px(END_INSET))
+                                    .children(self.notifications_trigger(palette, cx))
+                            }
+                        }),
+                )
+            })
             .when(self.highlight.is_some(), |bar| {
                 // Меню использует координаты окна, включая полосу над шапкой Workspace.
                 let title_bar_height = WindowHeader::height(window, cx).unwrap_or_default();

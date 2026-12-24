@@ -265,6 +265,7 @@ fn account(name: &str, generation: u64) -> AccountSnapshot {
             },
             generation: SessionGeneration(generation),
         },
+        login: None,
         status: SessionStatus::Active,
         unread: Some(1),
     }

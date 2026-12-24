@@ -70,6 +70,7 @@ mod tests {
                 },
                 generation: SessionGeneration(2),
             },
+            login: None,
             status: SessionStatus::Active,
             unread,
         }

@@ -929,6 +929,7 @@ mod tests {
                             owner: owner.clone(),
                             generation: SessionGeneration(1),
                         },
+                        login: None,
                         status: SessionStatus::Active,
                         unread: None,
                     }]));
