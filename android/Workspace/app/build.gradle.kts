@@ -147,6 +147,7 @@ dependencies {
     implementation(composeBom)
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.material3:material3:1.4.0")
+    implementation("io.livekit:livekit-android:2.32.0")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
     implementation("org.rustls:rustls-platform-verifier:${rustlsAndroidVersion.get()}")

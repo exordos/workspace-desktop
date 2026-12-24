@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_calls_title">Calls</string>
+    <string name="chat_call_title">Call</string>
+    <string name="chat_call_open">Check call</string>
+    <string name="chat_calls_list_failed">Couldn\'t load calls. Retry</string>
+    <string name="chat_calls_empty">There are no active calls</string>
+    <string name="chat_call_create">Create call</string>
+    <string name="chat_call_checking">Checking status…</string>
+    <string name="chat_call_active">Call in progress</string>
+    <string name="chat_call_ended">Call ended</string>
+    <string name="chat_call_check_failed">Couldn\'t check call status</string>
+    <string name="chat_call_check_retry">Couldn\'t check. Tap to retry</string>
+    <string name="chat_call_retry">Retry</string>
+    <string name="chat_call_join">Join call</string>
+    <string name="chat_call_connecting">Connecting…</string>
+    <string name="chat_call_connected">You\'re in the call</string>
+    <string name="chat_call_reconnecting">Reconnecting…</string>
+    <string name="chat_call_mic_on">Turn on microphone</string>
+    <string name="chat_call_mic_off">Turn off microphone</string>
+    <string name="chat_call_camera_on">Turn on camera</string>
+    <string name="chat_call_camera_off">Turn off camera</string>
+    <string name="chat_call_leave">Leave call</string>
+    <string name="chat_call_permission_denied">Device permission wasn\'t granted</string>
+    <string name="chat_call_device_failed">Couldn\'t change the camera or microphone state</string>
+    <string name="chat_call_disconnected">Connection lost</string>
+    <string name="chat_call_join_failed">Couldn\'t connect to the call</string>
+    <string name="chat_call_create_failed">Couldn\'t create the call. Check or try again</string>
+    <string name="chat_call_unknown">Call status is unknown. Check it before retrying</string>
+    <string name="chat_call_self">You</string>
+    <string name="chat_call_participant">Participant</string>
+</resources>

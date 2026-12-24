@@ -37,9 +37,10 @@ pub use chat_catalog::{
     ChatFolderEntry, ChatTopicEntry,
 };
 pub use chat_conversation::{
-    ChatConversation, ChatConversationSnapshot, ChatMessageDelivery, ChatMessageEntry,
-    ChatQuoteEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, ChatTextDraft,
-    ChatUploadedAttachment, chat_quick_reactions,
+    AndroidWorkspaceCallMedia, ChatConversation, ChatConversationSnapshot, ChatMessageDelivery,
+    ChatMessageEntry, ChatQuoteEntry, ChatReaction, ChatReactionOption, ChatReactionToggle,
+    ChatTextDraft, ChatUploadedAttachment, WorkspaceCallEntry, WorkspaceCallError,
+    WorkspaceCallSession, WorkspaceCallStatus, chat_quick_reactions,
 };
 pub use chat_creation::{DirectChatPeer, chat_catalog_matches};
 pub use incoming_links::WorkspaceTopicLink;

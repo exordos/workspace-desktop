@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_calls_title">Звонки</string>
+    <string name="chat_call_title">Звонок</string>
+    <string name="chat_call_open">Проверить звонок</string>
+    <string name="chat_calls_list_failed">Не удалось загрузить список звонков. Повторить</string>
+    <string name="chat_calls_empty">Активных звонков пока нет</string>
+    <string name="chat_call_create">Создать звонок</string>
+    <string name="chat_call_checking">Проверяем состояние…</string>
+    <string name="chat_call_active">Звонок идёт</string>
+    <string name="chat_call_ended">Звонок завершён</string>
+    <string name="chat_call_check_failed">Не удалось проверить состояние звонка</string>
+    <string name="chat_call_check_retry">Не удалось проверить. Повторить</string>
+    <string name="chat_call_retry">Повторить</string>
+    <string name="chat_call_join">Войти в звонок</string>
+    <string name="chat_call_connecting">Подключаемся…</string>
+    <string name="chat_call_connected">Вы в звонке</string>
+    <string name="chat_call_reconnecting">Восстанавливаем подключение…</string>
+    <string name="chat_call_mic_on">Включить микрофон</string>
+    <string name="chat_call_mic_off">Выключить микрофон</string>
+    <string name="chat_call_camera_on">Включить камеру</string>
+    <string name="chat_call_camera_off">Выключить камеру</string>
+    <string name="chat_call_leave">Выйти из звонка</string>
+    <string name="chat_call_permission_denied">Доступ к устройству не предоставлен</string>
+    <string name="chat_call_device_failed">Не удалось изменить состояние камеры или микрофона</string>
+    <string name="chat_call_disconnected">Подключение прервано</string>
+    <string name="chat_call_join_failed">Не удалось подключиться к звонку</string>
+    <string name="chat_call_create_failed">Не удалось создать звонок. Повторите проверку или создание</string>
+    <string name="chat_call_unknown">Состояние звонка неизвестно. Проверьте его перед повтором</string>
+    <string name="chat_call_self">Вы</string>
+    <string name="chat_call_participant">Участник</string>
+</resources>

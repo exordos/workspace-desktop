@@ -70,6 +70,7 @@ const TO: &str = "2026-10-15T00:00:00Z";
 
 mod push_lifecycle;
 mod rich_mail;
+mod workspace_calls;
 
 /// Подменяет системное хранилище для проверки Android-адаптера без Keystore на Windows.
 #[derive(Default)]
@@ -295,6 +296,7 @@ type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 #[derive(Default)]
 struct FixtureReviewState {
     push: Option<push_lifecycle::Fixture>, // Локальный договор доставки по отдельному сценарию.
+    calls: Option<workspace_calls::Fixture>, // Локальный договор Calls по отдельному сценарию.
     rich: rich_mail::Fixture,              // Редакция HTML и тип оригинала.
 
     topic_done: AtomicBool, // Фактический признак завершённости тестовой темы.
@@ -370,6 +372,7 @@ async fn serve_sections_with_state(
                 let mut user = String::new();
                 let mut length = 0;
                 let mut multipart = false;
+                let mut if_match = String::new();
                 loop {
                     let mut header = String::new();
                     if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
@@ -386,6 +389,8 @@ async fn serve_sections_with_state(
                             length = value.trim().parse().unwrap();
                         } else if name.eq_ignore_ascii_case("content-type") {
                             multipart = value.trim().starts_with("multipart/form-data");
+                        } else if name.eq_ignore_ascii_case("if-match") {
+                            if_match = value.trim().to_owned();
                         }
                     }
                 }
@@ -413,6 +418,12 @@ async fn serve_sections_with_state(
                 if let Some(delay) = delay {
                     let _ = delay.arrived.send(());
                     let _ = delay.release.await;
+                }
+                if let Some(response) = review.calls.as_ref().and_then(|calls| {
+                    calls.respond(method, path, query, &user, &if_match, &payload)
+                }) {
+                    let _ = stream.get_mut().write_all(response.as_bytes()).await;
+                    return;
                 }
                 let file = |id| format!("/api/workspace/v1/messenger/files/{id}/actions/download");
                 if method == "GET"
@@ -614,6 +625,10 @@ fn fixture_response(
                     row
                 }).collect();
                 json!(messages)
+            } else if review.calls.is_some() && user == A {
+                let mut row = own_message();
+                row["payload"] = json!({"kind":"call","meet_uuid":workspace_calls::MEET});
+                json!([row])
             } else if user == A {
                 json!([own_message(), foreign_message(), attachment_message()])
             } else {

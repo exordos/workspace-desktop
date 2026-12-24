@@ -126,6 +126,8 @@ private fun ChatConversationContent(
     var actionUncertain by remember { mutableStateOf(false) }
     var reactionPicker by remember { mutableStateOf<String?>(null) }
     var peerDetails by rememberSaveable { mutableStateOf(false) }
+    var showCalls by remember(handle) { mutableStateOf(false) }
+    var selectedCall by remember(handle) { mutableStateOf<WorkspaceCallListItem?>(null) }
     val historyViewState = rememberSaveableStateHolder()
     var forwardPicker by remember(handle) { mutableStateOf<String?>(null) }
     val forward = remember(editors, streamId, topicId) { editors.chatForward(streamId, topicId) }
@@ -324,8 +326,8 @@ private fun ChatConversationContent(
             it.id in visibleMessages && it.read == false && it.delivery == CoreDelivery.CONFIRMED
         }.map { it.id }
     }
-    LaunchedEffect(current, resumed, peerDetails, eligible) {
-        if (current != null && resumed && !peerDetails && eligible.isNotEmpty()) {
+    LaunchedEffect(current, resumed, peerDetails, showCalls, eligible) {
+        if (current != null && resumed && !peerDetails && !showCalls && eligible.isNotEmpty()) {
             try {
                 current.markVisibleMessages(eligible)
             } catch (_: SectionWriteException) {
@@ -407,6 +409,7 @@ private fun ChatConversationContent(
             quotes = row.quotes.map { ChatQuoteUi(it.author, it.excerpt) },
             forwards = row.forwards.map { ChatForwardUi(it.author, it.source, it.body) },
             starred = row.starred == true,
+            callId = row.callId,
             timeLabel = row.sentAt?.let {
                 try {
                     formatter.format(Instant.parse(it))
@@ -478,6 +481,42 @@ private fun ChatConversationContent(
         }
     }
 
+    val canOpenCalls = current != null && data?.callsAvailable == true && failure == null && !leaving
+    val dateFormat = remember(locale) {
+        DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
+            .withLocale(locale).withZone(ZoneId.systemDefault())
+    }
+    val callsSource = remember(current, dateFormat) { current?.let { WorkspaceCoreCallsSource(it, dateFormat) } }
+    val callChecks = remember(current) { WorkspaceCallCardChecks() }
+    val visibleCalls = remember(data, visibleMessages) {
+        data?.rows.orEmpty().filter { it.id in visibleMessages }.mapNotNull { it.callId }.distinct()
+    }
+    callChecks.Observe(callsSource, visibleCalls, canOpenCalls && resumed && !showCalls && !peerDetails) {
+        editors.active && current === handle && snapshot?.callsAvailable == true
+    }
+    LaunchedEffect(canOpenCalls) {
+        if (!canOpenCalls) {
+            showCalls = false
+            selectedCall = null
+        }
+    }
+    if (showCalls && canOpenCalls && callsSource != null) {
+        ConnectedWorkspaceCalls(
+            source = callsSource,
+            knownCall = selectedCall,
+            isCurrent = { editors.active && current === handle && snapshot?.callsAvailable == true },
+            editors = editors,
+            creationId = { editors.callCreationId(streamId, topicId) },
+            clearCreation = { editors.confirmCallCreated(streamId, topicId, it) },
+            onBack = {
+                showCalls = false
+                selectedCall = null
+                callChecks.refreshOpenCalls()
+            },
+        )
+        return
+    }
+
     historyViewState.SaveableStateProvider("history") {
         ChatConversationScreen(
             state = ChatConversationState(
@@ -510,6 +549,13 @@ private fun ChatConversationContent(
                 }
             },
             onSend = ::submitComposer,
+            onCalls = if (canOpenCalls) ({ selectedCall = null; showCalls = true }) else null,
+            onCall = if (canOpenCalls) ({ id ->
+                selectedCall = WorkspaceCallListItem(id, messages.firstOrNull { it.callId == id }?.timeLabel)
+                showCalls = true
+            }) else null,
+            callStatuses = if (canOpenCalls) callChecks.statuses else emptyMap(),
+            onCallRetry = if (canOpenCalls) callChecks::retry else null,
             onRetry = { attempt++ },
             onLoadEarlier = current?.takeIf { data?.hasOlder == true && !pagingBusy }?.let { { loadOlder(it) } },
             commandProblem = (commandProblem ?: draft.sendProblem ?: forward.failure)?.let { stringResource(it) },

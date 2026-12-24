@@ -46,6 +46,8 @@ pub(crate) struct ProfileServices {
     pub(crate) mail_attachment_routes: MailAttachmentRoutes, // Отзывает открытые почтовые копии при изменениях.
     pub(crate) media_closed: watch::Sender<bool>,            // Отзывает файлы при закрытии профиля.
     pub(crate) encryption: ProfileProtection, // Подключение устройства или причина недоступности защиты.
+    pub(crate) call_device: Option<uuid::Uuid>, // Та же стабильная идентичность для входа в Calls.
+    pub(crate) call_slot: Arc<Semaphore>,     // Один незавершённый вход или звонок в профиле.
     push: OnceLock<Arc<PushRegistration>>, // Журнал системной доставки при подключённом хранилище.
     runtime: ProfileRuntime,               // Восстановление и фоновое чтение событий.
 }
@@ -94,6 +96,7 @@ impl WorkspaceProfile {
             )
         });
         let runtime = ProfileRuntime::new(runtime, startup, keys)?;
+        let call_device = workspace_core::messenger::encryption::store::device_id(path).ok();
         Ok(Arc::new(Self {
             services: Mutex::new(Some(Arc::new(ProfileServices {
                 auth,
@@ -108,6 +111,8 @@ impl WorkspaceProfile {
                 mail_attachment_routes: MailAttachmentRoutes::default(),
                 media_closed: watch::channel(false).0,
                 encryption,
+                call_device,
+                call_slot: Arc::new(Semaphore::new(1)),
                 push: OnceLock::new(),
                 runtime,
             }))),

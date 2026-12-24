@@ -1,10 +1,15 @@
 //! Передаёт Kotlin историю лички или темы и очередь обычных сообщений Core.
 
+mod calls;
 mod media;
 mod message_actions;
 mod operations;
 mod quotes;
 
+pub use calls::{
+    AndroidWorkspaceCallMedia, WorkspaceCallEntry, WorkspaceCallError, WorkspaceCallSession,
+    WorkspaceCallStatus,
+};
 pub use media::ChatUploadedAttachment;
 pub use message_actions::{
     ChatForwardEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
@@ -52,6 +57,7 @@ pub enum ChatMessageDelivery {
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct ChatMessageEntry {
     pub id: String,                                // Публичный UUID размещения.
+    pub call_id: Option<String>,                   // UUID встречи подтверждённой сервером карточки.
     pub body: Option<String>, // Открытый Markdown. None для защищённого или иного формата.
     pub display_body: Option<String>, // Текст для показа без самостоятельных ссылок на цитаты.
     pub quotes: Vec<ChatQuoteEntry>, // Цитаты в порядке сообщения, без доступа к посторонней истории.
@@ -81,6 +87,7 @@ pub struct ChatConversationSnapshot {
     pub has_older: bool,             // Сервер подтвердил доступность предыдущей страницы.
     pub composer_available: bool,    // Согласовано отправлять обычный текст в текущем назначении.
     pub attachments_available: bool, // История и назначение подтвердили возможность прикрепить обычный файл.
+    pub calls_available: bool, // Обычная нативная тема и идентичность устройства подтверждены.
 }
 
 /// Параметры открытой истории и проверенное назначение редактора.
@@ -362,6 +369,10 @@ impl ChatConversation {
                 );
                 ChatMessageEntry {
                     id: message.id.to_string(),
+                    call_id: match message.body {
+                        workspace_core::storage::MessageBody::Call(id) => Some(id.to_string()),
+                        _ => None,
+                    },
                     body: markdown.map(str::to_owned),
                     display_body,
                     quotes,
@@ -413,6 +424,7 @@ impl ChatConversation {
                         media::project_attachments(display_body, true);
                     ChatMessageEntry {
                         id: entry.snapshot.public_id.to_string(),
+                        call_id: None,
                         body: markdown.map(str::to_owned),
                         display_body,
                         quotes,
@@ -449,6 +461,11 @@ impl ChatConversation {
             has_older: matches!(window.older, HistoryEdge::More(_)),
             composer_available: state.send_target.is_some(),
             attachments_available: state.send_target.is_some() && self.media_access.is_some(),
+            calls_available: services.call_device.is_some()
+                && state
+                    .send_target
+                    .as_ref()
+                    .is_some_and(CurrentPlainSendTarget::supports_reply),
         })
     }
 }

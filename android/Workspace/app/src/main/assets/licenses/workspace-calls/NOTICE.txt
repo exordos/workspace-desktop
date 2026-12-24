@@ -1,0 +1,22 @@
+Workspace Calls includes the following components:
+
+LiveKit Android SDK 2.32.0
+Copyright LiveKit, Inc.
+https://github.com/livekit/client-sdk-android/tree/v2.32.0
+Apache License 2.0. See Apache-2.0.txt.
+
+LiveKit FFI Android 0.13.2
+Copyright LiveKit, Inc.
+https://github.com/livekit/rust-sdks
+Apache License 2.0. See Apache-2.0.txt.
+
+AudioSwitch 039a35aefab7747c557242fa216c9ea11743b604
+https://github.com/davidliu/audioswitch/tree/039a35aefab7747c557242fa216c9ea11743b604
+Apache License 2.0. See Apache-2.0.txt.
+
+WebRTC Android SDK 150.7871.10
+https://github.com/webrtc-sdk/android/tree/v150.7871.10
+The WebRTC library is licensed under the BSD 3-Clause License.
+See WebRTC-BSD-3-Clause.txt and WebRTC-PATENTS.txt.
+The WebRTC SDKs packaging sources use the MIT License.
+See WebRTC-Android-packaging-MIT.txt.

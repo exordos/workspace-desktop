@@ -11,6 +11,7 @@ import com.exordos.workspace.android.chat.ChatDraftSession
 import com.exordos.workspace.android.chat.ChatForwardState
 import com.exordos.workspace.android.mail.MailDraftEditorState
 import com.exordos.workspace.android.mail.MailEditorRoute
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -32,6 +33,8 @@ internal class WorkspaceEditingSession(
     val ownAvatar = WorkspaceOwnAvatarMutation()
     private val chatDrafts = mutableStateMapOf<Pair<String, String?>, ChatDraftSession>()
     private val chatForwards = mutableMapOf<Pair<String, String?>, ChatForwardState>()
+    private val callCreations = mutableMapOf<Pair<String, String?>, String>()
+    private var revokeCall: (() -> Unit)? = null
     var mailRoute by mutableStateOf<MailEditorRoute?>(null)
         private set
     var mailDraft by mutableStateOf<MailDraftEditorState?>(null)
@@ -54,6 +57,24 @@ internal class WorkspaceEditingSession(
 
     fun chatForward(streamId: String, topicId: String?): ChatForwardState =
         chatForwards.getOrPut(streamId to topicId) { ChatForwardState() }
+
+    /** Один UUID для повтора создания звонка в той же истории и показе. */
+    fun callCreationId(streamId: String, topicId: String?): String =
+        callCreations.getOrPut(streamId to topicId) { UUID.randomUUID().toString() }
+
+    fun confirmCallCreated(streamId: String, topicId: String?, id: String) {
+        callCreations.remove(streamId to topicId, id)
+    }
+
+    /** Отзывает звонок сразу при смене аккаунта, до грядущего обновления Compose. */
+    fun trackCall(revoke: () -> Unit) {
+        revokeCall?.invoke()
+        revokeCall = revoke
+    }
+
+    fun untrackCall(revoke: () -> Unit) {
+        if (revokeCall === revoke) revokeCall = null
+    }
 
     fun releaseChatDraft(streamId: String, topicId: String?, draft: ChatDraftSession) {
         val key = streamId to topicId
@@ -101,9 +122,13 @@ internal class WorkspaceEditingSession(
     }
 
     fun close() {
+        val call = revokeCall
+        revokeCall = null
+        call?.invoke()
         scope.cancel()
         chatDrafts.clear()
         chatForwards.clear()
+        callCreations.clear()
         closeMail()
         closeCalendar()
         calendarResult = null

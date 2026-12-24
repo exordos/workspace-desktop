@@ -102,6 +102,7 @@ sealed interface ChatHistoryRow {
         val attachments: List<uniffi.workspace_android.WorkspaceAttachmentInfo> = emptyList(),
         val forwards: List<ChatForwardUi> = emptyList(),
         val starred: Boolean = false,
+        val callId: String? = null,
     ) : ChatHistoryRow {
         override val key: String = "message:$id"
     }
@@ -144,10 +145,14 @@ fun ChatConversationScreen(
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)? = null,
     onCancelAttachmentSave: (() -> Unit)? = null,
     onPeerDetails: (() -> Unit)? = null,
+    onCalls: (() -> Unit)? = null,
+    onCall: ((String) -> Unit)? = null,
+    callStatuses: Map<String, WorkspaceCallStatusUi> = emptyMap(),
+    onCallRetry: ((String) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
-        ChatConversationHeading(state, onBack, onPeerDetails)
+        ChatConversationHeading(state, onBack, onPeerDetails, onCalls)
         if (state.status == ChatCatalogStatus.Failed) {
             TextButton(onClick = onRetry, modifier = Modifier.fillMaxWidth().testTag("chatHistoryRetry")) {
                 Text(stringResource(R.string.chat_history_failed))
@@ -166,7 +171,7 @@ fun ChatConversationScreen(
             } else {
                 ConversationHistory(
                     state.newestFirst, onLoadEarlier, onRetryMessage, onVisibleMessages,
-                    actions, onMessageAction, onReaction, onSaveAttachment,
+                    actions, onMessageAction, onReaction, onSaveAttachment, onCall, callStatuses, onCallRetry,
                 )
             }
         }
@@ -224,6 +229,7 @@ private fun ChatConversationHeading(
     state: ChatConversationState,
     onBack: () -> Unit,
     onPeerDetails: (() -> Unit)?,
+    onCalls: (() -> Unit)?,
 ) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp)
@@ -276,6 +282,7 @@ private fun ChatConversationHeading(
                 modifier = Modifier.testTag("chatOpenPeerDetails").semantics { contentDescription = label },
             ) { Text("⋮", color = WorkspaceSecondary) }
         }
+        if (onCalls != null) WorkspaceCallButton(onCalls)
     }
 }
 
@@ -289,6 +296,9 @@ private fun ConversationHistory(
     onMessageAction: ((String, ChatMessageAction) -> Unit)?,
     onReaction: ((String, String) -> Unit)?,
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
+    onCall: ((String) -> Unit)?,
+    callStatuses: Map<String, WorkspaceCallStatusUi>,
+    onCallRetry: ((String) -> Unit)?,
 ) {
     val listState = rememberLazyListState()
     val currentCallback by rememberUpdatedState(onVisibleMessages)
@@ -319,9 +329,19 @@ private fun ConversationHistory(
                         style = WorkspaceCaption,
                     )
                 }
-                is ChatHistoryRow.Message -> MessageBubble(
-                    row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction, onSaveAttachment,
-                )
+                is ChatHistoryRow.Message -> {
+                    val callId = row.callId
+                    if (callId == null) {
+                        MessageBubble(row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction, onSaveAttachment)
+                    } else {
+                        WorkspaceCallCard(
+                            row.timeLabel,
+                            callStatuses[callId] ?: WorkspaceCallStatusUi.Checking.takeIf { onCall != null },
+                            onCall?.let { open -> { open(callId) } },
+                            onCallRetry?.let { retry -> { retry(callId) } },
+                        )
+                    }
+                }
             }
         }
         if (onLoadEarlier != null) {
