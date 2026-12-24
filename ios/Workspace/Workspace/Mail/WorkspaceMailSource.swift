@@ -66,6 +66,7 @@ struct WorkspaceMailAttachment: Identifiable, Sendable {
     let id: String
     let name: String
     let sizeBytes: UInt64?
+    var available = true
     let download: @Sendable () async throws -> Data
 }
 
@@ -166,7 +167,8 @@ private struct WorkspaceLiveMailReader: Sendable {
                     )
                 },
                 attachments: item.attachments.map { attachment in
-                    WorkspaceMailAttachment(id: attachment.urn, name: attachment.name, sizeBytes: attachment.sizeBytes) {
+                    WorkspaceMailAttachment(id: attachment.urn, name: attachment.name, sizeBytes: attachment.sizeBytes,
+                                            available: attachment.available) {
                         try await mappedMailCall {
                             Data(try await auth.downloadMailAttachment(
                                 owner: owner, generation: generation, message: message, urn: attachment.urn
@@ -338,7 +340,7 @@ private struct WorkspaceLiveMailCompose: Sendable {
 
     /// Читает страницу черновиков с сохранением исходного UUID.
     func drafts(_ mailbox: String, cursor: MobileDraftCursor?) async throws -> WorkspaceDraftPage {
-        let page = try await auth.mailDrafts(owner: owner, generation: generation, mailbox: mailbox, cursor: cursor)
+        let page = try await auth.mailComposeDrafts(owner: owner, generation: generation, mailbox: mailbox, cursor: cursor)
         let next: (@Sendable () async throws -> WorkspaceDraftPage)?
         if let cursor = page.next {
             next = { try await drafts(mailbox, cursor: cursor) }
@@ -346,7 +348,7 @@ private struct WorkspaceLiveMailCompose: Sendable {
             next = nil
         }
         return WorkspaceDraftPage(rows: page.rows.map {
-            WorkspaceSavedDraft(id: $0.id, form: WorkspaceMailForm($0.fields))
+            WorkspaceSavedDraft(id: $0.id, form: WorkspaceMailForm($0.fields.text))
         }, next: next)
     }
 

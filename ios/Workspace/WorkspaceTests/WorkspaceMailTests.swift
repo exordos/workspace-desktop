@@ -48,7 +48,7 @@ final class WorkspaceMailTests: XCTestCase {
         let scope = makeScope()
         let scenarios: [(WorkspaceMailModel.Status, @Sendable () async throws -> MobileMailCatalog)] = [
             (.ready, { Self.catalog() }),
-            (.unconfigured, { MobileMailCatalog(mailboxes: [], folders: []) }),
+            (.unconfigured, { MobileMailCatalog(mailboxes: [], folders: [], initialFolder: nil) }),
             (.denied, { throw WorkspaceMailSourceError.denied }),
         ]
 
@@ -218,6 +218,33 @@ final class WorkspaceMailTests: XCTestCase {
         XCTAssertEqual(model.selected, ["failed"])
     }
 
+    /// Событие во время выбора откладывается и сохраняет число загруженных страниц.
+    func testBackgroundRefreshRetainsLoadedPagesAfterSelection() async throws {
+        let scope = makeScope()
+        var first = makeRow(id: "first")
+        first.change = { _, _ in }
+        let second = makeRow(id: "second")
+        let updated = makeRow(id: "updated")
+        let initialRow = first
+        let scripted = ScriptedMailInbox([
+            .success(.init(rows: [initialRow], next: { .init(rows: [second], next: nil) })),
+            .success(.init(rows: [initialRow], next: { .init(rows: [updated], next: nil) }))
+        ])
+        let model = WorkspaceMailModel(scopeID: scope, source: makeSource(scope) { _, _ in
+            try await scripted.load()
+        })
+        await model.loadInbox(attempt: model.inboxAttempt)
+        model.requestNextPage()
+        let attempt = try XCTUnwrap(model.pageAttempt)
+        await model.loadNextPage(attempt: attempt)
+        model.toggleSelection(first)
+        await model.serverChanged()
+        XCTAssertEqual(model.rows.map(\.id), ["first", "second"])
+        model.finishSelection()
+        await model.applyPendingRefresh()
+        XCTAssertEqual(model.rows.map(\.id), ["first", "updated"])
+    }
+
     private func makeSource(
         _ scope: WorkspaceSignedInScope.ID,
         page: @escaping @Sendable (WorkspaceMailDestination, MobileMailFilter) async throws -> WorkspaceMailPage
@@ -229,7 +256,7 @@ final class WorkspaceMailTests: XCTestCase {
         MobileMailCatalog(mailboxes: [], folders: [
             MobileMailFolder(id: "inbox", mailbox: nil, name: "Inbox", kind: .inbox, unreadCount: 0),
             MobileMailFolder(id: "archive", mailbox: nil, name: "Archive", kind: .archive, unreadCount: 0)
-        ])
+        ], initialFolder: "inbox")
     }
 
     private func makeScope(generation: UInt64 = 1) -> WorkspaceSignedInScope.ID {

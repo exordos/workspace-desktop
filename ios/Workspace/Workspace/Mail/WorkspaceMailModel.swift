@@ -45,6 +45,8 @@ final class WorkspaceMailModel {
     @ObservationIgnored private var loadOperation: UUID?
     @ObservationIgnored private var pageOperation: UUID?
 
+    private var loadedPages = 0
+    private var pendingBackgroundRefresh = false
     private var nextPage: (@Sendable () async throws -> Page)?
     private(set) var inboxAttempt = UUID()
     private(set) var pageAttempt: UUID?
@@ -159,6 +161,7 @@ final class WorkspaceMailModel {
     func loadInbox(attempt: UUID) async {
         guard !Task.isCancelled, attempt == inboxAttempt, status == .loading else { return }
         await load(attempt: attempt, refreshCatalog: catalog == nil, background: false)
+        await applyPendingRefresh()
     }
 
     /// Обновляет текущую папку, не убирая открытую ленту во время запроса.
@@ -166,6 +169,20 @@ final class WorkspaceMailModel {
         guard !busy, !refreshing, status != .loading, status != .denied else { return }
         if background, isSelecting || paging == .loading { return }
         await load(attempt: inboxAttempt, refreshCatalog: true, background: background)
+        await applyPendingRefresh()
+    }
+
+    /// Событие, пришедшее во время выбора или перелистывания, сохраняется до освобождения экрана.
+    func serverChanged() async {
+        pendingBackgroundRefresh = true
+        await applyPendingRefresh()
+    }
+
+    func applyPendingRefresh() async {
+        guard pendingBackgroundRefresh, !isSelecting, paging != .loading, !busy, !refreshing,
+              status != .loading, status != .denied else { return }
+        pendingBackgroundRefresh = false
+        await load(attempt: inboxAttempt, refreshCatalog: true, background: true)
     }
 
     private func load(attempt: UUID, refreshCatalog: Bool, background: Bool) async {
@@ -194,10 +211,7 @@ final class WorkspaceMailModel {
                     resetPage()
                 }
                 if destination == nil {
-                    let folder = latest.folders.first { $0.kind == .inbox && $0.mailbox == nil }
-                        ?? latest.folders.first { $0.kind == .inbox }
-                        ?? latest.folders.first
-                    destination = folder.map { .folder($0.id) }
+                    destination = latest.initialFolder.map { .folder($0) }
                 }
             }
 
@@ -205,11 +219,18 @@ final class WorkspaceMailModel {
                 status = .unconfigured
                 return
             }
-            let page = try await loadPage(destination)
+            let previousPages = max(1, loadedPages)
+            var pages = [try await loadPage(destination)]
+            while pages.count < previousPages, let next = pages.last?.next, accepts(attempt, operation) {
+                pages.append(try await next())
+            }
             guard accepts(attempt, operation) else { return }
-            if background, paging == .loading || isSelecting { return }
+            if background, paging == .loading || isSelecting {
+                pendingBackgroundRefresh = true
+                return
+            }
             resetPage()
-            append(page)
+            pages.forEach(append)
             selected.formIntersection(rows.map(\.id))
             status = .ready
         } catch {
@@ -242,6 +263,7 @@ final class WorkspaceMailModel {
             }
         }
         pageAttempt = nil
+        await applyPendingRefresh()
     }
 
     /// Отправляет подтверждённые ссылки по одной и оставляет неприменённые строки выделенными.
@@ -365,6 +387,7 @@ final class WorkspaceMailModel {
     private func refreshAfterWrite() async {
         guard status != .denied else { return }
         await load(attempt: inboxAttempt, refreshCatalog: true, background: false)
+        await applyPendingRefresh()
     }
 
     private func loadPage(_ destination: WorkspaceMailDestination) async throws -> Page {
@@ -401,6 +424,7 @@ final class WorkspaceMailModel {
             outgoing += value.rows.filter { seen.insert($0.id).inserted }
         }
         nextPage = page.next
+        loadedPages += 1
     }
 
     private func resetPage() {
@@ -409,6 +433,7 @@ final class WorkspaceMailModel {
         outgoing.removeAll()
         paging = .idle
         nextPage = nil
+        loadedPages = 0
         pageAttempt = nil
     }
 

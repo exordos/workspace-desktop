@@ -141,7 +141,7 @@ private actor WorkspaceMailFixtureStore {
             return MobileMailFolder(id: folder.id, mailbox: folder.mailbox, name: folder.name,
                                     kind: folder.kind, unreadCount: count > 0 ? UInt64(count) : folder.unreadCount)
         }
-        return MobileMailCatalog(mailboxes: mailboxes, folders: currentFolders)
+        return MobileMailCatalog(mailboxes: mailboxes, folders: currentFolders, initialFolder: currentFolders.first?.id)
     }
 
     func page(_ destination: WorkspaceMailDestination, _ filter: MobileMailFilter) -> WorkspaceMailPage {
@@ -156,7 +156,8 @@ private actor WorkspaceMailFixtureStore {
             return WorkspaceMailRow(
                 id: sample.id, from: sample.from, mailboxID: sample.mailboxID, folderID: entry.folder,
                 subject: sample.subject, preview: sample.preview, date: sample.date, isRead: entry.read,
-                isStarred: entry.starred, loadDetail: sample.loadDetail,
+                isStarred: entry.starred, message: MobileMailMessageRef(noHandle: .init()),
+                loadDetail: sample.loadDetail,
                 change: { try await self.change(sample.id, $0, $1) },
                 delete: { await self.delete(sample.id) }
             )

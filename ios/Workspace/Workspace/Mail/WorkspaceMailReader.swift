@@ -5,7 +5,9 @@ import WebKit
 /// Загружает выбранное письмо по ссылке из текущего списка.
 struct WorkspaceMailReader: View {
     let row: WorkspaceMailRow
+    let opened: () -> Void
     let reply: (MobileMailReplyMode) -> Void
+    @State private var markedOnOpen = false
     @State private var lifecycle = WorkspaceScreenLifecycle<String, WorkspaceMailDetail>()
     @State private var previewURL: URL?
     @State private var downloadID: String?
@@ -23,6 +25,12 @@ struct WorkspaceMailReader: View {
             }
         }
         .onAppear { lifecycle.start(for: row.id) { try await row.loadDetail() } }
+        .onChange(of: loaded) {
+            if loaded, !markedOnOpen {
+                markedOnOpen = true
+                opened()
+            }
+        }
         .onDisappear {
             lifecycle.stop(for: row.id)
             downloadID = nil
@@ -34,6 +42,11 @@ struct WorkspaceMailReader: View {
         .alert("Couldn’t open attachment", isPresented: $downloadFailed) {
             Button("OK", role: .cancel) {}
         }
+    }
+
+    private var loaded: Bool {
+        if case .ready = lifecycle.phase { return true }
+        return false
     }
 
     private func content(_ detail: WorkspaceMailDetail) -> some View {
@@ -125,14 +138,15 @@ struct WorkspaceMailReader: View {
             HStack(spacing: 10) {
                 Image(systemName: "paperclip")
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: item.name).lineLimit(1)
-                    if let bytes = item.sizeBytes {
+                    if item.available { Text(verbatim: item.name).lineLimit(1) }
+                    else { Text("Attachment unavailable") }
+                    if item.available, let bytes = item.sizeBytes {
                         Text(Int64(clamping: bytes), format: .byteCount(style: .file)).font(.caption)
                     }
                 }
                 Spacer()
                 if downloadID == item.id { ProgressView() }
-                else { Image(systemName: "arrow.down.circle") }
+                else if item.available { Image(systemName: "arrow.down.circle") }
             }
             .font(WorkspaceType.messageBody)
             .padding(10)
@@ -140,7 +154,7 @@ struct WorkspaceMailReader: View {
             .background(WorkspaceColors.Chat.rowFill, in: RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
-        .disabled(downloadID != nil)
+        .disabled(downloadID != nil || !item.available)
     }
 
     private func replyButton(_ title: LocalizedStringKey, icon: String, mode: MobileMailReplyMode) -> some View {

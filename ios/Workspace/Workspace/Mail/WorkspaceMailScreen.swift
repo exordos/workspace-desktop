@@ -67,8 +67,10 @@ private struct WorkspaceMailInboxScreen: View {
         }
         .task(id: tabActive && scene == .active) {
             guard tabActive, scene == .active else { return }
-            await model.refresh(background: true)
             await observeChanges()
+        }
+        .onChange(of: model.isSelecting) {
+            if !model.isSelecting { Task { await model.applyPendingRefresh() } }
         }
         .onChange(of: model.status) {
             if model.status == .denied {
@@ -150,13 +152,17 @@ private struct WorkspaceMailInboxScreen: View {
     #endif
 
     private func observeChanges() async {
-        guard let subscribe = source.subscribe, let subscription = try? subscribe() else { return }
+        guard let subscribe = source.subscribe, let subscription = try? subscribe() else {
+            await model.refresh(background: true)
+            return
+        }
         await withTaskCancellationHandler {
             defer { subscription.close() }
+            await model.serverChanged()
             while !Task.isCancelled {
                 do {
                     guard try await subscription.next() != nil else { return }
-                    await model.refresh(background: true)
+                    await model.serverChanged()
                 } catch {
                     return
                 }
@@ -380,7 +386,9 @@ private struct WorkspaceMailInboxScreen: View {
                 onLeading: { reader = nil }, onCompose: canCompose ? newMessage : nil
             )
             if row.change != nil { actionBar(rows: [row], selection: false) }
-            WorkspaceMailReader(row: row) { mode in
+            WorkspaceMailReader(row: row, opened: {
+                if !row.isRead, row.change != nil { run(.change(.read), on: [row]) }
+            }) { mode in
                 guard let message = row.message else { return }
                 startCompose(.reply(message, mode), mailbox: row.mailboxID ?? model.mailboxID)
             }
@@ -595,6 +603,7 @@ private struct WorkspaceMailRowView: View {
                         .lineLimit(1)
                     Spacer(minLength: 0)
                 }
+                .padding(.trailing, row.change == nil ? 0 : 38)
                 .padding(.bottom, 5)
                 Text(verbatim: workspaceMailSubject(row.subject))
                     .font(WorkspaceType.messageBody)
@@ -627,7 +636,7 @@ private struct WorkspaceMailRowView: View {
                                         title: row.isStarred ? "Remove star" : "Star", action: star)
                     .padding(.trailing, 2)
                     .padding(.top, 2)
-                    .opacity(selecting ? 0 : 1)
+                    .opacity(selecting ? 0.8 : 1)
                     .allowsHitTesting(!selecting)
                     .accessibilityHidden(selecting)
             }

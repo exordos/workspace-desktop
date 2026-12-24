@@ -1,6 +1,12 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Reply": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
+    },
+    "Attachment unavailable": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вложение недоступно" } } }
+    },
     "Mail folders": {
       "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Папки почты"}}}
     },
