@@ -50,6 +50,8 @@ internal fun ConnectedWorkspaceChat(
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
     var historyChannel by rememberSaveable { mutableStateOf<String?>(null) }
     var historyTopic by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailsStreamId by rememberSaveable { mutableStateOf<String?>(null) }
+    var topicCommand by remember(channelId) { mutableStateOf<Pair<ChatTopicRow, ChatTopicMenuAction>?>(null) }
     var directTitle by rememberSaveable { mutableStateOf<String?>(null) }
     var picker by rememberSaveable { mutableStateOf(false) }
     var catalogQuery by rememberSaveable { mutableStateOf("") }
@@ -90,6 +92,15 @@ internal fun ConnectedWorkspaceChat(
     val topicId = historyTopic
     val historyEntry = rows.firstOrNull { it.id == historyId }
     val historyTitle = historyEntry?.title ?: directTitle
+    val detailsEntry = channel?.takeIf { it.id == detailsStreamId }
+    val forwardTargets = remember(rows) {
+        rows.filter { it.forwardTargetAvailable }.flatMap { entry ->
+            if (entry.direct) listOf(ChatForwardTarget(entry.id, null, entry.title, null))
+            else entry.topics.filterNot { it.isDone }.map { topic ->
+                ChatForwardTarget(entry.id, topic.id, topic.title, entry.title)
+            }
+        }
+    }
     val folders = snapshot?.folders
     val currentFolder = folders?.firstOrNull { it.id == (selectedFolder ?: ALL_CHATS_ID) }
     val ordered = remember(rows, currentFolder) {
@@ -118,6 +129,8 @@ internal fun ConnectedWorkspaceChat(
             val stream = rows.firstOrNull { !it.direct && it.id == topicDestination.streamId }
             if (stream != null) {
                 picker = false
+                detailsStreamId = null
+                topicCommand = null
                 directTitle = null
                 channelId = stream.id
                 historyChannel = stream.id
@@ -129,13 +142,14 @@ internal fun ConnectedWorkspaceChat(
         }
     }
 
-    LaunchedEffect(status, historyEntry, historyId, channel, channelId) {
+    LaunchedEffect(status, historyEntry, historyId, channel, channelId, detailsStreamId) {
         if (status == ChatCatalogStatus.Ready) {
             if (historyId != null && historyEntry == null && directTitle == null) {
                 historyChannel = null
                 historyTopic = null
             }
             if (channelId != null && channel == null) channelId = null
+            if (detailsStreamId != null && detailsEntry == null) detailsStreamId = null
         }
     }
 
@@ -197,12 +211,24 @@ internal fun ConnectedWorkspaceChat(
             editors = editors,
             title = historyTitle,
             subtitle = historyEntry?.topics?.firstOrNull { it.id == topicId }?.title,
+            peerAvatar = historyEntry?.takeIf { it.direct }?.let {
+                chatCatalogAvatar(avatarSubscription, it.toUiRow())
+            },
+            forwardTargets = forwardTargets,
             onBack = {
                 lastOpenedTopic = topicId
                 historyChannel = null
                 historyTopic = null
                 directTitle = null
             },
+        )
+        detailsEntry != null -> ConnectedChatDetails(
+            profile = profile,
+            owner = owner,
+            generation = generation,
+            streamId = detailsEntry.id,
+            avatar = chatCatalogAvatar(avatarSubscription, detailsEntry.toUiRow()),
+            onBack = { detailsStreamId = null },
         )
         else -> catalogState.SaveableStateProvider("chat-catalog") {
             ChatCatalogScreen(
@@ -254,6 +280,8 @@ internal fun ConnectedWorkspaceChat(
             topics = drawer,
             onTopicQueryChanged = { topicQuery = it },
             onDismissTopics = { channelId = null },
+            onChannelDetails = { detailsStreamId = channel?.id },
+            onManageTopic = { row, action -> topicCommand = row to action },
             onOpenTopic = {
                 directTitle = null
                 historyChannel = it.channelId
@@ -262,6 +290,13 @@ internal fun ConnectedWorkspaceChat(
             avatarFor = { row -> chatCatalogAvatar(avatarSubscription, row) },
             )
         }
+    }
+    val command = topicCommand
+    if (channel != null && command != null && channel.topics.any { it.id == command.first.id }) {
+        ConnectedChatTopicCommand(
+            profile, owner, generation, channel.id, command.first, command.second,
+            onClose = { topicCommand = null },
+        )
     }
 }
 

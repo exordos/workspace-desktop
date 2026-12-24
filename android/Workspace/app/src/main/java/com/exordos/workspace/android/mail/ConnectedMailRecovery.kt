@@ -2,6 +2,7 @@ package com.exordos.workspace.android.mail
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -9,12 +10,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -40,12 +44,14 @@ import com.exordos.workspace.android.shell.WorkspaceSectionProblem
 import com.exordos.workspace.android.shell.WorkspaceSecondary
 import com.exordos.workspace.android.shell.WorkspaceText
 import com.exordos.workspace.android.shell.messageResource
+import com.exordos.workspace.android.shell.readWorkspaceSection
 import com.exordos.workspace.android.shell.toProblem
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import uniffi.workspace_android.MailDraftMailboxEntry
+import uniffi.workspace_android.MailOutgoingMailboxEntry
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.PendingMailSend
 import uniffi.workspace_android.SavedMailDraftCursor
@@ -54,7 +60,7 @@ import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.SectionReadException
 import uniffi.workspace_android.WorkspaceProfile
 
-internal enum class MailRecoveryRoute { Drafts, Pending }
+internal enum class MailRecoveryRoute { Drafts, Pending, Outgoing }
 
 /** После возврата или перезапуска находит серверные черновики и проверяет неизвестную отправку. */
 @Composable
@@ -72,6 +78,10 @@ internal fun ConnectedMailRecovery(
         return
     }
 
+    if (route == MailRecoveryRoute.Outgoing) {
+        ConnectedMailOutgoing(profile, owner, generation, onBack)
+        return
+    }
     var attempt by remember { mutableIntStateOf(0) }
     val mailboxes by produceState<SectionRead<List<MailDraftMailboxEntry>>>(SectionRead.Loading, attempt) {
         value = SectionRead.Loading
@@ -91,6 +101,96 @@ internal fun ConnectedMailRecovery(
             R.string.mail_saved_drafts, input.problem, onRetry = { attempt++ }, onBack = onBack,
         )
         is SectionRead.Data -> MailSavedDrafts(profile, owner, generation, input.value, onOpenDraft, onBack)
+    }
+}
+
+@Composable
+private fun ConnectedMailOutgoing(
+    profile: WorkspaceProfile,
+    owner: OwnerContext,
+    generation: ULong,
+    onBack: () -> Unit,
+) {
+    var attempt by remember { mutableIntStateOf(0) }
+    val mailboxes by produceState<SectionRead<List<MailOutgoingMailboxEntry>>>(SectionRead.Loading, attempt) {
+        value = SectionRead.Loading
+        value = readWorkspaceSection {
+            profile.loadMailOutgoingMailboxes(owner, generation)
+        }
+    }
+    when (val input = mailboxes) {
+        SectionRead.Loading -> WorkspaceSectionLoading(onBack)
+        is SectionRead.Failed -> WorkspaceSectionProblem(
+            R.string.mail_outgoing, input.problem, onRetry = { attempt++ }, onBack = onBack,
+        )
+        is SectionRead.Data -> MailOutgoing(profile, owner, generation, input.value, onBack)
+    }
+}
+
+@Composable
+private fun MailOutgoing(
+    profile: WorkspaceProfile,
+    owner: OwnerContext,
+    generation: ULong,
+    mailboxes: List<MailOutgoingMailboxEntry>,
+    onBack: () -> Unit,
+) {
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    val mailbox = mailboxes.firstOrNull { it.mailboxId == selected } ?: mailboxes.firstOrNull()
+    if (mailbox == null) {
+        RecoveryScaffold(R.string.mail_outgoing, onBack) {
+            Text(stringResource(R.string.mail_outgoing_no_mailboxes), color = WorkspaceSecondary)
+        }
+        return
+    }
+
+    BackHandler(onBack = onBack)
+    key(mailbox.mailboxId) {
+        ConnectedMailFolder(
+            profile, owner, generation, mailbox.mailboxId,
+            onOpenFolders = onBack,
+            onOpen = null,
+            onCompose = null,
+            title = R.string.mail_outgoing,
+            emptyLabel = R.string.mail_outgoing_empty,
+            navigationLabel = R.string.mail_back,
+            showUnreadFilter = false,
+            headerContent = {
+                OutgoingMailboxChooser(mailboxes, mailbox) { selected = it }
+            },
+            load = { profile.loadMailOutgoing(owner, generation, mailbox.mailboxId, it) },
+        )
+    }
+}
+
+@Composable
+internal fun OutgoingMailboxChooser(
+    mailboxes: List<MailOutgoingMailboxEntry>,
+    selected: MailOutgoingMailboxEntry,
+    onSelect: (String) -> Unit,
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val current = selected.address ?: stringResource(
+        R.string.mail_outgoing_mailbox_number, mailboxes.indexOf(selected) + 1,
+    )
+    Box(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        if (mailboxes.size == 1) {
+            Text(current, color = WorkspaceSecondary, style = WorkspaceBody)
+        } else {
+            TextButton(onClick = { expanded = true }, modifier = Modifier.testTag("mailOutgoingMailbox")) {
+                Text(current)
+            }
+            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                mailboxes.forEachIndexed { index, mailbox ->
+                    DropdownMenuItem(
+                        text = { Text(mailbox.address ?: stringResource(R.string.mail_outgoing_mailbox_number, index + 1)) },
+                        enabled = mailbox.mailboxId != selected.mailboxId,
+                        onClick = { expanded = false; onSelect(mailbox.mailboxId) },
+                        modifier = Modifier.testTag("mailOutgoingMailbox-${mailbox.mailboxId}"),
+                    )
+                }
+            }
+        }
     }
 }
 

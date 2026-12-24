@@ -93,6 +93,12 @@ pub struct TopicMetadata {
 }
 
 impl Chat {
+    /// Показывает, что в снимке есть обычный разговор с возможным назначением пересылки.
+    pub fn can_offer_forward_target(&self) -> bool {
+        self.metadata.native_markdown
+            && (self.direct || self.topics.iter().any(|topic| !topic.metadata.is_done))
+    }
+
     /// Группирует открытые, приглушённые и завершённые темы по активности для списка тем.
     pub fn topics_in_sidebar_order(&self, unread_first: bool) -> Vec<&Topic> {
         let parent_muted = self.metadata.notification_mode.as_deref() == Some("muted");

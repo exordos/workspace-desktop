@@ -19,6 +19,10 @@ pub enum DetailsError {
     Unsupported, // Адрес ведёт в тип разговора вне этого среза.
     #[error("conversation action denied")]
     ActionDenied, // У сессии нет права выполнить действие.
+    #[error("the server did not confirm the requested sidebar change")]
+    UnknownWrite, // Команда могла примениться, перед повтором нужно перечитать состояние.
+    #[error("the avatar format or size is unsupported")]
+    InvalidAvatar, // Размер или фактический формат файла не подходит для аватара.
     #[error(transparent)]
     Source(#[from] SourceError), // Ошибка запроса или несовпадение данных.
 }

@@ -332,6 +332,40 @@ impl RestClient {
             current.user_uuid.as_deref(),
         )?;
         let path = format!("{TOPICS_PATH}/{topic_id}");
+        if let SidebarTopicAction::SetDone(done) = action {
+            let current = current.is_done.ok_or(DetailsError::Unsupported)?;
+            if current == done {
+                return Ok(());
+            }
+            let result = self
+                .sidebar_mutation::<()>(
+                    owner,
+                    token,
+                    Method::POST,
+                    &format!("{path}/actions/toggle_done/invoke"),
+                    None,
+                )
+                .await;
+            if !matches!(
+                result,
+                Ok(())
+                    | Err(DetailsError::Source(
+                        SourceError::Temporary | SourceError::InvalidResponse
+                    ))
+            ) {
+                return result;
+            }
+            // Даже после обрыва ответа читаем состояние. Повторный toggle мог бы отменить запись.
+            return match self.topic_access(owner, token, stream_id, topic_id).await {
+                Ok(confirmed) if confirmed.is_done == Some(done) => check_explicit_owner(
+                    owner,
+                    confirmed.project_id.as_deref(),
+                    confirmed.user_uuid.as_deref(),
+                )
+                .map_err(|_| DetailsError::UnknownWrite),
+                _ => Err(DetailsError::UnknownWrite),
+            };
+        }
         let (method, path, body) = match action {
             SidebarTopicAction::SetNotifications(mode) => {
                 if current.notification_mode == mode {
@@ -356,6 +390,7 @@ impl RestClient {
                 }
                 (Method::PUT, path, Some(serde_json::json!({ "name": name })))
             }
+            SidebarTopicAction::SetDone(_) => unreachable!("handled above"),
             SidebarTopicAction::ToggleDone => (
                 Method::POST,
                 format!("{path}/actions/toggle_done/invoke"),

@@ -184,6 +184,35 @@ impl MailClient {
         id: Uuid,
         action: MessageAction,
     ) -> Result<MessageDetails, MailError> {
+        self.change_message_in_scope(owner, generation, id, None, action)
+            .await
+    }
+
+    /// Применяет действие только к письму, которое ещё находится в исходной папке экрана.
+    pub async fn change_message_from_folder(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        folder: Uuid,
+        action: MessageAction,
+    ) -> Result<MessageDetails, MailError> {
+        if folder.is_nil() {
+            return Err(MailError::Validation);
+        }
+        self.change_message_in_scope(owner, generation, id, Some(folder), action)
+            .await
+    }
+
+    /// Проверяет письмо под общим резервом записи и проводит одну команду.
+    async fn change_message_in_scope(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        origin: Option<Uuid>,
+        action: MessageAction,
+    ) -> Result<MessageDetails, MailError> {
         if id.is_nil()
             || matches!(action, MessageAction::Move(folder) | MessageAction::Trash(folder) | MessageAction::Restore(folder) if folder.is_nil())
         {
@@ -192,6 +221,9 @@ impl MailClient {
         let _guard = self.pending_writes.message(owner, generation, id)?;
         // Повтор всегда начинается с чтения. Предыдущая попытка могла уже примениться.
         let existing = self.get_message(owner, generation, id).await?;
+        if origin.is_some_and(|folder| folder != existing.summary.folder_id) {
+            return Err(MailError::Conflict);
+        }
         let trash = match action {
             MessageAction::Trash(source) => Some((source, true)),
             MessageAction::Restore(source) => Some((source, false)),

@@ -4,9 +4,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.exordos.workspace.android.auth.WorkspaceOwnAvatarMutation
 import com.exordos.workspace.android.calendar.CalendarEditorRoute
 import com.exordos.workspace.android.calendar.CalendarEditorState
 import com.exordos.workspace.android.chat.ChatDraftSession
+import com.exordos.workspace.android.chat.ChatForwardState
 import com.exordos.workspace.android.mail.MailDraftEditorState
 import com.exordos.workspace.android.mail.MailEditorRoute
 import java.util.concurrent.atomic.AtomicLong
@@ -27,7 +29,9 @@ internal class WorkspaceEditingSession(
     val presentationKey = presentations.incrementAndGet()
     private val job = SupervisorJob()
     val scope = CoroutineScope(job + Dispatchers.Main.immediate)
+    val ownAvatar = WorkspaceOwnAvatarMutation()
     private val chatDrafts = mutableStateMapOf<Pair<String, String?>, ChatDraftSession>()
+    private val chatForwards = mutableMapOf<Pair<String, String?>, ChatForwardState>()
     var mailRoute by mutableStateOf<MailEditorRoute?>(null)
         private set
     var mailDraft by mutableStateOf<MailDraftEditorState?>(null)
@@ -47,6 +51,9 @@ internal class WorkspaceEditingSession(
 
     fun chatDraft(streamId: String, topicId: String?): ChatDraftSession =
         chatDrafts.getOrPut(streamId to topicId) { ChatDraftSession() }
+
+    fun chatForward(streamId: String, topicId: String?): ChatForwardState =
+        chatForwards.getOrPut(streamId to topicId) { ChatForwardState() }
 
     fun releaseChatDraft(streamId: String, topicId: String?, draft: ChatDraftSession) {
         val key = streamId to topicId
@@ -96,6 +103,7 @@ internal class WorkspaceEditingSession(
     fun close() {
         scope.cancel()
         chatDrafts.clear()
+        chatForwards.clear()
         closeMail()
         closeCalendar()
         calendarResult = null

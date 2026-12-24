@@ -79,14 +79,18 @@ pub(super) fn initialize(connection: &Connection) -> Result<(), StorageError> {
 }
 
 impl Storage {
-    /// Захватывает версии перед запросом изменения фото.
-    pub(crate) fn avatar_fence(
+    /// Запрашивает новую серверную сверку, сохраняя известные байты для временного сбоя чтения.
+    pub(crate) fn require_avatar_check(
         &self,
         owner: &OwnerContext,
         user_id: Uuid,
     ) -> Result<AvatarFence, StorageError> {
-        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
-        read_fence(&connection, owner, user_id)
+        let mut connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        apply(&transaction, owner, AvatarEvent::Reconcile { user_id })?;
+        let fence = read_fence(&transaction, owner, user_id)?;
+        transaction.commit()?;
+        Ok(fence)
     }
 
     /// Применяет подтверждение правки, если событие из журнала его ещё не обогнало.

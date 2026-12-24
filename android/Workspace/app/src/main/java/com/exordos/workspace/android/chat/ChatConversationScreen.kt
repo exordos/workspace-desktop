@@ -66,6 +66,9 @@ enum class ChatMessageDelivery { Sending, Confirmed, Failed, Uncertain }
 enum class ChatMessageAction(@param:StringRes val label: Int) {
     Reply(R.string.chat_message_reply),
     React(R.string.chat_message_react),
+    Forward(R.string.chat_message_forward),
+    Star(R.string.chat_message_star),
+    Unstar(R.string.chat_message_unstar),
     Edit(R.string.chat_message_edit),
     Delete(R.string.chat_message_delete),
 }
@@ -73,6 +76,8 @@ enum class ChatMessageAction(@param:StringRes val label: Int) {
 data class ChatReactionUi(val emoji: String, val glyph: String, val count: UInt, val own: Boolean)
 
 data class ChatQuoteUi(val author: String?, val excerpt: String?)
+
+data class ChatForwardUi(val author: String?, val source: String?, val body: String?)
 
 data class ChatComposeContext(val action: ChatMessageAction, val preview: String)
 
@@ -93,6 +98,8 @@ sealed interface ChatHistoryRow {
         val reactions: List<ChatReactionUi> = emptyList(),
         val quotes: List<ChatQuoteUi> = emptyList(),
         val attachments: List<uniffi.workspace_android.WorkspaceAttachmentInfo> = emptyList(),
+        val forwards: List<ChatForwardUi> = emptyList(),
+        val starred: Boolean = false,
     ) : ChatHistoryRow {
         override val key: String = "message:$id"
     }
@@ -121,6 +128,7 @@ fun ChatConversationScreen(
     onRetryMessage: ((String) -> Unit)? = null,
     onVisibleMessages: (Set<String>) -> Unit = {},
     commandProblem: String? = null,
+    commandNotice: String? = null,
     actions: Map<String, Set<ChatMessageAction>> = emptyMap(),
     onMessageAction: ((String, ChatMessageAction) -> Unit)? = null,
     composerContext: ChatComposeContext? = null,
@@ -131,6 +139,7 @@ fun ChatConversationScreen(
     onRemoveAttachment: ((String) -> Unit)? = null,
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)? = null,
     onCancelAttachmentSave: (() -> Unit)? = null,
+    onPeerDetails: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
@@ -138,7 +147,19 @@ fun ChatConversationScreen(
             Modifier.fillMaxWidth().clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
                 .background(WorkspaceSurface),
         ) {
-            WorkspaceSectionHeader(state.title, leading = { ChatBackButton(onBack) })
+            WorkspaceSectionHeader(
+                state.title,
+                leading = { ChatBackButton(onBack) },
+                trailing = onPeerDetails?.let { open ->
+                    {
+                        val label = stringResource(R.string.chat_details_peer)
+                        IconButton(
+                            onClick = open,
+                            modifier = Modifier.testTag("chatOpenPeerDetails").semantics { contentDescription = label },
+                        ) { Text("⋮", color = WorkspaceSecondary) }
+                    }
+                },
+            )
             state.subtitle?.let {
                 Text(
                     it,
@@ -169,6 +190,12 @@ fun ChatConversationScreen(
                     actions, onMessageAction, onReaction, onSaveAttachment,
                 )
             }
+        }
+        commandNotice?.let {
+            Text(
+                it, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                color = WorkspaceSecondary, style = WorkspaceCaption,
+            )
         }
         commandProblem?.let {
             Text(
@@ -287,6 +314,7 @@ private fun MessageBubble(
     var menu by remember(message.id) { mutableStateOf(false) }
     var confirmDelete by remember(message.id) { mutableStateOf(false) }
     val showActions = actions.isNotEmpty() && onMessageAction != null
+    val starredLabel = stringResource(R.string.chat_message_starred)
     Box(
         Modifier.fillMaxWidth(),
         contentAlignment = if (message.own) Alignment.CenterEnd else Alignment.CenterStart,
@@ -317,6 +345,22 @@ private fun MessageBubble(
                     quote.excerpt?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption, maxLines = 2) }
                 }
             }
+            for (forward in message.forwards) {
+                Column(
+                    Modifier.padding(bottom = 4.dp).testTag("chatForward-${message.id}")
+                        .background(WorkspaceBackground, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(stringResource(R.string.chat_forward_card), color = WorkspaceAccent, style = WorkspaceLabel)
+                    forward.author?.let { Text(it, color = WorkspaceText, style = WorkspaceLabel) }
+                    forward.source?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
+                    Text(
+                        forward.body ?: stringResource(R.string.chat_forward_unavailable),
+                        color = WorkspaceText,
+                        style = WorkspaceBody,
+                    )
+                }
+            }
             val saveAttachment = when (message.delivery) {
                 null, ChatMessageDelivery.Confirmed -> onSaveAttachment
                 else -> null
@@ -330,6 +374,11 @@ private fun MessageBubble(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                if (message.starred) Text(
+                    "★",
+                    modifier = Modifier.semantics { contentDescription = starredLabel },
+                    color = WorkspaceAccent,
+                )
                 message.timeLabel?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
                 val delivery = when (message.delivery) {
                     ChatMessageDelivery.Sending -> R.string.chat_message_sending

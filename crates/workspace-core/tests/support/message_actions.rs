@@ -396,10 +396,10 @@ async fn personal_topic_read_checks_placement_without_peer_profile() {
     ])
     .await;
     let (fixture, owner, generation, source) = open(&server, USER);
-    let sync = Sync::new(
+    let sync = Arc::new(Sync::new(
         fixture.auth.clone(),
         Arc::new(Storage::in_memory().unwrap()),
-    );
+    ));
     let read = || {
         source.update_sidebar_topic(
             &sync,

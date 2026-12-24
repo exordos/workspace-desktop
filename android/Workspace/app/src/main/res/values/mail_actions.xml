@@ -1,0 +1,21 @@
+<resources>
+    <string name="mail_actions">Message actions</string>
+    <string name="mail_selected">Selected message</string>
+    <string name="mail_clear_selection">Clear selection</string>
+    <string name="mail_mark_read">Mark as read</string>
+    <string name="mail_mark_unread">Mark as unread</string>
+    <string name="mail_add_star">Add star</string>
+    <string name="mail_remove_star">Remove star</string>
+    <string name="mail_move">Move to folder</string>
+    <string name="mail_move_failed">Couldn’t load folders.</string>
+    <string name="mail_move_empty">No folders available.</string>
+    <string name="mail_trash">Move to Trash</string>
+    <string name="mail_restore">Restore</string>
+    <string name="mail_trash_prompt">Move «%1$s» to Trash?</string>
+    <string name="mail_restore_prompt">Restore «%1$s» from Trash?</string>
+    <string name="mail_action_cancel">Cancel</string>
+    <string name="mail_outgoing">Outgoing</string>
+    <string name="mail_outgoing_mailbox_number">Mailbox %1$d</string>
+    <string name="mail_outgoing_no_mailboxes">No connected mailboxes.</string>
+    <string name="mail_outgoing_empty">No messages waiting to be sent.</string>
+</resources>

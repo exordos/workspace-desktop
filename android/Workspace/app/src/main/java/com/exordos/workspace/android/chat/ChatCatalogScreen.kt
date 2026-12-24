@@ -122,6 +122,8 @@ fun ChatCatalogScreen(
     onDismissTopics: () -> Unit = {},
     onOpenTopic: (ChatCatalogTarget.Topic) -> Unit = {},
     avatarFor: (@Composable (ChatCatalogRow) -> ImageBitmap?)? = null,
+    onChannelDetails: (() -> Unit)? = null,
+    onManageTopic: ((ChatTopicRow, ChatTopicMenuAction) -> Unit)? = null,
 ) {
     BackHandler(enabled = topics != null, onBack = onDismissTopics)
     Column(modifier.fillMaxSize().testTag("chatCatalog")) {
@@ -130,6 +132,7 @@ fun ChatCatalogScreen(
             summary = topics?.summary,
             onBack = onDismissTopics.takeIf { topics != null },
             onCreate = onCreate,
+            onDetails = onChannelDetails.takeIf { topics != null },
         )
         val searchChanged = if (topics == null) onQueryChanged else onTopicQueryChanged
         if (searchChanged != null) {
@@ -191,7 +194,7 @@ fun ChatCatalogScreen(
                     }
                 }
             }
-            ChatTopicDrawer(topics, railWidth, onDismissTopics, onOpenTopic, onRetry)
+            ChatTopicDrawer(topics, railWidth, onDismissTopics, onOpenTopic, onRetry, onManageTopic)
         }
     }
 }
@@ -203,6 +206,7 @@ private fun ChatCatalogHeader(
     summary: String?,
     onBack: (() -> Unit)?,
     onCreate: (() -> Unit)?,
+    onDetails: (() -> Unit)?,
 ) {
     val density = LocalDensity.current
     val titleStyle = with(density) {
@@ -247,7 +251,13 @@ private fun ChatCatalogHeader(
             }
         }
         if (onBack != null) Box(Modifier.align(Alignment.CenterStart)) { ChatBackButton(onBack) }
-        if (onCreate != null) {
+        if (onDetails != null) {
+            val label = stringResource(R.string.chat_details_title)
+            IconButton(onClick = onDetails, modifier = Modifier.align(Alignment.CenterEnd)
+                .testTag("chatOpenDetails").semantics { contentDescription = label }) {
+                Text("⋮", color = WorkspaceSecondary, fontSize = 24.sp)
+            }
+        } else if (onCreate != null) {
             IconButton(onClick = onCreate, modifier = Modifier.align(Alignment.CenterEnd).testTag("chatCatalogCreate")) {
                 Image(
                     painterResource(R.drawable.workspace_compose),

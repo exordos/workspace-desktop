@@ -1,12 +1,16 @@
 //! Передаёт Kotlin имя, контакты, присутствие и статус текущего входа.
 
+use std::time::Duration;
+
 use uuid::Uuid;
 use workspace_core::{
     context::SessionGeneration,
-    directory::{ProfilePresence, UserProfile},
+    directory::{AvatarState, AvatarStore, ProfilePresence, UserProfile},
     messenger::{
         details::DetailsError,
-        own_profile::{OwnProfileUpdate, PersonalEdit, PersonalIdentity, StatusEdit},
+        own_profile::{
+            OwnProfileUpdate, PersonalEdit, PersonalIdentity, StatusEdit, own_avatar_format,
+        },
     },
     runtime::SourceError,
 };
@@ -24,6 +28,18 @@ pub enum OwnProfilePresence {
     Idle,         // Пользователь отошёл.
     Offline,      // Пользователь не в сети.
     DoNotDisturb, // Включено «Не беспокоить».
+}
+
+impl From<ProfilePresence> for OwnProfilePresence {
+    /// Использует одинаковые значения присутствия в своём профиле и карточке собеседника.
+    fn from(presence: ProfilePresence) -> Self {
+        match presence {
+            ProfilePresence::Active => Self::Active,
+            ProfilePresence::Idle => Self::Idle,
+            ProfilePresence::Offline => Self::Offline,
+            ProfilePresence::DoNotDisturb => Self::DoNotDisturb,
+        }
+    }
 }
 
 /// Данные текущего входа для профиля и переключателя организаций.
@@ -47,8 +63,94 @@ pub struct OwnIdentity {
     pub description: Option<String>, // Текст «О себе».
 }
 
+/// Проверяет фактический формат и допустимый размер фото до показа подтверждения.
+#[uniffi::export]
+pub fn validate_own_avatar_photo(photo: Vec<u8>) -> Result<(), SectionWriteError> {
+    own_avatar_format(&photo)
+        .map(|_| ())
+        .ok_or(SectionWriteError::InvalidInput)
+}
+
 #[uniffi::export(async_runtime = "tokio")]
 impl WorkspaceProfile {
+    /// Читает проверенное изображение из общего кэша текущего пользователя.
+    pub async fn load_own_avatar(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Option<Vec<u8>>, SectionReadError> {
+        self.read_own_avatar(owner, generation, false).await
+    }
+
+    /// Подтверждает актуальное фото принудительным GET без повторной записи.
+    pub async fn refresh_own_avatar(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Option<Vec<u8>>, SectionReadError> {
+        self.read_own_avatar(owner, generation, true).await
+    }
+}
+
+impl WorkspaceProfile {
+    /// Читает изображение того же владельца через общий кэш или строгую серверную сверку.
+    async fn read_own_avatar(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        reconcile: bool,
+    ) -> Result<Option<Vec<u8>>, SectionReadError> {
+        let services = self.services()?;
+        let user = Uuid::parse_str(&owner.user_id)
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or(SectionReadError::StaleSession)?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
+        let store = AvatarStore::new(services.sync.clone(), services.source.clone());
+        let state = tokio::time::timeout(Duration::from_secs(30), async {
+            if reconcile {
+                store.reconcile(&owner, generation, user).await
+            } else {
+                store.load_refreshed(&owner, generation, user).await
+            }
+        })
+        .await
+        .map_err(|_| SectionReadError::Unavailable)??;
+        self.services()?;
+        services
+            .auth
+            .with_confirmed_generation(&owner, generation, || match state {
+                AvatarState::Ready(image) => Ok(Some(image.bytes.clone())),
+                AvatarState::Missing => Ok(None),
+                AvatarState::SessionEnded => Err(SectionReadError::StaleSession),
+                AvatarState::Failed | AvatarState::Loading => Err(SectionReadError::Unavailable),
+            })?
+    }
+}
+
+#[uniffi::export(async_runtime = "tokio")]
+impl WorkspaceProfile {
+    /// Устанавливает выбранное фото владельца или возвращает системный аватар при None.
+    pub async fn update_own_avatar(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        photo: Option<Vec<u8>>,
+    ) -> Result<OwnProfileDetails, SectionWriteError> {
+        let services = self.services()?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
+        let result = services
+            .source
+            .edit_own_avatar(&services.sync, &owner, generation, photo)
+            .await?;
+        self.services()?;
+        Ok(services
+            .auth
+            .with_confirmed_generation(&owner, generation, || result.into())?)
+    }
+
     /// Читает данные профиля через общий справочник с дополнением из IAM.
     pub async fn load_own_profile(
         &self,
@@ -220,12 +322,7 @@ impl From<UserProfile> for OwnProfileDetails {
             email: profile.email,
             status_text: profile.status_text,
             status_emoji: profile.status_emoji,
-            presence: profile.presence.map(|presence| match presence {
-                ProfilePresence::Active => OwnProfilePresence::Active,
-                ProfilePresence::Idle => OwnProfilePresence::Idle,
-                ProfilePresence::Offline => OwnProfilePresence::Offline,
-                ProfilePresence::DoNotDisturb => OwnProfilePresence::DoNotDisturb,
-            }),
+            presence: profile.presence.map(Into::into),
         }
     }
 }
@@ -249,6 +346,10 @@ impl From<DetailsError> for SectionReadError {
 impl From<DetailsError> for SectionWriteError {
     /// Передаёт отказ или временную ошибку источника без данных сетевого ответа.
     fn from(error: DetailsError) -> Self {
-        SectionReadError::from(error).into()
+        match error {
+            DetailsError::InvalidAvatar => Self::InvalidInput,
+            DetailsError::UnknownWrite => Self::UnknownOutcome,
+            other => SectionReadError::from(other).into(),
+        }
     }
 }

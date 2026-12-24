@@ -1,5 +1,7 @@
 //! Передаёт Kotlin общий каталог чатов, привязанный к подтверждённому входу.
 
+pub(crate) mod details;
+
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -47,11 +49,12 @@ pub struct ChatCatalogEntry {
     pub id: String,                        // UUID разговора.
     pub title: String,                     // Название из общего каталога.
     pub direct: bool,                      // Признак личного разговора.
-    pub unread_count: Option<u64>,         // Серверное число непрочитанных, если опубликовано.
-    pub color: Option<u32>,                // RGB канала, если сервер передал допустимое значение.
+    pub forward_target_available: bool, // Core подтвердил обычный разговор для выбора назначения.
+    pub unread_count: Option<u64>,      // Серверное число непрочитанных, если опубликовано.
+    pub color: Option<u32>,             // RGB канала, если сервер передал допустимое значение.
     pub notification_mode: Option<String>, // Подтверждённый режим уведомлений канала.
-    pub avatar_revision: Option<String>,   // Метка точного фото, доступного в снимке этой подписки.
-    pub topics: Vec<ChatTopicEntry>,       // Темы канала из того же снимка.
+    pub avatar_revision: Option<String>, // Метка точного фото, доступного в снимке этой подписки.
+    pub topics: Vec<ChatTopicEntry>,    // Темы канала из того же снимка.
 }
 
 /// Подтверждённая папка разговоров текущего входа.
@@ -315,6 +318,7 @@ fn chat_row(chat: &Chat, owner_id: &str) -> ChatCatalogEntry {
         id: chat.id.to_string(),
         title: chat.name.clone(),
         direct: chat.direct,
+        forward_target_available: chat.can_offer_forward_target(),
         unread_count: chat.metadata.unread_count,
         color: chat.metadata.color.filter(|color| *color <= 0xFF_FF_FF),
         notification_mode: chat

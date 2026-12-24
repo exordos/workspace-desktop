@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_details_title">Сведения о канале</string>
+    <string name="chat_details_peer">Профиль собеседника</string>
+    <string name="chat_details_peer_email">Электронная почта</string>
+    <string name="chat_details_description">Описание</string>
+    <string name="chat_details_member_self">%1$s (вы)</string>
+    <string name="chat_details_member_unknown">Участник без имени</string>
+    <string name="chat_details_members">Участники</string>
+    <string name="chat_details_notifications">Уведомления</string>
+    <string name="chat_details_notifications_all">Все сообщения</string>
+    <string name="chat_details_notifications_mentions">Только упоминания</string>
+    <string name="chat_details_notifications_muted">Без звука</string>
+    <string name="chat_details_role_admin">Администратор</string>
+    <string name="chat_details_role_guest">Гость</string>
+    <string name="chat_details_role_member">Участник</string>
+    <string name="chat_details_role_moderator">Модератор</string>
+    <string name="chat_details_role_owner">Владелец</string>
+    <string name="chat_topic_actions">Действия с темой</string>
+    <string name="chat_topic_close">Закрыть</string>
+    <string name="chat_topic_complete">Завершить тему</string>
+    <string name="chat_topic_mark_read">Отметить прочитанной</string>
+    <string name="chat_topic_name">Название темы</string>
+    <string name="chat_topic_notifications">Уведомления темы</string>
+    <string name="chat_topic_rename">Переименовать тему</string>
+    <string name="chat_topic_restore">Открыть тему снова</string>
+    <string name="chat_topic_save">Сохранить</string>
+    <string name="chat_topic_saving">Сохранение изменений…</string>
+    <string name="chat_message_forward">Переслать</string>
+    <string name="chat_message_star">Пометить как важное</string>
+    <string name="chat_message_unstar">Снять отметку важности</string>
+    <string name="chat_message_starred">Важное сообщение</string>
+    <string name="chat_forward_confirm_target">Переслать в «%1$s»?</string>
+    <string name="chat_forward_search">Найти чат или тему</string>
+    <string name="chat_forward_empty">Подходящих чатов и тем нет</string>
+    <string name="chat_forward_change_target">Выбрать другой чат или тему</string>
+    <string name="chat_forward_queued">Пересылка поставлена в очередь</string>
+    <string name="chat_forward_queueing">Сообщение ставится в очередь пересылки…</string>
+    <string name="chat_forward_card">Пересланное сообщение</string>
+    <string name="chat_forward_unavailable">Пересланное содержимое недоступно</string>
+    <string name="auth_avatar_choose">Выбрать фото профиля</string>
+    <string name="auth_avatar_remove">Удалить фото</string>
+    <string name="auth_avatar_remove_confirm">Удалить фото профиля?</string>
+    <string name="auth_avatar_save">Сохранить фото</string>
+    <string name="auth_avatar_preview">Выбранное фото профиля</string>
+    <string name="auth_avatar_file_failed">Не удалось открыть изображение. Выберите файл размером до 25 МБ.</string>
+    <string name="auth_avatar_picker_failed">Системное окно выбора файла недоступно.</string>
+    <string name="auth_avatar_verify_failed">Не удалось подтвердить текущее фото профиля.</string>
+    <string name="auth_avatar_verify_retry">Проверить фото ещё раз</string>
+    <plurals name="chat_details_member_count">
+        <item quantity="one">%d участник</item>
+        <item quantity="few">%d участника</item>
+        <item quantity="many">%d участников</item>
+        <item quantity="other">%d участника</item>
+    </plurals>
+</resources>

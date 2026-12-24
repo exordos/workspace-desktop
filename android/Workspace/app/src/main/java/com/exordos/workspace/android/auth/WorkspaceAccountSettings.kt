@@ -1,6 +1,7 @@
 package com.exordos.workspace.android.auth
 
 import androidx.annotation.StringRes
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -16,14 +17,19 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -47,6 +53,8 @@ internal data class WorkspaceProfileDisplay(
     val login: String?,
     val statusText: String? = null,
     @param:StringRes val presence: Int? = null,
+    val avatar: ImageBitmap? = null,
+    val hasAvatar: Boolean = false,
 )
 
 /** Показывает доступные входы и передаёт действия владельцу корневой навигации. */
@@ -62,41 +70,44 @@ internal fun WorkspaceAccountSettings(
     editingContent: (@Composable () -> Unit)? = null,
 ) {
     val selected = accounts.firstOrNull(WorkspaceAccountRow::selected)
-    Column(
-        modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        identity?.let {
+    CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
+        Column(
+            modifier = Modifier.fillMaxSize().testTag("authAccountSettings")
+                .verticalScroll(rememberScrollState()).padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            identity?.let {
+                Text(
+                    text = stringResource(R.string.auth_profile_title),
+                    modifier = Modifier.semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                WorkspaceProfileHeader(it)
+                editingContent?.invoke()
+            }
             Text(
-                text = stringResource(R.string.auth_profile_title),
+                text = stringResource(R.string.auth_accounts_title),
                 modifier = Modifier.semantics { heading() },
                 style = MaterialTheme.typography.titleLarge,
             )
-            WorkspaceProfileHeader(it)
-            editingContent?.invoke()
-        }
-        Text(
-            text = stringResource(R.string.auth_accounts_title),
-            modifier = Modifier.semantics { heading() },
-            style = MaterialTheme.typography.titleLarge,
-        )
-        accounts.forEach { account ->
-            WorkspaceAccountItem(account, busy, onAccountClicked)
-        }
-        TextButton(onClick = onAdd, enabled = !busy, modifier = Modifier.testTag("authAddAccount")) {
-            Text(stringResource(R.string.auth_add_organization))
-        }
-        error?.let {
-            Text(stringResource(it), color = MaterialTheme.colorScheme.error)
-        }
-        selected?.let { account ->
-            OutlinedButton(
-                onClick = { onLogout(account.id, account.generation) },
-                enabled = !busy,
-                modifier = Modifier.fillMaxWidth().testTag("authLogout"),
-                shape = RoundedCornerShape(8.dp),
-            ) {
-                Text(stringResource(R.string.auth_logout))
+            accounts.forEach { account ->
+                WorkspaceAccountItem(account, busy, onAccountClicked)
+            }
+            TextButton(onClick = onAdd, enabled = !busy, modifier = Modifier.testTag("authAddAccount")) {
+                Text(stringResource(R.string.auth_add_organization))
+            }
+            error?.let {
+                Text(stringResource(it), color = MaterialTheme.colorScheme.error)
+            }
+            selected?.let { account ->
+                OutlinedButton(
+                    onClick = { onLogout(account.id, account.generation) },
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().testTag("authLogout"),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Text(stringResource(R.string.auth_logout))
+                }
             }
         }
     }
@@ -113,10 +124,16 @@ private fun WorkspaceProfileHeader(identity: WorkspaceProfileDisplay) {
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
-            modifier = Modifier.size(56.dp).background(Color.White.copy(alpha = 0.12f), CircleShape),
+            modifier = Modifier.size(64.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.12f)),
             contentAlignment = Alignment.Center,
         ) {
-            Text(initials, style = MaterialTheme.typography.titleMedium)
+            if (identity.avatar == null) Text(initials, style = MaterialTheme.typography.titleMedium)
+            else Image(
+                identity.avatar,
+                contentDescription = null,
+                modifier = Modifier.fillMaxSize().testTag("authProfileAvatar"),
+                contentScale = ContentScale.Crop,
+            )
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(identity.name, modifier = Modifier.testTag("authProfileName"), style = MaterialTheme.typography.titleLarge)

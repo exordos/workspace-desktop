@@ -6,8 +6,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.SectionRead
+import com.exordos.workspace.android.shell.decodeWorkspaceAvatar
 import com.exordos.workspace.android.shell.readWorkspaceSection
 import uniffi.workspace_android.OwnProfileDetails
 import uniffi.workspace_android.OwnProfilePresence
@@ -21,6 +23,7 @@ internal fun workspaceProfileDisplay(
     profile: WorkspaceProfile,
     snapshot: SessionSnapshot?,
     refresh: Int,
+    verifiedPhoto: WorkspaceOwnAvatarPhoto? = null,
 ): Pair<WorkspaceProfileDisplay, OwnProfileDetails?>? {
     if (snapshot == null) return null
     val fallbackName = snapshot.login?.takeIf { it.isNotBlank() } ?: snapshot.owner.server
@@ -29,6 +32,17 @@ internal fun workspaceProfileDisplay(
 
     var details by remember(profile, snapshot.owner, snapshot.generation) {
         mutableStateOf<Pair<WorkspaceProfileDisplay, OwnProfileDetails>?>(null)
+    }
+    var avatar by remember(profile, snapshot.owner, snapshot.generation) { mutableStateOf<ImageBitmap?>(null) }
+    var hasAvatar by remember(profile, snapshot.owner, snapshot.generation) { mutableStateOf(false) }
+    LaunchedEffect(profile, snapshot.owner, snapshot.generation, verifiedPhoto) {
+        if (verifiedPhoto != null) return@LaunchedEffect
+        val result = readWorkspaceSection { profile.loadOwnAvatar(snapshot.owner, snapshot.generation) }
+        if (result is SectionRead.Data) {
+            val image = result.value?.let { decodeWorkspaceAvatar(it) }
+            avatar = image
+            hasAvatar = result.value != null
+        }
     }
     LaunchedEffect(profile, snapshot.owner, snapshot.generation, refresh) {
         val result = readWorkspaceSection { profile.loadOwnProfile(snapshot.owner, snapshot.generation) }
@@ -52,5 +66,8 @@ internal fun workspaceProfileDisplay(
             ) to current
         }
     }
-    return details ?: (fallback to null)
+    return (details?.first ?: fallback).copy(
+        avatar = if (verifiedPhoto == null) avatar else verifiedPhoto.image,
+        hasAvatar = verifiedPhoto?.exists ?: hasAvatar,
+    ) to details?.second
 }

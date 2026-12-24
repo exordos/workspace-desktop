@@ -2,6 +2,7 @@ package com.exordos.workspace.android.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,12 +20,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,6 +90,7 @@ internal fun ChatTopicList(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     topPadding: Dp,
+    onManageTopic: ((ChatTopicRow, ChatTopicMenuAction) -> Unit)? = null,
 ) {
     var range by rememberSaveable(state.channelId) { mutableStateOf(TopicRange.Preview.name) }
     val stage = if (state.query.isNotBlank()) TopicRange.All else TopicRange.valueOf(range)
@@ -113,7 +118,11 @@ internal fun ChatTopicList(
             }
         }
         items(visible, key = { it.id }) { topic ->
-            TopicRow(topic, onOpenTopic?.let { open -> { open(ChatCatalogTarget.Topic(state.channelId, topic.id)) } })
+            TopicRow(
+                topic,
+                onOpenTopic?.let { open -> { open(ChatCatalogTarget.Topic(state.channelId, topic.id)) } },
+                onManageTopic?.let { manage -> { action -> manage(topic, action) } },
+            )
         }
         if (state.query.isBlank() && state.topics.size > 3) item {
             val next = when {
@@ -133,62 +142,88 @@ internal fun ChatTopicList(
 }
 
 @Composable
-private fun TopicRow(row: ChatTopicRow, onClick: (() -> Unit)?) {
-    Row(
-        Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(8.dp))
-            .testTag("chatTopic-${row.topic}")
-            .then(if (row.selected) {
-                Modifier.background(WorkspaceSurface).semantics { selected = true }
-            } else {
-                Modifier.drawBehind {
-                    val stroke = 1.dp.toPx()
-                    val y = size.height - stroke / 2
-                    drawLine(WorkspaceDivider, Offset(0f, y), Offset(size.width, y), stroke)
-                }
-            })
-            .then(if (onClick != null) Modifier.clickable(role = Role.Button, onClick = onClick) else Modifier)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
-            Modifier.size(width = 3.dp, height = 48.dp).clip(CircleShape)
-                .background(row.color ?: WorkspaceAccent),
-        )
-        Column(Modifier.weight(1f)) {
-            Text(
-                "# ${row.topic}", color = WorkspaceText, style = WorkspaceLabel, maxLines = 1,
-                overflow = TextOverflow.Ellipsis, textDecoration = if (row.done) TextDecoration.LineThrough else null,
+private fun TopicRow(row: ChatTopicRow, onClick: (() -> Unit)?, onManage: ((ChatTopicMenuAction) -> Unit)?) {
+    var menu by remember(row.id) { mutableStateOf(false) }
+    Box {
+        Row(
+            Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(RoundedCornerShape(8.dp))
+                .testTag("chatTopic-${row.topic}")
+                .then(if (row.selected) {
+                    Modifier.background(WorkspaceSurface).semantics { selected = true }
+                } else {
+                    Modifier.drawBehind {
+                        val stroke = 1.dp.toPx()
+                        val y = size.height - stroke / 2
+                        drawLine(WorkspaceDivider, Offset(0f, y), Offset(size.width, y), stroke)
+                    }
+                })
+                .then(when {
+                    onClick != null && onManage != null -> Modifier.combinedClickable(
+                        role = Role.Button, onClick = onClick,
+                        onLongClickLabel = stringResource(R.string.chat_topic_actions), onLongClick = { menu = true },
+                    )
+                    onClick != null -> Modifier.clickable(role = Role.Button, onClick = onClick)
+                    else -> Modifier
+                })
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier.size(width = 3.dp, height = 48.dp).clip(CircleShape)
+                    .background(row.color ?: WorkspaceAccent),
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                row.previewAuthor?.let {
-                    Text(it, Modifier.widthIn(max = 112.dp), color = WorkspaceAccent, style = WorkspaceCaption,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "# ${row.topic}", color = WorkspaceText, style = WorkspaceLabel, maxLines = 1,
+                    overflow = TextOverflow.Ellipsis, textDecoration = if (row.done) TextDecoration.LineThrough else null,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.previewAuthor?.let {
+                        Text(it, Modifier.widthIn(max = 112.dp), color = WorkspaceAccent, style = WorkspaceCaption,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    row.preview?.let {
+                        Text(it, Modifier.weight(1f), color = WorkspaceSecondary, style = WorkspaceCaption,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
-                row.preview?.let {
-                    Text(it, Modifier.weight(1f), color = WorkspaceSecondary, style = WorkspaceCaption,
-                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            val notificationLabel = when (row.notificationMode) {
+                "mute" -> R.string.chat_topic_notification_muted
+                "unmute" -> R.string.chat_topic_notification_enabled
+                "follow" -> R.string.chat_topic_notification_followed
+                "default" -> R.string.chat_topic_notification_inherited
+                else -> null
+            }
+            if (row.hasMention || row.unreadCount > 0 || notificationLabel != null) {
+                Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    if (row.hasMention || row.unreadCount > 0) UnreadBadge(row.unreadCount, row.hasMention, row.passiveUnread)
+                    if (notificationLabel != null) {
+                        Icon(
+                            painterResource(if (row.notificationMode == "mute") R.drawable.workspace_topic_muted else R.drawable.workspace_topic_notification),
+                            stringResource(notificationLabel),
+                            Modifier.size(20.dp),
+                            tint = WorkspaceSecondary,
+                        )
+                    }
                 }
             }
         }
-        val notificationLabel = when (row.notificationMode) {
-            "mute" -> R.string.chat_topic_notification_muted
-            "unmute" -> R.string.chat_topic_notification_enabled
-            "follow" -> R.string.chat_topic_notification_followed
-            "default" -> R.string.chat_topic_notification_inherited
-            else -> null
-        }
-        if (row.hasMention || row.unreadCount > 0 || notificationLabel != null) {
-            Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                if (row.hasMention || row.unreadCount > 0) UnreadBadge(row.unreadCount, row.hasMention, row.passiveUnread)
-                if (notificationLabel != null) {
-                    Icon(
-                        painterResource(if (row.notificationMode == "mute") R.drawable.workspace_topic_muted else R.drawable.workspace_topic_notification),
-                        stringResource(notificationLabel),
-                        Modifier.size(20.dp),
-                        tint = WorkspaceSecondary,
-                    )
-                }
+        if (onManage != null) DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            val actions = listOf(
+                ChatTopicMenuAction.Notifications to R.string.chat_topic_notifications,
+                ChatTopicMenuAction.MarkRead to R.string.chat_topic_mark_read,
+                ChatTopicMenuAction.ToggleDone to if (row.done) R.string.chat_topic_restore else R.string.chat_topic_complete,
+                ChatTopicMenuAction.Rename to R.string.chat_topic_rename,
+            )
+            for ((action, label) in actions) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(label)) },
+                    enabled = action != ChatTopicMenuAction.MarkRead || row.unreadCount > 0,
+                    modifier = Modifier.testTag("chatTopicAction-${action.name}"),
+                    onClick = { menu = false; onManage(action) },
+                )
             }
         }
     }

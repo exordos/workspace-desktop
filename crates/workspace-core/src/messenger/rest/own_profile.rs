@@ -5,7 +5,10 @@ use reqwest::{Method, header::CONTENT_TYPE};
 use super::*;
 use crate::{
     directory::{AvatarFormat, ProfilePresence, ProfileRow, UserProfile},
-    messenger::own_profile::{MAX_OWN_AVATAR_BYTES, PersonalEdit, PersonalIdentity, StatusEdit},
+    messenger::{
+        details::DetailsError,
+        own_profile::{PersonalEdit, PersonalIdentity, StatusEdit, own_avatar_format},
+    },
 };
 
 impl RestClient {
@@ -51,25 +54,23 @@ impl RestClient {
             .ok_or(SourceError::InvalidResponse)
     }
 
-    /// Передаёт серверу JPEG или PNG в поле file, либо вызывает сброс аватара.
+    /// Передаёт поддерживаемое фото или сброс и отделяет неизвестный итог после отправки.
     pub(in crate::messenger) async fn edit_own_avatar(
         &self,
         owner: &OwnerContext,
         token: &str,
         user: Uuid,
         bytes: Option<Vec<u8>>,
-    ) -> Result<UserProfile, SourceError> {
+    ) -> Result<UserProfile, DetailsError> {
+        let uploading = bytes.is_some();
         let request = if let Some(bytes) = bytes {
-            let (mime, extension) = match AvatarFormat::sniff(&bytes) {
-                Some(AvatarFormat::Png) => ("image/png", "png"),
-                Some(AvatarFormat::Jpeg) => ("image/jpeg", "jpg"),
-                Some(AvatarFormat::Gif) => ("image/gif", "gif"),
-                Some(AvatarFormat::Webp) => ("image/webp", "webp"),
-                None => return Err(SourceError::InvalidResponse),
-            };
-            if bytes.len() > MAX_OWN_AVATAR_BYTES {
-                return Err(SourceError::InvalidResponse);
-            }
+            let (mime, extension) =
+                match own_avatar_format(&bytes).ok_or(DetailsError::InvalidAvatar)? {
+                    AvatarFormat::Png => ("image/png", "png"),
+                    AvatarFormat::Jpeg => ("image/jpeg", "jpg"),
+                    AvatarFormat::Gif => ("image/gif", "gif"),
+                    AvatarFormat::Webp => ("image/webp", "webp"),
+                };
             // Случайная граница не совпадёт с содержимым, имя файла не берём из внешнего ввода.
             let boundary = format!("workspace-avatar-{}", Uuid::new_v4());
             let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"avatar.{extension}\"\r\nContent-Type: {mime}\r\n\r\n").into_bytes();
@@ -95,10 +96,48 @@ impl RestClient {
             )?
             .json(&serde_json::json!({}))
         };
-        self.profile_json::<ProfileRow>(request)
-            .await?
-            .into_profile(user)
-            .ok_or(SourceError::InvalidResponse)
+        let response = request.send().await.map_err(|error| {
+            let builder_error = error.is_builder();
+            let source = request_error(error);
+            if builder_error {
+                source.into()
+            } else {
+                DetailsError::UnknownWrite
+            }
+        })?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::REQUEST_TIMEOUT {
+            return Err(DetailsError::UnknownWrite);
+        }
+        if !status.is_success() {
+            return Err(check_status(status)
+                .expect_err("avatar POST was rejected")
+                .into());
+        }
+        let row: serde_json::Value = response
+            .json()
+            .await
+            .map_err(|_| DetailsError::UnknownWrite)?;
+        if !row.get("avatar").is_some_and(|avatar| {
+            if uploading {
+                avatar
+                    .as_str()
+                    .and_then(crate::directory::avatar_file_id)
+                    .is_some()
+            } else {
+                avatar.is_null()
+                    || avatar.as_str().is_some_and(|reference| {
+                        crate::directory::avatar_file_id(reference).is_none()
+                            && crate::directory::normalize_avatar_reference(reference).is_some()
+                    })
+            }
+        }) {
+            return Err(DetailsError::UnknownWrite);
+        }
+        serde_json::from_value::<ProfileRow>(row)
+            .ok()
+            .and_then(|row| row.into_profile(user))
+            .ok_or(DetailsError::UnknownWrite)
     }
 
     /// Отправляет изменение на исходный сервер без автоматического повтора.

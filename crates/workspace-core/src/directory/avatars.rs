@@ -226,6 +226,80 @@ impl AvatarStore {
         Self { sync, source }
     }
 
+    /// Дожидается обязательной сверки просроченного снимка. При временной ошибке возвращает доступный кэш.
+    pub async fn load_refreshed(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        user_id: Uuid,
+    ) -> Result<AvatarState, AuthError> {
+        self.read_checked(owner, generation, user_id, true).await
+    }
+
+    /// Принудительно сверяет фото с сервером и требует подтверждения после неизвестного POST.
+    pub async fn reconcile(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        user_id: Uuid,
+    ) -> Result<AvatarState, AuthError> {
+        let invalidated = self
+            .sync
+            .auth()
+            .with_active_generation(owner, generation, || {
+                self.sync.storage().require_avatar_check(owner, user_id)
+            })?;
+        if invalidated.is_err() {
+            return Ok(AvatarState::Failed);
+        }
+        self.read_checked(owner, generation, user_id, false).await
+    }
+
+    /// Дожидается результата чтения и при обычной загрузке разрешает сохранённое фото после сбоя.
+    async fn read_checked(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        user_id: Uuid,
+        allow_cached_fallback: bool,
+    ) -> Result<AvatarState, AuthError> {
+        let request = AvatarRequest {
+            owner: owner.clone(),
+            generation,
+            user_id,
+        };
+        let (state, result) = watch::channel(AvatarState::Loading);
+        let observers = AvatarObservers {
+            state,
+            requested: Notify::new(),
+        };
+        let mut updates = self.sync.subscribe();
+        let auth = self.sync.auth();
+        loop {
+            let active = auth
+                .with_active_generation(owner, generation, || ())
+                .is_ok();
+            if !active && !allow_cached_fallback {
+                return auth.with_confirmed_generation(owner, generation, || AvatarState::Failed);
+            }
+            tokio::select! {
+                biased;
+                _ = wait_avatar_change(&request, &mut updates) => continue,
+                checked = self.refresh(&request, &observers, active) => {
+                    if let Err(error) = checked {
+                        log::debug!("Не удалось обновить аватар: {error}");
+                        if allow_cached_fallback {
+                            self.publish_failure(&request, &observers);
+                        } else {
+                            observers.publish(AvatarState::Failed);
+                        }
+                    }
+                    return auth.with_confirmed_generation(owner, generation, || result.borrow().clone());
+                }
+            }
+        }
+    }
+
     /// На рабочем Tokio Runtime подписывает на аватар пользователя и при необходимости загружает его.
     /// Подписка выдаёт байты из SQLite до сверки с сервером и завершает работу при выходе из сессии.
     pub fn subscribe(

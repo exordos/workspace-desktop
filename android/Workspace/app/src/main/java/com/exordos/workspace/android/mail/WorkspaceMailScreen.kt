@@ -97,24 +97,40 @@ fun WorkspaceMailInbox(
     onUnreadOnlyChanged: (Boolean) -> Unit,
     onOpenFolders: () -> Unit,
     onCompose: (() -> Unit)?,
-    onOpenMessage: (String) -> Unit,
+    onOpenMessage: ((String) -> Unit)?,
     onToggleSelected: ((String) -> Unit)?,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     nextPageLoading: Boolean = false,
     nextPageFailed: Boolean = false,
     onNextPage: (() -> Unit)? = null,
+    onClearSelection: (() -> Unit)? = null,
+    messageActions: (@Composable () -> Unit)? = null,
+    @StringRes actionError: Int? = null,
+    @StringRes title: Int = R.string.workspace_section_mail,
+    @StringRes emptyLabel: Int = R.string.mail_empty,
+    @StringRes navigationLabel: Int = R.string.mail_open_folders,
+    showUnreadFilter: Boolean = true,
+    headerContent: (@Composable () -> Unit)? = null,
 ) {
+    val selecting = selectedMessageIds.isNotEmpty() && onClearSelection != null
+    BackHandler(enabled = selecting) { onClearSelection?.invoke() }
     Column(modifier.fillMaxSize().testTag("workspaceMail")) {
         WorkspaceSectionHeader(
-            title = stringResource(R.string.workspace_section_mail),
-            leading = { MailAction("☰", stringResource(R.string.mail_open_folders), onOpenFolders) },
-            trailing = onCompose?.let { compose ->
+            title = stringResource(if (selecting) R.string.mail_selected else title),
+            leading = {
+                if (selecting) MailAction("×", stringResource(R.string.mail_clear_selection), checkNotNull(onClearSelection))
+                else MailAction(if (navigationLabel == R.string.mail_open_folders) "☰" else "‹",
+                    stringResource(navigationLabel), onOpenFolders)
+            },
+            trailing = messageActions ?: onCompose?.let { compose ->
                 { MailAction("+", stringResource(R.string.mail_compose), compose, primary = true) }
             },
         )
-        MailInboxFilter(unreadOnly, onUnreadOnlyChanged)
-        if (onQueryChanged != null) {
+        headerContent?.invoke()
+        actionError?.let { MailActionError(it) }
+        if (showUnreadFilter && !selecting) MailInboxFilter(unreadOnly, onUnreadOnlyChanged)
+        if (onQueryChanged != null && !selecting) {
             WorkspaceSearchField(
                 query,
                 onQueryChanged,
@@ -138,7 +154,7 @@ fun WorkspaceMailInbox(
                     if (state.groups.all { it.messages.isEmpty() }) {
                         item {
                             Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
-                                Text(stringResource(R.string.mail_empty), color = WorkspaceSecondary, style = WorkspaceBody)
+                                Text(stringResource(emptyLabel), color = WorkspaceSecondary, style = WorkspaceBody)
                             }
                         }
                     }
@@ -156,7 +172,8 @@ fun WorkspaceMailInbox(
                             MailRow(
                                 message = message,
                                 selected = message.id in selectedMessageIds,
-                                onClick = { if (canOpen) onOpenMessage(message.id) else onToggleSelected?.invoke(message.id) },
+                                onClick = if (canOpen) onOpenMessage?.let { open -> { open(message.id) } }
+                                else onToggleSelected?.let { select -> { select(message.id) } },
                                 onLongClick = onToggleSelected?.let { select -> { select(message.id) } },
                             )
                         }
@@ -192,6 +209,7 @@ fun WorkspaceMailFolders(
     modifier: Modifier = Modifier,
     onDrafts: (() -> Unit)? = null,
     onPending: (() -> Unit)? = null,
+    onOutgoing: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailFolders")) {
@@ -204,6 +222,13 @@ fun WorkspaceMailFolders(
                 item {
                     TextButton(onClick = onDrafts, modifier = Modifier.fillMaxWidth().testTag("mailDrafts")) {
                         Text(stringResource(R.string.mail_saved_drafts), style = WorkspaceLabel)
+                    }
+                }
+            }
+            if (onOutgoing != null) {
+                item {
+                    TextButton(onClick = onOutgoing, modifier = Modifier.fillMaxWidth().testTag("mailOutgoing")) {
+                        Text(stringResource(R.string.mail_outgoing), style = WorkspaceLabel)
                     }
                 }
             }
@@ -247,13 +272,17 @@ fun WorkspaceMailMessage(
     onForward: (() -> Unit)? = null,
     @StringRes headerTitle: Int = R.string.mail_message,
     attachments: (@Composable () -> Unit)? = null,
+    messageActions: (@Composable () -> Unit)? = null,
+    @StringRes actionError: Int? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailMessage")) {
         WorkspaceSectionHeader(
             stringResource(headerTitle),
             leading = { MailAction("‹", stringResource(R.string.mail_back), onBack) },
+            trailing = messageActions,
         )
+        actionError?.let { MailActionError(it) }
         LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
             item {
                 Text(
@@ -298,6 +327,13 @@ fun WorkspaceMailMessage(
 }
 
 @Composable
+internal fun MailActionError(@StringRes message: Int) {
+    Text(stringResource(message),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp).testTag("mailActionProblem"),
+        color = WorkspaceSecondary, style = WorkspaceBody)
+}
+
+@Composable
 private fun MailInboxFilter(unreadOnly: Boolean, onSelect: (Boolean) -> Unit) {
     Row(
         Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(8.dp))
@@ -325,11 +361,12 @@ private fun MailInboxFilter(unreadOnly: Boolean, onSelect: (Boolean) -> Unit) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun MailRow(message: MailMessageRow, selected: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)?) {
+private fun MailRow(message: MailMessageRow, selected: Boolean, onClick: (() -> Unit)?, onLongClick: (() -> Unit)?) {
     Column(
         Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).testTag("mailRow-${message.id}")
             .background(if (selected) WorkspaceSurface else WorkspaceBackground)
-            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
+            .then(if (onClick == null) Modifier else
+                Modifier.combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick))
             .padding(vertical = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {

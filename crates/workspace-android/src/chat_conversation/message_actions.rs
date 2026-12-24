@@ -2,18 +2,65 @@
 
 use workspace_core::{
     messenger::{
-        message_actions::{DeleteError, MessageTarget, PlainEditError, history_delete_target},
+        forward::{
+            ForwardOrigin, MAX_FORWARD_DEPTH, ProtectedForwardError, can_forward_markdown,
+            contains_protected_snapshot, forward_spans,
+        },
+        message_actions::{
+            DeleteError, MessageTarget, PlainEditError, StarError, history_delete_target,
+        },
         quick_reactions::{reaction_catalog, reaction_glyph},
         quote::SourceCheckError,
         reactions::{ReactionError, ReactionToggle},
         send::SendError,
     },
     runtime::SourceError,
-    storage::{HistoryMessage, MessageReaction},
+    storage::{HistoryMessage, HistoryScope, MessageReaction},
 };
 
 use super::{ChatConversation, quotes::UNKNOWN_QUOTE_AUTHOR};
 use crate::sections::{SectionReadError, SectionWriteError, parse_resource};
+
+/// Обычная карточка пересылки без исходной ссылки и защищённых полей.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct ChatForwardEntry {
+    pub author: Option<String>, // Подпись доступного обычного снимка.
+    pub source: Option<String>, // Название исходного канала, если снимок его содержит.
+    pub body: Option<String>,   // Обычное тело. None оставляет локализованную заглушку.
+}
+
+/// Выделяет обычные карточки, удаляя служебные ссылки и закрытые снимки из текста.
+pub(super) fn project_forwards(body: Option<String>) -> (Option<String>, Vec<ChatForwardEntry>) {
+    let Some(markdown) = body.as_deref() else {
+        return (body, Vec::new());
+    };
+    let mut text = String::new();
+    let mut offset = 0;
+    let mut cards = Vec::new();
+    for span in forward_spans(markdown) {
+        text.push_str(&markdown[offset..span.range.start]);
+        offset = span.range.end;
+        let visible = span.reference.filter(|reference| {
+            !contains_protected_snapshot(&reference.snapshot, MAX_FORWARD_DEPTH - 1)
+        });
+        cards.push(ChatForwardEntry {
+            author: visible.as_ref().map(|reference| reference.author.clone()),
+            source: visible
+                .as_ref()
+                .and_then(|reference| reference.source.as_ref())
+                .map(|source| source.label.clone()),
+            body: visible
+                .filter(|reference| forward_spans(&reference.snapshot).is_empty())
+                .map(|reference| reference.snapshot),
+        });
+    }
+    if cards.is_empty() {
+        return (body, cards);
+    }
+    text.push_str(&markdown[offset..]);
+    let text = text.trim();
+    ((!text.is_empty()).then(|| text.to_owned()), cards)
+}
 
 /// Подтверждённая реакция в текущем снимке истории.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
@@ -64,6 +111,112 @@ pub fn chat_quick_reactions() -> Vec<ChatReactionOption> {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl ChatConversation {
+    /// Ставит или снимает личную звёздочку на подтверждённой строке открытой истории.
+    pub async fn set_message_star(
+        &self,
+        message_id: String,
+        starred: bool,
+    ) -> Result<(), SectionWriteError> {
+        let services = self.services()?;
+        let (target, _) = self.message_action_target(&message_id).await?;
+        services
+            .source
+            .set_message_star(
+                &services.auth,
+                &services.sync,
+                &self.owner,
+                self.generation,
+                target,
+                starred,
+            )
+            .await?;
+        self.services()?;
+        self.publish_change();
+        Ok(())
+    }
+
+    /// Ставит одно обычное подтверждённое сообщение в очередь выбранной темы того же владельца.
+    pub async fn forward_message(
+        &self,
+        message_id: String,
+        target_stream_id: String,
+        target_topic_id: Option<String>,
+    ) -> Result<String, SectionWriteError> {
+        let services = self.services()?;
+        let (target, row) = self.message_action_target(&message_id).await?;
+        if !row.body.markdown().is_some_and(can_forward) {
+            return Err(SectionWriteError::Denied);
+        }
+        let stream_id = parse_resource(&target_stream_id)?;
+        let topic_id = target_topic_id.as_deref().map(parse_resource).transpose()?;
+        let catalog = services.catalog.subscribe();
+        let (chat, author) = {
+            let lists = catalog.borrow();
+            let chats = lists
+                .get(&self.owner)
+                .filter(|list| list.generation == self.generation)
+                .and_then(|list| list.chats.as_deref())
+                .ok_or(SectionWriteError::Unavailable)?;
+            let selected = chats
+                .iter()
+                .find(|chat| chat.id == stream_id)
+                .filter(|chat| chat.can_offer_forward_target())
+                .ok_or(SectionWriteError::NotFound)?;
+            if !topic_id.map_or(selected.direct, |id| {
+                selected
+                    .topics
+                    .iter()
+                    .any(|topic| topic.id == id && !topic.metadata.is_done)
+            }) {
+                return Err(SectionWriteError::NotFound);
+            }
+            let chat = chats
+                .iter()
+                .find(|chat| chat.id == target.scope.stream_id)
+                .map(|chat| chat.name.clone())
+                .unwrap_or_default();
+            let author = chats
+                .iter()
+                .find(|chat| {
+                    chat.direct
+                        && chat.metadata.direct_peer_id.is_some()
+                        && chat.metadata.direct_peer_id == row.metadata.author_id
+                })
+                .map(|chat| chat.name.clone())
+                .unwrap_or_default();
+            (chat, author)
+        };
+        self.services()?;
+        let origin = ForwardOrigin {
+            scope: HistoryScope {
+                stream_id: target.scope.stream_id,
+                topic_id: Some(target.topic_id),
+            },
+            message_id: target.message_id,
+            author,
+            chat,
+        };
+        let sent = services
+            .source
+            .prepare_plain_message_forward(
+                &services.sync,
+                &self.owner,
+                self.generation,
+                &origin,
+                HistoryScope {
+                    stream_id,
+                    topic_id,
+                },
+                || {
+                    let profile_open = services.media_closed.borrow();
+                    let route_open = self.closed.borrow();
+                    (!*profile_open && !*route_open).then_some((profile_open, route_open))
+                },
+            )
+            .await?;
+        Ok(sent.public_id.to_string())
+    }
+
     /// Снова подтверждает оригинал в той же теме и ставит ответ в устойчивую очередь.
     pub async fn reply_text(
         &self,
@@ -198,6 +351,41 @@ impl ChatConversation {
         self.services()?;
         self.publish_change();
         result.map_err(Into::into)
+    }
+}
+
+/// Разрешает только обычный снимок без защищённых фрагментов и неподдерживаемых файлов.
+pub(super) fn can_forward(text: &str) -> bool {
+    can_forward_markdown(text) && !contains_protected_snapshot(text, MAX_FORWARD_DEPTH - 1)
+}
+
+impl From<StarError> for SectionWriteError {
+    /// Сохраняет подтверждённый отказ, конфликт или потерю сессии из Core.
+    fn from(error: StarError) -> Self {
+        match error {
+            StarError::Auth(error) => error.into(),
+            StarError::Sync(error) => SectionReadError::from(error).into(),
+            StarError::InvalidTarget | StarError::Rejected(404) => Self::NotFound,
+            StarError::Pending => Self::Conflict,
+            StarError::Rejected(401 | 403)
+            | StarError::Source(SourceError::Unauthorized | SourceError::Forbidden) => Self::Denied,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+impl From<ProtectedForwardError> for SectionWriteError {
+    /// Переносит проверку источника, назначения и приём в устойчивую очередь.
+    fn from(error: ProtectedForwardError) -> Self {
+        match error {
+            ProtectedForwardError::Source(error) => error.into(),
+            ProtectedForwardError::Destination(error) => error.into(),
+            ProtectedForwardError::Queue(error) => error.into(),
+            ProtectedForwardError::Session(error) => SectionReadError::from(error).into(),
+            ProtectedForwardError::InvalidSource => Self::Denied,
+            ProtectedForwardError::TooLong => Self::InvalidInput,
+            ProtectedForwardError::RouteClosed => Self::StaleSession,
+        }
     }
 }
 

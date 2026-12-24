@@ -11,6 +11,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalConfiguration
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.SectionProblem
@@ -19,16 +20,21 @@ import com.exordos.workspace.android.shell.WorkspaceSectionLoading
 import com.exordos.workspace.android.shell.WorkspaceSectionProblem
 import com.exordos.workspace.android.shell.WorkspaceEditingSession
 import com.exordos.workspace.android.shell.readWorkspaceSection
+import com.exordos.workspace.android.shell.messageResource
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.time.format.DateTimeParseException
 import java.util.Locale
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import uniffi.workspace_android.MailFolderEntry
+import uniffi.workspace_android.MailFolderKind
+import uniffi.workspace_android.MailFolderPage
+import uniffi.workspace_android.MailMessageAction
 import uniffi.workspace_android.MailDelivery
 import uniffi.workspace_android.MailMessageEntry
 import uniffi.workspace_android.MailPageCursor
@@ -51,6 +57,7 @@ internal fun ConnectedWorkspaceMail(
     var openedMessage by rememberSaveable { mutableStateOf<String?>(null) }
     var foldersVisible by rememberSaveable { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf<String?>(null) }
+    var folderNotice by remember { mutableStateOf<Int?>(null) }
     LaunchedEffect(profile, owner, generation, folderReadAttempt) {
         foldersRead = readWorkspaceSection { profile.loadMailFolders(owner, generation) }
         val result = foldersRead
@@ -86,7 +93,7 @@ internal fun ConnectedWorkspaceMail(
             onRetry = { folderReadAttempt++ },
         )
         is SectionRead.Data -> {
-            val activeFolder = folderId
+            val activeFolder = folders.value.firstOrNull { it.id == folderId }
             val messageId = openedMessage
             when {
                 foldersVisible -> WorkspaceMailFolders(
@@ -94,21 +101,29 @@ internal fun ConnectedWorkspaceMail(
                     onFolder = {
                         folderId = it.id
                         openedMessage = null
+                        folderNotice = null
                         foldersVisible = false
                     },
                     onBack = { foldersVisible = false },
                     onDrafts = { recovery = MailRecoveryRoute.Drafts.name },
                     onPending = { recovery = MailRecoveryRoute.Pending.name },
+                    onOutgoing = { recovery = MailRecoveryRoute.Outgoing.name },
                 )
                 activeFolder != null && messageId != null -> ConnectedMailMessage(
                     profile, owner, generation, activeFolder, messageId,
-                    isCurrent = { editors.active && editors.mailRoute == null && folderId == activeFolder && openedMessage == messageId },
+                    isCurrent = { editors.active && editors.mailRoute == null && folderId == activeFolder.id && openedMessage == messageId },
                     onBack = { openedMessage = null },
-                    onReply = { mailbox, mode -> editors.openMail(MailEditorRoute.Reply(activeFolder, messageId, mailbox, mode)) },
+                    onFolderChanged = { notice -> folderNotice = notice; openedMessage = null },
+                    onReply = { mailbox, mode -> editors.openMail(MailEditorRoute.Reply(activeFolder.id, messageId, mailbox, mode)) },
                 )
-                activeFolder != null -> key(activeFolder) {
+                activeFolder != null -> key(activeFolder.id) {
                     ConnectedMailFolder(
-                        profile, owner, generation, activeFolder,
+                        profile, owner, generation, activeFolder.id,
+                        folderKind = activeFolder.kind,
+                        isCurrent = { editors.active && folderId == activeFolder.id && openedMessage == null &&
+                            editors.mailRoute == null && !foldersVisible && recovery == null },
+                        actionNotice = folderNotice,
+                        onNewAction = { folderNotice = null },
                         onOpenFolders = { foldersVisible = true },
                         onOpen = { row ->
                             val mailbox = row.mailboxId
@@ -137,14 +152,24 @@ internal fun ConnectedWorkspaceMail(
 }
 
 @Composable
-private fun ConnectedMailFolder(
+internal fun ConnectedMailFolder(
     profile: WorkspaceProfile,
     owner: OwnerContext,
     generation: ULong,
     folderId: String,
     onOpenFolders: () -> Unit,
-    onOpen: (MailMessageEntry) -> Unit,
-    onCompose: () -> Unit,
+    onOpen: ((MailMessageEntry) -> Unit)?,
+    onCompose: (() -> Unit)?,
+    folderKind: MailFolderKind? = null,
+    isCurrent: () -> Boolean = { true },
+    @StringRes actionNotice: Int? = null,
+    onNewAction: () -> Unit = {},
+    @StringRes title: Int = R.string.workspace_section_mail,
+    @StringRes emptyLabel: Int = R.string.mail_empty,
+    @StringRes navigationLabel: Int = R.string.mail_open_folders,
+    showUnreadFilter: Boolean = true,
+    headerContent: (@Composable () -> Unit)? = null,
+    load: suspend (MailPageCursor?) -> MailFolderPage = { profile.loadMailFolder(owner, generation, folderId, it) },
 ) {
     var read by remember { mutableStateOf<SectionRead<List<MailMessageEntry>>>(SectionRead.Loading) }
     var cursor by remember { mutableStateOf<MailPageCursor?>(null) }
@@ -153,6 +178,9 @@ private fun ConnectedMailFolder(
     var firstLoadAttempt by remember { mutableIntStateOf(0) }
     var query by rememberSaveable { mutableStateOf("") }
     var unreadOnly by rememberSaveable { mutableStateOf(false) }
+    var selection by remember { mutableStateOf<String?>(null) }
+    var actionBusy by remember { mutableStateOf(false) }
+    var actionError by remember { mutableStateOf<Int?>(null) }
     val locale = LocalConfiguration.current.locales[0]
     val scope = rememberCoroutineScope()
     DisposableEffect(Unit) {
@@ -164,7 +192,7 @@ private fun ConnectedMailFolder(
         try {
             when (val result = readWorkspaceSection {
                 withContext(NonCancellable) {
-                    profile.loadMailFolder(owner, generation, folderId, previous).also {
+                    load(previous).also {
                         unclaimedCursor = it.next
                     }
                 }
@@ -190,14 +218,45 @@ private fun ConnectedMailFolder(
 
     LaunchedEffect(profile, owner, generation, folderId, firstLoadAttempt) {
         read = SectionRead.Loading
+        nextFailed = false
         loadPage(null)
+    }
+
+    val selected = (read as? SectionRead.Data)?.value?.firstOrNull { it.id == selection }
+    fun applyAction(row: MailMessageEntry, action: MailMessageAction) {
+        if (actionBusy || nextLoading || !isCurrent() || selection != row.id) return
+        actionBusy = true
+        actionError = null
+        onNewAction()
+        scope.launch {
+            try {
+                val changed = profile.applyMailMessageAction(owner, generation, folderId, row.id, action)
+                ensureActive()
+                if (!isCurrent()) return@launch
+                selection = null
+                if (action.changesFolder()) firstLoadAttempt++ else {
+                    val currentRows = (read as? SectionRead.Data)?.value.orEmpty()
+                    read = SectionRead.Data(currentRows.map { if (it.id == changed.id) changed else it })
+                }
+            } catch (issue: SectionWriteException) {
+                ensureActive()
+                if (!isCurrent()) return@launch
+                actionError = issue.messageResource()
+                if (issue.requiresMailRefresh()) {
+                    selection = null
+                    firstLoadAttempt++
+                }
+            } finally {
+                actionBusy = false
+            }
+        }
     }
 
     val state = when (val result = read) {
         SectionRead.Loading -> MailInboxState.Loading
         is SectionRead.Failed -> {
             WorkspaceSectionProblem(
-                R.string.workspace_section_mail,
+                title,
                 result.problem,
                 onRetry = { firstLoadAttempt++ },
                 onBack = onOpenFolders,
@@ -222,19 +281,41 @@ private fun ConnectedMailFolder(
         state = state,
         query = query,
         unreadOnly = unreadOnly,
-        selectedMessageIds = emptySet(),
+        selectedMessageIds = selected?.let { setOf(it.id) }.orEmpty(),
         onQueryChanged = { query = it },
         onUnreadOnlyChanged = { unreadOnly = it },
         onOpenFolders = onOpenFolders,
         onCompose = onCompose,
-        onOpenMessage = { id -> (read as? SectionRead.Data)?.value?.firstOrNull { it.id == id }?.let(onOpen) },
-        onToggleSelected = null,
+        onOpenMessage = onOpen?.let { open ->
+            { id -> (read as? SectionRead.Data)?.value?.firstOrNull { it.id == id }?.let(open) }
+        },
+        onToggleSelected = if (folderKind == null) null else { id ->
+            val row = (read as? SectionRead.Data)?.value?.firstOrNull { it.id == id }
+            if (!actionBusy && row != null && row.delivery != MailDelivery.DRAFT) {
+                selection = if (selection == id) null else id
+            }
+        },
+        onClearSelection = { if (!actionBusy) selection = null },
+        messageActions = if (selected == null || folderKind == null) null else {
+            {
+                WorkspaceMailActions(selected, folderKind, actionBusy || nextLoading,
+                    loadTargets = { profile.loadMailMoveTargets(owner, generation, folderId, selected.id) },
+                    applyAction = { applyAction(selected, it) },
+                )
+            }
+        },
+        actionError = actionError ?: actionNotice,
+        title = title,
+        emptyLabel = emptyLabel,
+        navigationLabel = navigationLabel,
+        showUnreadFilter = showUnreadFilter,
+        headerContent = headerContent,
         onRetry = { firstLoadAttempt++ },
         nextPageLoading = nextLoading,
         nextPageFailed = nextFailed,
         onNextPage = cursor?.let { page ->
             {
-                if (!nextLoading) {
+                if (!nextLoading && !actionBusy && cursor === page && read is SectionRead.Data) {
                     nextLoading = true
                     nextFailed = false
                     scope.launch {
@@ -255,13 +336,20 @@ private fun ConnectedMailMessage(
     profile: WorkspaceProfile,
     owner: OwnerContext,
     generation: ULong,
-    folderId: String,
+    folder: MailFolderEntry,
     messageId: String,
     isCurrent: () -> Boolean,
     onBack: () -> Unit,
+    onFolderChanged: (Int?) -> Unit,
     onReply: (String?, MailReplyMode) -> Unit = { _, _ -> },
 ) {
+    val folderId = folder.id
     var attempt by remember { mutableIntStateOf(0) }
+    var actionOverride by remember(attempt) { mutableStateOf<MailMessageEntry?>(null) }
+    var actionError by remember { mutableStateOf<Int?>(null) }
+    var actionBusy by remember { mutableStateOf(false) }
+    var initialRead by remember(folderId, messageId) { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     val locale = LocalConfiguration.current.locales[0]
     val request = androidx.compose.runtime.produceState<SectionRead<uniffi.workspace_android.MailMessageContent>>(
         SectionRead.Loading,
@@ -278,14 +366,42 @@ private fun ConnectedMailMessage(
             R.string.workspace_section_mail, result.problem, onRetry = { attempt++ }, onBack = onBack,
         )
         is SectionRead.Data -> {
-            val row = result.value.row
+            val row = actionOverride ?: result.value.row
             val canMutate = row.delivery != MailDelivery.DRAFT
-            LaunchedEffect(row.id, row.unread, canMutate) {
-                if (row.unread && canMutate) {
+            LaunchedEffect(row.id) {
+                if (initialRead || !canMutate || !row.unread || actionBusy) return@LaunchedEffect
+                initialRead = true
+                actionBusy = true
+                try {
+                    val changed = profile.applyMailMessageAction(owner, generation, folderId, row.id, MailMessageAction.Read(true))
+                    ensureActive()
+                    if (isCurrent()) actionOverride = changed
+                } catch (_: SectionWriteException) {
+                    // Карточка открыта. Следующее чтение получит подтверждённый флаг.
+                } finally {
+                    actionBusy = false
+                }
+            }
+
+            fun applyAction(action: MailMessageAction) {
+                if (actionBusy || !isCurrent()) return
+                actionBusy = true
+                actionError = null
+                scope.launch {
                     try {
-                        profile.markMailRead(owner, generation, folderId, row.id)
-                    } catch (_: SectionWriteException) {
-                        // Карточка уже открылась. При возврате список прочитает подтверждённый флаг.
+                        val changed = profile.applyMailMessageAction(owner, generation, folderId, row.id, action)
+                        ensureActive()
+                        if (!isCurrent()) return@launch
+                        if (action.changesFolder()) onFolderChanged(null) else actionOverride = changed
+                    } catch (issue: SectionWriteException) {
+                        ensureActive()
+                        if (!isCurrent()) return@launch
+                        if (issue.requiresMailRefresh() && action.changesFolder()) onFolderChanged(issue.messageResource()) else {
+                            actionError = issue.messageResource()
+                            if (issue.requiresMailRefresh()) attempt++
+                        }
+                    } finally {
+                        actionBusy = false
                     }
                 }
             }
@@ -299,6 +415,15 @@ private fun ConnectedMailMessage(
                     delivery = row.delivery.toUi(),
                 ),
                 onBack = onBack,
+                actionError = actionError,
+                messageActions = if (!canMutate) null else {
+                    {
+                        WorkspaceMailActions(row, folder.kind, actionBusy,
+                            loadTargets = { profile.loadMailMoveTargets(owner, generation, folderId, row.id) },
+                            applyAction = ::applyAction,
+                        )
+                    }
+                },
                 onReply = row.mailboxId?.takeIf { canMutate }?.let { mailbox -> { onReply(mailbox, MailReplyMode.REPLY) } },
                 onReplyAll = row.mailboxId?.takeIf { canMutate }?.let { mailbox -> { onReply(mailbox, MailReplyMode.REPLY_ALL) } },
                 onForward = if (canMutate) ({ onReply(row.mailboxId, MailReplyMode.FORWARD) }) else null,
@@ -317,6 +442,9 @@ private fun ConnectedMailMessage(
         }
     }
 }
+
+private fun SectionWriteException.requiresMailRefresh(): Boolean =
+    this is SectionWriteException.UnknownOutcome || this is SectionWriteException.Conflict || this is SectionWriteException.NotFound
 
 private fun MailMessageEntry.toUiRow(locale: Locale) = MailMessageRow(
     id = id,

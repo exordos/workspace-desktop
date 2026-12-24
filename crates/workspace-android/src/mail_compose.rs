@@ -251,19 +251,16 @@ impl WorkspaceProfile {
         let generation = SessionGeneration(generation);
         let folder = parse_resource(&folder_id)?;
         let message = parse_resource(&message_id)?;
-        let details = services
+        services
             .mail
-            .get_message(&owner, generation, message)
+            .change_message_from_folder(
+                &owner,
+                generation,
+                message,
+                folder,
+                MessageAction::Read(true),
+            )
             .await?;
-        if details.summary.folder_id != folder {
-            return Err(SectionWriteError::NotFound);
-        }
-        if !details.summary.read {
-            services
-                .mail
-                .change_message(&owner, generation, message, MessageAction::Read(true))
-                .await?;
-        }
         self.services()?;
         Ok(())
     }

@@ -2,7 +2,7 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use serde::{Deserialize, Serialize};
@@ -117,6 +117,7 @@ pub enum SidebarTopicAction {
     MarkRead,                                // Прочитывает тему от имени текущего пользователя.
     Rename(String),                          // Сохраняет новое название темы.
     ToggleDone,                              // Меняет общий признак завершённости.
+    SetDone(bool),                           // Устанавливает желаемый признак после сверки темы.
 }
 
 /// Изменение журнала, которое может обновить сохранённую панель.
@@ -174,12 +175,35 @@ type SidebarKey = (OwnerContext, SessionGeneration, Uuid);
 #[derive(Default)]
 pub(crate) struct SidebarCache {
     entries: Mutex<HashMap<SidebarKey, Arc<SidebarEntry>>>, // Кэш разделён между контекстами и входами.
+    topic_writes: Mutex<HashMap<TopicWriteKey, Weak<tokio::sync::Mutex<()>>>>, // Записи одной темы ждут итог предыдущей попытки.
 }
+
+type TopicWriteKey = (OwnerContext, Uuid, Uuid);
 
 /// Один запрос занимает момент загрузки для стрима независимо от количества открытий.
 #[derive(Default)]
 pub(crate) struct SidebarEntry {
     state: Mutex<CachedSidebar>, // Короткая блокировка снимка и версии изменений.
+}
+
+impl SidebarCache {
+    /// Сериализует записи темы одного владельца, включая незавершённый запрос до повторного входа.
+    fn topic_write(
+        &self,
+        owner: &OwnerContext,
+        stream: Uuid,
+        topic: Uuid,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (owner.clone(), stream, topic);
+        let mut writes = self.topic_writes.lock().expect("sidebar topic writes");
+        writes.retain(|_, write| write.strong_count() > 0);
+        if let Some(write) = writes.get(&key).and_then(Weak::upgrade) {
+            return write;
+        }
+        let write = Arc::new(tokio::sync::Mutex::new(()));
+        writes.insert(key, Arc::downgrade(&write));
+        write
+    }
 }
 
 /// Позволяет обнаружить событие между началом HTTP и записью его ответа.
@@ -657,26 +681,62 @@ impl MessengerSource {
     /// Выполняет действие для подтверждённой темы разговора текущей сессии.
     pub async fn update_sidebar_topic(
         &self,
-        sync: &Sync,
+        sync: &Arc<Sync>,
         owner: &OwnerContext,
         generation: SessionGeneration,
         stream_id: Uuid,
         topic_id: Uuid,
         action: SidebarTopicAction,
     ) -> Result<(), DetailsError> {
+        let writing = sync
+            .sidebar_cache
+            .topic_write(owner, stream_id, topic_id)
+            .lock_owned()
+            .await;
         self.check_sidebar_mutation_access(sync, owner, generation, stream_id)?;
         let token = sync
             .auth()
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
-        let result = self
-            .rest
-            .update_sidebar_topic(owner, &token, stream_id, topic_id, action)
-            .await;
-        sync.auth()
-            .with_active_generation(owner, generation, || ())?;
-        result?;
-        Ok(sync.refresh_sidebar_catalog(owner, generation, stream_id)?)
+        let result = if matches!(
+            action,
+            SidebarTopicAction::SetDone(_) | SidebarTopicAction::ToggleDone
+        ) {
+            let auth = sync.auth().clone();
+            let sync = sync.clone();
+            let rest = self.rest.clone();
+            let catalog = self.catalog(sync.storage().clone());
+            let owner = owner.clone();
+            // Принятый toggle и сверка удерживают допуск, даже если экран отменил ожидание.
+            tokio::spawn(async move {
+                auth.with_active_generation(&owner, generation, || ())?;
+                let result = rest
+                    .update_sidebar_topic(&owner, &token, stream_id, topic_id, action)
+                    .await;
+                let result = finish_topic_write(&sync, &owner, generation, stream_id, result);
+                drop(writing);
+                if matches!(result, Ok(()) | Err(DetailsError::UnknownWrite))
+                    && let Some(session) = auth.snapshot().into_iter().find(|session| {
+                        session.context == owner && session.generation == generation
+                    })
+                    && let Err(error) = catalog.refresh_if_needed(&auth, &session).await
+                {
+                    // Дежурный работник повторит сверку при восстановлении журнала.
+                    log::debug!("Не удалось обновить каталог после завершения темы: {error}");
+                }
+                result
+            })
+            .await
+            .map_err(|_| SourceError::Temporary)?
+        } else {
+            let _writing = writing;
+            let result = self
+                .rest
+                .update_sidebar_topic(owner, &token, stream_id, topic_id, action)
+                .await;
+            finish_topic_write(sync, owner, generation, stream_id, result)
+        };
+        result
     }
 
     /// Проверяет локальный отзыв стрима перед серверной проверкой действия.
@@ -781,6 +841,22 @@ impl MessengerSource {
         }
         Ok(())
     }
+}
+
+/// Запускает повторное чтение в том же входе после принятой или неизвестной записи.
+fn finish_topic_write(
+    sync: &Sync,
+    owner: &OwnerContext,
+    generation: SessionGeneration,
+    stream_id: Uuid,
+    result: Result<(), DetailsError>,
+) -> Result<(), DetailsError> {
+    sync.auth()
+        .with_active_generation(owner, generation, || ())?;
+    if matches!(result, Ok(()) | Err(DetailsError::UnknownWrite)) {
+        sync.refresh_sidebar_catalog(owner, generation, stream_id)?;
+    }
+    result
 }
 
 /// Строит веб-ссылку на профиль в текущем Workspace.

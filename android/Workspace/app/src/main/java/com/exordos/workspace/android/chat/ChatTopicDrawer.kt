@@ -46,6 +46,7 @@ internal fun ChatTopicDrawer(
     onDismiss: () -> Unit,
     onOpenTopic: (ChatCatalogTarget.Topic) -> Unit,
     onRetry: () -> Unit,
+    onManageTopic: ((ChatTopicRow, ChatTopicMenuAction) -> Unit)? = null,
 ) {
     val expanded = channel != null
     val dismiss by rememberUpdatedState(onDismiss)
@@ -100,6 +101,7 @@ internal fun ChatTopicDrawer(
                     onRetry,
                     Modifier.weight(1f),
                     topPadding = 20.dp,
+                    onManageTopic = onManageTopic.takeIf { expanded },
                 )
             }
         }

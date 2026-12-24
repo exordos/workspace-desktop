@@ -1,0 +1,21 @@
+<resources>
+    <string name="mail_actions">Действия с письмом</string>
+    <string name="mail_selected">Выбрано письмо</string>
+    <string name="mail_clear_selection">Снять выделение</string>
+    <string name="mail_mark_read">Отметить прочитанным</string>
+    <string name="mail_mark_unread">Отметить непрочитанным</string>
+    <string name="mail_add_star">В избранное</string>
+    <string name="mail_remove_star">Убрать из избранного</string>
+    <string name="mail_move">Переместить в папку</string>
+    <string name="mail_move_failed">Не удалось загрузить папки.</string>
+    <string name="mail_move_empty">Нет доступных папок.</string>
+    <string name="mail_trash">В корзину</string>
+    <string name="mail_restore">Восстановить</string>
+    <string name="mail_trash_prompt">Переместить «%1$s» в корзину?</string>
+    <string name="mail_restore_prompt">Восстановить «%1$s» из корзины?</string>
+    <string name="mail_action_cancel">Отмена</string>
+    <string name="mail_outgoing">Исходящие</string>
+    <string name="mail_outgoing_mailbox_number">Почтовый ящик %1$d</string>
+    <string name="mail_outgoing_no_mailboxes">Нет подключённых ящиков.</string>
+    <string name="mail_outgoing_empty">Нет писем в очереди отправки.</string>
+</resources>

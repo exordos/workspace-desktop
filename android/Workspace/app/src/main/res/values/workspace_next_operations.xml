@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="chat_details_title">Channel details</string>
+    <string name="chat_details_peer">Contact profile</string>
+    <string name="chat_details_peer_email">Email</string>
+    <string name="chat_details_description">Description</string>
+    <string name="chat_details_member_self">%1$s (you)</string>
+    <string name="chat_details_member_unknown">Unknown member</string>
+    <string name="chat_details_members">Members</string>
+    <string name="chat_details_notifications">Notifications</string>
+    <string name="chat_details_notifications_all">All messages</string>
+    <string name="chat_details_notifications_mentions">Mentions only</string>
+    <string name="chat_details_notifications_muted">Muted</string>
+    <string name="chat_details_role_admin">Administrator</string>
+    <string name="chat_details_role_guest">Guest</string>
+    <string name="chat_details_role_member">Member</string>
+    <string name="chat_details_role_moderator">Moderator</string>
+    <string name="chat_details_role_owner">Owner</string>
+    <string name="chat_topic_actions">Topic actions</string>
+    <string name="chat_topic_close">Close</string>
+    <string name="chat_topic_complete">Mark as done</string>
+    <string name="chat_topic_mark_read">Mark as read</string>
+    <string name="chat_topic_name">Topic name</string>
+    <string name="chat_topic_notifications">Topic notifications</string>
+    <string name="chat_topic_rename">Rename topic</string>
+    <string name="chat_topic_restore">Reopen topic</string>
+    <string name="chat_topic_save">Save</string>
+    <string name="chat_topic_saving">Applying changes…</string>
+    <string name="chat_message_forward">Forward</string>
+    <string name="chat_message_star">Mark as important</string>
+    <string name="chat_message_unstar">Remove important mark</string>
+    <string name="chat_message_starred">Important message</string>
+    <string name="chat_forward_confirm_target">Forward to %1$s?</string>
+    <string name="chat_forward_search">Find a conversation or topic</string>
+    <string name="chat_forward_empty">No matching conversations or topics</string>
+    <string name="chat_forward_change_target">Change destination</string>
+    <string name="chat_forward_queued">Forwarding queued</string>
+    <string name="chat_forward_queueing">Queuing forwarded message…</string>
+    <string name="chat_forward_card">Forwarded message</string>
+    <string name="chat_forward_unavailable">Forwarded content is unavailable</string>
+    <string name="auth_avatar_choose">Choose profile photo</string>
+    <string name="auth_avatar_remove">Remove photo</string>
+    <string name="auth_avatar_remove_confirm">Remove your profile photo?</string>
+    <string name="auth_avatar_save">Save photo</string>
+    <string name="auth_avatar_preview">Selected profile photo</string>
+    <string name="auth_avatar_file_failed">This image could not be opened. Choose an image up to 25 MB.</string>
+    <string name="auth_avatar_picker_failed">The system file picker is unavailable.</string>
+    <string name="auth_avatar_verify_failed">The current profile photo could not be confirmed.</string>
+    <string name="auth_avatar_verify_retry">Check photo again</string>
+    <plurals name="chat_details_member_count">
+        <item quantity="one">%d member</item>
+        <item quantity="other">%d members</item>
+    </plurals>
+</resources>

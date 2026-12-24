@@ -18,7 +18,10 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -73,11 +76,15 @@ internal fun ConnectedChatConversation(
     editors: WorkspaceEditingSession,
     title: String,
     subtitle: String?,
+    peerAvatar: ImageBitmap?,
+    forwardTargets: List<ChatForwardTarget>,
     onBack: () -> Unit,
 ) {
     key(editors, streamId, topicId) {
         val draft = remember { editors.chatDraft(streamId, topicId) }
-        ChatConversationContent(profile, owner, generation, streamId, topicId, editors, draft, title, subtitle) {
+        ChatConversationContent(
+            profile, owner, generation, streamId, topicId, editors, draft, title, subtitle, peerAvatar, forwardTargets,
+        ) {
             editors.releaseChatDraft(streamId, topicId, draft)
             onBack()
         }
@@ -95,6 +102,8 @@ private fun ChatConversationContent(
     draft: ChatDraftSession,
     title: String,
     subtitle: String?,
+    peerAvatar: ImageBitmap?,
+    forwardTargets: List<ChatForwardTarget>,
     onBack: () -> Unit,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -112,6 +121,10 @@ private fun ChatConversationContent(
     var acting by remember { mutableStateOf(false) }
     var actionUncertain by remember { mutableStateOf(false) }
     var reactionPicker by remember { mutableStateOf<String?>(null) }
+    var peerDetails by rememberSaveable { mutableStateOf(false) }
+    val historyViewState = rememberSaveableStateHolder()
+    var forwardPicker by remember(handle) { mutableStateOf<String?>(null) }
+    val forward = remember(editors, streamId, topicId) { editors.chatForward(streamId, topicId) }
     val scope = rememberCoroutineScope()
     val resolver = LocalContext.current.contentResolver
     val files = remember(handle) { ChatComposerFiles(scope) }
@@ -282,6 +295,7 @@ private fun ChatConversationContent(
         if (acting) return
         acting = true
         commandProblem = null
+        forward.clearResult()
         scope.launch {
             try {
                 block()
@@ -306,8 +320,8 @@ private fun ChatConversationContent(
             it.id in visibleMessages && it.read == false && it.delivery == CoreDelivery.CONFIRMED
         }.map { it.id }
     }
-    LaunchedEffect(current, resumed, eligible) {
-        if (current != null && resumed && eligible.isNotEmpty()) {
+    LaunchedEffect(current, resumed, peerDetails, eligible) {
+        if (current != null && resumed && !peerDetails && eligible.isNotEmpty()) {
             try {
                 current.markVisibleMessages(eligible)
             } catch (_: SectionWriteException) {
@@ -361,6 +375,14 @@ private fun ChatConversationContent(
             }
         }
     }
+    if (peerDetails) {
+        ConnectedChatDetails(
+            profile, owner, generation, streamId, peerAvatar,
+            onBack = { peerDetails = false },
+            peer = true,
+        )
+        return
+    }
     if (failure != null && (data == null || failure != SectionProblem.Unavailable)) {
         WorkspaceSectionProblem(
             R.string.workspace_section_chat, failure,
@@ -376,9 +398,11 @@ private fun ChatConversationContent(
         ChatHistoryRow.Message(
             id = row.id,
             sender = null,
-            body = row.displayBody ?: if (row.attachments.isEmpty()) unsupported else "",
+            body = chatMessageText(row.displayBody, row.attachments.isNotEmpty(), row.forwards.isNotEmpty(), unsupported),
             attachments = row.attachments,
             quotes = row.quotes.map { ChatQuoteUi(it.author, it.excerpt) },
+            forwards = row.forwards.map { ChatForwardUi(it.author, it.source, it.body) },
+            starred = row.starred == true,
             timeLabel = row.sentAt?.let {
                 try {
                     formatter.format(Instant.parse(it))
@@ -403,6 +427,8 @@ private fun ChatConversationContent(
             if (row.canReact) add(ChatMessageAction.React)
             if (row.canEdit && row.attachments.isEmpty()) add(ChatMessageAction.Edit)
             if (row.canDelete && !row.deletionPending) add(ChatMessageAction.Delete)
+            if (row.canStar) add(if (row.starred == true) ChatMessageAction.Unstar else ChatMessageAction.Star)
+            if (row.canForward && !forward.pending && forward.canForward(row.id)) add(ChatMessageAction.Forward)
         }
     }
 
@@ -417,6 +443,9 @@ private fun ChatConversationContent(
             }
             ChatMessageAction.React -> reactionPicker = id
             ChatMessageAction.Delete -> runAction { current.deleteTextMessage(id) }
+            ChatMessageAction.Star, ChatMessageAction.Unstar ->
+                runAction { current.setMessageStar(id, action == ChatMessageAction.Star) }
+            ChatMessageAction.Forward -> forwardPicker = id
         }
     }
 
@@ -445,80 +474,111 @@ private fun ChatConversationContent(
         }
     }
 
-    ChatConversationScreen(
-        state = ChatConversationState(
-            title = title,
-            subtitle = subtitle,
-            status = when {
-                failure != null -> ChatCatalogStatus.Failed
-                data == null -> ChatCatalogStatus.Loading
-                else -> ChatCatalogStatus.Ready
-            },
-            newestFirst = messages,
-            draft = if (context == null) draft.text else actionText,
-            canSend = current != null && !draft.sending && !acting && !leaving &&
-                (if (context == null) !draft.uncertain && files.ready else
-                    !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
-            composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
-        ),
-        onBack = { leave() },
-        onDraftChanged = {
-            if (!leaving && context == null) {
-                draft.change(it)
-                if (!draft.uncertain) {
-                    draft.sendProblem = null
+    historyViewState.SaveableStateProvider("history") {
+        ChatConversationScreen(
+            state = ChatConversationState(
+                title = title,
+                subtitle = subtitle,
+                status = when {
+                    failure != null -> ChatCatalogStatus.Failed
+                    data == null -> ChatCatalogStatus.Loading
+                    else -> ChatCatalogStatus.Ready
+                },
+                newestFirst = messages,
+                draft = if (context == null) draft.text else actionText,
+                canSend = current != null && !draft.sending && !acting && !leaving &&
+                    (if (context == null) !draft.uncertain && files.ready else
+                        !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
+                composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
+            ),
+            onBack = { leave() },
+            onDraftChanged = {
+                if (!leaving && context == null) {
+                    draft.change(it)
+                    if (!draft.uncertain) {
+                        draft.sendProblem = null
+                        commandProblem = null
+                    }
+                } else if (!leaving && !acting && !actionUncertain) {
+                    actionText = it
                     commandProblem = null
                 }
-            } else if (!leaving && !acting && !actionUncertain) {
-                actionText = it
-                commandProblem = null
-            }
-        },
-        onSend = ::submitComposer,
-        onRetry = { attempt++ },
-        onLoadEarlier = current?.takeIf { data?.hasOlder == true && !pagingBusy }?.let { { loadOlder(it) } },
-        commandProblem = (commandProblem ?: draft.sendProblem)?.let { stringResource(it) },
-        onVisibleMessages = { visibleMessages = it },
-        actions = if (acting) emptyMap() else actionFlags,
-        onMessageAction = ::applyMessageAction,
-        composerContext = context?.let { ChatComposeContext(it.first, it.second.displayBody.orEmpty()) },
-        onCancelComposerContext = if (context != null && !acting) {
-            {
-                composingAction = null
-                actionText = ""
-                actionUncertain = false
-            }
-        } else null,
-        onReaction = { messageId, emoji ->
-            if (current != null && ChatMessageAction.React in actionFlags[messageId].orEmpty()) {
-                runAction { current.toggleReaction(messageId, emoji) }
-            }
-        },
-        preparedFiles = if (context == null) files.previews else emptyList(),
-        onAttach = if (context == null && current != null && data?.attachmentsAvailable == true &&
-            !draft.sending && !draft.uncertain && !choosing && !leaving) {
-            {
-                if (!choosing && !draft.sending && !leaving) {
-                    choosing = true
-                    if (!chooseFile()) {
-                        choosing = false
-                        commandProblem = R.string.chat_attachment_picker_unavailable
+            },
+            onSend = ::submitComposer,
+            onRetry = { attempt++ },
+            onLoadEarlier = current?.takeIf { data?.hasOlder == true && !pagingBusy }?.let { { loadOlder(it) } },
+            commandProblem = (commandProblem ?: draft.sendProblem ?: forward.failure)?.let { stringResource(it) },
+            commandNotice = when {
+                forward.pending -> stringResource(R.string.chat_forward_queueing)
+                forward.queued -> stringResource(R.string.chat_forward_queued)
+                else -> null
+            },
+            onVisibleMessages = { visibleMessages = it },
+            actions = if (acting) emptyMap() else actionFlags,
+            onMessageAction = ::applyMessageAction,
+            composerContext = context?.let { ChatComposeContext(it.first, it.second.displayBody.orEmpty()) },
+            onCancelComposerContext = if (context != null && !acting) {
+                {
+                    composingAction = null
+                    actionText = ""
+                    actionUncertain = false
+                }
+            } else null,
+            onReaction = { messageId, emoji ->
+                if (current != null && ChatMessageAction.React in actionFlags[messageId].orEmpty()) {
+                    runAction { current.toggleReaction(messageId, emoji) }
+                }
+            },
+            preparedFiles = if (context == null) files.previews else emptyList(),
+            onAttach = if (context == null && current != null && data?.attachmentsAvailable == true &&
+                !draft.sending && !draft.uncertain && !choosing && !leaving) {
+                {
+                    if (!choosing && !draft.sending && !leaving) {
+                        choosing = true
+                        if (!chooseFile()) {
+                            choosing = false
+                            commandProblem = R.string.chat_attachment_picker_unavailable
+                        }
                     }
                 }
-            }
-        } else null,
-        onRemoveAttachment = (files::remove).takeUnless { draft.sending },
-        onSaveAttachment = if (current != null && !exporting && pendingFile == null) {
-            { messageId, file ->
-                if (!exporting && pendingFile == null) {
-                    pendingFile = messageId to file
-                    commandProblem = null
-                    saveFile(file)
+            } else null,
+            onRemoveAttachment = (files::remove).takeUnless { draft.sending },
+            onSaveAttachment = if (current != null && !exporting && pendingFile == null) {
+                { messageId, file ->
+                    if (!exporting && pendingFile == null) {
+                        pendingFile = messageId to file
+                        commandProblem = null
+                        saveFile(file)
+                    }
                 }
-            }
-        } else null,
-        onCancelAttachmentSave = if (exporting) ({ exportJob?.cancel() }) else null,
-    )
+            } else null,
+            onCancelAttachmentSave = if (exporting) ({ exportJob?.cancel() }) else null,
+            onPeerDetails = if (topicId == null && current != null) {
+                {
+                    if (!choosing && pendingFile == null && !exporting && !acting && !leaving) {
+                        visibleMessages = emptySet()
+                        peerDetails = true
+                    }
+                }
+            } else null,
+        )
+    }
+    val forwarding = forwardPicker
+    if (forwarding != null && current != null && ChatMessageAction.Forward in actionFlags[forwarding].orEmpty()) {
+        ChatForwardDialog(
+            targets = forwardTargets,
+            onDismiss = { forwardPicker = null },
+            onConfirm = { target ->
+                if (forwardPicker == forwarding && editors.active && !acting && target in forwardTargets) {
+                    forwardPicker = null
+                    commandProblem = null
+                    forward.send(editors.scope, forwarding) {
+                        current.forwardMessage(forwarding, target.streamId, target.topicId)
+                    }
+                }
+            },
+        )
+    }
     if (confirmAttachmentLeave) {
         AlertDialog(
             onDismissRequest = { confirmAttachmentLeave = false },
@@ -566,3 +626,7 @@ private fun ChatConversationContent(
         )
     }
 }
+
+/** У сообщения с карточками может отсутствовать отдельное текстовое тело. */
+internal fun chatMessageText(text: String?, hasAttachments: Boolean, hasForwards: Boolean, unsupported: String): String =
+    text ?: if (hasAttachments || hasForwards) "" else unsupported

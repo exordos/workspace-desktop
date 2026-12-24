@@ -265,11 +265,14 @@ pub enum ProtectedForwardError {
     InvalidSource, // Источник или выделение не подходят для снимка.
     #[error("the forwarded snapshot exceeds the message limit")]
     TooLong, // Строка со снимком и заголовком больше лимита отправки.
+    #[error("the originating route closed before enqueue")]
+    RouteClosed, // Экран или профиль закрылся до записи очереди.
 }
 
 /// Выбирает допустимое тело снимка для старого маршрута фрагментов или меню сообщения.
 #[derive(Clone, Copy)]
 enum ForwardContent<'a> {
+    PlainMessage,             // Весь открытый оригинал без защищённых частей.
     PlainFragment(&'a str),   // Только открытый фрагмент обычного сообщения.
     Protected,                // Полный снимок с защищёнными ссылками оригинала.
     Message(Option<&'a str>), // None пересылает полный снимок, Some — открытый фрагмент.
@@ -292,13 +295,17 @@ fn forward_snapshot<'a>(
         return Err(ProtectedForwardError::InvalidSource);
     }
     if contains_protected_snapshot(stored, MAX_FORWARD_DEPTH - 1) {
-        return if matches!(content, ForwardContent::PlainFragment(_)) {
+        return if matches!(
+            content,
+            ForwardContent::PlainMessage | ForwardContent::PlainFragment(_)
+        ) {
             Err(ProtectedForwardError::InvalidSource)
         } else {
             Ok((stored, false))
         };
     }
     match content {
+        ForwardContent::PlainMessage => Ok((stored, true)),
         ForwardContent::PlainFragment(fragment)
             if !fragment.is_empty() && stored.contains(fragment) =>
         {
@@ -317,6 +324,27 @@ fn forward_snapshot<'a>(
 }
 
 impl MessengerSource {
+    /// Ставит в очередь весь открытый оригинал после проверки доступности и формата.
+    pub async fn prepare_plain_message_forward<G>(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        origin: &ForwardOrigin,
+        target: HistoryScope,
+        commit: impl FnOnce() -> Option<G>,
+    ) -> Result<PreparedSend, ProtectedForwardError> {
+        self.prepare_forward_content(
+            sync,
+            owner,
+            generation,
+            std::slice::from_ref(origin),
+            target,
+            (ForwardContent::PlainMessage, commit),
+        )
+        .await
+    }
+
     /// Берёт канонический зашифрованный снимок и сохраняет его для отправки в обычную тему.
     pub async fn prepare_protected_forward(
         &self,
@@ -332,7 +360,7 @@ impl MessengerSource {
             generation,
             std::slice::from_ref(origin),
             target,
-            ForwardContent::Protected,
+            (ForwardContent::Protected, || Some(())),
         )
         .await
     }
@@ -353,7 +381,7 @@ impl MessengerSource {
             generation,
             std::slice::from_ref(origin),
             target,
-            ForwardContent::Message(fragment),
+            (ForwardContent::Message(fragment), || Some(())),
         )
         .await
     }
@@ -374,7 +402,7 @@ impl MessengerSource {
             generation,
             std::slice::from_ref(origin),
             target,
-            ForwardContent::PlainFragment(fragment),
+            (ForwardContent::PlainFragment(fragment), || Some(())),
         )
         .await
     }
@@ -394,20 +422,20 @@ impl MessengerSource {
             generation,
             origins,
             target,
-            ForwardContent::Message(None),
+            (ForwardContent::Message(None), || Some(())),
         )
         .await
     }
 
     /// Проверяет каждый оригинал и цель в одной сессии, затем сохраняет общий снимок.
-    async fn prepare_forward_content(
+    async fn prepare_forward_content<G>(
         &self,
         sync: &Sync,
         owner: &OwnerContext,
         generation: SessionGeneration,
         origins: &[ForwardOrigin],
         target: HistoryScope,
-        content: ForwardContent<'_>,
+        (content, commit): (ForwardContent<'_>, impl FnOnce() -> Option<G>),
     ) -> Result<PreparedSend, ProtectedForwardError> {
         let mut ids = HashSet::new();
         if origins.is_empty()
@@ -519,6 +547,8 @@ impl MessengerSource {
         self.rest
             .check_fragment_send_topic(owner, &token, destination, direct)
             .await?;
+        // Пока удерживается допуск маршрута, его закрытие ждёт завершения короткой записи.
+        let _commit = commit().ok_or(ProtectedForwardError::RouteClosed)?;
         Ok(sync.prepare_forward(
             owner,
             generation,
@@ -588,6 +618,14 @@ mod tests {
             "10000000-0000-4000-8000-000000000080"
         );
         assert!(has_forwarded_fragment(expected));
+        assert!(matches!(
+            forward_snapshot(expected, ForwardContent::PlainMessage),
+            Err(ProtectedForwardError::InvalidSource)
+        ));
+        assert_eq!(
+            forward_snapshot("Открытый текст", ForwardContent::PlainMessage).unwrap(),
+            ("Открытый текст", true)
+        );
         assert_eq!(forward_preview(expected), "Пересланное сообщение");
         let repeated = expected.replace("&source=", "&snapshot=AQ&source=");
         assert!(forward_spans(&repeated)[0].reference.is_none());

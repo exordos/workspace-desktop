@@ -125,14 +125,17 @@ internal fun WorkspaceDocumentExports(host: WorkspaceDocumentExportHost, content
 
 /** Запрашивает временный доступ к одному документу, который пользователь выбрал сам. */
 @Composable
-internal fun rememberWorkspaceDocumentPicker(onPicked: (Uri?) -> Unit): () -> Boolean {
+internal fun rememberWorkspaceDocumentPicker(
+    mimeTypes: Array<String> = arrayOf("*/*"),
+    onPicked: (Uri?) -> Unit,
+): () -> Boolean {
     val callback = rememberUpdatedState(onPicked)
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         callback.value(uri?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT })
     }
     return {
         try {
-            launcher.launch(arrayOf("*/*"))
+            launcher.launch(mimeTypes)
             true
         } catch (_: ActivityNotFoundException) {
             false

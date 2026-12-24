@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     auth::Service,
     context::{OwnerContext, SessionGeneration},
-    directory::{ProfilePresence, UserProfile},
+    directory::{AvatarFormat, ProfilePresence, UserProfile},
     runtime::SourceError,
     sync::Sync,
 };
@@ -69,6 +69,13 @@ pub enum OwnProfileUpdate {
 
 /// Максимальный размер файла из настроек Workspace.
 pub const MAX_OWN_AVATAR_BYTES: usize = 25 * 1024 * 1024;
+
+/// Проверяет лимит и сигнатуру собственного аватара до подтверждения и отправки.
+pub fn own_avatar_format(photo: &[u8]) -> Option<AvatarFormat> {
+    (photo.len() <= MAX_OWN_AVATAR_BYTES)
+        .then(|| AvatarFormat::sniff(photo))
+        .flatten()
+}
 
 /// Изменившиеся поля карточки. Вложенное None очищает имя через JSON null.
 #[derive(Serialize)]
@@ -283,17 +290,27 @@ impl MessengerSource {
         generation: SessionGeneration,
         file: Option<Vec<u8>>,
     ) -> Result<UserProfile, DetailsError> {
+        if file
+            .as_deref()
+            .is_some_and(|photo| own_avatar_format(photo).is_none())
+        {
+            return Err(DetailsError::InvalidAvatar);
+        }
         let user = owner_uuid(owner)?;
         let token = sync
             .auth()
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
-        let fence = sync.auth().with_active_generation(owner, generation, || {
-            sync.storage().avatar_fence(owner, user).ok()
-        })?;
+        let fence = sync
+            .auth()
+            .with_active_generation(owner, generation, || {
+                // Если экран прекратит ждать POST, следующее чтение всё равно сверит фото с сервером.
+                sync.storage().require_avatar_check(owner, user)
+            })?
+            .map_err(|_| SourceError::Temporary)?;
         let result = self.rest.edit_own_avatar(owner, &token, user, file).await;
         sync.auth().with_active_generation(owner, generation, || {
-            if let (Ok(profile), Some(fence)) = (&result, fence) {
+            if let Ok(profile) = &result {
                 let reference = profile
                     .avatar
                     .as_deref()
@@ -308,9 +325,16 @@ impl MessengerSource {
                         "event=workspace_avatar_cache_update result=failed error={error}"
                     ),
                 }
+            } else if matches!(result, Err(DetailsError::UnknownWrite)) {
+                match sync.storage().require_avatar_check(owner, user) {
+                    Ok(_) => sync.publish_avatar_change(owner, generation, user),
+                    Err(error) => log::warn!(
+                        "event=workspace_avatar_cache_recheck result=failed error={error}"
+                    ),
+                }
             }
         })?;
-        Ok(result?)
+        result
     }
 }
 

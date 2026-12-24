@@ -16,6 +16,8 @@ use crate::{
     session::OwnerContext,
 };
 
+mod actions;
+
 const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(50).unwrap();
 
 /// Почтовая папка, доступная выбранному аккаунту.
@@ -25,7 +27,21 @@ pub struct MailFolderEntry {
     pub mailbox_id: Option<String>, // UUID внешнего ящика. None для папки Workspace.
     pub title: String,              // Название папки по данным сервера.
     pub inbox: bool,                // Сервер отнёс папку к входящим.
+    pub kind: MailFolderKind,       // Назначение папки для действий и навигации.
     pub unread_count: u64,          // Количество непрочитанных писем.
+}
+
+/// Назначение физической папки, подтверждённое сервером.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
+pub enum MailFolderKind {
+    Archive, // Архив.
+    Custom,  // Папка пользователя.
+    Drafts,  // Черновики.
+    Inbox,   // Входящие.
+    Sent,    // Отправленные.
+    Spam,    // Спам.
+    Trash,   // Корзина.
+    Unknown, // Сервер вернул неизвестное назначение.
 }
 
 /// Сводка строки страницы без тела письма.
@@ -195,6 +211,16 @@ fn folder_row(folder: Folder) -> MailFolderEntry {
         mailbox_id: folder.mailbox_id.map(|id| id.to_string()),
         title: folder.name,
         inbox: folder.kind == FolderKind::Inbox,
+        kind: match folder.kind {
+            FolderKind::Archive => MailFolderKind::Archive,
+            FolderKind::Custom => MailFolderKind::Custom,
+            FolderKind::Drafts => MailFolderKind::Drafts,
+            FolderKind::Inbox => MailFolderKind::Inbox,
+            FolderKind::Sent => MailFolderKind::Sent,
+            FolderKind::Spam => MailFolderKind::Spam,
+            FolderKind::Trash => MailFolderKind::Trash,
+            FolderKind::Unknown => MailFolderKind::Unknown,
+        },
         unread_count: folder.unread_count,
     }
 }

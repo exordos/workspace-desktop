@@ -7,7 +7,7 @@ mod quotes;
 
 pub use media::ChatUploadedAttachment;
 pub use message_actions::{
-    ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
+    ChatForwardEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
 };
 pub use operations::ChatTextDraft;
 pub use quotes::ChatQuoteEntry;
@@ -55,16 +55,20 @@ pub struct ChatMessageEntry {
     pub body: Option<String>, // Открытый Markdown. None для защищённого или иного формата.
     pub display_body: Option<String>, // Текст для показа без самостоятельных ссылок на цитаты.
     pub quotes: Vec<ChatQuoteEntry>, // Цитаты в порядке сообщения, без доступа к посторонней истории.
+    pub forwards: Vec<ChatForwardEntry>, // Карточки пересылки, включая доступный обычный текст.
     pub attachments: Vec<WorkspaceAttachmentInfo>, // Прямые карточки обычных вложений из тела.
     pub author_id: Option<String>,   // UUID автора, если сервер его указал.
     pub own: bool,                   // Автор совпадает с текущим пользователем.
     pub sent_at: Option<String>,     // Серверное время, если сообщение уже подтверждено.
     pub updated_at: Option<String>,  // Серверная редакция для проверки открытой правки.
     pub read: Option<bool>,          // Флаг прочтения в текущем входе, если его сообщил сервер.
+    pub starred: Option<bool>,       // Личная отметка владельца, если её подтвердил сервер.
     pub delivery: ChatMessageDelivery, // Статус доставки и сверки в Core.
     pub reactions: Vec<ChatReaction>, // Подтверждённые эмодзи и счётчики.
     pub can_reply: bool,             // Тема отправки совпадает с темой обычного сообщения.
     pub can_react: bool,             // Нативный Markdown подходит для реакции.
+    pub can_star: bool,              // Для строки доступна личная отметка.
+    pub can_forward: bool,           // Открытое тело допускает пересылку обычного сообщения.
     pub can_edit: bool,              // Своё обычное сообщение подходит для правки.
     pub can_delete: bool,            // Свою строку ещё можно отправить на удаление.
     pub deletion_pending: bool,      // Core уже ждёт подтверждения удаления этой строки.
@@ -351,6 +355,7 @@ impl ChatConversation {
                 let markdown = message.body.markdown();
                 let (display_body, quotes) =
                     quotes::project_quotes(markdown, message.topic_id, sources);
+                let (display_body, forwards) = message_actions::project_forwards(display_body);
                 let (display_body, attachments) = media::project_attachments(
                     display_body,
                     actions_available && self.media_access.is_some(),
@@ -360,6 +365,7 @@ impl ChatConversation {
                     body: markdown.map(str::to_owned),
                     display_body,
                     quotes,
+                    forwards,
                     attachments,
                     own: author_id.as_deref() == Some(self.owner.user_id.as_str()),
                     author_id,
@@ -370,6 +376,7 @@ impl ChatConversation {
                         .as_ref()
                         .map(|value| value.as_str().into()),
                     read: message.read,
+                    starred: message.starred,
                     delivery: ChatMessageDelivery::Confirmed,
                     reactions: message.reactions.iter().map(ChatReaction::from).collect(),
                     can_reply: actions_available
@@ -382,6 +389,9 @@ impl ChatConversation {
                                 && target.history_scope().topic_id == Some(message.topic_id)
                         }),
                     can_react: actions_available,
+                    can_star: actions_available,
+                    can_forward: actions_available
+                        && markdown.is_some_and(message_actions::can_forward),
                     can_edit: actions_available
                         && is_text_only_edit_candidate(&self.owner, message),
                     can_delete: actions_available
@@ -398,6 +408,7 @@ impl ChatConversation {
                     let markdown = entry.snapshot.body.markdown();
                     let (display_body, quotes) =
                         quotes::project_quotes(markdown, entry.snapshot.topic_id, sources);
+                    let (display_body, forwards) = message_actions::project_forwards(display_body);
                     let (display_body, attachments) =
                         media::project_attachments(display_body, true);
                     ChatMessageEntry {
@@ -405,15 +416,19 @@ impl ChatConversation {
                         body: markdown.map(str::to_owned),
                         display_body,
                         quotes,
+                        forwards,
                         attachments,
                         author_id: Some(self.owner.user_id.clone()),
                         own: true,
                         sent_at: None,
                         updated_at: None,
                         read: None,
+                        starred: None,
                         reactions: Vec::new(),
                         can_reply: false,
                         can_react: false,
+                        can_star: false,
+                        can_forward: false,
                         can_edit: false,
                         can_delete: false,
                         deletion_pending: false,

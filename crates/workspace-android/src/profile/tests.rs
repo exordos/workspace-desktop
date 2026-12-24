@@ -11,7 +11,11 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
 };
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
@@ -49,6 +53,8 @@ const ALT_CHAT: &str = "00000000-0000-0000-0000-000000000017";
 const ALT_TOPIC: &str = "00000000-0000-0000-0000-000000000018";
 const AVATAR_A: &str = "00000000-0000-0000-0000-000000000019";
 const AVATAR_B: &str = "00000000-0000-0000-0000-000000000020";
+const AVATAR_A_NEW: &str = "00000000-0000-0000-0000-000000000026";
+const PEER_CHAT: &str = "00000000-0000-0000-0000-000000000027";
 const MEDIA_MESSAGE: &str = "00000000-0000-0000-0000-000000000024";
 const MEDIA_FILE: &str = "00000000-0000-0000-0000-000000000025";
 const UPLOADED_CHAT_FILE: &str = "00000000-0000-0000-0000-000000000021";
@@ -261,6 +267,15 @@ struct FixtureDelay {
 /// Держит необязательную задержку следующего подходящего запроса.
 type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 
+/// Управляет состоянием двух записей локального сервера между подтверждениями.
+#[derive(Default)]
+struct FixtureReviewState {
+    topic_done: AtomicBool,     // Фактический признак завершённости тестовой темы.
+    avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
+    avatar_unavailable: AtomicBool, // Справочник временно отвечает 503.
+    avatar_updated: AtomicBool, // Сервер принял загрузку нового аватара.
+}
+
 /// Подготавливает сигналы для одного будущего запроса.
 fn delay_fixture_request(
     delays: &FixtureDelays,
@@ -285,6 +300,14 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
 async fn serve_sections_with_delays(
     delays: FixtureDelays,
 ) -> (String, tokio::task::JoinHandle<()>, FixtureWrites) {
+    serve_sections_with_state(delays, Arc::default()).await
+}
+
+/// Запускает локальный сервер, чьи записи тест может менять между запросами.
+async fn serve_sections_with_state(
+    delays: FixtureDelays,
+    review: Arc<FixtureReviewState>,
+) -> (String, tokio::task::JoinHandle<()>, FixtureWrites) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let config = ServerConfig::builder_with_provider(ring::default_provider().into())
@@ -306,6 +329,7 @@ async fn serve_sections_with_delays(
             let capture = capture.clone();
             let delays = delays.clone();
             let media_draft = media_draft.clone();
+            let review = review.clone();
             tokio::spawn(async move {
                 let Ok(socket) = tls.accept(socket).await else {
                     return;
@@ -361,20 +385,25 @@ async fn serve_sections_with_delays(
                     let _ = delay.release.await;
                 }
                 let file = |id| format!("/api/workspace/v1/messenger/files/{id}/actions/download");
-                if method == "GET" && [AVATAR_A, AVATAR_B].iter().any(|id| path == file(id)) {
+                if method == "GET"
+                    && [AVATAR_A, AVATAR_B, AVATAR_A_NEW]
+                        .iter()
+                        .any(|id| path == file(id))
+                {
                     capture
                         .lock()
                         .unwrap()
                         .push(("avatar".into(), user.clone()));
-                    let file = if user == A { AVATAR_A } else { AVATAR_B };
-                    let body: &[u8] = if path.ends_with(&format!("/{file}/actions/download")) {
-                        if user == A {
-                            b"GIF89aAlice"
-                        } else {
-                            b"GIF89aBob"
+                    let body: &[u8] = match (user.as_str(), path) {
+                        (A, path) if path == file(&AVATAR_A) => b"GIF89aAlice",
+                        (B, path) if path == file(&AVATAR_B) => b"GIF89aBob",
+                        (A, path)
+                            if path == file(&AVATAR_A_NEW)
+                                && review.avatar_updated.load(Ordering::SeqCst) =>
+                        {
+                            b"GIF89aNewAlice"
                         }
-                    } else {
-                        b""
+                        _ => b"",
                     };
                     let status = if body.is_empty() {
                         "403 Forbidden"
@@ -403,7 +432,7 @@ async fn serve_sections_with_delays(
                 let (status, data) = if download {
                     ("200 OK", Value::Null)
                 } else {
-                    fixture_response(method, path, query, &user, payload, &media_draft)
+                    fixture_response(method, path, query, &user, payload, &media_draft, &review)
                 };
                 let body = if download {
                     "hello".to_owned()
@@ -436,6 +465,7 @@ fn fixture_response(
     user: &str,
     payload: Value,
     media_draft: &Mutex<Option<Value>>,
+    review: &FixtureReviewState,
 ) -> (&'static str, Value) {
     let label = match user {
         A => "Alice",
@@ -476,16 +506,25 @@ fn fixture_response(
         }
         "/api/workspace/v1/messenger/streams/" => {
             let avatar = format!("urn:image:{}", if user == A { AVATAR_A } else { AVATAR_B });
-            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"avatar":avatar},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false}])
+            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"avatar":avatar},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false}])
         }
         "/api/workspace/v1/messenger/stream_topics/" => {
-            json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user},{"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"name":"Spare topic","project_id":PROJECT,"user_uuid":user}])
+            json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"is_done":review.topic_done.load(Ordering::SeqCst)},{"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"name":"Spare topic","project_id":PROJECT,"user_uuid":user}])
+        }
+        path if path.ends_with(PEER_CHAT) && user == A => {
+            json!({"uuid":PEER_CHAT,"name":"Bob","project_id":PROJECT,"user_uuid":A,"private":true,"direct_user_uuid":B,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
         }
         path if path.ends_with(CHAT) => {
             json!({"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
         }
         path if path.ends_with(TOPIC) => {
-            json!({"uuid":TOPIC,"stream_uuid":CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":false,"notification_mode":"default"})
+            json!({"uuid":TOPIC,"stream_uuid":CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":review.topic_done.load(Ordering::SeqCst),"notification_mode":"default"})
+        }
+        path if path.ends_with(&format!("/{TOPIC}/actions/toggle_done/invoke"))
+            && method == "POST" =>
+        {
+            review.topic_done.fetch_xor(true, Ordering::SeqCst);
+            return ("503 Service Unavailable", Value::Null);
         }
         path if path.ends_with(ALT_CHAT) => {
             json!({"uuid":ALT_CHAT,"name":"Второй канал","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
@@ -548,8 +587,32 @@ fn fixture_response(
             }
             _ => return ("403 Forbidden", Value::Null),
         },
+        path if path.ends_with(&format!("/users/{A}/actions/avatar_upload/invoke"))
+            && method == "POST"
+            && user == A =>
+        {
+            assert!(payload.as_str().unwrap().contains("GIF89aNewAlice"));
+            review.avatar_updated.store(true, Ordering::SeqCst);
+            return ("503 Service Unavailable", Value::Null);
+        }
+        path if path.ends_with(&format!("/users/{B}")) && user == A => {
+            json!({"uuid":B,"username":"Bob","email":"bob@example.test","status":"active","status_text":"Доступен"})
+        }
         path if path.ends_with(user) => {
-            json!({"uuid":user,"username":label,"email":"member@example.test","status":"active","status_text":label})
+            if review.avatar_unavailable.load(Ordering::SeqCst) {
+                return ("503 Service Unavailable", Value::Null);
+            }
+            let avatar = (!review.avatar_removed.load(Ordering::SeqCst)).then(|| {
+                format!(
+                    "urn:image:{}",
+                    match user {
+                        A if review.avatar_updated.load(Ordering::SeqCst) => AVATAR_A_NEW,
+                        A => AVATAR_A,
+                        _ => AVATAR_B,
+                    }
+                )
+            });
+            json!({"uuid":user,"username":label,"email":"member@example.test","status":"active","status_text":label,"avatar":avatar})
         }
         "/api/workspace/v1/external_accounts/" => {
             json!([{"uuid":MAILBOX,"project_id":PROJECT,"provider":"imap_smtp","settings":{"email":"member@example.test"},"capabilities":["mail"],"disabled":false,"status":"active"}])
@@ -565,6 +628,11 @@ fn fixture_response(
         }
         "/api/workspace/v1/mail/messages/" => json!([message()]),
         path if path.ends_with(MESSAGE) => message(),
+        path if path.ends_with(&format!("/{MESSAGE}/actions/read/invoke")) && method == "POST" => {
+            let mut row = message();
+            row["read"] = json!(true);
+            row
+        }
         "/api/workspace/v1/calendar/calendars/" => {
             json!([{"uuid":CALENDAR,"name":label,"primary":true,"read_only":false,"project_id":PROJECT}])
         }
@@ -1618,5 +1686,416 @@ async fn profile_shutdown_during_attachment_destination_check_prevents_enqueue()
             .unwrap()
             .is_empty()
     );
+    server.abort();
+}
+
+/// Отмена первого ожидания и потеря ответа не приводят ко второму переключению темы.
+#[tokio::test]
+async fn set_done_serializes_verification_and_survives_canceled_waiter() {
+    use crate::chat_catalog::details::ChatTopicAction;
+
+    let delays = FixtureDelays::default();
+    let review = Arc::<FixtureReviewState>::default();
+    let (origin, server, writes) = serve_sections_with_state(delays.clone(), review.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let (waiting, resume) = delay_fixture_request(
+        &delays,
+        format!("/api/workspace/v1/messenger/stream_topics/{TOPIC}/actions/toggle_done/invoke"),
+    );
+    let command = |profile: Arc<WorkspaceProfile>, owner, generation| async move {
+        profile
+            .update_chat_topic(
+                owner,
+                generation,
+                CHAT.into(),
+                TOPIC.into(),
+                ChatTopicAction::SetDone { done: true },
+            )
+            .await
+    };
+    let first = tokio::spawn(command(
+        profile.clone(),
+        session.owner.clone(),
+        session.generation,
+    ));
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    first.abort();
+    let mut second = tokio::spawn(command(profile.clone(), session.owner, session.generation));
+    assert!(
+        timeout(Duration::from_millis(50), &mut second)
+            .await
+            .is_err()
+    );
+    resume.send(()).unwrap();
+    timeout(Duration::from_secs(5), second)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(review.topic_done.load(Ordering::SeqCst));
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        [("POST".into(), A.into())]
+    );
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Подтверждённое завершение обновляет открытый каталог, даже если исходный экран отменил запрос.
+#[tokio::test]
+async fn canceled_set_done_reconciles_catalog_without_another_command() {
+    use crate::chat_catalog::details::ChatTopicAction;
+
+    let delays = FixtureDelays::default();
+    let review = Arc::<FixtureReviewState>::default();
+    let (origin, server, writes) = serve_sections_with_state(delays.clone(), review).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let catalog = profile
+        .subscribe_to_chat_catalog(session.owner.clone(), session.generation)
+        .unwrap();
+    timeout(Duration::from_secs(5), async {
+        while catalog.next().await.unwrap().status != ChatCatalogStatus::Ready {}
+    })
+    .await
+    .unwrap();
+    let (waiting, resume) = delay_fixture_request(
+        &delays,
+        format!("/api/workspace/v1/messenger/stream_topics/{TOPIC}/actions/toggle_done/invoke"),
+    );
+    let first = tokio::spawn({
+        let profile = profile.clone();
+        async move {
+            profile
+                .update_chat_topic(
+                    session.owner,
+                    session.generation,
+                    CHAT.into(),
+                    TOPIC.into(),
+                    ChatTopicAction::SetDone { done: true },
+                )
+                .await
+        }
+    });
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    first.abort();
+    resume.send(()).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let snapshot = catalog.next().await.unwrap();
+            if snapshot
+                .rows
+                .iter()
+                .flatten()
+                .flat_map(|chat| &chat.topics)
+                .any(|topic| topic.id == TOPIC && topic.is_done)
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        [("POST".into(), A.into())]
+    );
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Проецирует только поля проверенной карточки собеседника без запросов к постороннему владельцу.
+#[tokio::test]
+async fn peer_details_reads_the_confirmed_peer_profile() {
+    let (origin, server, _) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let peer = profile
+        .load_chat_details(alice.owner, alice.generation, PEER_CHAT.into())
+        .await
+        .unwrap();
+    assert_eq!(peer.direct_peer_id.as_deref(), Some(B));
+    assert_eq!(peer.peer_email.as_deref(), Some("bob@example.test"));
+    assert_eq!(peer.peer_status.as_deref(), Some("Доступен"));
+    assert_eq!(peer.peer_presence, Some(crate::OwnProfilePresence::Active));
+    assert!(peer.topics.is_empty() && peer.members.is_empty());
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Проверяет формат до POST и после неизвестного результата получает новый снимок через GET.
+#[tokio::test]
+async fn own_avatar_unknown_upload_reconciles_without_resending() {
+    use crate::{
+        own_profile::validate_own_avatar_photo,
+        sections::{SectionReadError, SectionWriteError},
+    };
+
+    let review = Arc::<FixtureReviewState>::default();
+    let (origin, server, writes) =
+        serve_sections_with_state(FixtureDelays::default(), review.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let invalid = b"not an image".to_vec();
+    assert_eq!(
+        validate_own_avatar_photo(invalid.clone()),
+        Err(SectionWriteError::InvalidInput)
+    );
+    assert_eq!(
+        profile
+            .update_own_avatar(session.owner.clone(), session.generation, Some(invalid))
+            .await,
+        Err(SectionWriteError::InvalidInput)
+    );
+    assert!(writes.lock().unwrap().is_empty());
+    let load = || profile.load_own_avatar(session.owner.clone(), session.generation);
+    assert_eq!(load().await.unwrap().as_deref(), Some(&b"GIF89aAlice"[..]));
+    let photo = b"GIF89aNewAlice".to_vec();
+    validate_own_avatar_photo(photo.clone()).unwrap();
+    assert_eq!(
+        profile
+            .update_own_avatar(session.owner.clone(), session.generation, Some(photo))
+            .await,
+        Err(SectionWriteError::UnknownOutcome)
+    );
+    assert_eq!(
+        load().await.unwrap().as_deref(),
+        Some(&b"GIF89aNewAlice"[..])
+    );
+    let refresh = || profile.refresh_own_avatar(session.owner.clone(), session.generation);
+    review.avatar_unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(refresh().await, Err(SectionReadError::Unavailable));
+    review.avatar_unavailable.store(false, Ordering::SeqCst);
+    assert_eq!(
+        refresh().await.unwrap().as_deref(),
+        Some(&b"GIF89aNewAlice"[..])
+    );
+    assert_eq!(
+        writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(method, _)| method == "POST")
+            .count(),
+        1
+    );
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Не ставит пересылку в очередь, если экран или профиль закрылись во время финальной HTTP-проверки.
+#[tokio::test]
+async fn forwarding_checks_route_and_profile_at_commit() {
+    use crate::sections::SectionWriteError;
+    use workspace_core::storage::HistoryScope;
+
+    for shutdown in [false, true] {
+        let delays = FixtureDelays::default();
+        let (origin, server, _) = serve_sections_with_delays(delays.clone()).await;
+        let directory = tempfile::tempdir().unwrap();
+        let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+        profile.restore().await.unwrap();
+        let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+        let catalog = profile
+            .subscribe_to_chat_catalog(session.owner.clone(), session.generation)
+            .unwrap();
+        timeout(Duration::from_secs(5), async {
+            while catalog.next().await.unwrap().status != ChatCatalogStatus::Ready {}
+        })
+        .await
+        .unwrap();
+        let chat = profile
+            .open_chat_conversation(
+                session.owner.clone(),
+                session.generation,
+                CHAT.into(),
+                Some(TOPIC.into()),
+            )
+            .await
+            .unwrap();
+        let services = profile.services().unwrap();
+        let (waiting, resume) = delay_fixture_request(
+            &delays,
+            format!("/api/workspace/v1/messenger/stream_topics/{ALT_TOPIC}"),
+        );
+        let pending = tokio::spawn({
+            let chat = chat.clone();
+            async move {
+                chat.forward_message(CHAT_MESSAGE.into(), ALT_CHAT.into(), Some(ALT_TOPIC.into()))
+                    .await
+            }
+        });
+        timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        if shutdown {
+            profile.shutdown().await.unwrap();
+        } else {
+            chat.stop();
+        }
+        resume.send(()).unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(5), pending)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(SectionWriteError::StaleSession)
+        );
+        assert!(
+            services
+                .sync
+                .outbox(
+                    &session.owner.into(),
+                    SessionGeneration(session.generation),
+                    HistoryScope {
+                        stream_id: ALT_CHAT.parse().unwrap(),
+                        topic_id: Some(ALT_TOPIC.parse().unwrap())
+                    }
+                )
+                .unwrap()
+                .is_empty()
+        );
+        if !shutdown {
+            profile.shutdown().await.unwrap();
+        }
+        server.abort();
+    }
+}
+
+/// Просроченное фото ждёт REST, сохраняется при сбое и исчезает после подтверждённого сброса.
+#[tokio::test]
+async fn own_avatar_waits_for_refresh_before_returning_cached_bytes() {
+    use workspace_core::sync::AvatarUpdate;
+
+    let delays = FixtureDelays::default();
+    let review = Arc::<FixtureReviewState>::default();
+    let (origin, server, _) = serve_sections_with_state(delays.clone(), review.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let load = |profile: Arc<WorkspaceProfile>, owner, generation| async move {
+        profile.load_own_avatar(owner, generation).await
+    };
+    assert_eq!(
+        load(profile.clone(), session.owner.clone(), session.generation)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&b"GIF89aAlice"[..])
+    );
+    let services = profile.services().unwrap();
+    let invalidate = |version| {
+        services
+            .sync
+            .apply(
+                &session.owner.clone().into(),
+                SessionGeneration(session.generation),
+                SOURCE_ID,
+                Event::UserUpdated {
+                    cursor: Cursor {
+                        epoch_generation: "fixture".into(),
+                        epoch_version: version,
+                    },
+                    user_id: A.parse().unwrap(),
+                    avatar: AvatarUpdate::Reconcile,
+                    sidebar: None,
+                },
+            )
+            .unwrap();
+    };
+    invalidate(1);
+    review.avatar_unavailable.store(true, Ordering::SeqCst);
+    assert_eq!(
+        load(profile.clone(), session.owner.clone(), session.generation)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(&b"GIF89aAlice"[..])
+    );
+
+    invalidate(2);
+    review.avatar_unavailable.store(false, Ordering::SeqCst);
+    review.avatar_removed.store(true, Ordering::SeqCst);
+    let (waiting, resume) = delay_fixture_request(&delays, format!("/api/workspace/v1/users/{A}"));
+    let mut current = tokio::spawn(load(
+        profile.clone(),
+        session.owner.clone(),
+        session.generation,
+    ));
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        timeout(Duration::from_millis(50), &mut current)
+            .await
+            .is_err()
+    );
+    resume.send(()).unwrap();
+    assert_eq!(current.await.unwrap().unwrap(), None);
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Автоотметка не отправляет POST для письма, ушедшего из исходной папки.
+#[tokio::test]
+async fn opening_mail_marks_read_in_the_confirmed_folder_only() {
+    use crate::sections::SectionWriteError;
+
+    let (origin, server, writes) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "bob", None).await;
+    let outgoing = profile
+        .load_mail_outgoing_mailboxes(session.owner.clone(), session.generation)
+        .await
+        .unwrap();
+    assert_eq!(outgoing.len(), 1);
+    assert_eq!(outgoing[0].mailbox_id, MAILBOX);
+    assert_eq!(outgoing[0].address.as_deref(), Some("member@example.test"));
+    assert_eq!(
+        profile
+            .mark_mail_read(
+                session.owner.clone(),
+                session.generation,
+                DRAFTS.into(),
+                MESSAGE.into()
+            )
+            .await,
+        Err(SectionWriteError::Conflict)
+    );
+    assert!(writes.lock().unwrap().is_empty());
+    profile
+        .mark_mail_read(
+            session.owner,
+            session.generation,
+            FOLDER.into(),
+            MESSAGE.into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        writes.lock().unwrap().as_slice(),
+        [("POST".into(), B.into())]
+    );
+    profile.shutdown().await.unwrap();
     server.abort();
 }

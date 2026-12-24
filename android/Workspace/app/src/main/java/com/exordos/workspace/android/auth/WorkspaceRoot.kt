@@ -14,6 +14,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -238,14 +239,24 @@ internal fun WorkspaceRoot(
     val profileStatus = error ?: model.error
     val accountContent: @Composable () -> Unit = {
         var profileRefresh by remember(profile, selected?.owner, selected?.generation) { mutableStateOf(0) }
-        val identity = workspaceProfileDisplay(profile, selected, profileRefresh)
+        val session = model.editingSession?.takeIf {
+            selected != null && it.profile === profile && it.owner == selected.owner && it.generation == selected.generation
+        }
+        val identity = workspaceProfileDisplay(profile, selected, profileRefresh, session?.ownAvatar?.confirmed)
         WorkspaceAccountSettings(
             accounts = model.sessions.map { it.accountRow(selected) },
             busy = working,
             error = profileStatus,
             identity = identity?.first,
             editingContent = if (selected?.status == SessionStatus.ACTIVE) {
-                { WorkspaceProfileEditor(profile, selected, identity?.second) { profileRefresh++ } }
+                {
+                    key(profile, selected.owner, selected.generation, session?.presentationKey) {
+                        if (session != null) {
+                            WorkspaceOwnAvatarEditor(session, identity?.first?.hasAvatar == true)
+                        }
+                        WorkspaceProfileEditor(profile, selected, identity?.second) { profileRefresh++ }
+                    }
+                }
             } else null,
             onAccountClicked = ::selectAccount,
             onAdd = { moveTo(SignInRoute.Organization()) },

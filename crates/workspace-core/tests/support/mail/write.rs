@@ -180,6 +180,7 @@ async fn changes_flags_and_moves_only_within_the_current_mailbox() {
             format!("mail/folders/{INBOX}"),
             folder(INBOX, Some(ACCOUNT), "Внешняя"),
         ),
+        Step::get(A, &path, state(NATIVE, DESTINATION, false, false)),
         Step::get(B, &path, Value::Null).status(404),
     ]);
     let server = Server::start(steps).await;
@@ -210,6 +211,12 @@ async fn changes_flags_and_moves_only_within_the_current_mailbox() {
             .change_message(&a, a_generation, NATIVE, MessageAction::Move(INBOX))
             .await,
         Err(MailError::Validation)
+    );
+    assert_eq!(
+        client
+            .change_message_from_folder(&a, a_generation, NATIVE, LOCAL, MessageAction::Star(true))
+            .await,
+        Err(MailError::Conflict)
     );
     assert_eq!(
         client
