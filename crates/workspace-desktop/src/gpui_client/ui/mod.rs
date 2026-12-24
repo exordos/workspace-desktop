@@ -17,6 +17,7 @@ mod person_row;
 pub mod poll;
 pub(super) mod popup;
 mod quote;
+pub mod resizable_panel;
 mod text_input;
 mod theme;
 mod toast;

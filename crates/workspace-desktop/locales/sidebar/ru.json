@@ -47,6 +47,7 @@
   "desktop.sidebar.openChat": "Открыть чат",
   "desktop.sidebar.openTopic": "Открыть тему",
   "desktop.sidebar.otherFolders": "В других папках",
+  "desktop.sidebar.resize": "Изменить ширину списка чатов",
   "desktop.sidebar.showCompletedTopics": "Показать завершённые темы (%{count})",
   "desktop.sidebar.showMoreTopics": "Показать ещё темы (%{count})",
   "desktop.sidebar.thisFolder": "В этой папке",

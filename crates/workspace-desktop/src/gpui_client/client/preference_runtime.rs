@@ -530,6 +530,7 @@ impl Client {
             "interface.sidebar" if self.section == TopBarSection::Chats => {
                 self.sidebar_visible = !self.sidebar_visible;
                 if !self.sidebar_visible {
+                    self.sidebar_resize.cancel(window, cx);
                     self.sidebar.update(cx, |sidebar, cx| sidebar.on_hidden(cx));
                     window.focus(&self.initial_focus);
                 }

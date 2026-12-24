@@ -1914,6 +1914,10 @@ fn catalog_click_and_submission_reach_https_queue(cx: &mut TestAppContext) {
     let conversation = ui.read(|app| client.read(app).conversation.as_ref().unwrap().clone());
     ui.simulate_keystrokes("tab");
     ui.run_until_parked();
+    let resize_focus = ui.read(|app| client.read(app).sidebar_resize.focus().clone());
+    assert!(ui.update(|window, _| resize_focus.is_focused(window)));
+    ui.simulate_keystrokes("tab");
+    ui.run_until_parked();
     assert_eq!(
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
         Some("заголовок")
@@ -1926,7 +1930,11 @@ fn catalog_click_and_submission_reach_https_queue(cx: &mut TestAppContext) {
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
         Some("заголовок")
     );
-    ui.simulate_keystrokes("tab");
+    ui.simulate_keystrokes(if cfg!(feature = "livekit-calls") {
+        "tab tab"
+    } else {
+        "tab"
+    });
     ui.run_until_parked();
     assert_eq!(
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
@@ -1957,7 +1965,11 @@ fn catalog_click_and_submission_reach_https_queue(cx: &mut TestAppContext) {
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
         Some("сведения")
     );
-    ui.simulate_keystrokes("shift-tab");
+    ui.simulate_keystrokes(if cfg!(feature = "livekit-calls") {
+        "shift-tab shift-tab"
+    } else {
+        "shift-tab"
+    });
     ui.run_until_parked();
     assert_eq!(
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
@@ -1965,8 +1977,15 @@ fn catalog_click_and_submission_reach_https_queue(cx: &mut TestAppContext) {
     );
     ui.simulate_keystrokes("shift-tab");
     ui.run_until_parked();
+    assert!(ui.update(|window, _| resize_focus.is_focused(window)));
+    ui.simulate_keystrokes("shift-tab");
+    ui.run_until_parked();
     assert!(ui.update(|window, _| row_focus.is_focused(window)));
-    ui.simulate_keystrokes("tab tab tab tab");
+    ui.simulate_keystrokes(if cfg!(feature = "livekit-calls") {
+        "tab tab tab tab tab tab"
+    } else {
+        "tab tab tab tab tab"
+    });
     ui.run_until_parked();
     assert!(ui.update(|window, _| editor_focus.is_focused(window)));
     ui.update(|_, app| app.write_to_clipboard(ClipboardItem::new_string(MARKER.to_owned())));
@@ -3320,12 +3339,18 @@ fn explicit_topic_accepts_mouse_and_keyboard_in_each_account(cx: &mut TestAppCon
         px(700.)
     );
     ui.simulate_keystrokes("tab");
+    assert!(ui.update(|window, app| client.read(app).sidebar_resize.focus().is_focused(window)));
+    ui.simulate_keystrokes("tab");
     let conversation = ui.read(|app| client.read(app).conversation.as_ref().unwrap().clone());
     assert_eq!(
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
         Some("заголовок")
     );
-    ui.simulate_keystrokes("tab");
+    ui.simulate_keystrokes(if cfg!(feature = "livekit-calls") {
+        "tab tab"
+    } else {
+        "tab"
+    });
     assert_eq!(
         ui.update(|window, app| conversation.read(app).tested_details_focus(window, app)),
         Some("сведения")
