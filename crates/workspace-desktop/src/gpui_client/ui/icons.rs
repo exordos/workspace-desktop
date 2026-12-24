@@ -6,7 +6,7 @@ use gpui::{AssetSource, Hsla, Pixels, SharedString, Svg, prelude::*, px, svg};
 
 /// Слот иконки в компактной кнопке.
 pub(super) const BUTTON_ICON_SIZE: Pixels = px(16.);
-/// Слот лупы в поле поиска каталога.
+/// Слот иконок в строке поиска каталога.
 pub const SEARCH_ICON_SIZE: Pixels = px(18.);
 
 /// Путь к многоцветному логотипу, доступному через ресурсы GPUI.
@@ -235,6 +235,7 @@ workspace_icons! {
     Handshake => ("handshake.svg", "Руководитель."),
     Home => ("home.svg", "Переход к избранному."),
     HomeFilled => ("home_filled.svg", "Цветная карточка избранного."),
+    ActivityInbox => ("activity-inbox.svg", "Входящие в панели активности."),
     ActivityMarked => ("marker.svg", "Цветная карточка отмеченных сообщений."),
     ActivityMarkedCompact => ("marker_outline.svg", "Компактный переход к отмеченным сообщениям."),
     ActivityMentions => ("at.svg", "Переход к упоминаниям."),

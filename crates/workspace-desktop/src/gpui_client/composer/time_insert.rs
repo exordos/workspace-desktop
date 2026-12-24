@@ -236,7 +236,7 @@ impl Composer {
         let button = icon_button(
             "composer-insert-time",
             language.tr("desktop.messenger.composer.insertTime"),
-            (Icon::ComposerTime, [24.; 2]),
+            Icon::ComposerTime,
             palette,
             focus,
             !enabled || !self.is_available(),

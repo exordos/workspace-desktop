@@ -145,7 +145,7 @@ fn item(
     let title = page.title(settings.language);
     let selector = page.id();
     let (expanded_icon, compact_icon, color) = match page {
-        ActivityPage::Inbox => (Icon::Envelope, Icon::Envelope, 0x8d6dff),
+        ActivityPage::Inbox => (Icon::ActivityInbox, Icon::ActivityInbox, 0x8d6dff),
         ActivityPage::Favorites => (Icon::HomeFilled, Icon::Home, 0x4b98e6),
         ActivityPage::Marked => (Icon::ActivityMarked, Icon::ActivityMarkedCompact, 0xf04c4c),
         ActivityPage::Mentions => (Icon::ActivityMentions, Icon::ActivityMentions, 0xffd633),
@@ -198,16 +198,15 @@ fn item(
             )
             .children(badge)
     } else {
-        let size = if matches!(page, ActivityPage::Inbox | ActivityPage::Mentions) {
-            20.
-        } else {
-            18.
-        };
         button
             .h(px(32.))
             .flex_1()
             .justify_center()
-            .child(compact_icon.element(px(size), palette.text))
+            .child(
+                compact_icon
+                    .element(px(20.), palette.text)
+                    .debug_selector(move || format!("{selector}-icon")),
+            )
             .children(badge.map(|badge| {
                 badge
                     .absolute()
