@@ -66,6 +66,7 @@
       "confirm": "Confirm",
       "connecting": "Connecting to the workspace…",
       "credentialsHint": "Enter your credentials to sign in.",
+      "defaultOrganization": "Default organization",
       "loginPlaceholder": "Your email or login",
       "offline": "Offline",
       "otpHint": "Enter your six-digit one-time code.",

@@ -13,6 +13,45 @@ use crate::{
     platform::JsonAccountStore,
 };
 
+/// Проверяет, что кнопка подставляет адрес и оставляет пользователя на первом шаге.
+#[gpui::test]
+fn default_organization_fills_the_server_without_submitting(cx: &mut TestAppContext) {
+    let profile = tempfile::tempdir().unwrap();
+    let (runtime, _events) = RuntimeClient::start_sign_in_for_test(profile.path().into());
+    cx.update(bind_keys);
+    let (form, ui) = cx.add_window_view(|_, cx| SignIn::new(runtime.clone(), None, cx));
+    ui.run_until_parked();
+
+    let expected = option_env!("DEFAULT_LOGIN_ORGANIZATION_URL")
+        .unwrap_or("https://workspace.exordos.com")
+        .trim();
+    if expected.is_empty() {
+        assert!(ui.debug_bounds("sign-in-default-organization").is_none());
+    } else {
+        ui.simulate_input("http://workspace.example.com");
+        ui.simulate_keystrokes("enter");
+        ui.run_until_parked();
+        assert!(ui.debug_bounds("sign-in-error").is_some());
+
+        let button = ui
+            .debug_bounds("sign-in-default-organization")
+            .expect("видна кнопка организации");
+        ui.simulate_click(button.center(), Modifiers::none());
+        ui.run_until_parked();
+        ui.read(|app| {
+            let view = form.read(app);
+            assert!(matches!(view.step, Step::Server));
+            assert_eq!(view.server.read(app).text(), expected);
+            assert!(view.issue.is_none());
+        });
+    }
+
+    assert_eq!(
+        futures::executor::block_on(runtime.shutdown()),
+        RuntimeExit::Clean,
+    );
+}
+
 /// Проверяет ошибку HTTPS, фокус нового шага и очистку данных при возврате к адресу.
 #[gpui::test]
 fn server_and_credentials_keep_their_own_fields_and_focus(cx: &mut TestAppContext) {
