@@ -886,6 +886,7 @@ impl Auth {
                 let context = &record.context;
                 context.account_id != Self::account_id(&context.server, &context.user_id)
                     || !Self::check_secret_key(&context.account_id, &record.secret_key)
+                    || record.push_login.is_some_and(|login| login.is_nil())
                     || record.displaced_push_logins.iter().any(|entry| {
                         entry.owner.account_id != context.account_id
                             || entry.owner.server != context.server

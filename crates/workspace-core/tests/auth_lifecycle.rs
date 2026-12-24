@@ -1178,6 +1178,32 @@ fn session_recovery_keeps_owner_and_rejects_cancelled_or_replaced_attempts() {
     );
 }
 
+/// Проверяет UUID push входа при чтении старых и повреждённых записей.
+#[test]
+fn loading_accounts_rejects_nil_push_login() {
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let owner = fixture.login("a");
+    let set_push_login = |login| {
+        fixture
+            .stores
+            .accounts
+            .lock()
+            .unwrap()
+            .get_mut(&owner.account_id)
+            .unwrap()
+            .push_login = login;
+    };
+    set_push_login(None);
+    assert_eq!(fixture.restart().load_accounts(), Ok(()));
+    set_push_login(Some(uuid::Uuid::nil()));
+    assert_eq!(
+        fixture.restart().load_accounts(),
+        Err(AuthError::Storage(StoreError))
+    );
+    set_push_login(Some(uuid::Uuid::new_v4()));
+    assert_eq!(fixture.restart().load_accounts(), Ok(()));
+}
+
 /// Восстанавливает сохранённую область при изменении полноты метаданных организации.
 #[test]
 fn session_recovery_keeps_saved_organization_when_iam_metadata_changes() {
