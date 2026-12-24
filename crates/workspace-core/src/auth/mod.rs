@@ -24,6 +24,12 @@ use refresh::{RefreshFlight, TimedToken};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Сверяет явный ID организации. Адрес сервера в старой записи означает, что ID тогда не был известен.
+fn owner_organization_matches(owner: &OwnerContext, organization_id: Option<&str>) -> bool {
+    organization_id
+        .is_none_or(|id| owner.organization_id == owner.server || id == owner.organization_id)
+}
+
 /// Источник времени, который в тестах можно заменить управляемыми часами.
 pub trait Clock: Send + Sync + 'static {
     /// Возвращает текущий момент для проверки сроков действия.
@@ -79,13 +85,23 @@ struct Inner {
 
 /// Данные для завершения входа после выбора проекта.
 struct PendingLogin {
-    server: String,                // Проверенный адрес сервера.
-    user_id: String,               // Идентификатор пользователя из ответа IAM.
-    refresh_token: String,         // Токен обновления для обмена на токен выбранного проекта.
-    projects: Vec<IamProject>,     // Проекты, доступные этой попытке входа.
-    expires_at: Instant,           // Момент, после которого выбор проекта отклоняется.
-    selecting: bool,               // Признак, что запрос выбора проекта уже выполняется.
+    server: String,                   // Проверенный адрес сервера.
+    user_id: String,                  // Идентификатор пользователя из ответа IAM.
+    login: String,                    // Имя для входа, которое подтвердил IAM.
+    refresh_token: String,            // Токен обновления для обмена на токен выбранного проекта.
+    projects: Vec<IamProject>,        // Проекты, доступные этой попытке входа.
+    recovery: Option<RecoveryTarget>, // Владелец и состояние отмены просроченного входа.
+    expires_at: Instant,              // Момент, после которого выбор проекта отклоняется.
+    selecting: bool,                  // Признак, что запрос выбора проекта уже выполняется.
     _expiration: mpsc::Sender<()>, // Канал закрывается при удалении попытки и останавливает ожидание таймера.
+}
+
+/// Привязывает попытку к одному просроченному входу и одной отправке формы.
+#[derive(Clone)]
+struct RecoveryTarget {
+    owner: OwnerContext, // Сохранённые аккаунт и проект, которые восстанавливаем.
+    generation: SessionGeneration, // Поколение, которое перезаписываем при успехе.
+    control: SessionRecoveryControl, // Отмена и начало фиксации исходной попытки.
 }
 
 /// Состояния сессий, которые видны остальному приложению.
@@ -301,26 +317,82 @@ impl Auth {
         password: &str,
         otp: Option<&str>,
     ) -> Result<LoginAttempt, AuthError> {
+        self.begin_login_for(server, login, password, otp, None)
+    }
+
+    /// Проверяет данные для восстановления именно этого просроченного входа и его проекта.
+    pub fn begin_session_recovery(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        login: &str,
+        password: &str,
+        otp: Option<&str>,
+        control: SessionRecoveryControl,
+    ) -> Result<LoginAttempt, AuthError> {
+        self.begin_login_for(
+            &owner.server,
+            login,
+            password,
+            otp,
+            Some(RecoveryTarget {
+                owner: owner.clone(),
+                generation,
+                control,
+            }),
+        )
+    }
+
+    /// Выполняет общую проверку данных и готовит попытку с доступными проектами.
+    fn begin_login_for(
+        &self,
+        server: &str,
+        login: &str,
+        password: &str,
+        otp: Option<&str>,
+        recovery: Option<RecoveryTarget>,
+    ) -> Result<LoginAttempt, AuthError> {
         self.load_accounts()?;
+        if let Some(recovery) = &recovery {
+            let slot = self.account_slot(&recovery.owner.account_id)?;
+            Self::check_recovery_target(
+                &slot.lock().unwrap(),
+                &recovery.owner,
+                recovery.generation,
+            )?;
+        }
         let id = LoginAttemptId(self.next_sequence());
         let server = self.inner.iam.normalize_server(server)?;
         let token = self.inner.iam.login(&server, login, password, otp)?;
         if token.user_id.is_empty() || token.access_token.is_empty() {
             return Err(IamError::InvalidResponse.into());
         }
+        if let Some(recovery) = &recovery
+            && (token.user_id != recovery.owner.user_id || server != recovery.owner.server)
+        {
+            return Err(AuthError::RecoveryOwnerMismatch);
+        }
         let refresh_token = token
             .refresh_token
             .filter(|token| !token.is_empty())
             .ok_or(IamError::InvalidResponse)?;
-        let projects = self.inner.iam.projects(&server, &token.access_token)?;
+        let mut projects = self.inner.iam.projects(&server, &token.access_token)?;
+        if let Some(recovery) = &recovery {
+            projects.retain(|project| project.id == recovery.owner.project_id);
+            if projects.is_empty() {
+                return Err(AuthError::UnknownProject);
+            }
+        }
         let (expiration, expiration_signal) = mpsc::channel();
         self.inner.attempts.lock().unwrap().insert(
             id,
             PendingLogin {
                 server,
                 user_id: token.user_id,
+                login: login.trim().into(),
                 refresh_token,
                 projects: projects.clone(),
+                recovery,
                 expires_at: self.inner.clock.now() + LOGIN_TIMEOUT,
                 selecting: false,
                 _expiration: expiration,
@@ -367,17 +439,9 @@ impl Auth {
         attempt: LoginAttemptId,
         project_id: &str,
     ) -> Result<(OwnerContext, SessionGeneration), AuthError> {
-        let (server, user_id, refresh_token, project) = {
+        let (server, user_id, login_name, refresh_token, project, recovery) = {
             let mut attempts = self.inner.attempts.lock().unwrap();
-            if attempts
-                .get(&attempt)
-                .is_some_and(|login| login.expires_at <= self.inner.clock.now())
-            {
-                attempts.remove(&attempt);
-            }
-            let login = attempts
-                .get_mut(&attempt)
-                .ok_or(AuthError::AttemptUnavailable)?;
+            let login = self.current_login(&mut attempts, attempt)?;
             if login.selecting {
                 return Err(AuthError::AttemptUnavailable);
             }
@@ -391,8 +455,10 @@ impl Auth {
             (
                 login.server.clone(),
                 login.user_id.clone(),
+                login.login.clone(),
                 login.refresh_token.clone(),
                 project,
+                login.recovery.clone(),
             )
         };
         // Запрос выполняется без блокировки. После него ещё раз проверяем, жива ли попытка.
@@ -401,47 +467,119 @@ impl Auth {
             .inner
             .iam
             .select_project(&server, &refresh_token, project_id);
-        let mut attempts = self.inner.attempts.lock().unwrap();
-        let login = attempts
-            .get_mut(&attempt)
-            .ok_or(AuthError::AttemptUnavailable)?;
-        if login.expires_at <= self.inner.clock.now() {
-            attempts.remove(&attempt);
-            return Err(AuthError::AttemptUnavailable);
-        }
-        if matches!(selection, Err(IamError::Temporary)) {
-            login.selecting = false;
-        } else {
-            attempts.remove(&attempt);
-        }
-        drop(attempts);
-
-        let token = selection?;
-        if let (Some(expected), Some(actual)) = (&project.organization_id, &token.organization_id)
-            && expected != actual
-        {
-            return Err(IamError::InvalidResponse.into());
-        }
-        let account_id = Self::account_id(&server, &user_id);
-        let context = OwnerContext {
-            account_id: account_id.clone(),
-            organization_id: project
-                .organization_id
-                .or_else(|| token.organization_id.clone())
-                .unwrap_or_else(|| server.clone()),
-            server,
-            project_id: project_id.into(),
-            user_id,
+        let token = {
+            let mut attempts = self.inner.attempts.lock().unwrap();
+            let login = self.current_login(&mut attempts, attempt)?;
+            match selection {
+                Ok(token) => token,
+                Err(error) => {
+                    if error == IamError::Temporary {
+                        login.selecting = false;
+                    } else {
+                        attempts.remove(&attempt);
+                    }
+                    return Err(error.into());
+                }
+            }
         };
-        let token = TimedToken::new(token, &context, requested_at)?;
-        let slot = self.slot_or_insert(&account_id);
-        let mut state = slot.lock().unwrap();
-        // Запоздавший ответ не должен заменить состояние, которое уже изменилось.
-        if state.generation.0 > attempt.0 {
+
+        let result = (|| {
+            if let (Some(expected), Some(actual)) =
+                (&project.organization_id, &token.organization_id)
+                && expected != actual
+            {
+                return Err(IamError::InvalidResponse.into());
+            }
+            let account_id = Self::account_id(&server, &user_id);
+            let organization_id = project
+                .organization_id
+                .or_else(|| token.organization_id.clone());
+            let organization_id = match &recovery {
+                Some(recovery) => {
+                    if !owner_organization_matches(&recovery.owner, organization_id.as_deref()) {
+                        return Err(AuthError::UnknownProject);
+                    }
+                    // Данные профиля и кэша остаются в области сохранённого входа.
+                    recovery.owner.organization_id.clone()
+                }
+                None => organization_id.unwrap_or_else(|| server.clone()),
+            };
+            let context = OwnerContext {
+                account_id: account_id.clone(),
+                organization_id,
+                server,
+                project_id: project_id.into(),
+                user_id,
+            };
+            if let Some(recovery) = &recovery
+                && context != recovery.owner
+            {
+                return Err(AuthError::UnknownProject);
+            }
+            let token = TimedToken::new(token, &context, requested_at)?;
+            let slot = self.slot_or_insert(&account_id);
+            let mut state = slot.lock().unwrap();
+            if let Some(recovery) = &recovery {
+                Self::check_recovery_target(&state, &recovery.owner, recovery.generation)?;
+            }
+            // Запоздавший ответ не должен заменить состояние, которое уже изменилось.
+            if state.generation.0 > attempt.0 {
+                return Err(AuthError::AttemptUnavailable);
+            }
+            {
+                // Пока запись не началась, отмена или истечение срока всё ещё могут её остановить.
+                let mut attempts = self.inner.attempts.lock().unwrap();
+                self.current_login(&mut attempts, attempt)?;
+                if let Some(recovery) = &recovery {
+                    recovery.control.claim_commit()?;
+                }
+                attempts.remove(&attempt);
+            }
+            self.commit_login(
+                &mut state,
+                context.clone(),
+                login_name,
+                token,
+                refresh_token,
+            )?;
+            Ok((context, state.generation))
+        })();
+        if result.is_err() {
+            self.cancel_login(attempt);
+        }
+        result
+    }
+
+    /// Возвращает попытку, которую ещё можно завершить, и освобождает просроченную.
+    fn current_login<'a>(
+        &self,
+        attempts: &'a mut HashMap<LoginAttemptId, PendingLogin>,
+        attempt: LoginAttemptId,
+    ) -> Result<&'a mut PendingLogin, AuthError> {
+        if attempts
+            .get(&attempt)
+            .is_some_and(|login| login.expires_at <= self.inner.clock.now())
+        {
+            attempts.remove(&attempt);
+        }
+        attempts
+            .get_mut(&attempt)
+            .ok_or(AuthError::AttemptUnavailable)
+    }
+
+    /// Проверяет, что запись всё ещё ждёт повторного входа именно этого поколения.
+    fn check_recovery_target(
+        state: &AccountState,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<(), AuthError> {
+        if state.generation != generation
+            || state.status != SessionStatus::ReauthenticationRequired
+            || state.record.as_ref().map(|record| &record.context) != Some(owner)
+        {
             return Err(AuthError::AttemptUnavailable);
         }
-        self.commit_login(&mut state, context.clone(), token, refresh_token)?;
-        Ok((context, state.generation))
+        Ok(())
     }
 
     /// Загружает сохранённые аккаунты и ждёт обновления сессий или очистки после выхода.
@@ -603,12 +741,14 @@ impl Auth {
         &self,
         state: &mut AccountState,
         context: OwnerContext,
+        login: String,
         token: TimedToken,
         base_refresh: String,
     ) -> Result<(), AuthError> {
         let mut record = AccountRecord {
             secret_key: format!("{}:{}", context.account_id.0, Uuid::new_v4()),
             context,
+            login: (!login.is_empty()).then_some(login),
             signed_out: false,
             retired_secret_keys: Vec::new(),
         };
@@ -688,6 +828,7 @@ impl Auth {
                 account_id.clone(),
                 SessionSnapshot {
                     context: record.context.clone(),
+                    login: record.login.clone(),
                     generation: state.generation,
                     status: state.status,
                     token_version: state.token_version,

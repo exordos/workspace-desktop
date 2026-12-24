@@ -26,6 +26,47 @@ pub struct PersonalIdentity {
     pub description: Option<String>, // Текст «О себе».
 }
 
+impl PersonalIdentity {
+    /// Возвращает почту из IAM, если в ней есть текст.
+    fn display_email(&self) -> Option<String> {
+        self.email
+            .as_deref()
+            .map(str::trim)
+            .filter(|email| !email.is_empty())
+            .map(str::to_owned)
+    }
+
+    /// Собирает подпись из IAM, если справочник Workspace не вернул профиль.
+    fn into_profile_summary(self) -> UserProfile {
+        let name = [self.first_name.as_deref(), self.last_name.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        UserProfile {
+            display_name: if name.is_empty() {
+                self.username.trim().to_owned()
+            } else {
+                name
+            },
+            email: self.display_email(),
+            presence: None,
+            status_text: None,
+            status_emoji: None,
+            avatar: None,
+            created_at: None,
+        }
+    }
+}
+
+/// Профиль, доступный сейчас, и дополнение к нему после чтения IAM.
+pub enum OwnProfileUpdate {
+    Profile(UserProfile), // Готовые данные справочника или резервный профиль целиком из IAM.
+    Email(String),        // Почта из IAM для уже показанного профиля справочника.
+}
+
 /// Максимальный размер файла из настроек Workspace.
 pub const MAX_OWN_AVATAR_BYTES: usize = 25 * 1024 * 1024;
 
@@ -113,6 +154,38 @@ impl MessengerSource {
         sync.auth()
             .with_active_generation(owner, generation, || ())?;
         result?.ok_or(DetailsError::ProfileUnavailable)
+    }
+
+    /// Сразу передаёт профиль справочника и при необходимости дочитывает данные IAM.
+    /// Если дополнительный запрос завершился ошибкой, уже переданный профиль остаётся доступен.
+    pub async fn read_own_profile_updates(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        mut publish: impl FnMut(OwnProfileUpdate),
+    ) -> Result<(), DetailsError> {
+        match self.own_profile(sync, owner, generation).await {
+            Ok(profile) => {
+                let needs_email = profile.email.is_none();
+                publish(OwnProfileUpdate::Profile(profile));
+                if needs_email {
+                    let identity = self.own_identity(sync, owner, generation).await?;
+                    if let Some(email) = identity.display_email() {
+                        publish(OwnProfileUpdate::Email(email));
+                    }
+                }
+            }
+            Err(error @ DetailsError::Auth(_)) => return Err(error),
+            Err(error) => {
+                let identity = self
+                    .own_identity(sync, owner, generation)
+                    .await
+                    .map_err(|_| error)?;
+                publish(OwnProfileUpdate::Profile(identity.into_profile_summary()));
+            }
+        }
+        Ok(())
     }
 
     /// Загружает редактируемые поля из IAM и проверяет владельца ответа.

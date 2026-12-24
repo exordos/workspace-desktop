@@ -410,6 +410,7 @@ fn demo_accounts(selected: &str) -> Vec<TopBarAccount> {
         },
         label: label.into(),
         detail: "workspace.test · demo".into(),
+        status: None,
         selected: id == selected,
         unread,
     })

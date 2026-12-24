@@ -373,3 +373,46 @@ async fn distinguishes_empty_unconfigured_denied_and_unavailable() {
         assert_eq!(result.err(), Some(error));
     }
 }
+
+/// Недоступный файл не скрывает тело письма и соседнее вложение.
+#[tokio::test]
+async fn unavailable_attachment_does_not_hide_message() {
+    let (api, mobile, owner, generation, _, _) = Api::start().await;
+    let (first, ()) = tokio::join!(mobile.load_mail_inbox(owner.clone(), generation), async {
+        api.first_page(&format!("[{}]", message(FIRST, FOLDER, MAILBOX)), None)
+            .await;
+    });
+    let row = selected(first).rows.remove(0);
+    let missing = "00000000-0000-0000-0000-000000000006";
+    let present = "00000000-0000-0000-0000-000000000007";
+    let mut detail: serde_json::Value =
+        serde_json::from_str(&message(FIRST, FOLDER, MAILBOX)).unwrap();
+    detail["attachment_urns"] =
+        serde_json::json!([format!("urn:file:{missing}"), format!("urn:file:{present}")]);
+    let (result, ()) = tokio::join!(
+        mobile.load_mail_message(owner, generation, row.message),
+        async {
+            let stream = api.request(&format!("mail/messages/{FIRST}"), &[]).await;
+            Api::respond(stream, "200 OK", &detail.to_string(), None).await;
+            let stream = api
+                .request(&format!("messenger/files/{missing}"), &[])
+                .await;
+            Api::respond(stream, "404 Not Found", "{}", None).await;
+            let stream = api
+                .request(&format!("messenger/files/{present}"), &[])
+                .await;
+            let metadata = serde_json::json!({
+                "uuid": present, "user_uuid": "alice", "project_id": "project",
+                "name": "file.txt", "content_type": "text/plain", "size_bytes": 4,
+                "hash": "a".repeat(64)
+            });
+            Api::respond(stream, "200 OK", &metadata.to_string(), None).await;
+        }
+    );
+    let result = result.unwrap();
+    assert_eq!(result.body, "Hello & welcome");
+    assert_eq!(result.attachments.len(), 2);
+    assert!(!result.attachments[0].available);
+    assert!(result.attachments[1].available);
+    assert_eq!(result.attachments[1].name, "file.txt");
+}

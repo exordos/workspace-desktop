@@ -23,6 +23,19 @@ pub struct AccountSession {
 }
 
 impl AccountSession {
+    /// Убирает схему и служебный порт для подписи организации.
+    pub(super) fn server_host(&self) -> &str {
+        let origin = &self.owner.server;
+        let host = origin
+            .split_once("://")
+            .map_or(origin.as_str(), |(_, host)| host);
+        if let Some(ipv6) = host.strip_prefix('[').and_then(|host| host.find(']')) {
+            &host[..ipv6 + 2]
+        } else {
+            host.split(['/', ':']).next().unwrap_or_default()
+        }
+    }
+
     /// Возвращает UUID самого пользователя из подтверждённого контекста входа.
     pub(super) fn user_uuid(&self) -> Option<Uuid> {
         Uuid::parse_str(&self.owner.user_id)
@@ -51,10 +64,11 @@ impl AccountSession {
     }
 }
 
-/// Сводка для переключателя аккаунтов без учётных данных.
+/// Сводка с подписью и состоянием для переключателя аккаунтов.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccountSnapshot {
     pub session: AccountSession, // Вход, которому принадлежит сводка.
+    pub login: Option<String>,   // Сохранённый логин. У старых записей его может не быть.
     pub status: SessionStatus,   // Состояние восстановления или работы.
     pub unread: Option<u32>,     // Число «Все чаты»; None, если оно ещё не получено.
 }
@@ -67,6 +81,7 @@ impl AccountSnapshot {
                 owner: snapshot.context.clone(),
                 generation: snapshot.generation,
             },
+            login: snapshot.login.clone(),
             status: snapshot.status,
             unread,
         }

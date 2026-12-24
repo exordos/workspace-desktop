@@ -9,17 +9,20 @@ mod dictation;
 mod encrypted_channel;
 mod history_positions;
 mod key_inbox;
+mod legacy_account_labels;
 mod mail_background;
 mod message_navigation;
 mod new_chats;
 mod notification_groups;
 mod notifications;
 mod preference_runtime;
+mod sidebar_width;
 mod system_badge;
 pub(super) mod updates;
 
 use std::borrow::BorrowMut;
 use std::collections::{HashMap, VecDeque};
+use std::rc::Rc;
 
 use gpui::{
     AnyView, Context, Div, Entity, FocusHandle, StyleRefinement, Subscription, Task, Window, div,
@@ -29,6 +32,7 @@ use workspace_core::{
     auth::SessionStatus,
     context::{AccountId, OwnerContext, SessionGeneration},
     directory::UserProfile,
+    messenger::own_profile::OwnProfileUpdate,
     storage::HistoryScope,
 };
 
@@ -39,6 +43,7 @@ use mail_background::MailBackground;
 use message_navigation::MessageNavigation;
 use notification_groups::NotificationGroups;
 use notifications::NotificationInbox;
+use sidebar_width::SidebarWidth;
 
 use super::{
     Options,
@@ -60,6 +65,7 @@ use super::{
     mail::{LiveMail, LiveMailSendFeedback, MailPageSnapshot},
     next_control,
     platform_window::{WindowPlatform, header::WindowHeader},
+    preferences::Language,
     previous_control,
     right_panel::{Back, CloseAll, RightPanel},
     runtime::{RuntimeClient, StartupError},
@@ -69,11 +75,14 @@ use super::{
     ui::{
         Palette, TextRole, Toast, ToastHost, ToastPosition, TopBar, TopBarAccount, TopBarAction,
         TopBarNotificationAction, TopBarSection, TopBarSelection, label,
+        resizable_panel::{PanelResize, PanelResizeHandle, ResizeEdge, resizable_panel},
     },
 };
 
 mod profile;
 use profile::{Licenses, Profile, ProfileServices};
+mod session_recovery;
+use session_recovery::RecoveryForm;
 
 /// Дополнительный вход в уже открытом окне.
 struct AddAccount {
@@ -98,6 +107,35 @@ fn keeps_session(
     })
 }
 
+/// Доставляет части профиля из фоновой службы по мере их готовности.
+async fn read_account_profile(
+    runtime: &RuntimeClient,
+    session: &AccountSession,
+    mut receive: impl FnMut(OwnProfileUpdate),
+) {
+    let (publish, mut updates) = tokio::sync::mpsc::unbounded_channel();
+    let requested = session.clone();
+    let request = runtime.request(move |services| async move {
+        services
+            .messenger
+            .read_own_profile_updates(
+                &services.sync,
+                &requested.owner,
+                requested.generation,
+                |update| {
+                    let _ = publish.send(update);
+                },
+            )
+            .await
+    });
+    let deliver = async {
+        while let Some(update) = updates.recv().await {
+            receive(update);
+        }
+    };
+    let _ = futures::join!(request, deliver);
+}
+
 /// Куда вернуть клавиатурный фокус после закрытия текущего экрана.
 enum ReturnFocus {
     Workspace,   // Общая точка входа в рабочую область.
@@ -111,10 +149,8 @@ enum ConversationOpening {
     Prepared(Box<PreparedMessageHistory>), // Подтверждённое окно, уже готовое к первому кадру.
 }
 
-const SIDEBAR_PREFERRED_WIDTH: f32 = 299.;
-const SIDEBAR_MIN_WIDTH: f32 = 240.;
-const SIDEBAR_MAX_WIDTH: f32 = 720.;
 const PANEL_GAP: f32 = 4.;
+const DOCKED_CONVERSATION_MIN_WIDTH: f32 = 340.;
 
 /// Действие после снятия блокировки с учётом того, открыт ли уже профиль.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,14 +186,6 @@ fn restart_app(cx: &mut Context<Client>) {
     app.restart();
 }
 
-/// Ограничивает ширину каталога долей от окна, оставляя место открытому разговору.
-fn sidebar_width(width: gpui::Pixels) -> gpui::Pixels {
-    let maximum = (f32::from(width) * 0.4)
-        .round()
-        .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
-    px(SIDEBAR_PREFERRED_WIDTH.min(maximum))
-}
-
 /// Корневое состояние одного окна. Долгие операции выполняет RuntimeClient.
 pub(super) struct Client {
     section: TopBarSection, // Видимый раздел окна, сохраняющий маршрут чатов при переходе.
@@ -169,6 +197,8 @@ pub(super) struct Client {
     policy_initial_released: bool, // Начальная проверка уже разрешила чтение профиля.
     policy_runtime_stopped: bool, // Штатная остановка завершилась до возможного перезапуска.
     sidebar: Entity<Sidebar>, // Единственный каталог; хранит поиск каждого входа.
+    sidebar_width: SidebarWidth, // Предпочтительная ширина каталога для всего локального профиля.
+    sidebar_resize: PanelResizeHandle, // Фокус и перетаскивание разделителя каталога.
     mail: Option<Entity<LiveMail>>, // Страница почты, пока она видна для выбранного входа.
     mail_snapshot: Option<MailPageSnapshot>, // Один снимок скрытой страницы для действующего входа.
     calendar: Option<Entity<LiveCalendar>>, // Страница календаря одного выбранного поколения.
@@ -197,13 +227,16 @@ pub(super) struct Client {
     details_navigation: Option<Subscription>, // Подписка на переход из правой панели текущего экрана.
     right_panel: Entity<RightPanel>,          // Общая история правых панелей рабочего окна.
     sign_in: Option<Entity<SignIn>>,          // Открытая форма первого или дополнительного входа.
+    recovery: Option<RecoveryForm>,           // Форма конкретного просроченного аккаунта.
     add_account: Option<AddAccount>,          // Ход дополнительного входа, пока видна форма.
     profile_requested: Option<AccountSession>, // Нажатие профиля ждёт окно для передачи фокуса.
     licenses: Option<Entity<Licenses>>,       // Основная страница лицензий вместо разговора.
     profile_avatar: AvatarImages,             // Фото активного входа для верхней панели.
     profile_subject: Option<AccountSession>,  // Владелец уже запрошенного видимого профиля.
-    profile_details: Option<UserProfile>,     // Подтверждённое имя и статус шапки.
-    labels: HashMap<AccountId, String>,       // Подписи для переключателя и баннеров.
+    profile_read: u64, // Номер чтения шапки для повторного выбора того же входа.
+    profile_details: Option<UserProfile>, // Подтверждённые имя, статус и почта шапки.
+    legacy_account_labels: HashMap<AccountSession, Option<String>>, // Подписи старых входов. None означает, что чтение выполняется.
+    labels: HashMap<AccountId, String>, // Подписи для переключателя и баннеров.
     top_bar: Entity<TopBar>, // Шапка хранит локальный фокус и показывает снимок оболочки.
     notification_groups: NotificationGroups, // Группы системных баннеров по владельцу и области.
     notification_inbox: NotificationInbox, // Действия, которые ожидают решения в боксе.
@@ -274,6 +307,7 @@ impl Client {
         .detach();
         let top_bar = cx.new(TopBar::new);
         let initially_gated = profile.is_some() && updates::UpdateCheck::policy_enabled();
+        let sidebar_width = SidebarWidth::load(profile.as_deref());
         let updates = cx.new(|cx| updates::UpdateCheck::new(profile, cx));
         cx.observe(&updates, |client, updates, cx| {
             let pending = updates.read(cx).startup_pending();
@@ -378,6 +412,9 @@ impl Client {
             if !client.workspace_allowed(cx) {
                 return;
             }
+            if client.select_for_recovery(&selection.0, cx) {
+                return;
+            }
             client.open_section(TopBarSection::Chats, cx);
             client.handle_action(ShellAction::SelectAccount(selection.0.clone()), cx);
         });
@@ -387,11 +424,14 @@ impl Client {
             }
             match action {
                 TopBarAction::AddAccount => client.open_add_account(cx),
-                TopBarAction::OpenProfile => {
+                TopBarAction::OpenProfile if !client.selected_requires_recovery() => {
                     client.profile_requested = client.shell.selected().cloned();
                     cx.notify();
                 }
-                TopBarAction::OpenSection(section) => client.open_section(*section, cx),
+                TopBarAction::OpenSection(section) if !client.selected_requires_recovery() => {
+                    client.open_section(*section, cx);
+                }
+                _ => {}
             }
         });
         let notification_action = cx.subscribe(
@@ -453,6 +493,8 @@ impl Client {
             policy_initial_released: !initially_gated,
             policy_runtime_stopped: false,
             sidebar,
+            sidebar_width,
+            sidebar_resize: PanelResizeHandle::new(cx.focus_handle()),
             mail: None,
             mail_snapshot: None,
             calendar: None,
@@ -481,12 +523,15 @@ impl Client {
             details_profile_requested: None,
             details_navigation: None,
             sign_in: None,
+            recovery: None,
             add_account: None,
             profile_requested: None,
             licenses: None,
             profile_avatar: AvatarImages::default(),
             profile_subject: None,
+            profile_read: 0,
             profile_details: None,
+            legacy_account_labels: HashMap::new(),
             labels: options.labels,
             top_bar,
             notification_groups: NotificationGroups::default(),
@@ -734,7 +779,11 @@ impl Client {
             _ => {}
         }
         self.sync_notification_groups(&event, cx);
+        let accounts_updated = matches!(&event, RuntimeEvent::Accounts(_));
         let effect = self.shell.handle_runtime(event);
+        if accounts_updated {
+            self.sync_legacy_account_labels(cx);
+        }
         self.apply(effect, cx);
         #[cfg(target_os = "macos")]
         self.open_ready_deep_links(cx);
@@ -799,6 +848,7 @@ impl Client {
         cx: &mut Context<Self>,
     ) {
         let effect = self.reconcile_sign_in(cx).or(effect);
+        self.reconcile_recovery(cx);
         if let Some(activation) = self
             .runtime
             .select_encryption_session(self.shell.selected())
@@ -1136,6 +1186,7 @@ impl Client {
             select_on_success: true,
         });
         self.sign_in = Some(form);
+        self.reconcile_recovery(cx);
         self.right_panel
             .update(cx, |panel, _| panel.invalidate_visibility());
         self.sync_mail(cx);
@@ -1459,19 +1510,10 @@ impl Client {
             && self.shell.selected() == Some(&session)
             && self.sign_in.is_none()
             && self.status().is_none()
+            && !self.selected_requires_recovery()
         {
             let opener = self.top_bar.read(cx).profile_focus();
-            let services = ProfileServices {
-                runtime: self.runtime.clone(),
-                sidebar: self.sidebar.downgrade(),
-                client: cx.weak_entity(),
-                account_label: self
-                    .labels
-                    .get(&session.owner.account_id)
-                    .cloned()
-                    .unwrap_or_default(),
-                details: self.profile_details.clone(),
-            };
+            let services = self.profile_services(&session, cx);
             Profile::toggle(&self.right_panel, session, opener, services, window, cx);
         }
     }
@@ -1497,17 +1539,7 @@ impl Client {
         match intent.action {
             DetailsProfileAction::Favorites => self.open_favorites(session, window, cx),
             DetailsProfileAction::Edit => {
-                let services = ProfileServices {
-                    runtime: self.runtime.clone(),
-                    sidebar: self.sidebar.downgrade(),
-                    client: cx.weak_entity(),
-                    account_label: self
-                        .labels
-                        .get(&session.owner.account_id)
-                        .cloned()
-                        .unwrap_or_default(),
-                    details: self.profile_details.clone(),
-                };
+                let services = self.profile_services(&session, cx);
                 Profile::open_personal(
                     &self.right_panel,
                     intent.address,
@@ -1518,6 +1550,29 @@ impl Client {
                     cx,
                 );
             }
+        }
+    }
+
+    /// Передаёт панели профиль и известную подпись именно выбранного входа.
+    fn profile_services(&self, session: &AccountSession, cx: &Context<Self>) -> ProfileServices {
+        let account_label = self
+            .shell
+            .accounts()
+            .iter()
+            .find(|account| &account.session == session)
+            .and_then(|account| self.known_account_label(account))
+            .unwrap_or_default()
+            .to_owned();
+        ProfileServices {
+            runtime: self.runtime.clone(),
+            sidebar: self.sidebar.downgrade(),
+            client: cx.weak_entity(),
+            account_label,
+            details: self
+                .profile_details
+                .as_ref()
+                .filter(|_| self.profile_subject.as_ref() == Some(session))
+                .cloned(),
         }
     }
 
@@ -1544,45 +1599,70 @@ impl Client {
             .update(cx, |bar, cx| bar.set_profile_avatar(avatar, cx));
     }
 
-    /// Один раз читает имя и статус для нового поколения, отбрасывая поздние ответы.
+    /// Показывает профиль справочника сразу и принимает почту только для актуального чтения.
     fn sync_profile_details(&mut self, cx: &mut Context<Self>) {
         let session = self
             .shell
             .selected()
             .filter(|session| {
-                self.status().is_none() && self.sign_in.is_none() && session.user_uuid().is_some()
+                self.status().is_none()
+                    && self.sign_in.is_none()
+                    && self.selected_session_status() == Some(SessionStatus::Active)
+                    && session.user_uuid().is_some()
             })
             .cloned();
         if self.profile_subject == session {
             return;
         }
         self.profile_subject = session.clone();
+        self.profile_read = self.profile_read.wrapping_add(1);
         self.profile_details = None;
         self.top_bar
             .update(cx, |bar, cx| bar.set_profile_details(None, cx));
         if let Some(session) = session {
+            let read = self.profile_read;
             let runtime = self.runtime.clone();
             cx.spawn(async move |client, cx| {
-                let requested = session.clone();
-                let result = runtime
-                    .request(move |services| async move {
-                        services
-                            .messenger
-                            .own_profile(&services.sync, &requested.owner, requested.generation)
-                            .await
-                    })
-                    .await;
-                if let Ok(Ok(profile)) = result {
+                read_account_profile(&runtime, &session, |update| {
                     let _ = client.update(cx, |client, cx| {
-                        if client.profile_subject.as_ref() == Some(&session)
-                            && client.profile_details.is_none()
+                        if client.profile_subject.as_ref() != Some(&session)
+                            || client.profile_read != read
                         {
-                            client.set_profile_details(&session, profile, cx);
+                            return;
                         }
+                        client.apply_profile_update(&session, update, cx);
                     });
-                }
+                })
+                .await;
             })
             .detach();
+        }
+    }
+
+    /// Дополняет уже показанный профиль, сохраняя более свежие имя и статус.
+    fn apply_profile_update(
+        &mut self,
+        session: &AccountSession,
+        update: OwnProfileUpdate,
+        cx: &mut Context<Self>,
+    ) {
+        let email = match update {
+            OwnProfileUpdate::Profile(profile) if self.profile_details.is_none() => {
+                self.set_profile_details(session, profile, cx);
+                return;
+            }
+            OwnProfileUpdate::Profile(profile) => profile.email,
+            OwnProfileUpdate::Email(email) => Some(email),
+        };
+        if let Some(email) = email
+            && let Some(mut profile) = self
+                .profile_details
+                .as_ref()
+                .filter(|profile| profile.email.is_none())
+                .cloned()
+        {
+            profile.email = Some(email);
+            self.set_profile_details(session, profile, cx);
         }
     }
 
@@ -1590,17 +1670,81 @@ impl Client {
     fn set_profile_details(
         &mut self,
         session: &AccountSession,
-        profile: UserProfile,
+        mut profile: UserProfile,
         cx: &mut Context<Self>,
     ) {
         if self.shell.selected() == Some(session)
             && self.sign_in.is_none()
             && self.status().is_none()
+            && self.selected_session_status() == Some(SessionStatus::Active)
         {
+            // Ответ на сохранение статуса может не содержать почту из профиля.
+            if profile.email.is_none() && self.profile_subject.as_ref() == Some(session) {
+                profile.email = self
+                    .profile_details
+                    .as_ref()
+                    .and_then(|profile| profile.email.clone());
+            }
+            self.remember_legacy_account_label(
+                session,
+                profile
+                    .email
+                    .as_ref()
+                    .unwrap_or(&profile.display_name)
+                    .clone(),
+            );
             self.profile_details = Some(profile.clone());
             self.top_bar.update(cx, |bar, cx| {
                 bar.set_profile_details(Some((session.clone(), profile)), cx)
             });
+            self.refresh_top_bar_accounts(cx);
+        }
+    }
+
+    /// Берёт подпись из логина или профиля того же входа, если запись старая.
+    fn known_account_label<'a>(&'a self, account: &'a AccountSnapshot) -> Option<&'a str> {
+        self.labels
+            .get(&account.session.owner.account_id)
+            .map(String::as_str)
+            .or(account
+                .login
+                .as_deref()
+                .map(str::trim)
+                .filter(|login| !login.is_empty()))
+            .or_else(|| {
+                self.legacy_account_labels
+                    .get(&account.session)
+                    .and_then(Option::as_deref)
+            })
+    }
+
+    /// Готовит две строки аккаунта и отдельную подпись состояния для меню.
+    fn top_bar_account(&self, account: &AccountSnapshot, locale: Language) -> TopBarAccount {
+        let session = &account.session;
+        let label = self
+            .known_account_label(account)
+            .unwrap_or(&session.owner.user_id);
+        let status = match account.status {
+            SessionStatus::Active => None,
+            SessionStatus::Restoring => Some(locale.tr("auth.loginLoading")),
+            SessionStatus::TemporarilyUnavailable => Some(locale.tr("desktop.auth.offline")),
+            SessionStatus::ReauthenticationRequired | SessionStatus::SigningOut => {
+                Some(locale.tr("desktop.auth.required"))
+            }
+        };
+        let host = session.server_host();
+        let host = if host.is_empty() {
+            &session.owner.organization_id
+        } else {
+            host
+        };
+        TopBarAccount {
+            session: session.clone(),
+            label: label.to_owned().into(),
+            detail: format!("{host} · {}", session.owner.project_id).into(),
+            status: status.map(Into::into),
+            selected: self.shell.selected() == Some(session),
+            unread: account.unread,
         }
     }
 
@@ -1713,17 +1857,10 @@ impl Client {
             self.sign_in = None;
             self.restore_focus = Some(ReturnFocus::Workspace);
         }
-        let show = self.status().is_none()
-            && accounts
-                .iter()
-                .all(|account| account.status == SessionStatus::ReauthenticationRequired);
+        let show = self.status().is_none() && accounts.is_empty();
         if show {
             if self.sign_in.is_none() {
-                let server = match accounts {
-                    [account] => Some(account.session.owner.server.as_str()),
-                    _ => None,
-                };
-                self.sign_in = Some(cx.new(|cx| SignIn::new(self.runtime.clone(), server, cx)));
+                self.sign_in = Some(cx.new(|cx| SignIn::new(self.runtime.clone(), None, cx)));
             }
             return None;
         }
@@ -1746,41 +1883,13 @@ impl Client {
             .shell
             .accounts()
             .iter()
-            .enumerate()
-            .map(|(index, account)| {
-                let session = &account.session;
-                let display_name = self
-                    .labels
-                    .get(&session.owner.account_id)
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        locale.tr_with(
-                            "desktop.profile.numberedAccount",
-                            &[("number", &(index + 1).to_string())],
-                        )
-                    });
-                let label = match account.status {
-                    SessionStatus::Active => display_name,
-                    SessionStatus::Restoring => {
-                        format!("{display_name} · {}", locale.tr("auth.loginLoading"))
-                    }
-                    SessionStatus::TemporarilyUnavailable => {
-                        format!("{display_name} · {}", locale.tr("desktop.auth.offline"))
-                    }
-                    _ => format!("{display_name} · {}", locale.tr("desktop.auth.required")),
-                };
-                let server = session.owner.server.trim_start_matches("https://");
-                TopBarAccount {
-                    session: session.clone(),
-                    label: label.into(),
-                    detail: format!("{server} · {}", session.owner.project_id).into(),
-                    selected: self.shell.selected() == Some(session),
-                    unread: account.unread,
-                }
-            })
+            .map(|account| self.top_bar_account(account, locale))
             .collect();
-        self.top_bar
-            .update(cx, |view, cx| view.set_accounts(accounts, cx));
+        let recovery_required = self.selected_requires_recovery();
+        self.top_bar.update(cx, |view, cx| {
+            view.set_accounts(accounts, cx);
+            view.set_recovery_required(recovery_required, cx);
+        });
         self.render_mail_summary(cx);
     }
 
@@ -1818,6 +1927,9 @@ impl Render for Client {
     /// Показывает форму входа или рабочую область с выбранным аккаунтом.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.notification_groups.window = Some(window.window_handle());
+        if !self.sidebar_visible || self.section != TopBarSection::Chats {
+            self.sidebar_resize.cancel(window, cx);
+        }
         if !self.workspace_allowed(cx) {
             let palette = Palette::for_window(window, cx);
             let locale = super::preferences::Preferences::read(cx).language;
@@ -1843,6 +1955,7 @@ impl Render for Client {
         self.sync_profile_avatar(cx);
         self.sync_profile_details(cx);
         RightPanel::restore_focus(&self.right_panel, window, cx);
+        self.sync_recovery_modal(window, cx);
         self.open_pending_sidebar_details(window, cx);
         self.open_requested_new_channel(window, cx);
         self.open_requested_profile(window, cx);
@@ -1952,10 +2065,18 @@ impl Client {
                     locale,
                     cx,
                 ))
-                .child(div().flex().flex_1().min_h_0().child(sign_in.clone()));
+                .child(div().flex().flex_1().min_h_0().child(sign_in.clone()))
+                .child(ToastHost::frame(
+                    self.toasts.clone(),
+                    WindowHeader::height(window, cx).unwrap_or_default() + px(8.),
+                    px(12.),
+                ));
         }
 
-        if let Some(licenses) = &self.licenses {
+        let requires_login = self.selected_requires_recovery();
+        if let Some(licenses) = &self.licenses
+            && !requires_login
+        {
             return root.child(div().flex().flex_1().min_h_0().child(licenses.clone()));
         }
 
@@ -1970,6 +2091,12 @@ impl Client {
                 .justify_center()
                 .p_4()
                 .child(label(palette, TextRole::Label, locale.tr(status)))
+                .into_any_element()
+        } else if requires_login {
+            div()
+                .track_focus(&self.main_zone)
+                .size_full()
+                .children(self.inline_recovery())
                 .into_any_element()
         } else if let Some(calendar) = &self.calendar {
             div()
@@ -2028,14 +2155,25 @@ impl Client {
                 .into_any_element()
         } else {
             let viewport_width = window.viewport_size().width;
-            let sidebar_width =
-                sidebar_width(viewport_width) + px(self.sidebar.read(cx).folder_rail_width());
+            let rail = px(self.sidebar.read(cx).folder_rail_width());
+            let dock = self.right_panel.read(cx).docked_width(window);
+            // С пристыкованной правой панелью сохраняем место под редактор, как в узком окне.
+            let docked_maximum = (dock > px(0.)).then_some(
+                viewport_width - rail - px(PANEL_GAP + DOCKED_CONVERSATION_MIN_WIDTH) - dock,
+            );
+            let catalog_bounds = sidebar_width::bounds(viewport_width, docked_maximum);
+            let sidebar_bounds = (*catalog_bounds.start() + rail)..=(*catalog_bounds.end() + rail);
+            let sidebar_width = self
+                .sidebar_resize
+                .preview_width()
+                .unwrap_or_else(|| self.sidebar_width.preferred() + rail)
+                .round()
+                .clamp(*sidebar_bounds.start(), *sidebar_bounds.end());
             let catalog_extent = if self.sidebar_visible {
                 sidebar_width + px(PANEL_GAP)
             } else {
                 px(0.)
             };
-            let dock = self.right_panel.read(cx).docked_width(window);
             let encrypted_history = self.conversation.as_ref().is_some_and(|conversation| {
                 let conversation = conversation.read(cx);
                 conversation.set_view_width(viewport_width - catalog_extent - dock);
@@ -2066,16 +2204,40 @@ impl Client {
                 .overflow_hidden()
                 .gap(px(PANEL_GAP))
                 .when(self.sidebar_visible, |layout| {
-                    layout.child(
+                    let client = cx.weak_entity();
+                    let language = self.shell.selected().map_or(locale, |session| {
+                        super::preferences::Preferences::read_for(cx, &session.owner).language
+                    });
+                    layout.child(resizable_panel(
                         div()
                             .id("workspace-sidebar-and-folders")
-                            .track_focus(&self.sidebar_zone)
-                            .w(sidebar_width)
-                            .h_full()
-                            .flex_none()
-                            .overflow_hidden()
-                            .child(sidebar),
-                    )
+                            .track_focus(&self.sidebar_zone),
+                        sidebar_width,
+                        sidebar,
+                        Some(PanelResize {
+                            id: "workspace-sidebar-resize",
+                            handle: &self.sidebar_resize,
+                            edge: ResizeEdge::Right,
+                            bounds: sidebar_bounds,
+                            label: language.tr("desktop.sidebar.resize").into(),
+                            palette,
+                            on_resize: Rc::new(move |width, commit, _, app| {
+                                let _ = client.update(app, |view, cx| {
+                                    if !view.sidebar_visible || view.section != TopBarSection::Chats
+                                    {
+                                        return;
+                                    }
+                                    if commit {
+                                        // Рейка следует за своим режимом и не входит в настройку ширины.
+                                        let rail = px(view.sidebar.read(cx).folder_rail_width());
+                                        view.sidebar_width.commit(width - rail);
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                        }),
+                        window,
+                    ))
                 })
                 .child(
                     div()
@@ -2236,9 +2398,197 @@ mod tests {
                 },
                 generation: SessionGeneration(1),
             },
+            login: Some(name.to_owned()),
             status: SessionStatus::Active,
             unread: None,
         }
+    }
+
+    /// Меняет ширину в рабочем окне и восстанавливает выбор после сужения и открытия нового окна.
+    #[gpui::test]
+    fn chat_sidebar_resizes_and_restores_profile_width(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, VisualTestContext, point};
+
+        const HANDLE: &str = "workspace-sidebar-resize";
+        const CATALOG: &str = "workspace-sidebar-panel";
+        const CONVERSATION: &str = "workspace-conversation-panel";
+        const TOGGLE_SIDEBAR: &str = "alt-shift-j";
+
+        /// Открывает рабочее окно с одним готовым входом и тем же путём профиля.
+        fn open<'a>(
+            cx: &'a mut TestAppContext,
+            runtime: &RuntimeClient,
+            profile: &std::path::Path,
+        ) -> (Entity<Client>, &'a mut VisualTestContext) {
+            let (client, ui) = cx.add_window_view(|_, cx| {
+                Client::new_with_profile(Options::default(), runtime.clone(), profile.into(), cx)
+            });
+            ui.update(|_, app| {
+                Client::install_settings_input(&client, app);
+                client.update(app, |view, cx| {
+                    view.handle_ready(Ok(()), cx);
+                    view.handle_runtime(RuntimeEvent::Accounts(vec![account("a")]), cx);
+                });
+                Preferences::update(app, |settings| {
+                    settings
+                        .hotkeys
+                        .insert("interface.sidebar".into(), Some(TOGGLE_SIDEBAR.into()));
+                })
+                .unwrap();
+            });
+            (client, ui)
+        }
+
+        let profile = tempfile::tempdir().unwrap();
+        cx.update(|app| {
+            bind_keys(app);
+            Preferences::install(profile.path(), app);
+        });
+        let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
+        let (client, ui) = open(cx, &runtime, profile.path());
+        let layout = |ui: &mut VisualTestContext, width: f32, catalog_width: f32| {
+            let catalog = ui.debug_bounds(CATALOG).unwrap();
+            let conversation = ui.debug_bounds(CONVERSATION).unwrap();
+            assert_eq!(catalog.size.width, px(catalog_width));
+            assert_eq!(conversation.left(), catalog.right() + px(PANEL_GAP));
+            assert_eq!(conversation.right(), px(width));
+            catalog.left()
+        };
+
+        ui.simulate_resize(size(px(1440.), px(900.)));
+        ui.run_until_parked();
+        let rail = layout(ui, 1440., 299.);
+        let handle = ui.debug_bounds(HANDLE).unwrap().center();
+        let outside = point(handle.x + px(100.), px(20.));
+        ui.simulate_mouse_down(handle, MouseButton::Left, Modifiers::none());
+        ui.run_until_parked();
+        for _ in 0..2 {
+            ui.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+            ui.run_until_parked();
+        }
+        assert_eq!(layout(ui, 1440., 399.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(299.)
+        );
+        ui.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+        ui.run_until_parked();
+        ui.simulate_mouse_move(
+            point(outside.x + px(70.), outside.y),
+            None,
+            Modifiers::none(),
+        );
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1440., 399.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(399.)
+        );
+
+        assert!(
+            ui.update(|window, app| client.read(app).sidebar_resize.focus().is_focused(window))
+        );
+        press_key(ui, "right");
+        assert_eq!(layout(ui, 1440., 415.), rail);
+        press_key(ui, "shift-right");
+        assert_eq!(layout(ui, 1440., 455.), rail);
+        press_key(ui, "home");
+        assert_eq!(layout(ui, 1440., 240.), rail);
+        press_key(ui, "end");
+        assert_eq!(layout(ui, 1440., 576.), rail);
+
+        ui.simulate_resize(size(px(700.), px(600.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 700., 280.), rail);
+        press_key(ui, TOGGLE_SIDEBAR);
+        assert!(!ui.read(|app| client.read(app).sidebar_visible));
+        assert_eq!(ui.debug_bounds(CONVERSATION).unwrap().size.width, px(700.));
+        press_key(ui, TOGGLE_SIDEBAR);
+        assert_eq!(layout(ui, 700., 280.), rail);
+
+        ui.simulate_resize(size(px(1050.), px(900.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1050., 420.), rail);
+        let profile_button = ui.debug_bounds("workspace-profile-trigger").unwrap();
+        ui.simulate_click(profile_button.center(), Modifiers::none());
+        ui.run_until_parked();
+        let docked_width =
+            ui.update(|window, app| client.read(app).right_panel.read(app).docked_width(window));
+        assert!(docked_width > px(0.));
+        let available = px(1050. - PANEL_GAP - DOCKED_CONVERSATION_MIN_WIDTH) - docked_width - rail;
+        assert_eq!(layout(ui, 1050., available.into()), rail);
+        press_key(ui, "escape");
+        assert_eq!(layout(ui, 1050., 420.), rail);
+
+        ui.simulate_resize(size(px(1440.), px(900.)));
+        ui.run_until_parked();
+        assert_eq!(layout(ui, 1440., 576.), rail);
+
+        let (reopened_client, reopened) = open(cx, &runtime, profile.path());
+        reopened.simulate_resize(size(px(1440.), px(900.)));
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 1440., 576.), rail);
+
+        reopened.simulate_resize(size(px(700.), px(600.)));
+        reopened.run_until_parked();
+        let edge = reopened.debug_bounds(HANDLE).unwrap().center();
+        let narrower = point(edge.x - px(30.), edge.y);
+        reopened.simulate_mouse_move(edge, None, Modifiers::none());
+        reopened.simulate_click(edge, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(576.)
+        );
+
+        // Если ручка скрылась до отпускания, при возврате видна подтверждённая ширина.
+        reopened.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        reopened.simulate_mouse_move(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 250.), rail);
+        press_key(reopened, TOGGLE_SIDEBAR);
+        reopened.read(|app| {
+            let view = reopened_client.read(app);
+            assert!(!view.sidebar_visible);
+            assert!(view.sidebar_resize.preview_width().is_none());
+        });
+        assert_eq!(
+            reopened.debug_bounds(CONVERSATION).unwrap().size.width,
+            px(700.)
+        );
+        reopened.simulate_mouse_up(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        press_key(reopened, TOGGLE_SIDEBAR);
+        assert_eq!(layout(reopened, 700., 280.), rail);
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(576.)
+        );
+
+        // Явное перетаскивание обратно к видимому пределу становится новым выбором.
+        reopened.simulate_mouse_down(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        reopened.simulate_mouse_move(narrower, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 250.), rail);
+        reopened.simulate_mouse_move(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 700., 280.), rail);
+        reopened.simulate_mouse_up(edge, MouseButton::Left, Modifiers::none());
+        reopened.run_until_parked();
+        assert_eq!(
+            SidebarWidth::load(Some(profile.path())).preferred(),
+            px(280.)
+        );
+
+        reopened.simulate_resize(size(px(1440.), px(900.)));
+        reopened.run_until_parked();
+        assert_eq!(layout(reopened, 1440., 280.), rail);
+        assert_eq!(
+            futures::executor::block_on(runtime.shutdown()),
+            RuntimeExit::Clean
+        );
     }
 
     /// Проверяет локализацию и точное число для экранного диктора.
@@ -2442,7 +2792,7 @@ mod tests {
         );
     }
 
-    /// Добавляет второй аккаунт из меню и проверяет отмену и сохранение обеих сессий.
+    /// Добавляет второй аккаунт и проверяет восстановление меню, подписи и сохранение обоих входов.
     #[gpui::test]
     fn account_menu_adds_another_login_and_keeps_the_first(cx: &mut TestAppContext) {
         use crate::platform::JsonAccountStore;
@@ -2536,6 +2886,32 @@ mod tests {
                 .clone()),
             "second-login-test-user",
         );
+        let trigger = ui.debug_bounds("workspace-account-menu-trigger").unwrap();
+        ui.simulate_click(trigger.center(), Modifiers::none());
+        wait_for(ui, "workspace-account-menu-row-0");
+        wait_for(ui, "workspace-account-menu-row-1");
+        let labels = ui.read(|app| {
+            let client = client.read(app);
+            client
+                .shell
+                .accounts()
+                .iter()
+                .map(|account| {
+                    let row = client.top_bar_account(account, Language::En);
+                    (row.label.to_string(), row.detail.to_string())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+        assert_eq!(
+            labels,
+            std::collections::BTreeMap::from([
+                ("login-test-user".into(), "127.0.0.1 · test-project".into()),
+                (
+                    "second-login-test-user".into(),
+                    "127.0.0.1 · test-project".into()
+                ),
+            ]),
+        );
 
         assert_eq!(
             futures::executor::block_on(runtime.shutdown()),
@@ -2546,12 +2922,13 @@ mod tests {
             .load()
             .unwrap();
         assert_eq!(saved.len(), 2);
-        assert!(saved.iter().any(|account| account.context == first));
-        assert!(
-            saved
-                .iter()
-                .any(|account| account.context.user_id == "second-login-test-user")
-        );
+        assert!(saved.iter().any(|account| {
+            account.context == first && account.login.as_deref() == Some("login-test-user")
+        }));
+        assert!(saved.iter().any(|account| {
+            account.context.user_id == "second-login-test-user"
+                && account.login.as_deref() == Some("second-login-test-user")
+        }));
     }
 
     /// Открывает отдельные страницы из профиля и возвращает фокус в шапку.
@@ -2881,13 +3258,35 @@ mod tests {
 
         saved.status = SessionStatus::ReauthenticationRequired;
         send_accounts(vec![saved.clone()], ui);
-        assert!(has_form(ui));
+        assert!(!has_form(ui));
+        assert!(ui.debug_bounds("sign-in-password").is_some());
+        assert!(ui.debug_bounds("sign-in-server").is_none());
+        ui.update(|_, app| {
+            client.update(app, |view, cx| {
+                view.profile_requested = Some(saved.session.clone());
+                cx.notify();
+            });
+        });
+        ui.run_until_parked();
+        assert!(ui.read(|app| {
+            client
+                .read(app)
+                .right_panel
+                .read(app)
+                .keyboard_area()
+                .is_none()
+        }));
+        assert!(ui.debug_bounds("workspace-account-menu-trigger").is_some());
 
         send_accounts(vec![saved.clone(), signed_in.clone()], ui);
         assert!(!has_form(ui));
         assert!(ui.debug_bounds("workspace-top-bar").is_some());
+        assert!(ui.debug_bounds("sign-in-password").is_some());
+        let next = ui.debug_bounds("workspace-account-1").unwrap();
+        ui.simulate_click(next.center(), Modifiers::none());
+        ui.run_until_parked();
         assert!(ui.debug_bounds("workspace-sidebar-panel").is_some());
-        assert!(ui.update(|window, app| client.read(app).initial_focus.is_focused(window)));
+        assert!(ui.read(|app| client.read(app).recovery.is_none()));
         assert_eq!(
             ui.read(|app| client.read(app).shell.selected().cloned()),
             Some(signed_in.session),
@@ -2904,6 +3303,204 @@ mod tests {
         assert_eq!(
             futures::executor::block_on(runtime.shutdown()),
             RuntimeExit::Clean,
+        );
+    }
+
+    /// Восстанавливает B из меню с повтором OTP, отменой и сохранением открытого аккаунта A.
+    #[gpui::test]
+    fn account_menu_recovers_an_expired_session_without_switching_context(cx: &mut TestAppContext) {
+        use std::time::{Duration, Instant};
+
+        use crate::gpui_client::{preferences::Language, runtime::LoginError};
+
+        cx.update(bind_keys);
+        let profile = tempfile::tempdir().unwrap();
+        let (runtime, events, a, b) = RuntimeClient::start_recovery_for_test(profile.path().into());
+        cx.update(|app| {
+            Preferences::select(app, Some(&b));
+            Preferences::update(app, |settings| settings.language = Language::Ru).unwrap();
+            Preferences::select(app, Some(&a));
+            Preferences::update(app, |settings| settings.language = Language::En).unwrap();
+        });
+        let (client, ui) = cx.add_window_view(|_, cx| {
+            Client::new(
+                Options {
+                    active: Some(a.account_id.clone()),
+                    ..Options::default()
+                },
+                runtime.clone(),
+                cx,
+            )
+        });
+        ui.simulate_resize(size(px(720.), px(650.)));
+        ui.update(|_, app| {
+            let subscription = events.attach(&client, app, Client::handle_runtime);
+            client.update(app, |client, cx| client.attach(subscription, cx));
+        });
+        let status_of_b = |ui: &mut gpui::VisualTestContext| {
+            ui.read(|app| {
+                client
+                    .read(app)
+                    .shell
+                    .accounts()
+                    .iter()
+                    .find(|account| account.session.owner == b)
+                    .map(|account| account.status)
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while status_of_b(ui) != Some(SessionStatus::ReauthenticationRequired) {
+            ui.run_until_parked();
+            assert!(
+                Instant::now() < deadline,
+                "B не перешёл в состояние повторного входа"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let click = |ui: &mut gpui::VisualTestContext, selector: &'static str| {
+            let bounds = ui
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("Не виден {selector}"));
+            ui.simulate_click(bounds.center(), Modifiers::none());
+            ui.run_until_parked();
+        };
+        let b_index = ui.read(|app| {
+            client
+                .read(app)
+                .shell
+                .accounts()
+                .iter()
+                .position(|account| account.session.owner == b)
+                .unwrap()
+        });
+        let open_b = |ui: &mut gpui::VisualTestContext| {
+            click(ui, "workspace-account-menu-trigger");
+            let row = [
+                "workspace-account-menu-row-0",
+                "workspace-account-menu-row-1",
+            ][b_index];
+            click(ui, row);
+        };
+        let wait_for =
+            |ui: &mut gpui::VisualTestContext,
+             step: &str,
+             ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                loop {
+                    ui.run_until_parked();
+                    if ready(ui) {
+                        break;
+                    }
+                    assert!(Instant::now() < deadline, "Форма не перешла к шагу {step}");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+        let verification_state = |ui: &mut gpui::VisualTestContext| {
+            ui.read(|app| {
+                client.read(app).recovery.as_ref().map(|state| {
+                    state
+                        .form_for_test()
+                        .read(app)
+                        .verification_state_for_test()
+                })
+            })
+        };
+        let closed = |ui: &mut gpui::VisualTestContext| {
+            ui.read(|app| {
+                let view = client.read(app);
+                view.recovery.is_none() && !view.right_panel.read(app).has_modal()
+            })
+        };
+        let submit_login = |ui: &mut gpui::VisualTestContext, login: &str| {
+            ui.simulate_input(login);
+            ui.simulate_keystrokes("tab");
+            ui.simulate_input("test-password");
+            ui.simulate_keystrokes("enter");
+            wait_for(ui, "OTP", &|ui| {
+                verification_state(ui) == Some((true, None))
+            });
+            assert!(ui.debug_bounds("sign-in-otp").is_some());
+        };
+
+        open_b(ui);
+        assert!(ui.debug_bounds("sign-in-login").is_some());
+        assert!(ui.debug_bounds("profile-modal-backdrop").is_some());
+        assert!(ui.debug_bounds("sign-in-server").is_none());
+        ui.read(|app| {
+            let form = client
+                .read(app)
+                .recovery
+                .as_ref()
+                .unwrap()
+                .form_for_test()
+                .read(app);
+            assert_eq!(Preferences::read(app).language, Language::En);
+            assert_eq!(form.language(app), Language::Ru);
+        });
+        submit_login(ui, &a.user_id);
+        ui.simulate_input("123456");
+        ui.simulate_keystrokes("enter");
+        wait_for(ui, "чужие учётные данные", &|ui| {
+            verification_state(ui) == Some((false, Some(LoginError::RecoveryOwnerMismatch)))
+        });
+        assert!(ui.debug_bounds("sign-in-error").is_some());
+        assert_eq!(
+            status_of_b(ui),
+            Some(SessionStatus::ReauthenticationRequired)
+        );
+        click(ui, "sign-in-cancel-recovery");
+        assert!(closed(ui));
+        assert_eq!(
+            ui.read(|app| client
+                .read(app)
+                .shell
+                .selected()
+                .map(|session| session.owner.clone())),
+            Some(a.clone()),
+        );
+
+        open_b(ui);
+        submit_login(ui, &b.user_id);
+        ui.simulate_input("111111");
+        ui.simulate_keystrokes("enter");
+        wait_for(ui, "неверный OTP", &|ui| {
+            verification_state(ui) == Some((true, Some(LoginError::InvalidOtp)))
+        });
+        assert!(ui.debug_bounds("sign-in-otp").is_some());
+        ui.simulate_input("123456");
+        ui.simulate_keystrokes("enter");
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while status_of_b(ui) != Some(SessionStatus::Active) {
+            ui.run_until_parked();
+            assert!(
+                Instant::now() < deadline,
+                "B не восстановил доступ к прежнему проекту"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(closed(ui));
+        assert!(ui.debug_bounds("sign-in-projects").is_none());
+        assert_eq!(
+            ui.read(|app| client
+                .read(app)
+                .shell
+                .selected()
+                .map(|session| session.owner.clone())),
+            Some(a),
+        );
+        open_b(ui);
+        assert_eq!(
+            ui.read(|app| client
+                .read(app)
+                .shell
+                .selected()
+                .map(|session| session.owner.clone())),
+            Some(b),
+        );
+        assert_eq!(
+            futures::executor::block_on(runtime.shutdown()),
+            RuntimeExit::Clean
         );
     }
 

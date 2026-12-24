@@ -133,18 +133,54 @@ fn verify_copy(
 /// Передаёт проверенный MSI Windows Installer с системным UI и без перезапуска компьютера.
 #[cfg(target_os = "windows")]
 pub(super) fn open_installer(path: &Path) -> io::Result<()> {
-    let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("SystemRoot"))?;
-    std::process::Command::new(PathBuf::from(system).join("System32").join("msiexec.exe"))
-        .arg("/i")
-        .arg(path)
-        .arg("/norestart")
-        .spawn()?;
+    installer_command(path)?.spawn()?;
     Ok(())
+}
+
+/// Собирает команду Windows Installer с полным путём к проверенному MSI.
+#[cfg(target_os = "windows")]
+fn installer_command(path: &Path) -> io::Result<std::process::Command> {
+    let system = std::env::var_os("SystemRoot").ok_or_else(|| io::Error::other("SystemRoot"))?;
+    // Windows Installer отклоняет путь профиля с прямой косой чертой.
+    let path = std::path::absolute(path)?;
+    let mut command =
+        std::process::Command::new(PathBuf::from(system).join("System32").join("msiexec.exe"));
+    command.arg("/i").arg(path).arg("/norestart");
+    Ok(command)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Установщик получает путь с обратными косыми чертами, включая сетевой профиль.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn installer_command_normalizes_msi_path() {
+        use std::ffi::OsStr;
+
+        let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+        let installer = system.join("System32").join("msiexec.exe");
+        for (profile, expected) in [
+            (
+                r"C:\Users\Тест\Workspace Desktop/auth",
+                r"C:\Users\Тест\Workspace Desktop\auth\update-packages\v0.2.1\workspace-desktop-windows-x64.msi",
+            ),
+            (
+                r"\\server/share/Workspace Desktop/Тест",
+                r"\\server\share\Workspace Desktop\Тест\update-packages\v0.2.1\workspace-desktop-windows-x64.msi",
+            ),
+        ] {
+            let path = Path::new(profile)
+                .join("update-packages")
+                .join("v0.2.1")
+                .join("workspace-desktop-windows-x64.msi");
+            let command = installer_command(&path).unwrap();
+            assert_eq!(command.get_program(), installer.as_os_str());
+            let expected = ["/i", expected, "/norestart"].map(OsStr::new);
+            assert_eq!(command.get_args().collect::<Vec<_>>(), expected);
+        }
+    }
 
     /// Только полный пакет с нужной суммой проходит проверку и совпадает с исходными байтами.
     #[test]

@@ -15,7 +15,7 @@ use futures::{StreamExt, executor::block_on, task::noop_waker_ref};
 use tokio::sync::{mpsc as async_mpsc, oneshot};
 use workspace_core::auth::{
     AccountRecord, AccountStore, Auth, AuthError, Clock, IamClient, IamError, IamProject, IamToken,
-    JsonAccountStore, SecretStore, Service, SessionStatus, StoreError,
+    JsonAccountStore, SecretStore, Service, SessionRecoveryControl, SessionStatus, StoreError,
 };
 use workspace_core::context::{AccountId, OwnerContext, SessionGeneration};
 use workspace_core::notification_target::{NotificationTarget, NotificationTargetError};
@@ -404,6 +404,7 @@ struct MemoryStores {
     fail_account_save: AtomicBool, // Признак, что запись аккаунта должна завершиться ошибкой.
     fail_secret_save: AtomicBool,  // Признак, что запись секрета должна завершиться ошибкой.
     fail_secret_remove: AtomicBool, // Признак, что удаление секрета должно завершиться ошибкой.
+    before_secret_save: Mutex<Option<RecoveryGate>>, // Даёт тесту проверить границу перед записью секрета.
 }
 
 impl AccountStore for MemoryStores {
@@ -439,6 +440,9 @@ impl SecretStore for MemoryStores {
 
     /// Сохраняет секрет в памяти или имитирует ошибку записи.
     fn save(&self, key: &str, token: &str) -> Result<(), StoreError> {
+        if let Some(gate) = self.before_secret_save.lock().unwrap().take() {
+            gate.hold();
+        }
         if self.fail_secret_save.swap(false, Ordering::SeqCst) {
             return Err(StoreError);
         }
@@ -479,10 +483,18 @@ impl Clock for TestClock {
 /// Правило ответа тестового IAM по токену обновления и номеру вызова.
 type RefreshResponse = dyn Fn(&str, usize) -> Result<IamToken, IamError> + Send + Sync;
 
+/// Необязательные ID организации из двух ответов тестового IAM.
+struct OrganizationClaims {
+    listed: Option<&'static str>,   // ID из списка доступных проектов.
+    selected: Option<&'static str>, // ID из токена выбранного проекта.
+}
+
 /// Подмена IAM с предсказуемым входом и настраиваемым обновлением.
 struct TestIam {
-    refreshes: AtomicUsize,         // Счётчик запросов на обновление.
-    response: Box<RefreshResponse>, // Функция, которая задаёт ответ на обновление.
+    refreshes: AtomicUsize,                   // Счётчик запросов на обновление.
+    selections: AtomicUsize,                  // Счётчик готовых ответов на выбор проекта.
+    response: Box<RefreshResponse>,           // Функция, которая задаёт ответ на обновление.
+    organizations: Mutex<OrganizationClaims>, // ID организации для запросов выбора проекта.
 }
 
 impl IamClient for TestIam {
@@ -514,7 +526,7 @@ impl IamClient for TestIam {
         Ok(vec![IamProject {
             id: "project".into(),
             name: "Project".into(),
-            organization_id: Some("org".into()),
+            organization_id: self.organizations.lock().unwrap().listed.map(str::to_owned),
         }])
     }
 
@@ -528,6 +540,13 @@ impl IamClient for TestIam {
         let access = if server == SERVER { "sign-in" } else { token };
         let mut issued = project_token(token, access, None);
         issued.project_id = Some(project.into());
+        issued.organization_id = self
+            .organizations
+            .lock()
+            .unwrap()
+            .selected
+            .map(str::to_owned);
+        self.selections.fetch_add(1, Ordering::SeqCst);
         Ok(issued)
     }
 
@@ -565,7 +584,12 @@ impl Fixture {
     ) -> Self {
         let iam = Arc::new(TestIam {
             refreshes: AtomicUsize::new(0),
+            selections: AtomicUsize::new(0),
             response: Box::new(response),
+            organizations: Mutex::new(OrganizationClaims {
+                listed: Some("org"),
+                selected: Some("org"),
+            }),
         });
         let stores = Arc::new(MemoryStores::default());
         let clock = Arc::new(TestClock(Mutex::new(Instant::now())));
@@ -877,9 +901,17 @@ fn restore_is_independent_and_detects_rejected_credentials() {
         block_on(restarted.access_token(&b, Service::Messenger)),
         Err(AuthError::ReauthenticationRequired)
     );
-    assert!(restarted.snapshot().into_iter().any(|session| {
-        session.context == b && session.status == SessionStatus::ReauthenticationRequired
+    let restored = restarted.snapshot();
+    assert!(restored.iter().any(|session| {
+        session.context == b
+            && session.status == SessionStatus::ReauthenticationRequired
+            && session.login.as_deref() == Some("b")
     }));
+    assert!(
+        restored
+            .iter()
+            .any(|session| { session.context == a && session.login.as_deref() == Some("a") })
+    );
     let mut wrong_context = a;
     wrong_context.project_id = "tampered".into();
     assert_eq!(
@@ -1056,6 +1088,286 @@ fn failed_account_save_preserves_previous_session_and_secret() {
     assert_eq!(fixture.auth.snapshot(), prior_sessions);
     assert_eq!(*fixture.stores.secrets.lock().unwrap(), prior_secrets);
     assert!(block_on(fixture.auth.access_token(&account, Service::Messenger)).is_ok());
+}
+
+/// Восстанавливает прежний контекст B, отклоняет чужой вход и оставляет сессию A действующей.
+#[test]
+fn session_recovery_keeps_owner_and_rejects_cancelled_or_replaced_attempts() {
+    let fixture = Fixture::new(|user, _| {
+        if user == "b" {
+            Err(IamError::ReauthenticationRequired)
+        } else {
+            Ok(project_token(user, "renewed-a", None))
+        }
+    });
+    let a = fixture.login("a");
+    let b = fixture.login("b");
+    fixture.clock.advance(110);
+    let auth = &fixture.auth;
+    assert_eq!(
+        block_on(auth.access_token(&b, Service::Messenger)),
+        Err(AuthError::ReauthenticationRequired)
+    );
+    let original = auth.snapshot();
+    let locked_b = original.iter().find(|saved| saved.context == b).unwrap();
+    let generation = locked_b.generation;
+    assert_eq!(locked_b.status, SessionStatus::ReauthenticationRequired);
+    assert_eq!(
+        auth.begin_session_recovery(
+            &b,
+            generation,
+            "a",
+            "password",
+            None,
+            SessionRecoveryControl::default()
+        )
+        .err(),
+        Some(AuthError::RecoveryOwnerMismatch)
+    );
+
+    let begin = || {
+        auth.begin_session_recovery(
+            &b,
+            generation,
+            "b",
+            "password",
+            None,
+            SessionRecoveryControl::default(),
+        )
+        .unwrap()
+    };
+    let cancelled = begin();
+    auth.cancel_login(cancelled.id);
+    assert_eq!(
+        auth.complete_login(cancelled.id, "project"),
+        Err(AuthError::AttemptUnavailable)
+    );
+    assert_eq!(auth.snapshot(), original);
+
+    let old = begin();
+    let recovery = begin();
+    assert_eq!(
+        auth.complete_login(recovery.id, "other-project"),
+        Err(AuthError::UnknownProject)
+    );
+    let (owner, recovered_generation) = auth
+        .complete_login_with_generation(recovery.id, "project")
+        .unwrap();
+    assert_eq!(owner, b);
+    assert_ne!(generation, recovered_generation);
+    assert_eq!(
+        auth.complete_login(old.id, "project"),
+        Err(AuthError::AttemptUnavailable)
+    );
+
+    let snapshot = auth.snapshot();
+    let recovered = snapshot.iter().find(|saved| saved.context == b).unwrap();
+    assert_eq!(recovered.status, SessionStatus::Active);
+    assert_eq!(recovered.generation, recovered_generation);
+    assert_eq!(
+        snapshot.iter().find(|saved| saved.context == a),
+        original.iter().find(|saved| saved.context == a)
+    );
+    assert_eq!(
+        block_on(auth.access_token(&a, Service::Messenger)).as_deref(),
+        Ok("renewed-a")
+    );
+    assert_eq!(
+        block_on(auth.access_token(&b, Service::Messenger)).as_deref(),
+        Ok("sign-in")
+    );
+}
+
+/// Восстанавливает сохранённую область при изменении полноты метаданных организации.
+#[test]
+fn session_recovery_keeps_saved_organization_when_iam_metadata_changes() {
+    for (saved, listed, selected, expected) in [
+        (None, Some("org"), Some("org"), Ok(())),
+        (None, Some("org"), None, Ok(())),
+        (None, None, Some("org"), Ok(())),
+        (Some("org"), None, None, Ok(())),
+        (
+            Some("org"),
+            Some("another-org"),
+            None,
+            Err(AuthError::UnknownProject),
+        ),
+        (
+            Some("org"),
+            None,
+            Some("another-org"),
+            Err(AuthError::UnknownProject),
+        ),
+        (
+            None,
+            Some("org"),
+            Some("another-org"),
+            Err(AuthError::Iam(IamError::InvalidResponse)),
+        ),
+    ] {
+        let fixture = Fixture::new(|_, _| Err(IamError::ReauthenticationRequired));
+        *fixture.iam.organizations.lock().unwrap() = OrganizationClaims {
+            listed: saved,
+            selected: saved,
+        };
+        let owner = fixture.login("b");
+        assert_eq!(owner.organization_id, saved.unwrap_or(SERVER));
+        fixture.clock.advance(110);
+        let auth = &fixture.auth;
+        assert_eq!(
+            block_on(auth.access_token(&owner, Service::Messenger)),
+            Err(AuthError::ReauthenticationRequired),
+        );
+        let locked = auth.snapshot().pop().unwrap();
+        let original_secret_key = fixture.stores.accounts.lock().unwrap()[&owner.account_id]
+            .secret_key
+            .clone();
+        *fixture.iam.organizations.lock().unwrap() = OrganizationClaims { listed, selected };
+        let attempt = auth
+            .begin_session_recovery(
+                &owner,
+                locked.generation,
+                "b",
+                "password",
+                None,
+                SessionRecoveryControl::default(),
+            )
+            .unwrap();
+        let result = auth.complete_login_with_generation(attempt.id, &owner.project_id);
+        let snapshot = auth.snapshot().pop().unwrap();
+        let stored = fixture.stores.accounts.lock().unwrap()[&owner.account_id].clone();
+        assert_eq!(stored.context, owner);
+        match expected {
+            Ok(()) => {
+                let (restored, generation) = result.unwrap();
+                assert_eq!(restored, owner);
+                assert_eq!(snapshot.context, owner);
+                assert_eq!(snapshot.status, SessionStatus::Active);
+                assert_eq!(snapshot.generation, generation);
+                assert_ne!(generation, locked.generation);
+                assert_ne!(stored.secret_key, original_secret_key);
+                assert_eq!(
+                    block_on(auth.access_token(&owner, Service::Messenger)).as_deref(),
+                    Ok("sign-in")
+                );
+            }
+            Err(error) => {
+                assert_eq!(result, Err(error));
+                assert_eq!(snapshot, locked);
+                assert_eq!(stored.secret_key, original_secret_key);
+            }
+        }
+    }
+}
+
+/// Даёт проверить состояние операции, пока рабочий поток ждёт разрешения теста.
+struct RecoveryGate {
+    reached: mpsc::Sender<()>,   // Сообщает тесту, что дошли до нужного этапа.
+    release: mpsc::Receiver<()>, // Разрешает фоновой операции продолжиться.
+}
+
+impl RecoveryGate {
+    /// Готовит барьер, уведомление о входе и разрешение для тестового потока.
+    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (reached, entered) = mpsc::channel();
+        let (resume, release) = mpsc::channel();
+        (Self { reached, release }, entered, resume)
+    }
+
+    /// Ждёт решения теста в фоне с ограничением времени на случай его сбоя.
+    fn hold(self) {
+        self.reached.send(()).unwrap();
+        self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+    }
+}
+
+/// Останавливает первую проверку времени после ответа IAM на выбор проекта.
+struct RecoveryClock {
+    now: Instant,                                 // Фиксированное монотонное время теста.
+    iam: Arc<TestIam>, // Тестовый IAM отмечает ответ перед возвращением токена.
+    previous_selections: usize, // Сколько ответов было до начала восстановления.
+    after_selection: Mutex<Option<RecoveryGate>>, // Однократный барьер до фиксации сессии.
+}
+
+impl Clock for RecoveryClock {
+    /// Приостанавливает проверку после ответа IAM, пока тест не отменит восстановление.
+    fn now(&self) -> Instant {
+        if self.iam.selections.load(Ordering::SeqCst) > self.previous_selections
+            && let Some(gate) = self.after_selection.lock().unwrap().take()
+        {
+            gate.hold();
+        }
+        self.now
+    }
+}
+
+/// Отмена после IAM сохраняет исходную запись, а после начала записи возвращает отказ.
+#[test]
+fn session_recovery_cancellation_stops_at_commit_boundary() {
+    let fixture = Fixture::new(|user, _| {
+        if user == "b" {
+            Err(IamError::ReauthenticationRequired)
+        } else {
+            Ok(project_token(user, "renewed-a", None))
+        }
+    });
+    let a = fixture.login("a");
+    let b = fixture.login("b");
+    let (after_iam, iam_returned, resume) = RecoveryGate::new();
+    let auth = Auth::with_clock(
+        fixture.iam.clone(),
+        fixture.stores.clone(),
+        fixture.stores.clone(),
+        Arc::new(RecoveryClock {
+            now: fixture.clock.now(),
+            iam: fixture.iam.clone(),
+            previous_selections: fixture.iam.selections.load(Ordering::SeqCst),
+            after_selection: Mutex::new(Some(after_iam)),
+        }),
+    );
+    block_on(auth.restore()).unwrap();
+    let before = auth.snapshot();
+    let account = before.iter().find(|saved| saved.context == b).unwrap();
+    assert_eq!(account.status, SessionStatus::ReauthenticationRequired);
+    let generation = account.generation;
+    let prior_secrets = fixture.stores.secrets.lock().unwrap().clone();
+    let start = || {
+        let control = SessionRecoveryControl::default();
+        let attempt = auth
+            .begin_session_recovery(&b, generation, "b", "password", None, control.clone())
+            .unwrap();
+        let auth = auth.clone();
+        let result = thread::spawn(move || auth.complete_login(attempt.id, "project"));
+        (control, result)
+    };
+
+    let (control, cancelled) = start();
+    iam_returned.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(control.try_cancel());
+    resume.send(()).unwrap();
+    assert_eq!(
+        cancelled.join().unwrap(),
+        Err(AuthError::AttemptUnavailable)
+    );
+    assert_eq!(auth.snapshot(), before);
+    assert_eq!(*fixture.stores.secrets.lock().unwrap(), prior_secrets);
+
+    let (before_save, saving, resume) = RecoveryGate::new();
+    *fixture.stores.before_secret_save.lock().unwrap() = Some(before_save);
+    let (control, completing) = start();
+    saving.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(control.is_committing());
+    assert!(!control.try_cancel());
+    resume.send(()).unwrap();
+    assert_eq!(completing.join().unwrap(), Ok(b.clone()));
+    let after = auth.snapshot();
+    assert_eq!(
+        after.iter().find(|saved| saved.context == a),
+        before.iter().find(|saved| saved.context == a)
+    );
+    let restored = after.iter().find(|saved| saved.context == b).unwrap();
+    assert_eq!(restored.status, SessionStatus::Active);
+    assert_ne!(restored.generation, generation);
 }
 
 /// Проверяет продолжение очистки после перезапуска без восстановления сессии.

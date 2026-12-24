@@ -47,6 +47,7 @@
   "desktop.sidebar.openChat": "Open chat",
   "desktop.sidebar.openTopic": "Open topic",
   "desktop.sidebar.otherFolders": "In other folders",
+  "desktop.sidebar.resize": "Resize chat list",
   "desktop.sidebar.showCompletedTopics": "Show completed topics (%{count})",
   "desktop.sidebar.showMoreTopics": "Show more topics (%{count})",
   "desktop.sidebar.thisFolder": "In this folder",

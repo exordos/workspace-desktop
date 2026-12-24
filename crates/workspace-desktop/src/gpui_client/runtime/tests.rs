@@ -129,10 +129,14 @@ impl IamClient for TestIam {
     }
 }
 
+/// Подмена записи секрета для сценариев с управляемым сбоем.
+type BeforeSecretSave = dyn Fn(&str) -> Result<(), StoreError> + Send + std::marker::Sync;
+
 /// Имитирует Keychain без системного хранилища.
 struct TestSecrets {
     values: Mutex<Vec<(String, String)>>, // Ключи и синтетические значения профиля.
     writes: Arc<AtomicUsize>,             // Сколько обновлений успели сохранить.
+    before_save: Option<Box<BeforeSecretSave>>, // Даёт тесту задержать запись или вернуть ошибку.
 }
 
 impl SecretStore for TestSecrets {
@@ -149,6 +153,9 @@ impl SecretStore for TestSecrets {
 
     /// Имитирует запись нового секрета или замену существующего и подтверждает её тесту.
     fn save(&self, key: &str, value: &str) -> Result<(), StoreError> {
+        if let Some(before_save) = &self.before_save {
+            before_save(value)?;
+        }
         let mut values = self.values.lock().unwrap();
         if let Some((_, stored)) = values.iter_mut().find(|(stored, _)| stored == key) {
             *stored = value.to_owned();
@@ -159,9 +166,13 @@ impl SecretStore for TestSecrets {
         Ok(())
     }
 
-    /// Тестовые аккаунты не удаляются во время этого прогона.
-    fn remove(&self, _: &str) -> Result<(), StoreError> {
-        unreachable!()
+    /// Убирает старый секрет, если он ещё есть в тестовом хранилище.
+    fn remove(&self, key: &str) -> Result<(), StoreError> {
+        self.values
+            .lock()
+            .unwrap()
+            .retain(|(stored, _)| stored != key);
+        Ok(())
     }
 }
 
@@ -211,6 +222,7 @@ fn record(user: &str) -> AccountRecord {
             project_id: "test-project".into(),
             user_id: user.into(),
         },
+        login: None,
         secret_key: format!("{account_id}:{}", Uuid::nil()),
         signed_out: false,
         retired_secret_keys: Vec::new(),
@@ -243,6 +255,7 @@ fn test_parts(
         Arc::new(TestSecrets {
             values: Mutex::new(secrets),
             writes: secret_writes,
+            before_save: None,
         }),
     );
     let storage = Storage::open(directory.join("messenger.sqlite3")).expect("тестовая SQLite");

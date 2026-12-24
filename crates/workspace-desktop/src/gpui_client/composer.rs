@@ -421,7 +421,7 @@ impl Composer {
         Some(icon_button(
             "composer-create-poll",
             language.tr("desktop.messenger.poll.create"),
-            (Icon::MailComposePoll, [24., 24.]),
+            Icon::MailComposePoll,
             palette,
             focus,
             false,
@@ -1266,9 +1266,6 @@ impl Render for Composer {
             .then(|| self.dictation_cancel_button(palette, locale, cx));
         let media_button = (!compact_recording && self.draft_runtime.is_some())
             .then(|| self.media_button(palette, locale, cx));
-        let poll_button = (!compact_recording)
-            .then(|| self.poll_button(palette, locale, &poll_focus, cx))
-            .flatten();
         // Панель форматирования заканчивается у поля, поэтому учитываем только видимые кнопки.
         let actions_width = SEND_SIZE
             + dictation_button
@@ -1279,14 +1276,12 @@ impl Render for Composer {
                 .map_or(px(0.), |_| SEND_SIZE + ACTION_GAP)
             + media_button
                 .as_ref()
-                .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP)
-            + poll_button
-                .as_ref()
                 .map_or(px(0.), |_| ICON_BUTTON_SIZE + ACTION_GAP);
         let toolbar = expanded.then(|| {
             let extras = ToolbarExtras {
                 file: self.attachment_button(palette, locale, &file, cx),
                 time: self.time_button(palette, locale, can_format, &time, cx),
+                poll: self.poll_button(palette, locale, &poll_focus, cx),
                 fragment: self.fragment_toolbar(palette, locale, can_format, &fragment, cx),
             };
             self.toolbar
@@ -1436,7 +1431,6 @@ impl Render for Composer {
                             .gap(ACTION_GAP)
                             .flex_none()
                             .children(media_button)
-                            .children(poll_button)
                             .children(dictation_cancel)
                             .children(dictation_button)
                             .child(
