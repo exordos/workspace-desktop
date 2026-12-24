@@ -23,6 +23,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
     @Published private(set) var uncertain = false
     @Published private(set) var saved: WorkspaceMailComposeFields?
     @Published private(set) var uploading = false
+    @Published private(set) var uploadFailed = false
     @Published var attachments: [Attachment] = []
     private(set) var id = UUID().uuidString
     private let source: WorkspaceMailComposerSource
@@ -116,7 +117,8 @@ final class WorkspaceMailComposerModel: ObservableObject {
 
     /// Проверяет доступность отправки до обращения к ядру.
     var canSend: Bool {
-        initialized && !busy && !uploading && !saving && !uncertain && !mailbox.isEmpty &&
+        initialized && !busy && !uploading && !uploadFailed && !saving && !uncertain && !mailbox.isEmpty &&
+        (!fields.form.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
         (!fields.form.to.isEmpty || !fields.form.cc.isEmpty || !fields.form.bcc.isEmpty ||
          inputs.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     }
@@ -140,39 +142,63 @@ final class WorkspaceMailComposerModel: ObservableObject {
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
         }
         guard initialized, !uncertain, !mailbox.isEmpty else { return false }
-        // Во время автосохранения не превращаем незаконченный адрес в чип.
-        for kind in RecipientKind.allCases {
-            let input = inputs[kind] ?? ""
-            if input.contains("@"), input.split(separator: "@").last?.contains(".") == true { commit(kind) }
-        }
-        let current = fields
+        let current = snapshot()
         let hasFields = !current.form.to.isEmpty || !current.form.cc.isEmpty || !current.form.bcc.isEmpty ||
             !current.form.subject.isEmpty || !current.form.body.isEmpty || !current.attachmentUrns.isEmpty
         if current == saved || (saved == nil && !hasFields) { return true }
         saving = true
         defer {
             saving = false
-            if fields != current { scheduleSave() }
+            var previous = current
+            previous.revision = fields.revision
+            if snapshot() != previous { scheduleSave() }
         }
         do {
             let draft = try await source.save(mailbox, id, current, saved)
             saved = draft.fields
+            fields.revision = draft.fields.revision
             error = nil
             return true
         } catch {
-            self.error = "mail.compose.saveError"
+            if let mailError = error as? MobileMailError, case .Uncertain = mailError {
+                uncertain = true
+                self.error = "mail.compose.saveUncertain"
+            } else {
+                self.error = "mail.compose.saveError"
+            }
             return false
         }
     }
 
+    /// Собирает снимок ввода без изменения текста и фокуса полей.
+    private func snapshot() -> WorkspaceMailComposeFields {
+        var result = fields
+        for kind in RecipientKind.allCases {
+            let items = (inputs[kind] ?? "").split(whereSeparator: { ",;\n".contains($0) }).map {
+                $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            }.filter { !$0.isEmpty }
+            for item in items {
+                switch kind {
+                case .to:
+                    if !result.form.to.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) { result.form.to.append(item) }
+                case .cc:
+                    if !result.form.cc.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) { result.form.cc.append(item) }
+                case .bcc:
+                    if !result.form.bcc.contains(where: { $0.caseInsensitiveCompare(item) == .orderedSame }) { result.form.bcc.append(item) }
+                }
+            }
+        }
+        return result
+    }
+
     /// Сохраняет редакцию и отправляет её один раз.
     func send() async -> Bool {
-        commitAll()
         guard canSend else { return false }
+        commitAll()
         saveTask?.cancel()
         busy = true
         defer { busy = false }
-        guard await save(), let saved, saved == fields else { return false }
+        guard await save(), let saved, saved == snapshot() else { return false }
         do {
             try await source.send(mailbox, id, saved)
             error = nil
@@ -197,9 +223,9 @@ final class WorkspaceMailComposerModel: ObservableObject {
             let urn = try await source.upload(mailbox, name, bytes)
             fields.attachmentUrns.append(urn)
             attachments.append(.init(id: urn, name: name, size: bytes.count))
-            error = nil
+            if !uploadFailed { error = nil }
         } catch {
-            self.error = "mail.compose.uploadError"
+            reportUploadError()
         }
     }
 
@@ -209,18 +235,37 @@ final class WorkspaceMailComposerModel: ObservableObject {
         attachments.removeAll { $0.id == id }
     }
 
-    /// Удаляет только подтверждённую редакцию черновика.
-    func deleteSaved(_ fields: WorkspaceMailComposeFields) async throws {
+    /// Завершает текущую запись и безопасно закрывает или удаляет черновик.
+    func finish(discard: Bool) async -> Bool {
+        guard !busy, !uploading else { return false }
+        busy = true
+        saveTask?.cancel()
+        defer { busy = false }
         while saving {
-            try await Task.sleep(nanoseconds: 50_000_000)
+            do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
         }
-        guard !busy else { throw WorkspaceMailSourceError.unavailable }
+        if uncertain { return true }
+        if !discard { return await save() }
+        guard let saved else { return true }
         do {
-            try await source.delete(mailbox, id, fields)
+            try await source.delete(mailbox, id, saved)
+            return true
         } catch {
             self.error = "mail.compose.saveError"
-            throw error
+            return false
         }
+    }
+
+    /// Показывает ошибку чтения выбранных файлов.
+    func reportUploadError() {
+        uploadFailed = true
+        error = "mail.compose.uploadError"
+    }
+
+    /// Разрешает отправку после явного подтверждения отсутствующих файлов.
+    func acknowledgeUploadError() {
+        uploadFailed = false
+        error = nil
     }
 
     /// Убирает отложенную запись при закрытии экрана.
@@ -243,6 +288,7 @@ struct WorkspaceMailComposer: View {
     let senders: [WorkspaceMailSender]
     let onClose: () -> Void
     @State private var importing = false
+    @State private var processingFiles = false
     @State private var closing = false
     @State private var deleting = false
     @State private var selection = NSRange(location: 0, length: 0)
@@ -296,14 +342,21 @@ struct WorkspaceMailComposer: View {
                         if let error = model.error {
                             Text(loc(error)).font(.footnote).foregroundStyle(.red)
                         }
+                        if model.uploadFailed {
+                            Text(loc("mail.compose.uploadError")).font(.footnote).foregroundStyle(.red)
+                            Button(loc("mail.compose.continueWithoutFiles")) { model.acknowledgeUploadError() }
+                                .font(.footnote)
+                        }
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .disabled(model.uncertain)
                 formatBar
             }
         }
-        .background(Color(uiColor: .systemBackground).ignoresSafeArea())
+        .disabled(model.busy || model.uploading || processingFiles)
+        .background(WorkspaceColors.background.ignoresSafeArea())
         .task { await model.initialize() }
         .interactiveDismissDisabled()
         .confirmationDialog(loc("mail.compose.closeTitle"), isPresented: $closing, titleVisibility: .visible) {
@@ -316,18 +369,24 @@ struct WorkspaceMailComposer: View {
             Button(loc("mail.compose.cancel"), role: .cancel) {}
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case let .success(urls) = result {
-                Task {
-                    for url in urls {
+            guard case let .success(urls) = result else { return }
+            processingFiles = true
+            Task {
+                var failed = false
+                for url in urls {
+                    let result = await Task.detached { () -> Data? in
                         let accessed = url.startAccessingSecurityScopedResource()
                         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                        if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                           size > 49 * 1024 * 1024 { continue }
-                        if let bytes = try? Data(contentsOf: url) {
-                            await model.addFile(name: url.lastPathComponent, bytes: bytes)
-                        }
-                    }
+                        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+                              size <= 49 * 1024 * 1024 else { return nil }
+                        return try? Data(contentsOf: url)
+                    }.value
+                    guard let bytes = result else { failed = true; continue }
+                    await model.addFile(name: url.lastPathComponent, bytes: bytes)
+                    if model.error != nil { failed = true }
                 }
+                if failed { model.reportUploadError() }
+                processingFiles = false
             }
         }
     }
@@ -335,8 +394,9 @@ struct WorkspaceMailComposer: View {
     private var header: some View {
         HStack {
             Button(loc("mail.compose.cancel")) {
-                model.commitAll()
-                if model.hasContent { closing = true } else { model.stop(); onClose() }
+                if model.uncertain { model.stop(); onClose(); return }
+                if model.hasContent || model.saved != nil { closing = true }
+                else { Task { if await model.finish(discard: true) { model.stop(); onClose() } } }
             }
             .foregroundStyle(.secondary)
             Spacer(minLength: 4)
@@ -454,19 +514,12 @@ struct WorkspaceMailComposer: View {
 
     /// Сохраняет последние изменения перед выходом.
     private func close() async {
-        model.commitAll()
-        if await model.save() { model.stop(); onClose() }
+        if await model.finish(discard: false) { model.stop(); onClose() }
     }
 
-    /// Удаляет подтверждённый черновик с проверкой его редакции.
+    /// Удаляет подтверждённый черновик после завершения автосохранения.
     private func discard() async {
-        model.stop()
-        if let saved = model.saved {
-            do {
-                try await model.deleteSaved(saved)
-            } catch { return }
-        }
-        onClose()
+        if await model.finish(discard: true) { model.stop(); onClose() }
     }
 }
 

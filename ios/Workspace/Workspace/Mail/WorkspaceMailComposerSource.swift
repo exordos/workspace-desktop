@@ -5,10 +5,11 @@ struct WorkspaceMailComposeFields: Equatable, Sendable {
     var form = WorkspaceMailForm()
     var attachmentUrns: [String] = []
     var replyToId: String? = nil
+    var revision: String? = nil
 
     /// Передаёт редакцию через UniFFI.
     var native: MobileMailComposeFields {
-        MobileMailComposeFields(text: form.native, attachmentUrns: attachmentUrns, replyToId: replyToId)
+        MobileMailComposeFields(text: form.native, attachmentUrns: attachmentUrns, replyToId: replyToId, revision: revision)
     }
 
     /// Читает редакцию из Core.
@@ -16,6 +17,7 @@ struct WorkspaceMailComposeFields: Equatable, Sendable {
         form = WorkspaceMailForm(fields.text)
         attachmentUrns = fields.attachmentUrns
         replyToId = fields.replyToId
+        revision = fields.revision
     }
 
     init() {}

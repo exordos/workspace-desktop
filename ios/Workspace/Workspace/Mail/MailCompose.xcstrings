@@ -496,6 +496,38 @@
           }
         }
       }
+    },
+    "mail.compose.continueWithoutFiles": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Продолжить без неудачных вложений"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Continue without failed attachments"
+          }
+        }
+      }
+    },
+    "mail.compose.saveUncertain": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сохранение не подтверждено. Закройте форму и проверьте черновики."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Saving is unconfirmed. Close the form and check Drafts."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

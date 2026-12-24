@@ -42,6 +42,7 @@ final class WorkspaceMailComposerTests: XCTestCase {
         let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
         await model.initialize()
         model.inputs[.to] = "one@example.org"
+        model.fields.form.body = "Hello"
         let sent = await model.send()
         XCTAssertFalse(sent)
         let events = await recorder.events
@@ -62,6 +63,58 @@ final class WorkspaceMailComposerTests: XCTestCase {
         XCTAssertTrue(model.fields.attachmentUrns.isEmpty)
         model.stop()
     }
+
+    /// Автосохранение не завершает ввод адреса, даже если его префикс похож на адрес.
+    func testSaveDoesNotCommitPartialAddress() async {
+        let recorder = ComposerRecorder()
+        let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
+        await model.initialize()
+        model.inputs[.to] = "user@corp.co"
+        let saved = await model.save()
+        XCTAssertTrue(saved)
+        XCTAssertEqual(model.inputs[.to], "user@corp.co")
+        XCTAssertTrue(model.recipients(.to).isEmpty)
+        model.inputs[.to] = "user@corp.com"
+        model.fields.form.body = "Hello"
+        let sent = await model.send()
+        XCTAssertTrue(sent)
+        let latest = await recorder.saves.last
+        XCTAssertEqual(latest?.form.to, ["user@corp.com"])
+        model.stop()
+    }
+
+    /// Пустое тело и неразрешённая ошибка вложения блокируют отправку.
+    func testSendRequiresBodyAndResolvedUploads() async {
+        let recorder = ComposerRecorder()
+        let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
+        await model.initialize()
+        model.inputs[.to] = "one@example.org"
+        XCTAssertFalse(model.canSend)
+        model.fields.form.body = "Hello"
+        XCTAssertTrue(model.canSend)
+        model.reportUploadError()
+        XCTAssertFalse(model.canSend)
+        model.acknowledgeUploadError()
+        XCTAssertTrue(model.canSend)
+        model.stop()
+    }
+
+    /// Удаление ждёт первую запись и использует её версию.
+    func testDiscardWaitsForFirstSave() async {
+        let recorder = ComposerRecorder(delay: true)
+        let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
+        await model.initialize()
+        model.fields.form.body = "Hello"
+        let saving = Task { await model.save() }
+        while !(await recorder.started) { await Task.yield() }
+        let discarded = await model.finish(discard: true)
+        _ = await saving.value
+        XCTAssertTrue(discarded)
+        let events = await recorder.events
+        XCTAssertEqual(events, ["save", "delete"])
+        model.stop()
+    }
+
 }
 
 /// Запоминает порядок операций без сети.
@@ -69,8 +122,13 @@ private actor ComposerRecorder {
     var saves: [WorkspaceMailComposeFields] = []
     var events: [String] = []
     let failSave: Bool
+    let delay: Bool
+    var started = false
 
-    init(failSave: Bool = false) { self.failSave = failSave }
+    init(failSave: Bool = false, delay: Bool = false) {
+        self.failSave = failSave
+        self.delay = delay
+    }
 
     nonisolated var source: WorkspaceMailComposerSource {
         .init(
@@ -79,16 +137,19 @@ private actor ComposerRecorder {
             upload: { _, _, _ in "urn:file:1" },
             save: { box, id, fields, _ in try await self.save(box, id, fields) },
             send: { _, _, _ in await self.sent() },
-            delete: { _, _, _ in }
+            delete: { _, _, _ in await self.deleted() }
         )
     }
 
-    func save(_ box: String, _ id: String, _ fields: WorkspaceMailComposeFields) throws -> WorkspaceMailComposeDraft {
+    func save(_ box: String, _ id: String, _ fields: WorkspaceMailComposeFields) async throws -> WorkspaceMailComposeDraft {
         events.append("save")
+        started = true
+        if delay { try await Task.sleep(nanoseconds: 150_000_000) }
         if failSave { throw WorkspaceMailSourceError.unavailable }
         saves.append(fields)
         return .init(id: id, mailbox: box, fields: fields)
     }
 
     func sent() { events.append("send") }
+    func deleted() { events.append("delete") }
 }
