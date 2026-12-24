@@ -37,6 +37,7 @@ pub struct MobileMailRow {
     pub created_at: String,                 // Время создания записи в RFC 3339.
     pub sent_at: Option<String>,            // Время отправки в RFC 3339, если известно.
     pub read: bool,                         // Признак прочтения по данным сервера.
+    pub starred: bool,                      // Признак избранного письма.
     pub message: Arc<MobileMailMessageRef>, // Ссылка для чтения письма из этой строки.
 }
 
@@ -49,6 +50,7 @@ pub struct MobileMailMessage {
     pub body: String,              // Обычный текст, подготовленный Core.
     pub safe_html: Option<String>, // Документ без сетевых ресурсов.
     pub image_refs: Vec<MobileMailImageReference>, // Источники изображений в документе.
+    pub attachments: Vec<crate::mail_extended::MobileMailAttachment>, // Вложения письма.
 }
 
 /// Источник изображения с индексом в подготовленном документе.
@@ -112,6 +114,7 @@ impl From<MailError> for MobileMailError {
 pub struct MobileMailCursor {
     pub(super) scope: InboxScope, // Подтверждённая область предыдущей страницы.
     marker: MessagePageMarker,    // Маркер Core с исходными фильтрами.
+    pub(super) query: MessageQuery, // Исходная выборка.
     previous: Vec<MessagePageMarker>, // Маркеры до текущего в этой цепочке страниц.
 }
 
@@ -119,7 +122,7 @@ pub struct MobileMailCursor {
 #[derive(uniffi::Object)]
 pub struct MobileMailMessageRef {
     pub(super) scope: InboxScope, // Область страницы, на которой вернулось письмо.
-    id: Uuid,                     // UUID одной строки списка.
+    pub(super) id: Uuid,          // UUID одной строки списка.
 }
 
 /// Устанавливает границы одной операции чтения.
@@ -133,9 +136,9 @@ pub(super) struct MailSession {
 /// Запоминает конкретную входящую папку этой сессии, в том числе папку Workspace.
 #[derive(Clone)]
 pub(super) struct InboxScope {
-    session: MailSession,  // Профиль, владелец и поколение.
-    folder: Uuid,          // UUID физической папки.
-    mailbox: Option<Uuid>, // Ящик этой папки, None для папки Workspace.
+    pub(super) session: MailSession,  // Профиль, владелец и поколение.
+    pub(super) folder: Uuid,          // UUID физической папки.
+    pub(super) mailbox: Option<Uuid>, // Ящик этой папки, None для папки Workspace.
 }
 
 impl InboxScope {
@@ -151,12 +154,12 @@ impl InboxScope {
     }
 
     /// Проверяет точное совпадение папки и ящика, включая отсутствие внешнего ящика.
-    fn contains(&self, row: &MessageSummary) -> bool {
-        row.folder_id == self.folder && row.mailbox_id == self.mailbox
+    pub(super) fn contains(&self, row: &MessageSummary) -> bool {
+        (self.folder.is_nil() || row.folder_id == self.folder) && row.mailbox_id == self.mailbox
     }
 
     /// Переводит строку после проверки её области и прикладывает ссылку для чтения.
-    fn row(&self, summary: MessageSummary) -> MobileMailRow {
+    pub(super) fn row(&self, summary: MessageSummary) -> MobileMailRow {
         MobileMailRow {
             id: summary.id.to_string(),
             from_address: summary.from_address,
@@ -165,8 +168,12 @@ impl InboxScope {
             created_at: summary.created_at,
             sent_at: summary.sent_at,
             read: summary.read,
+            starred: summary.starred,
             message: Arc::new(MobileMailMessageRef {
-                scope: self.clone(),
+                scope: InboxScope {
+                    folder: summary.folder_id,
+                    ..self.clone()
+                },
                 id: summary.id,
             }),
         }
@@ -230,15 +237,29 @@ async fn load_page(
     scope: &InboxScope,
     cursor: Option<&MobileMailCursor>,
 ) -> Result<MobileMailPage, MobileMailError> {
+    let query = cursor.map_or(
+        MessageQuery {
+            scope: MessageScope::Folder(scope.folder),
+            read: None,
+            starred: None,
+        },
+        |c| c.query,
+    );
+    load_query(client, scope, query, cursor).await
+}
+
+/// Читает заданную выборку и сохраняет её фильтры в курсоре.
+pub(super) async fn load_query(
+    client: &MailClient,
+    scope: &InboxScope,
+    query: MessageQuery,
+    cursor: Option<&MobileMailCursor>,
+) -> Result<MobileMailPage, MobileMailError> {
     let page = client
         .list_messages(
             &scope.session.owner,
             scope.session.generation,
-            MessageQuery {
-                scope: MessageScope::Folder(scope.folder),
-                read: None,
-                starred: None,
-            },
+            query,
             NonZeroU32::new(50).unwrap(),
             cursor.map(|cursor| &cursor.marker),
         )
@@ -264,6 +285,7 @@ async fn load_page(
             Some(Arc::new(MobileMailCursor {
                 scope: scope.clone(),
                 marker,
+                query,
                 previous,
             }))
         }),
@@ -283,8 +305,15 @@ pub(super) async fn load_message(
         return Err(MobileMailError::NotFound);
     }
     let to_addresses = std::mem::take(&mut details.summary.to_addresses);
+    let mut attachments = Vec::new();
+    for urn in &details.summary.attachment_urns {
+        attachments.push(
+            crate::mail_extended::attachment(client.clone(), &scope.session, urn.clone()).await?,
+        );
+    }
     Ok(MobileMailMessage {
         row: scope.row(details.summary),
+        attachments,
         to_addresses,
         cc_addresses: details.cc_addresses,
         body: details.body,
