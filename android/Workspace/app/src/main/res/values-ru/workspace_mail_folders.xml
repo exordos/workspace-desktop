@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_folder_new">Новая папка</string>
+    <string name="mail_folder_name">Название папки</string>
+    <string name="mail_folder_mailbox">Почтовый ящик</string>
+    <string name="mail_folder_workspace">Workspace</string>
+    <string name="mail_folder_create">Создать</string>
+    <string name="mail_folder_retry_same">Повторить создание этой папки</string>
+    <string name="mail_folder_verify_failed">Не удалось подтвердить папку. Повторите проверку той же операции.</string>
+</resources>

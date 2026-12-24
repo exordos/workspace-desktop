@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_preview_open">Preview</string>
+    <string name="workspace_preview_close">Close</string>
+    <string name="workspace_preview_unsupported">This attachment can’t be previewed. You can save it from the attachment menu.</string>
+    <string name="workspace_preview_failed">Couldn’t open the attachment. Close and tap Preview to try again.</string>
+</resources>

@@ -250,6 +250,7 @@ fun WorkspaceMailFolders(
     onDrafts: (() -> Unit)? = null,
     onPending: (() -> Unit)? = null,
     onOutgoing: (() -> Unit)? = null,
+    onCreateFolder: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailFolders")) {
@@ -284,6 +285,13 @@ fun WorkspaceMailFolders(
                     onClick = { onFolder(folder) },
                     modifier = Modifier.fillMaxWidth().testTag("mailFolder-${folder.id}"),
                 ) { Text(folder.title, color = WorkspaceText, style = WorkspaceBody) }
+            }
+            if (onCreateFolder != null) {
+                item {
+                    TextButton(onClick = onCreateFolder, modifier = Modifier.fillMaxWidth().testTag("mailNewFolder")) {
+                        Text(stringResource(R.string.mail_folder_new), style = WorkspaceLabel)
+                    }
+                }
             }
         }
     }

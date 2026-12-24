@@ -352,6 +352,33 @@ fn pages_history_and_copies_and_evicts_oldest_objects() {
     );
 }
 
+/// Допуск открытого просмотра отзывается сразу после вытеснения без событий истории или входа.
+#[tokio::test]
+async fn budget_eviction_wakes_preview_after_original_reader_releases() {
+    let profile = TempDir::new().unwrap();
+    let cache = open_profile(&profile, 4);
+    let account = owner("a");
+    let first = source(10, 1, 5);
+    let second = source(10, 1, 6);
+    let file = key(50);
+    let next_file = key(51);
+    add(&cache, &account, first, file);
+    put(&cache, &account, first, file, b"data", 1);
+    let reader = cache.open(&account, first, file, 2).unwrap().unwrap();
+    let permit = reader.preview_access();
+    drop(reader);
+    assert!(permit.is_current().unwrap());
+    let mut invalidation = std::pin::pin!(permit.await_budget_eviction());
+    assert!(futures::poll!(&mut invalidation).is_pending());
+    add(&cache, &account, second, next_file);
+    put(&cache, &account, second, next_file, b"next", 3);
+    assert_eq!(cache.enforce_budget().unwrap().freed_bytes, 4);
+    tokio::time::timeout(std::time::Duration::from_secs(1), invalidation)
+        .await
+        .unwrap();
+    assert!(!permit.is_current().unwrap());
+}
+
 /// Следующий запуск чистит незавершённый файл, потерянную копию и файл без записи.
 #[test]
 fn recovers_missing_and_orphaned_files() {

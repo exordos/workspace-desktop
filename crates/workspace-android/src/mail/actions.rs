@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use workspace_core::{
     context::SessionGeneration,
-    mail::{MailError, MailResource, MessageAction, MessageDetails, can_move_message},
+    mail::{
+        CreateFolder, MailError, MailResource, MessageAction, MessageDetails, can_move_message,
+    },
 };
 
 use super::{
@@ -36,6 +38,29 @@ pub struct MailOutgoingMailboxEntry {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WorkspaceProfile {
+    /// Создаёт папку с UUID попытки и возвращает подтверждённую запись исходного ящика.
+    pub async fn create_mail_folder(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        folder_id: String,
+        mailbox_id: Option<String>,
+        name: String,
+    ) -> Result<MailFolderEntry, SectionWriteError> {
+        let services = self.services()?;
+        let folder = CreateFolder {
+            id: parse_resource(&folder_id)?,
+            mailbox_id: mailbox_id.as_deref().map(parse_resource).transpose()?,
+            name,
+        };
+        let row = services
+            .mail
+            .create_folder(&owner.into(), SessionGeneration(generation), &folder)
+            .await?;
+        self.services()?;
+        Ok(folder_row(row))
+    }
+
     /// Читает ящики, доступные владельцу, включая отключённые ящики с сохранённой очередью.
     pub async fn load_mail_outgoing_mailboxes(
         &self,

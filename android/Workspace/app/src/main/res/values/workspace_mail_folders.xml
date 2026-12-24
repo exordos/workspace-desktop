@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_folder_new">New folder</string>
+    <string name="mail_folder_name">Folder name</string>
+    <string name="mail_folder_mailbox">Mailbox</string>
+    <string name="mail_folder_workspace">Workspace</string>
+    <string name="mail_folder_create">Create</string>
+    <string name="mail_folder_retry_same">Retry the same folder</string>
+    <string name="mail_folder_verify_failed">Couldn’t confirm the folder. Retry to check the same request.</string>
+</resources>

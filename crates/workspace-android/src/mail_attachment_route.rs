@@ -16,8 +16,9 @@ use workspace_core::{
 
 use crate::{
     attachments::{
-        AttachmentError, AttachmentRouteAccess, ReadAttachment, WorkspaceAttachmentReader,
-        attachment_session_revoked,
+        AttachmentError, AttachmentRouteAccess, ReadAttachment, WorkspaceAttachmentPreview,
+        WorkspaceAttachmentReader, attachment_content_type, attachment_session_revoked,
+        preview_limit,
     },
     mail_attachments::{attachment_info, load_draft, load_message, require_urn},
     profile::{ProfileServices, WorkspaceProfile},
@@ -298,6 +299,30 @@ impl MailAttachmentRoute {
         &self,
         attachment_id: String,
     ) -> Result<Arc<WorkspaceAttachmentReader>, AttachmentError> {
+        self.open_scoped_attachment(attachment_id, false).await
+    }
+
+    /// Открывает локальное превью только для разрешённого типа и размера этого письма.
+    pub async fn open_attachment_preview(
+        &self,
+        attachment_id: String,
+    ) -> Result<Arc<WorkspaceAttachmentPreview>, AttachmentError> {
+        WorkspaceAttachmentPreview::open(self.open_scoped_attachment(attachment_id, true).await?)
+    }
+
+    /// Прерывает начатое скачивание и освобождает полученные оригиналы при уходе с карточки.
+    pub fn stop(&self) {
+        self.route.invalidate(true);
+    }
+}
+
+impl MailAttachmentRoute {
+    /// Проверяет точный оригинал и предел до скачивания байтов.
+    async fn open_scoped_attachment(
+        &self,
+        attachment_id: String,
+        preview: bool,
+    ) -> Result<Arc<WorkspaceAttachmentReader>, AttachmentError> {
         let services = self
             .profile
             .upgrade()
@@ -318,7 +343,12 @@ impl MailAttachmentRoute {
                 .mail
                 .attachment_metadata(&route.owner, route.generation, &attachment_id)
                 .await?;
-            if meta.size_bytes > MAX_MAIL_DOWNLOAD_BYTES as u64 {
+            let limit = if preview {
+                preview_limit(attachment_content_type(&meta.content_type).as_deref())?
+            } else {
+                MAX_MAIL_DOWNLOAD_BYTES as u64
+            };
+            if meta.size_bytes > limit {
                 return Err(AttachmentError::TooLarge);
             }
             let file = services
@@ -354,11 +384,6 @@ impl MailAttachmentRoute {
         route.register_reader(revision, &reader)?;
         reader.info()?;
         Ok(reader)
-    }
-
-    /// Прерывает начатое скачивание и освобождает полученные оригиналы при уходе с карточки.
-    pub fn stop(&self) {
-        self.route.invalidate(true);
     }
 }
 

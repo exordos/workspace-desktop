@@ -1,5 +1,10 @@
 //! Связывает файловые операции Core с ограниченными потоками Android без строковых путей.
 
+mod preview;
+
+pub use preview::WorkspaceAttachmentPreview;
+pub(crate) use preview::preview_limit;
+
 use std::{
     io::Read,
     sync::{Arc, Mutex, Weak},
@@ -95,6 +100,7 @@ pub(crate) struct StagedAttachment {
 }
 
 /// Контекст, который не удерживает профиль после его закрытия.
+#[derive(Clone)]
 struct AttachmentAccess {
     profile: Weak<ProfileServices>, // Точный экземпляр профиля, создающий поток.
     owner: CoreOwner,               // Аккаунт и проект текущего файла.
@@ -250,6 +256,7 @@ pub(crate) enum ReadAttachment {
 }
 
 /// Условие, при котором полученная копия ещё принадлежит открытой карточке.
+#[derive(Clone)]
 pub(crate) enum AttachmentRouteAccess {
     Chat(watch::Receiver<bool>), // Отзыв точного разговора.
     Mail {

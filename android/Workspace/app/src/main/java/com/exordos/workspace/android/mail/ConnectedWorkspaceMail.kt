@@ -7,12 +7,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.annotation.StringRes
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.stringResource
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.SectionProblem
 import com.exordos.workspace.android.shell.SectionRead
@@ -39,7 +41,9 @@ import uniffi.workspace_android.MailDelivery
 import uniffi.workspace_android.MailMessageEntry
 import uniffi.workspace_android.MailPageCursor
 import uniffi.workspace_android.MailReplyMode
+import uniffi.workspace_android.MailOutgoingMailboxEntry
 import uniffi.workspace_android.OwnerContext
+import uniffi.workspace_android.SectionReadException
 import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.WorkspaceProfile
 
@@ -58,6 +62,23 @@ internal fun ConnectedWorkspaceMail(
     var foldersVisible by rememberSaveable { mutableStateOf(false) }
     var recovery by rememberSaveable { mutableStateOf<String?>(null) }
     var folderNotice by remember { mutableStateOf<Int?>(null) }
+    var createFolderVisible by rememberSaveable { mutableStateOf(false) }
+    val creation = editors.mailFolderCreation
+    val newFolder = creation.result
+    LaunchedEffect(newFolder) {
+        if (newFolder != null && editors.active) {
+            val folders = (foldersRead as? SectionRead.Data)?.value.orEmpty()
+            foldersRead = SectionRead.Data((folders + newFolder).distinctBy { it.id })
+            if (createFolderVisible && foldersVisible) {
+                folderId = newFolder.id
+                openedMessage = null
+                foldersVisible = false
+                createFolderVisible = false
+            }
+            creation.consumeResult()
+            folderReadAttempt++
+        }
+    }
     LaunchedEffect(profile, owner, generation, folderReadAttempt) {
         foldersRead = readWorkspaceSection { profile.loadMailFolders(owner, generation) }
         val result = foldersRead
@@ -108,6 +129,7 @@ internal fun ConnectedWorkspaceMail(
                     onDrafts = { recovery = MailRecoveryRoute.Drafts.name },
                     onPending = { recovery = MailRecoveryRoute.Pending.name },
                     onOutgoing = { recovery = MailRecoveryRoute.Outgoing.name },
+                    onCreateFolder = { createFolderVisible = true },
                 )
                 activeFolder != null && messageId != null -> ConnectedMailMessage(
                     profile, owner, generation, activeFolder, messageId,
@@ -148,6 +170,31 @@ internal fun ConnectedWorkspaceMail(
                 )
             }
         }
+    }
+    if (foldersVisible && createFolderVisible && editors.active) {
+        val mailboxes by produceState<List<MailOutgoingMailboxEntry>>(emptyList(), profile, owner, generation) {
+            value = try {
+                profile.loadMailOutgoingMailboxes(owner, generation)
+            } catch (_: SectionReadException) {
+                emptyList()
+            }
+        }
+        val visibleMailboxIds = (foldersRead as? SectionRead.Data)?.value.orEmpty().mapNotNull { it.mailboxId }.toSet()
+        val targets = listOf(WorkspaceMailFolderTarget(null, stringResource(R.string.mail_folder_workspace))) +
+            mailboxes.mapNotNull { row ->
+                row.address?.takeIf { it.isNotBlank() && row.mailboxId in visibleMailboxIds }
+                    ?.let { WorkspaceMailFolderTarget(row.mailboxId, it) }
+            }.distinctBy { it.mailboxId }
+        WorkspaceMailFolderCreationDialog(
+            state = creation,
+            targets = targets,
+            onCreate = {
+                creation.start(editors.scope, authorized = { editors.active }) { id, mailbox, name ->
+                    profile.createMailFolder(owner, generation, id, mailbox, name)
+                }
+            },
+            onClose = { creation.dismiss(); createFolderVisible = false },
+        )
     }
 }
 
@@ -443,6 +490,7 @@ private fun ConnectedMailMessage(
                                 load = { profile.listMailMessageAttachments(owner, generation, folderId, row.id) },
                                 createRoute = { profile.mailMessageAttachmentRoute(owner, generation, folderId, row.id) },
                                 isCurrent = isCurrent,
+                                allowPreview = true,
                             )
                         }
                     }

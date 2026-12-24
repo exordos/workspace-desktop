@@ -62,6 +62,7 @@ import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSecondary
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
+import com.exordos.workspace.android.shell.canPreviewWorkspaceAttachment
 
 enum class ChatMessageDelivery { Sending, Confirmed, Failed, Uncertain }
 
@@ -149,6 +150,7 @@ fun ChatConversationScreen(
     onCall: ((String) -> Unit)? = null,
     callStatuses: Map<String, WorkspaceCallStatusUi> = emptyMap(),
     onCallRetry: ((String) -> Unit)? = null,
+    onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
@@ -172,6 +174,7 @@ fun ChatConversationScreen(
                 ConversationHistory(
                     state.newestFirst, onLoadEarlier, onRetryMessage, onVisibleMessages,
                     actions, onMessageAction, onReaction, onSaveAttachment, onCall, callStatuses, onCallRetry,
+                    onPreviewAttachment,
                 )
             }
         }
@@ -299,6 +302,7 @@ private fun ConversationHistory(
     onCall: ((String) -> Unit)?,
     callStatuses: Map<String, WorkspaceCallStatusUi>,
     onCallRetry: ((String) -> Unit)?,
+    onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
 ) {
     val listState = rememberLazyListState()
     val currentCallback by rememberUpdatedState(onVisibleMessages)
@@ -332,7 +336,10 @@ private fun ConversationHistory(
                 is ChatHistoryRow.Message -> {
                     val callId = row.callId
                     if (callId == null) {
-                        MessageBubble(row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction, onSaveAttachment)
+                        MessageBubble(
+                            row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction,
+                            onSaveAttachment, onPreviewAttachment,
+                        )
                     } else {
                         WorkspaceCallCard(
                             row.timeLabel,
@@ -370,6 +377,7 @@ private fun MessageBubble(
     onMessageAction: ((String, ChatMessageAction) -> Unit)?,
     onReaction: ((String, String) -> Unit)?,
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
+    onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
 ) {
     var menu by remember(message.id) { mutableStateOf(false) }
     var confirmDelete by remember(message.id) { mutableStateOf(false) }
@@ -425,8 +433,16 @@ private fun MessageBubble(
                 null, ChatMessageDelivery.Confirmed -> onSaveAttachment
                 else -> null
             }
+            val previewAttachment = when (message.delivery) {
+                null, ChatMessageDelivery.Confirmed -> onPreviewAttachment
+                else -> null
+            }
             for (file in message.attachments) {
-                ChatMessageAttachment(file, saveAttachment?.let { save -> { save(message.id, file) } })
+                ChatMessageAttachment(
+                    file, saveAttachment?.let { save -> { save(message.id, file) } },
+                    onPreview = previewAttachment?.takeIf { canPreviewWorkspaceAttachment(file) }
+                        ?.let { preview -> { preview(message.id, file) } },
+                )
             }
             if (message.body.isNotEmpty()) Text(message.body, color = WorkspaceText, style = WorkspaceBody)
             Row(

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_preview_open">Открыть</string>
+    <string name="workspace_preview_close">Закрыть</string>
+    <string name="workspace_preview_unsupported">Это вложение нельзя открыть внутри приложения. Его можно сохранить из карточки вложения.</string>
+    <string name="workspace_preview_failed">Не удалось открыть вложение. Закройте окно и повторите открытие.</string>
+</resources>

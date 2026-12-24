@@ -15,6 +15,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -31,11 +32,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.text.format.Formatter
 import com.exordos.workspace.android.R
+import com.exordos.workspace.android.shell.ConnectedWorkspaceAttachmentPreview
+import com.exordos.workspace.android.shell.CoreWorkspacePreview
 import com.exordos.workspace.android.shell.WorkspaceBody
 import com.exordos.workspace.android.shell.WorkspaceCaption
 import com.exordos.workspace.android.shell.WorkspaceInput
 import com.exordos.workspace.android.shell.WorkspaceSecondary
 import com.exordos.workspace.android.shell.WorkspaceText
+import com.exordos.workspace.android.shell.canPreviewWorkspaceAttachment
 import com.exordos.workspace.android.shell.rememberWorkspaceDocumentExport
 import com.exordos.workspace.android.shell.saveWorkspaceAttachment
 import java.io.IOException
@@ -57,6 +61,7 @@ internal fun ConnectedMailAttachments(
     disabled: Boolean = false,
     compact: Boolean = false,
     onRemove: ((WorkspaceAttachmentInfo) -> Unit)? = null,
+    allowPreview: Boolean = false,
 ) {
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
@@ -66,6 +71,7 @@ internal fun ConnectedMailAttachments(
     var saving by remember { mutableStateOf<Job?>(null) }
     var attempt by remember { mutableIntStateOf(0) }
     var route by remember { mutableStateOf<MailAttachmentRoute?>(null) }
+    var filePreview by remember(route) { mutableStateOf<WorkspaceAttachmentInfo?>(null) }
     DisposableEffect(attempt) {
         val acquired = try {
             createRoute()
@@ -126,16 +132,24 @@ internal fun ConnectedMailAttachments(
                 save(row)
             }
         }
+        fun preview(row: WorkspaceAttachmentInfo): (() -> Unit)? =
+            if (allowPreview && enabled && canPreviewWorkspaceAttachment(row)) {
+                { if (isCurrent()) filePreview = row }
+            } else null
         if (compact) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(rows.orEmpty(), key = { it.id }) { row ->
                     WorkspaceMailAttachmentRow(row, enabled, { requestSave(row) },
-                        onRemove = onRemove?.let { remove -> { remove(row) } }, modifier = Modifier.width(268.dp))
+                        onRemove = onRemove?.let { remove -> { remove(row) } }, modifier = Modifier.width(268.dp),
+                        onPreview = preview(row))
                 }
             }
         } else {
             for (row in rows.orEmpty()) {
-                WorkspaceMailAttachmentRow(row, enabled, { requestSave(row) }, onRemove?.let { remove -> { remove(row) } })
+                WorkspaceMailAttachmentRow(
+                    row, enabled, { requestSave(row) }, onRemove?.let { remove -> { remove(row) } },
+                    onPreview = preview(row),
+                )
             }
         }
         failure?.let { message ->
@@ -143,6 +157,18 @@ internal fun ConnectedMailAttachments(
             if (message == R.string.mail_attachments_load_failed) {
                 TextButton(onClick = { failure = null; attempt++ }) { Text(stringResource(R.string.mail_attachments_retry)) }
             }
+        }
+    }
+    val selectedPreview = filePreview
+    val currentRoute = route
+    if (selectedPreview != null && currentRoute != null) {
+        key(currentRoute, selectedPreview.id) {
+            ConnectedWorkspaceAttachmentPreview(
+                file = selectedPreview,
+                isCurrent = { isCurrent() && route === currentRoute && filePreview == selectedPreview },
+                open = { CoreWorkspacePreview(currentRoute.openAttachmentPreview(selectedPreview.id)) },
+                onClose = { filePreview = null },
+            )
         }
     }
 }
@@ -154,6 +180,7 @@ internal fun WorkspaceMailAttachmentRow(
     onSave: () -> Unit,
     onRemove: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    onPreview: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     Row(modifier.fillMaxWidth().background(WorkspaceInput, RoundedCornerShape(8.dp)).padding(start = 8.dp),
@@ -167,8 +194,15 @@ internal fun WorkspaceMailAttachmentRow(
             if (caption.isNotEmpty()) Text(caption, color = WorkspaceSecondary, style = WorkspaceCaption, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
         }
-        TextButton(onClick = onSave, enabled = enabled, modifier = Modifier.testTag("mailSaveAttachment-${info.id}")) {
-            Text(stringResource(R.string.mail_attachment_save))
+        Column {
+            if (onPreview != null) TextButton(
+                onClick = onPreview, enabled = enabled, modifier = Modifier.testTag("mailPreviewAttachment-${info.id}"),
+            ) {
+                Text(stringResource(R.string.workspace_preview_open))
+            }
+            TextButton(onClick = onSave, enabled = enabled, modifier = Modifier.testTag("mailSaveAttachment-${info.id}")) {
+                Text(stringResource(R.string.mail_attachment_save))
+            }
         }
         if (onRemove != null) {
             TextButton(onClick = onRemove, enabled = enabled, modifier = Modifier.testTag("mailRemoveAttachment-${info.id}")) {

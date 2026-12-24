@@ -6,7 +6,10 @@ use futures::StreamExt;
 use reqwest::{Response, header};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use tokio::{sync::mpsc, task::spawn_blocking};
+use tokio::{
+    sync::{mpsc, watch},
+    task::spawn_blocking,
+};
 use uuid::Uuid;
 
 use crate::{
@@ -16,8 +19,8 @@ use crate::{
     storage::{
         StorageError,
         media::{
-            MediaCache, MediaCacheError, MediaHistoryItem, MediaKey, MediaMetadata, MediaReader,
-            MediaSource, MediaTempFile, MediaVariant, MediaWriteFence,
+            MediaCache, MediaCacheError, MediaHistoryItem, MediaKey, MediaMetadata, MediaReadFence,
+            MediaReader, MediaSource, MediaTempFile, MediaVariant, MediaWriteFence,
         },
     },
     sync::Sync,
@@ -72,15 +75,46 @@ pub struct MediaFile {
 
 /// Выбирает способ хранения и проверки байтов перед передачей читателю.
 enum MediaFileReader {
-    Cached(MediaReader), // Дескриптор и версии ссылки и физической записи.
+    Cached(MediaReader, watch::Receiver<()>), // Дескриптор, версии и изменения индекса Core.
     Protected(protected::ProtectedMediaFile), // Временная копия и проверка ключа.
+}
+
+/// Допуск уже декодированного обычного вложения. Файл можно закрыть сразу после чтения.
+pub struct CachedMediaPreviewPermit {
+    auth: Auth,                    // Подтверждает исходный вход, пока виден результат.
+    owner: OwnerContext,           // Владелец ссылки в истории.
+    generation: SessionGeneration, // Поколение, которым открыли файл.
+    access: MediaReadFence,        // Точная ссылка и версия открытой копии.
+    changes: watch::Receiver<()>,  // Изменения индекса ссылок и файлов.
+}
+
+impl CachedMediaPreviewPermit {
+    /// Проверяет, что исходный вход и копия ещё действуют перед публикацией.
+    pub fn is_current(&self) -> bool {
+        self.auth
+            .with_active_generation(&self.owner, self.generation, || self.access.is_current())
+            .is_ok_and(|valid| matches!(valid, Ok(true)))
+    }
+
+    /// Ждёт отзыва ссылки, версии копии или исходного входа.
+    pub async fn await_invalidated(&self) {
+        let mut changes = self.changes.clone();
+        let mut sessions = std::pin::pin!(self.auth.subscribe());
+        while self.is_current() {
+            tokio::select! {
+                result = changes.changed() => if result.is_err() { break; },
+                result = sessions.next() => if result.is_none() { break; },
+                _ = self.access.await_budget_eviction() => break,
+            }
+        }
+    }
 }
 
 impl MediaFile {
     /// Возвращает длину завершённой копии.
     pub fn size(&self) -> io::Result<u64> {
         self.with_valid_access(|| match &self.reader {
-            MediaFileReader::Cached(reader) => reader.size(),
+            MediaFileReader::Cached(reader, _) => reader.size(),
             MediaFileReader::Protected(reader) => reader.size(),
         })
     }
@@ -88,7 +122,7 @@ impl MediaFile {
     /// Читает сведения только пока действует разрешение на файл.
     pub fn with_metadata<T>(&self, read: impl FnOnce(&MediaMetadata) -> T) -> io::Result<T> {
         self.with_valid_access(|| match &self.reader {
-            MediaFileReader::Cached(reader) => read(reader.metadata()),
+            MediaFileReader::Cached(reader, _) => read(reader.metadata()),
             MediaFileReader::Protected(reader) => read(reader.metadata()),
         })
     }
@@ -97,8 +131,22 @@ impl MediaFile {
     pub fn protected_preview_permit(&self) -> Option<ProtectedPreviewPermit> {
         match &self.reader {
             MediaFileReader::Protected(reader) => reader.preview_permit(),
-            MediaFileReader::Cached(_) => None,
+            MediaFileReader::Cached(..) => None,
         }
+    }
+
+    /// Даёт оболочке проверять обычное превью после освобождения оригинала.
+    pub fn cached_preview_permit(&self) -> Option<CachedMediaPreviewPermit> {
+        let MediaFileReader::Cached(reader, changes) = &self.reader else {
+            return None;
+        };
+        Some(CachedMediaPreviewPermit {
+            auth: self.auth.clone(),
+            owner: self.owner.clone(),
+            generation: self.generation,
+            access: reader.preview_access(),
+            changes: changes.clone(),
+        })
     }
 
     /// Не даёт отзыву прервать короткую операцию между проверкой и публикацией файла.
@@ -106,12 +154,12 @@ impl MediaFile {
     pub fn with_valid_access<T>(&self, commit: impl FnOnce() -> T) -> io::Result<T> {
         self.auth
             .with_active_generation(&self.owner, self.generation, || match &self.reader {
-                MediaFileReader::Cached(reader)
+                MediaFileReader::Cached(reader, _)
                     if reader.is_current().map_err(io::Error::other)? =>
                 {
                     Ok(commit())
                 }
-                MediaFileReader::Cached(_) => Err(io::Error::new(
+                MediaFileReader::Cached(..) => Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
                     "media copy revoked",
                 )),
@@ -136,7 +184,7 @@ impl Read for MediaFile {
         let mut chunk = [0; 64 * 1024];
         let limit = buffer.len().min(chunk.len());
         let size = match &mut self.reader {
-            MediaFileReader::Cached(reader) => reader.read(&mut chunk[..limit]),
+            MediaFileReader::Cached(reader, _) => reader.read(&mut chunk[..limit]),
             MediaFileReader::Protected(reader) => reader.read(&mut chunk[..limit]),
         }?;
         self.with_valid_access(|| {
@@ -294,7 +342,7 @@ impl MediaFile {
             auth: sync.auth().clone(),
             owner: access.owner.clone(),
             generation: access.generation,
-            reader: MediaFileReader::Cached(reader),
+            reader: MediaFileReader::Cached(reader, sync.media_changes()),
         }
     }
 }

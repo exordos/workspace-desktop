@@ -25,6 +25,7 @@ use std::{
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use thiserror::Error;
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::context::OwnerContext;
@@ -184,6 +185,7 @@ struct Disk {
     readers: Mutex<HashMap<Uuid, usize>>, // Счётчики открытых файлов.
     clear_claims: Mutex<HashSet<Uuid>>,   // Версии, удаление которых ждёт отдельная команда.
     policy: MediaCachePolicy,             // Граница размера кэша и файла.
+    budget_changes: watch::Sender<()>,    // Зафиксированное вытеснение локальной копии.
 }
 
 /// Управляет дисковыми копиями медиа мессенджера и использует общую SQLite.
@@ -205,10 +207,17 @@ pub(crate) struct MediaTempFile {
 
 /// Читает готовую копию без раскрытия пути к ней.
 pub(crate) struct MediaReader {
-    cache: MediaCache,      // Индекс и счётчики читателей.
-    fence: MediaWriteFence, // Ссылка, через которую открыта копия.
+    access: MediaReadFence, // Ссылка и версия открытой копии.
     object: Object,         // Версия конкретных байтов.
     file: PinnedFile,       // Открытая копия, которую пока нельзя вытеснить.
+}
+
+/// Проверяет разрешение на просмотр без удержания открытого файла и счётчика читателей.
+#[derive(Clone)]
+pub(crate) struct MediaReadFence {
+    cache: MediaCache,      // Индекс исходного профиля.
+    fence: MediaWriteFence, // Владелец и версия ссылки из истории.
+    object: Uuid,           // UUID конкретной копии на диске.
 }
 
 /// Удерживает физическую копию в бюджете до закрытия открытого файла.
@@ -547,6 +556,7 @@ impl MediaCache {
                 readers: Mutex::new(HashMap::new()),
                 clear_claims: Mutex::new(HashSet::new()),
                 policy,
+                budget_changes: watch::channel(()).0,
             }),
         };
         cache.recover()?;
@@ -690,8 +700,11 @@ impl MediaCache {
             return Ok(None);
         };
         Ok(Some(MediaReader {
-            cache: self.clone(),
-            fence: fence.clone(),
+            access: MediaReadFence {
+                cache: self.clone(),
+                fence: fence.clone(),
+                object: object.id,
+            },
             object,
             file,
         }))
@@ -1074,13 +1087,35 @@ impl MediaReader {
 
     /// Проверяет, что именно эта копия и исходная ссылка ещё доступны.
     pub(crate) fn is_current(&self) -> Result<bool, MediaCacheError> {
+        self.access.is_current()
+    }
+
+    /// Передаёт только проверку допуска, чтобы просмотр мог закрыть физический файл.
+    pub(crate) fn preview_access(&self) -> MediaReadFence {
+        self.access.clone()
+    }
+}
+
+impl MediaReadFence {
+    /// Ждёт, пока вытеснение по бюджету отзовёт именно эту копию.
+    pub(crate) async fn await_budget_eviction(&self) {
+        let mut changes = self.cache.disk.budget_changes.subscribe();
+        while matches!(self.is_current(), Ok(true)) {
+            if changes.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// Сверяет ссылку и ту же физическую версию в одной SQLite-сессии.
+    pub(crate) fn is_current(&self) -> Result<bool, MediaCacheError> {
         let connection = self.cache.connection()?;
         Ok(self.fence.is_current(&connection)?
             && connection.query_row(
                 "SELECT EXISTS(SELECT 1 FROM messenger_media_objects
                  WHERE id = ?1 AND owner = ?2 AND file = ?3 AND pending = 0)",
                 params![
-                    self.object.id.to_string(),
+                    self.object.to_string(),
                     self.fence.owner,
                     self.fence.key.file_id.to_string()
                 ],

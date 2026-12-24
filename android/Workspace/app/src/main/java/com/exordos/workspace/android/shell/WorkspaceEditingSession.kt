@@ -11,6 +11,7 @@ import com.exordos.workspace.android.chat.ChatDraftSession
 import com.exordos.workspace.android.chat.ChatForwardState
 import com.exordos.workspace.android.mail.MailDraftEditorState
 import com.exordos.workspace.android.mail.MailEditorRoute
+import com.exordos.workspace.android.mail.WorkspaceMailFolderCreation
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CoroutineScope
@@ -31,6 +32,7 @@ internal class WorkspaceEditingSession(
     private val job = SupervisorJob()
     val scope = CoroutineScope(job + Dispatchers.Main.immediate)
     val ownAvatar = WorkspaceOwnAvatarMutation()
+    val mailFolderCreation = WorkspaceMailFolderCreation()
     private val chatDrafts = mutableStateMapOf<Pair<String, String?>, ChatDraftSession>()
     private val chatForwards = mutableMapOf<Pair<String, String?>, ChatForwardState>()
     private val callCreations = mutableMapOf<Pair<String, String?>, String>()
@@ -50,7 +52,7 @@ internal class WorkspaceEditingSession(
 
     // Внешняя ссылка может сменить аккаунт, пока чат ещё сохраняет последнее изменение.
     val blocksIncomingLink: Boolean
-        get() = editorVisible || chatDrafts.values.any { it.needsFlush || it.sending }
+        get() = editorVisible || mailFolderCreation.busy || chatDrafts.values.any { it.needsFlush || it.sending }
 
     fun chatDraft(streamId: String, topicId: String?): ChatDraftSession =
         chatDrafts.getOrPut(streamId to topicId) { ChatDraftSession() }

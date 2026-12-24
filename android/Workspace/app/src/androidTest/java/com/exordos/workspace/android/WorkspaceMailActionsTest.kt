@@ -2,13 +2,18 @@ package com.exordos.workspace.android
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTextInput
 import com.exordos.workspace.android.mail.OutgoingMailboxChooser
 import com.exordos.workspace.android.mail.WorkspaceMailActions
+import com.exordos.workspace.android.mail.WorkspaceMailFolderCreation
+import com.exordos.workspace.android.mail.WorkspaceMailFolderCreationDialog
+import com.exordos.workspace.android.mail.WorkspaceMailFolderTarget
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -19,6 +24,7 @@ import uniffi.workspace_android.MailFolderKind
 import uniffi.workspace_android.MailMessageAction
 import uniffi.workspace_android.MailMessageEntry
 import uniffi.workspace_android.MailOutgoingMailboxEntry
+import uniffi.workspace_android.SectionWriteException
 
 class WorkspaceMailActionsTest {
     @get:Rule val compose = createComposeRule()
@@ -104,6 +110,36 @@ class WorkspaceMailActionsTest {
         compose.onNodeWithTag("mailOutgoingMailbox").performClick()
         compose.onNodeWithTag("mailOutgoingMailbox-b").performClick()
         compose.runOnIdle { assertEquals(second, selected) }
+    }
+
+    @Test
+    fun createsOnlyTheChosenMailboxAndRetriesUnknownWriteWithSameUuidAndName() {
+        val operation = WorkspaceMailFolderCreation()
+        val submitted = mutableListOf<Triple<String, String?, String>>()
+        val targets = listOf(WorkspaceMailFolderTarget(null, "Workspace"), WorkspaceMailFolderTarget("mailbox", "team@example.test"))
+        compose.setContent {
+            val scope = rememberCoroutineScope()
+            WorkspaceMailFolderCreationDialog(operation, targets, onCreate = {
+                operation.start(scope, authorized = { true }) { id, mailbox, title ->
+                    submitted += Triple(id, mailbox, title)
+                    if (submitted.size == 1) throw SectionWriteException.UnknownOutcome()
+                    MailFolderEntry(id, mailbox, title, false, MailFolderKind.CUSTOM, 0uL)
+                }
+            }, onClose = {})
+        }
+        compose.onNodeWithTag("mailConfirmCreateFolder").assertIsNotEnabled()
+        compose.onNodeWithTag("mailFolderTarget-mailbox").performClick()
+        compose.onNodeWithTag("mailFolderName").performTextInput("Projects")
+        compose.runOnIdle { assertTrue(submitted.isEmpty()) }
+        compose.onNodeWithTag("mailConfirmCreateFolder").performClick()
+        compose.onNodeWithTag("mailFolderName").assertIsNotEnabled()
+        compose.onNodeWithTag("mailConfirmCreateFolder").performClick()
+        compose.runOnIdle {
+            assertEquals(2, submitted.size)
+            assertEquals(submitted.first(), submitted.last())
+            assertEquals("mailbox", operation.result?.mailboxId)
+            assertEquals("Projects", operation.result?.title)
+        }
     }
 
     private fun menu(tag: String) {

@@ -68,7 +68,11 @@ internal fun ChatAttachmentTray(files: List<ChatAttachmentPreview>, onRemove: ((
 }
 
 @Composable
-internal fun ChatMessageAttachment(file: WorkspaceAttachmentInfo, onSave: (() -> Unit)?) {
+internal fun ChatMessageAttachment(
+    file: WorkspaceAttachmentInfo,
+    onSave: (() -> Unit)?,
+    onPreview: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
     val size = file.sizeBytes?.takeIf { it <= Long.MAX_VALUE.toULong() }
         ?.let { Formatter.formatShortFileSize(context, it.toLong()) }
@@ -85,8 +89,15 @@ internal fun ChatMessageAttachment(file: WorkspaceAttachmentInfo, onSave: (() ->
             if (label.isNotEmpty()) Text(label, color = WorkspaceSecondary, style = WorkspaceCaption, maxLines = 1,
                 overflow = TextOverflow.Ellipsis)
         }
-        if (onSave != null) TextButton(onClick = onSave, modifier = Modifier.testTag("chatSaveFile-${file.id}")) {
-            Text(stringResource(R.string.chat_attachment_save))
+        if (onSave != null || onPreview != null) {
+            Column {
+                if (onPreview != null) TextButton(onClick = onPreview, modifier = Modifier.testTag("chatPreviewFile-${file.id}")) {
+                    Text(stringResource(R.string.workspace_preview_open))
+                }
+                if (onSave != null) TextButton(onClick = onSave, modifier = Modifier.testTag("chatSaveFile-${file.id}")) {
+                    Text(stringResource(R.string.chat_attachment_save))
+                }
+            }
         }
     }
 }

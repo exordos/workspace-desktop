@@ -20,8 +20,8 @@ use super::{ChatConversation, ChatTextDraft};
 use crate::{
     attachments::{
         AttachmentError, AttachmentRouteAccess, AttachmentStaging, AttachmentStagingKind,
-        ReadAttachment, WorkspaceAttachmentInfo, WorkspaceAttachmentReader,
-        attachment_content_type, attachment_name,
+        ReadAttachment, WorkspaceAttachmentInfo, WorkspaceAttachmentPreview,
+        WorkspaceAttachmentReader, attachment_content_type, attachment_name,
     },
     profile::ProfileServices,
     sections::{SectionWriteError, parse_resource},
@@ -84,6 +84,31 @@ impl ChatConversation {
         message_id: String,
         attachment_id: String,
     ) -> Result<Arc<WorkspaceAttachmentReader>, AttachmentError> {
+        self.open_scoped_attachment(message_id, attachment_id, false)
+            .await
+    }
+
+    /// Открывает только поддерживаемый оригинал в пределах исходной карточки сообщения.
+    pub async fn open_attachment_preview(
+        &self,
+        message_id: String,
+        attachment_id: String,
+    ) -> Result<Arc<WorkspaceAttachmentPreview>, AttachmentError> {
+        WorkspaceAttachmentPreview::open(
+            self.open_scoped_attachment(message_id, attachment_id, true)
+                .await?,
+        )
+    }
+}
+
+impl ChatConversation {
+    /// Сверяет ссылку в истории и отделяет серверный MIME от подсказки для экспорта.
+    async fn open_scoped_attachment(
+        &self,
+        message_id: String,
+        attachment_id: String,
+        preview: bool,
+    ) -> Result<Arc<WorkspaceAttachmentReader>, AttachmentError> {
         let services = self.services()?;
         let access = self.media_access.as_ref().ok_or(AttachmentError::Denied)?;
         let file_id = parse_resource(&attachment_id)?;
@@ -112,7 +137,7 @@ impl ChatConversation {
                     .mime
                     .as_deref()
                     .and_then(attachment_content_type)
-                    .or(hinted.content_type),
+                    .or_else(|| if preview { None } else { hinted.content_type }),
                 size_bytes: None,
             })
             .map_err(|_| AttachmentError::StaleSession)?;
@@ -126,7 +151,10 @@ impl ChatConversation {
             AttachmentRouteAccess::Chat(closed),
         ))
     }
+}
 
+#[uniffi::export(async_runtime = "tokio")]
+impl ChatConversation {
     /// Загружает один подготовленный файл для текущей обычной темы.
     pub async fn upload_attachment(
         &self,

@@ -30,6 +30,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.exordos.workspace.android.R
+import com.exordos.workspace.android.shell.ConnectedWorkspaceAttachmentPreview
+import com.exordos.workspace.android.shell.CoreWorkspacePreview
 import com.exordos.workspace.android.shell.SectionProblem
 import com.exordos.workspace.android.shell.SectionRead
 import com.exordos.workspace.android.shell.WorkspaceEditingSession
@@ -145,6 +147,7 @@ private fun ChatConversationContent(
         }
     }
     var pendingFile by remember(handle) { mutableStateOf<Pair<String, WorkspaceAttachmentInfo>?>(null) }
+    var filePreview by remember(handle) { mutableStateOf<Pair<String, WorkspaceAttachmentInfo>?>(null) }
     var exportJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var exporting by remember { mutableStateOf(false) }
     val saveFile = rememberWorkspaceDocumentExport { destination ->
@@ -603,6 +606,11 @@ private fun ChatConversationContent(
                     }
                 }
             } else null,
+            onPreviewAttachment = if (current != null && !exporting && pendingFile == null) {
+                { messageId, file ->
+                    if (editors.active && filePreview == null) filePreview = messageId to file
+                }
+            } else null,
             onCancelAttachmentSave = if (exporting) ({ exportJob?.cancel() }) else null,
             onPeerDetails = if (topicId == null && current != null) {
                 {
@@ -613,6 +621,17 @@ private fun ChatConversationContent(
                 }
             } else null,
         )
+    }
+    val selectedPreview = filePreview
+    if (selectedPreview != null && current != null) {
+        key(selectedPreview.first, selectedPreview.second.id) {
+            ConnectedWorkspaceAttachmentPreview(
+                file = selectedPreview.second,
+                isCurrent = { editors.active && current === handle && filePreview == selectedPreview },
+                open = { CoreWorkspacePreview(current.openAttachmentPreview(selectedPreview.first, selectedPreview.second.id)) },
+                onClose = { filePreview = null },
+            )
+        }
     }
     val forwarding = forwardPicker
     if (forwarding != null && current != null && ChatMessageAction.Forward in actionFlags[forwarding].orEmpty()) {

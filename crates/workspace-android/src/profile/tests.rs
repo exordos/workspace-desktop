@@ -68,6 +68,7 @@ const FILE_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e7304336
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
+mod attachment_preview;
 mod push_lifecycle;
 mod rich_mail;
 mod workspace_calls;
@@ -295,6 +296,7 @@ type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 /// Управляет состоянием двух записей локального сервера между подтверждениями.
 #[derive(Default)]
 struct FixtureReviewState {
+    preview: Option<attachment_preview::Fixture>, // Формат вложения и создание папки.
     push: Option<push_lifecycle::Fixture>, // Локальный договор доставки по отдельному сценарию.
     calls: Option<workspace_calls::Fixture>, // Локальный договор Calls по отдельному сценарию.
     rich: rich_mail::Fixture,              // Редакция HTML и тип оригинала.
@@ -493,6 +495,8 @@ async fn serve_sections_with_state(
                 };
                 let content_type = if inline {
                     "application/octet-stream"
+                } else if download && review.preview.is_some() && path == file(&MEDIA_FILE) {
+                    "text/plain\r\nContent-Disposition: attachment; filename=fixture.txt"
                 } else if download {
                     "application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin"
                 } else {
@@ -523,6 +527,13 @@ fn fixture_response(
         .push
         .as_ref()
         .and_then(|push| push.respond(method, path, user, &payload))
+    {
+        return response;
+    }
+    if let Some(response) = review
+        .preview
+        .as_ref()
+        .and_then(|preview| preview.respond(method, path, user, &payload))
     {
         return response;
     }

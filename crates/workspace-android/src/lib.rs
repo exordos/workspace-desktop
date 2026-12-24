@@ -28,7 +28,7 @@ use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
 
 pub use attachments::{
     AttachmentError, AttachmentStaging, AttachmentStagingKind, WorkspaceAttachmentInfo,
-    WorkspaceAttachmentReader,
+    WorkspaceAttachmentPreview, WorkspaceAttachmentReader,
 };
 pub use calendar::CalendarDayEntry;
 pub use calendar_write::WritableCalendarEntry;

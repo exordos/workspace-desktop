@@ -532,6 +532,10 @@ impl MediaCache {
         transaction.commit()?;
         drop(readers);
         drop(connection);
+        if !retired.is_empty() {
+            // Допуск отозван уже после фиксации pending. Физическое удаление может повториться позже.
+            self.disk.budget_changes.send_replace(());
+        }
         let result = self.reap_selected(&retired, true)?;
         report.freed_bytes += result.freed_bytes;
         report.pending_bytes += result.pending_bytes;
