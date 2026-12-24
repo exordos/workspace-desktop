@@ -1,0 +1,17 @@
+<resources>
+    <string name="calendar_create_menu">Create in calendar</string>
+    <string name="calendar_create_calendar">New calendar</string>
+    <string name="calendar_name">Calendar name</string>
+    <string name="calendar_create_button">Create</string>
+    <string name="calendar_created">Calendar created: %s</string>
+    <string name="calendar_creation_unconfirmed">The calendar was not found. You can retry the same creation attempt.</string>
+    <string name="calendar_retry_creation">Retry creation</string>
+    <string name="calendar_move_event">Move event</string>
+    <string name="calendar_move_button">Move</string>
+    <string name="calendar_move_source">Current calendar: %s</string>
+    <string name="calendar_move_unconfirmed">The event is not in the destination calendar yet. Check again to confirm the move.</string>
+    <string name="calendar_move_stayed_source">The event is still in its original calendar. Refresh it before starting a new move.</string>
+    <string name="calendar_management_close">Close</string>
+    <string name="calendar_verify_result">Check result</string>
+    <string name="calendar_reopen_event">Refresh event</string>
+</resources>

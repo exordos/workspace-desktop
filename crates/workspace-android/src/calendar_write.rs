@@ -1,7 +1,10 @@
 //! Передаёт Kotlin создание и редактирование разовых событий через CalendarClient.
 
 use workspace_core::{
-    calendar::{CalendarCreateError, CalendarError, CalendarEventDraft, CalendarEventUpdate},
+    calendar::{
+        CalendarCreateError, CalendarError, CalendarEvent, CalendarEventDraft, CalendarEventUpdate,
+        CalendarSummary,
+    },
     context::SessionGeneration,
 };
 
@@ -17,6 +20,16 @@ use crate::{
 pub struct WritableCalendarEntry {
     pub id: String,    // UUID личного календаря.
     pub title: String, // Название из каталога.
+}
+
+impl From<CalendarSummary> for WritableCalendarEntry {
+    /// Передаёт идентификатор и подтверждённое название календаря.
+    fn from(calendar: CalendarSummary) -> Self {
+        Self {
+            id: calendar.id.to_string(),
+            title: calendar.name,
+        }
+    }
 }
 
 /// Полный набор участников, который можно отправить при правке состава.
@@ -43,11 +56,104 @@ impl WorkspaceProfile {
         Ok(calendars
             .into_iter()
             .filter(|calendar| calendar.is_personal_writable())
-            .map(|calendar| WritableCalendarEntry {
-                id: calendar.id.to_string(),
-                title: calendar.name,
-            })
+            .map(Into::into)
             .collect())
+    }
+
+    /// Создаёт личный календарь или явно повторяет попытку с тем же сохранённым UUID.
+    pub async fn create_calendar(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        calendar_id: String,
+        name: String,
+        retry: bool,
+    ) -> Result<WritableCalendarEntry, SectionWriteError> {
+        let services = self.services()?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
+        let id = parse_resource(&calendar_id)?;
+        let entry = if retry {
+            services
+                .calendar
+                .retry_create_calendar(&owner, generation, id, &name)
+                .await?
+        } else {
+            services
+                .calendar
+                .create_calendar(&owner, generation, id, &name)
+                .await?
+        };
+        self.services()?;
+        Ok(entry.into())
+    }
+
+    /// Сверяет неизвестный результат создания, запрашивая только чтение в Core.
+    pub async fn confirm_calendar_creation(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        calendar_id: String,
+        name: String,
+    ) -> Result<Option<WritableCalendarEntry>, SectionWriteError> {
+        let services = self.services()?;
+        let entry = services
+            .calendar
+            .confirm_calendar_creation(
+                &owner.into(),
+                SessionGeneration(generation),
+                parse_resource(&calendar_id)?,
+                &name,
+            )
+            .await?;
+        self.services()?;
+        Ok(entry.map(Into::into))
+    }
+
+    /// Переносит событие с экрана после проверки обоих календарей и точного исходного снимка.
+    pub async fn move_calendar_event(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        expected: CalendarDayEntry,
+        destination_id: String,
+    ) -> Result<CalendarDayEntry, SectionWriteError> {
+        let services = self.services()?;
+        let event = calendar_snapshot(expected)?;
+        let entry = services
+            .calendar
+            .move_event(
+                &owner.into(),
+                SessionGeneration(generation),
+                &event,
+                parse_resource(&destination_id)?,
+            )
+            .await?;
+        self.services()?;
+        Ok(entry.into())
+    }
+
+    /// Определяет текущий календарь после неизвестного переноса, не повторяя POST.
+    pub async fn confirm_calendar_event_move(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        expected: CalendarDayEntry,
+        destination_id: String,
+    ) -> Result<Option<CalendarDayEntry>, SectionWriteError> {
+        let services = self.services()?;
+        let event = calendar_snapshot(expected)?;
+        let entry = services
+            .calendar
+            .confirm_event_move(
+                &owner.into(),
+                SessionGeneration(generation),
+                &event,
+                parse_resource(&destination_id)?,
+            )
+            .await?;
+        self.services()?;
+        Ok(entry.map(Into::into))
     }
 
     /// Создаёт разовую встречу или сверяет предыдущую попытку с тем же UUID.
@@ -134,6 +240,33 @@ impl WorkspaceProfile {
         self.services()?;
         Ok(edited.into())
     }
+}
+
+/// Собирает точный исходный снимок карточки, включая необязательный состав участников.
+fn calendar_snapshot(entry: CalendarDayEntry) -> Result<CalendarEvent, SectionWriteError> {
+    Ok(CalendarEvent {
+        id: parse_resource(&entry.id)?,
+        calendar_id: parse_resource(&entry.calendar_id)?,
+        owner_user_id: entry
+            .organizer_id
+            .as_deref()
+            .map(parse_resource)
+            .transpose()?,
+        participant_ids: entry
+            .participant_ids
+            .map(|ids| {
+                ids.iter()
+                    .map(|id| parse_resource(id))
+                    .collect::<Result<_, _>>()
+            })
+            .transpose()?,
+        participants_can_edit: entry.participants_can_edit,
+        title: entry.title,
+        starts_at: entry.starts_at,
+        ends_at: entry.ends_at,
+        description: entry.description,
+        location: entry.location,
+    })
 }
 
 /// Переводит UUID формы в значения, проверяемые CalendarClient.

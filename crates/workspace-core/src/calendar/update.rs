@@ -131,9 +131,7 @@ impl CalendarClient {
         id: Uuid,
         name: &str,
     ) -> Result<CalendarSummary, CalendarCreateError> {
-        if id.is_nil() || name.trim().is_empty() || name.chars().count() > 256 {
-            return Err(CalendarCreateError::Validation);
-        }
+        check_calendar_name(id, name)?;
         let token = self
             .auth
             .access_token_for_generation(owner, Service::Calendar, generation)
@@ -170,6 +168,52 @@ impl CalendarClient {
             return Err(CalendarCreateError::UnknownOutcome(id));
         }
         Ok(calendar)
+    }
+
+    /// Ищет календарь с UUID исходной попытки, чтобы подтвердить создание без нового POST.
+    pub async fn confirm_calendar_creation(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        name: &str,
+    ) -> Result<Option<CalendarSummary>, CalendarCreateError> {
+        check_calendar_name(id, name)?;
+        let calendar = self
+            .calendar_catalog(owner, generation)
+            .await?
+            .into_iter()
+            .find(|calendar| calendar.id == id);
+        if calendar
+            .as_ref()
+            .is_some_and(|calendar| calendar.name != name || !calendar.is_personal_writable())
+        {
+            return Err(CalendarCreateError::Conflict);
+        }
+        Ok(calendar)
+    }
+
+    /// Явно повторяет создание с исходным UUID и сверяет запись при позднем конфликте.
+    pub async fn retry_create_calendar(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        name: &str,
+    ) -> Result<CalendarSummary, CalendarCreateError> {
+        if let Some(calendar) = self
+            .confirm_calendar_creation(owner, generation, id, name)
+            .await?
+        {
+            return Ok(calendar);
+        }
+        match self.create_calendar(owner, generation, id, name).await {
+            Err(CalendarCreateError::Conflict | CalendarCreateError::UnknownOutcome(_)) => self
+                .confirm_calendar_creation(owner, generation, id, name)
+                .await?
+                .ok_or(CalendarCreateError::UnknownOutcome(id)),
+            result => result,
+        }
     }
 
     /// Обновляет только payload события в доступном внутреннем календаре.
@@ -217,13 +261,17 @@ impl CalendarClient {
         event: &CalendarEvent,
         destination: Uuid,
     ) -> Result<CalendarEvent, CalendarCreateError> {
-        if destination.is_nil() || event.id.is_nil() {
+        if destination.is_nil() || event.id.is_nil() || destination == event.calendar_id {
             return Err(CalendarCreateError::Validation);
         }
         self.check_personal_calendar(owner, generation, event.calendar_id)
             .await?;
         self.check_personal_calendar(owner, generation, destination)
             .await?;
+        let current = self.read_event_at(owner, generation, event.id).await?;
+        if !current.is_some_and(|current| same_move_snapshot(current, event.clone())) {
+            return Err(CalendarCreateError::Conflict);
+        }
         let result = self
             .write_event(
                 owner,
@@ -238,6 +286,34 @@ impl CalendarClient {
             return Err(CalendarCreateError::UnknownOutcome(event.id));
         }
         Ok(result)
+    }
+
+    /// Перечитывает право обоих календарей и определяет, где находится исходное событие.
+    pub async fn confirm_event_move(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        event: &CalendarEvent,
+        destination: Uuid,
+    ) -> Result<Option<CalendarEvent>, CalendarCreateError> {
+        if destination.is_nil() || event.id.is_nil() || destination == event.calendar_id {
+            return Err(CalendarCreateError::Validation);
+        }
+        self.check_personal_calendar(owner, generation, event.calendar_id)
+            .await?;
+        self.check_personal_calendar(owner, generation, destination)
+            .await?;
+        let Some(current) = self.read_event_at(owner, generation, event.id).await? else {
+            return Ok(None);
+        };
+        let mut expected = event.clone();
+        if current.calendar_id == destination {
+            expected.calendar_id = destination;
+        }
+        if !same_move_snapshot(current.clone(), expected) {
+            return Err(CalendarCreateError::Conflict);
+        }
+        Ok(Some(current))
     }
 
     /// Отправляет изменение один раз. Не повторяет запрос при неизвестном результате.
@@ -288,6 +364,24 @@ impl CalendarClient {
         row.into_event(owner)
             .map_err(|_| CalendarCreateError::UnknownOutcome(id))
     }
+}
+
+/// Проверяет UUID операции и название личного календаря до обращения к серверу.
+fn check_calendar_name(id: Uuid, name: &str) -> Result<(), CalendarCreateError> {
+    if id.is_nil() || name.trim().is_empty() || name.chars().count() > 256 {
+        return Err(CalendarCreateError::Validation);
+    }
+    Ok(())
+}
+
+/// Сверяет все поля встречи, считая перестановку участников тем же составом.
+fn same_move_snapshot(mut current: CalendarEvent, mut expected: CalendarEvent) -> bool {
+    for event in [&mut current, &mut expected] {
+        if let Some(ids) = event.participant_ids.as_mut() {
+            ids.sort_unstable();
+        }
+    }
+    current == expected
 }
 
 /// Переводит явный отказ записи и неизвестный результат в ошибки формы.

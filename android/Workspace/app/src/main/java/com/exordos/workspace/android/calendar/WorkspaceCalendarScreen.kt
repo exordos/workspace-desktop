@@ -22,11 +22,17 @@ import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -36,7 +42,10 @@ import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.exordos.workspace.android.R
@@ -95,14 +104,25 @@ fun WorkspaceCalendarAgenda(
     onModeSelected: (CalendarDisplayMode) -> Unit = {},
     periodDays: List<CalendarPeriodDay> = emptyList(),
     onDaySelected: (java.time.LocalDate) -> Unit = {},
+    onCreateCalendar: (() -> Unit)? = null,
+    createdCalendarName: String? = null,
 ) {
     Column(modifier.fillMaxSize().testTag("workspaceCalendar")) {
         WorkspaceSectionHeader(
             title = stringResource(R.string.workspace_section_calendar),
-            trailing = onCreate?.let { create ->
-                { CalendarIcon("+", stringResource(R.string.calendar_create_event), create, primary = true) }
-            },
+            trailing = if (onCreate != null || onCreateCalendar != null) {
+                { CalendarCreateAction(onCreate, onCreateCalendar) }
+            } else null,
         )
+        if (createdCalendarName != null) {
+            Text(
+                stringResource(R.string.calendar_created, createdCalendarName),
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp).testTag("calendarCreated")
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                color = WorkspaceText,
+                style = WorkspaceBody,
+            )
+        }
         CalendarModeBar(mode, availableModes, onModeSelected)
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
@@ -142,6 +162,41 @@ fun WorkspaceCalendarAgenda(
     }
 }
 
+/** Удерживает одно место в шапке для обоих вариантов создания. */
+@Composable
+private fun CalendarCreateAction(onCreateEvent: (() -> Unit)?, onCreateCalendar: (() -> Unit)?) {
+    var expanded by remember { mutableStateOf(false) }
+    Box {
+        when {
+            onCreateEvent != null && onCreateCalendar != null -> {
+                CalendarIcon("+", stringResource(R.string.calendar_create_menu), { expanded = true },
+                    "calendarCreateOptions", primary = true)
+                DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.calendar_create_event)) },
+                        onClick = {
+                            expanded = false
+                            onCreateEvent()
+                        },
+                        modifier = Modifier.testTag("calendarCreateEvent"),
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.calendar_create_calendar)) },
+                        onClick = {
+                            expanded = false
+                            onCreateCalendar()
+                        },
+                        modifier = Modifier.testTag("calendarCreateCalendar"),
+                    )
+                }
+            }
+            onCreateEvent != null -> CalendarIcon("+", stringResource(R.string.calendar_create_event), onCreateEvent, primary = true)
+            onCreateCalendar != null -> CalendarIcon("+", stringResource(R.string.calendar_create_calendar), onCreateCalendar,
+                "calendarCreateCalendar", primary = true)
+        }
+    }
+}
+
 data class CalendarEventDetails(
     val title: String,
     val dateTime: String,
@@ -161,6 +216,7 @@ fun WorkspaceCalendarEvent(
     onEdit: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onDelete: (() -> Unit)? = null,
+    onMove: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceCalendarEvent")) {
@@ -185,7 +241,16 @@ fun WorkspaceCalendarEvent(
                         }
                     }
                     event.repetition?.let { EventDetail(R.string.calendar_repetition, it) }
-                    event.calendar?.let { EventDetail(R.string.workspace_section_calendar, it) }
+                    event.calendar?.let { title ->
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) { EventDetail(R.string.workspace_section_calendar, title) }
+                            if (onMove != null) {
+                                TextButton(onClick = onMove, modifier = Modifier.testTag("calendarMove")) {
+                                    Text(stringResource(R.string.calendar_move_button))
+                                }
+                            }
+                        }
+                    }
                     event.location?.let { EventDetail(R.string.calendar_location, it) }
                     event.description?.let { EventDetail(R.string.calendar_description, it) }
                 }

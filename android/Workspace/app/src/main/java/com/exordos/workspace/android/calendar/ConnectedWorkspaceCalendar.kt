@@ -53,7 +53,10 @@ internal fun ConnectedWorkspaceCalendar(
     var mode by rememberSaveable { mutableStateOf(CalendarDisplayMode.Day) }
     var calendarId by rememberSaveable { mutableStateOf<String?>(null) }
     var eventId by rememberSaveable { mutableStateOf<String?>(null) }
-    val writable by produceState<List<WritableCalendarEntry>>(emptyList(), profile, owner, generation) {
+    var creationOpen by rememberSaveable { mutableStateOf(false) }
+    var createdName by rememberSaveable { mutableStateOf<String?>(null) }
+    var calendarRefresh by remember { mutableIntStateOf(0) }
+    val writable by produceState<List<WritableCalendarEntry>>(emptyList(), profile, owner, generation, calendarRefresh) {
         try {
             val result = profile.loadWritableCalendars(owner, generation)
             ensureActive()
@@ -67,6 +70,16 @@ internal fun ConnectedWorkspaceCalendar(
     val day = LocalDate.ofEpochDay(epochDay)
     val draft = editors.calendarDraft
     val result = editors.calendarResult
+    val creation = editors.calendarCreation
+    val created = creation.result
+    LaunchedEffect(created) {
+        if (created != null) {
+            createdName = created.title
+            creationOpen = false
+            calendarRefresh++
+            creation.consumeResult()
+        }
+    }
     var participantAttempt by remember { mutableIntStateOf(0) }
     val participants by key(profile, owner, generation, participantAttempt) {
         produceState<SectionRead<List<CalendarParticipantEntry>>>(SectionRead.Loading) {
@@ -93,8 +106,10 @@ internal fun ConnectedWorkspaceCalendar(
     } else if (selectedCalendar != null && selectedEvent != null) {
         ConnectedCalendarEvent(
             profile, owner, generation, selectedCalendar, selectedEvent, zone, locale, names,
-            calendarName = writable.firstOrNull { it.id == selectedCalendar }?.title,
+            editors = editors,
+            writable = writable,
             onEdit = (::openEditor).takeIf { writable.any { it.id == selectedCalendar } },
+            onMoved = { calendarId = it.calendarId },
             onBack = {
                 calendarId = null
                 eventId = null
@@ -110,7 +125,28 @@ internal fun ConnectedWorkspaceCalendar(
                 eventId = it.eventId
             },
             onCreate = if (writable.isEmpty()) null else { { openEditor(null) } },
+            onCreateCalendar = {
+                createdName = null
+                creationOpen = true
+            },
+            createdCalendarName = createdName,
         )
+        if (creationOpen) {
+            CreateCalendarDialog(
+                state = creation,
+                onSubmit = {
+                    creation.submit(
+                        editors.scope,
+                        create = { id, name, retry -> profile.createCalendar(owner, generation, id, name, retry) },
+                        confirm = { id, name -> profile.confirmCalendarCreation(owner, generation, id, name) },
+                    )
+                },
+                onDismiss = {
+                    creationOpen = false
+                    creation.dismiss()
+                },
+            )
+        }
     }
 }
 
@@ -127,6 +163,8 @@ private fun ConnectedCalendarAgenda(
     onDate: (LocalDate) -> Unit,
     onOpen: (CalendarEventReference) -> Unit,
     onCreate: (() -> Unit)?,
+    onCreateCalendar: () -> Unit,
+    createdCalendarName: String?,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
     val period = calendarPeriod(day, mode)
@@ -179,6 +217,8 @@ private fun ConnectedCalendarAgenda(
         onModeSelected = onModeSelected,
         periodDays = dates,
         onDaySelected = onDate,
+        onCreateCalendar = onCreateCalendar,
+        createdCalendarName = createdCalendarName,
     )
 }
 
@@ -199,25 +239,46 @@ private fun ConnectedCalendarEvent(
     zone: ZoneId,
     locale: Locale,
     names: Map<String, String>,
-    calendarName: String?,
+    editors: WorkspaceEditingSession,
+    writable: List<WritableCalendarEntry>,
     onEdit: ((CalendarDayEntry) -> Unit)?,
+    onMoved: (CalendarDayEntry) -> Unit,
     onBack: () -> Unit,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
+    var moveOpen by rememberSaveable(calendarId, eventId) { mutableStateOf(false) }
+    val move = remember(editors, eventId) { editors.calendarMove(eventId) }
+    DisposableEffect(editors, eventId, move) { onDispose { editors.releaseCalendarMove(eventId, move) } }
+    val moved = move.result
+    LaunchedEffect(moved) {
+        if (moved != null) {
+            moveOpen = false
+            move.consumeResult()
+            onMoved(moved)
+        }
+    }
     val request by key(profile, owner, generation, calendarId, eventId, attempt) {
         produceState<SectionRead<CalendarDayEntry?>>(SectionRead.Loading) {
             value = readWorkspaceSection { profile.loadCalendarEvent(owner, generation, calendarId, eventId) }
         }
     }
+    val frozen = move.pending
+    val eventForMove = frozen?.event ?: (request as? SectionRead.Data)?.value
+    val sourceForMove = frozen?.source ?: writable.firstOrNull { it.id == eventForMove?.calendarId }
+    val destinations = writable.filterNot { it.id == sourceForMove?.id }
+    val openMove = if (frozen != null || sourceForMove != null && destinations.isNotEmpty()) ({ moveOpen = true }) else null
     when (val result = request) {
         SectionRead.Loading -> WorkspaceSectionLoading(onBack)
         is SectionRead.Failed -> WorkspaceSectionProblem(
-            R.string.workspace_section_calendar, result.problem, onRetry = { attempt++ }, onBack = onBack,
+            R.string.workspace_section_calendar, result.problem,
+            onRetry = if (frozen != null) openMove else ({ attempt += 1 }), onBack = onBack,
         )
         is SectionRead.Data -> {
             val event = result.value
             if (event == null) {
-                WorkspaceSectionProblem(R.string.workspace_section_calendar, SectionProblem.NotFound, onBack = onBack)
+                WorkspaceSectionProblem(R.string.workspace_section_calendar, SectionProblem.NotFound,
+                    onRetry = openMove.takeIf { frozen != null }, onBack = onBack,
+                )
             } else {
                 val begin = parseInstant(event.startsAt)
                 val end = parseInstant(event.endsAt)
@@ -225,16 +286,42 @@ private fun ConnectedCalendarEvent(
                 val organizer = event.organizerId?.let { id ->
                     if (id.equals(owner.userId, ignoreCase = true)) stringResource(R.string.calendar_you) else names[id] ?: id
                 }
+                val source = writable.firstOrNull { it.id == event.calendarId }
                 WorkspaceCalendarEvent(
-                    CalendarEventDetails(event.title, whenLabel, calendarName, event.location, event.description,
+                    CalendarEventDetails(event.title, whenLabel, source?.title, event.location, event.description,
                         organizer, event.participantIds.orEmpty().map { names[it] ?: it }),
                     onBack = onBack,
-                    onEdit = onEdit?.let { edit -> { edit(event) } },
+                    onEdit = onEdit?.takeIf { frozen == null }?.let { edit -> { edit(event) } },
+                    onMove = openMove,
                 )
             }
         }
     }
+    if (moveOpen && eventForMove != null && sourceForMove != null && openMove != null) {
+        val refresh = {
+            moveOpen = false
+            move.refreshed()
+            attempt++
+            Unit
+        }
+        MoveCalendarEventDialog(
+            state = move,
+            source = sourceForMove,
+            destinations = destinations,
+            onSubmit = { destination ->
+                move.submit(
+                    editors.scope,
+                    selection = destination?.let { CalendarMoveAttempt(eventForMove, sourceForMove, it) },
+                    move = { profile.moveCalendarEvent(owner, generation, it.event, it.destination.id) },
+                    confirm = { profile.confirmCalendarEventMove(owner, generation, it.event, it.destination.id) },
+                )
+            },
+            onRefresh = refresh,
+            onDismiss = refresh,
+        )
+    }
 }
+
 
 internal fun calendarDayBounds(day: LocalDate, zone: ZoneId): Pair<Instant, Instant> =
     day.atStartOfDay(zone).toInstant() to day.plusDays(1).atStartOfDay(zone).toInstant()

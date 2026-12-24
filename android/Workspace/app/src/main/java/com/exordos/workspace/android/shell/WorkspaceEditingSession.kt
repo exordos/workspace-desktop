@@ -5,8 +5,10 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.exordos.workspace.android.auth.WorkspaceOwnAvatarMutation
+import com.exordos.workspace.android.calendar.CalendarCreationState
 import com.exordos.workspace.android.calendar.CalendarEditorRoute
 import com.exordos.workspace.android.calendar.CalendarEditorState
+import com.exordos.workspace.android.calendar.CalendarMoveState
 import com.exordos.workspace.android.chat.ChatDraftSession
 import com.exordos.workspace.android.chat.ChatForwardState
 import com.exordos.workspace.android.mail.MailDraftEditorState
@@ -47,6 +49,8 @@ internal class WorkspaceEditingSession(
         private set
     var calendarResult by mutableStateOf<CalendarDayEntry?>(null)
         private set
+    val calendarCreation = CalendarCreationState()
+    private val calendarMoves = mutableMapOf<String, CalendarMoveState>()
 
     val editorVisible: Boolean get() = mailRoute != null || calendarRoute != null
 
@@ -117,6 +121,12 @@ internal class WorkspaceEditingSession(
         if (calendarResult == result) calendarResult = null
     }
 
+    fun calendarMove(eventId: String): CalendarMoveState = calendarMoves.getOrPut(eventId) { CalendarMoveState() }
+
+    fun releaseCalendarMove(eventId: String, state: CalendarMoveState) {
+        if (!state.busy && state.pending == null && state.result == null) calendarMoves.remove(eventId, state)
+    }
+
     fun closeCalendar() {
         calendarDraft?.close()
         calendarDraft = null
@@ -128,6 +138,7 @@ internal class WorkspaceEditingSession(
         revokeCall = null
         call?.invoke()
         scope.cancel()
+        calendarMoves.clear()
         chatDrafts.clear()
         chatForwards.clear()
         callCreations.clear()

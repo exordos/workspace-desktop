@@ -1,0 +1,17 @@
+<resources>
+    <string name="calendar_create_menu">Создать в календаре</string>
+    <string name="calendar_create_calendar">Новый календарь</string>
+    <string name="calendar_name">Название календаря</string>
+    <string name="calendar_create_button">Создать</string>
+    <string name="calendar_created">Календарь создан: %s</string>
+    <string name="calendar_creation_unconfirmed">Календарь не найден. Можно повторить ту же попытку создания.</string>
+    <string name="calendar_retry_creation">Повторить создание</string>
+    <string name="calendar_move_event">Перенос события</string>
+    <string name="calendar_move_button">Перенести</string>
+    <string name="calendar_move_source">Текущий календарь: %s</string>
+    <string name="calendar_move_unconfirmed">Событие пока не появилось в выбранном календаре. Проверьте результат переноса ещё раз.</string>
+    <string name="calendar_move_stayed_source">Событие осталось в исходном календаре. Обновите карточку перед новым переносом.</string>
+    <string name="calendar_management_close">Закрыть</string>
+    <string name="calendar_verify_result">Проверить результат</string>
+    <string name="calendar_reopen_event">Обновить событие</string>
+</resources>

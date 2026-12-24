@@ -4,6 +4,7 @@ use super::{FIRST, Fixture, SECOND, Server, Step, TOKEN, calendar, event};
 use serde_json::json;
 use uuid::Uuid;
 use workspace_core::calendar::{CalendarCreateError, CalendarEventUpdate};
+use workspace_core::context::SessionGeneration;
 
 const START: &str = "2026-03-29T00:30:00Z";
 const END: &str = "2026-03-29T01:30:00Z";
@@ -21,6 +22,7 @@ async fn calendar_write_trio_uses_internal_endpoints() {
         Step::ok(format!("calendar/events/{SECOND}"), updated.clone()).put(json!({"payload": {"kind":"event", "title":"После", "starts_at":START, "ends_at":END, "description":null, "location":null}})),
         Step::ok(format!("calendar/calendars/{FIRST}"), calendar(FIRST, "Личный")),
         Step::ok(format!("calendar/calendars/{SECOND}"), calendar(SECOND, "Новый")),
+        Step::ok(format!("calendar/events/{SECOND}"), updated),
         Step::ok(format!("calendar/events/{SECOND}/actions/move/invoke"), moved.clone()).post(json!({"calendar_uuid": SECOND})),
     ]).await;
     let fixture = Fixture::new(|_, _| unreachable!());
@@ -60,6 +62,235 @@ async fn calendar_write_trio_uses_internal_endpoints() {
             .unwrap()
             .calendar_id,
         SECOND
+    );
+    server.verify().await;
+}
+
+/// Подтверждает неопределённое создание одним чтением и отвергает несовпадающий снимок.
+#[tokio::test]
+async fn calendar_creation_reconciles_exact_id_without_another_post() {
+    let catalog_path = "calendar/calendars/?page_limit=100";
+    let server = Server::start(vec![
+        Step::ok("calendar/calendars/", calendar(SECOND, "Личный"))
+            .post(json!({"uuid": SECOND, "name": "Личный"}))
+            .status(503, ""),
+        Step::ok(catalog_path, json!([calendar(FIRST, "Личный")])),
+        Step::ok(catalog_path, json!([calendar(SECOND, "Личный")])),
+        Step::ok(catalog_path, json!([calendar(SECOND, "Другое имя")])),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    let client = server.client(&fixture);
+    assert_eq!(
+        client
+            .create_calendar(&owner, generation, SECOND, "Личный")
+            .await,
+        Err(CalendarCreateError::UnknownOutcome(SECOND))
+    );
+    assert_eq!(
+        client
+            .confirm_calendar_creation(&owner, generation, SECOND, "Личный")
+            .await,
+        Ok(None)
+    );
+    let confirmed = client
+        .confirm_calendar_creation(&owner, generation, SECOND, "Личный")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(confirmed.id, SECOND);
+    assert_eq!(
+        client
+            .confirm_calendar_creation(&owner, generation, SECOND, "Личный")
+            .await,
+        Err(CalendarCreateError::Conflict)
+    );
+    server.verify().await;
+}
+
+/// Явный повтор читает прежний UUID и понимает поздний ответ первой попытки.
+#[tokio::test]
+async fn calendar_creation_retry_uses_the_same_uuid_after_late_conflict() {
+    let name = "Личный";
+    let catalog_path = "calendar/calendars/?page_limit=100";
+    let post = || {
+        Step::ok("calendar/calendars/", calendar(SECOND, name))
+            .post(json!({"uuid": SECOND, "name": name}))
+    };
+    let server = Server::start(vec![
+        post().status(503, ""),
+        Step::ok(catalog_path, json!([])),
+        Step::ok(catalog_path, json!([])),
+        post().status(409, ""),
+        Step::ok(catalog_path, json!([calendar(SECOND, name)])),
+        Step::ok(catalog_path, json!([calendar(SECOND, name)])),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    let client = server.client(&fixture);
+    assert_eq!(
+        client
+            .create_calendar(&owner, generation, SECOND, name)
+            .await,
+        Err(CalendarCreateError::UnknownOutcome(SECOND))
+    );
+    assert_eq!(
+        client
+            .confirm_calendar_creation(&owner, generation, SECOND, name)
+            .await,
+        Ok(None)
+    );
+    let created = client
+        .retry_create_calendar(&owner, generation, SECOND, name)
+        .await
+        .unwrap();
+    assert_eq!(created.id, SECOND);
+    assert_eq!(
+        client
+            .retry_create_calendar(&owner, generation, SECOND, name)
+            .await,
+        Ok(created)
+    );
+    server.verify().await;
+}
+
+/// После неизвестного переноса сверяет права и снимок в любом из двух календарей.
+#[tokio::test]
+async fn calendar_move_confirmation_reads_source_and_destination_without_post() {
+    let event_path = format!("calendar/events/{SECOND}");
+    let original = event(SECOND, START, END, "Встреча");
+    let mut moved = original.clone();
+    moved["calendar_uuid"] = json!(SECOND);
+    let mut denied = calendar(SECOND, "Новый");
+    denied["read_only"] = json!(true);
+    let source = || {
+        Step::ok(
+            format!("calendar/calendars/{FIRST}"),
+            calendar(FIRST, "Личный"),
+        )
+    };
+    let destination = || {
+        Step::ok(
+            format!("calendar/calendars/{SECOND}"),
+            calendar(SECOND, "Новый"),
+        )
+    };
+    let server = Server::start(vec![
+        Step::ok(&event_path, original.clone()),
+        Step::ok(
+            "calendar/calendars/?page_limit=100",
+            json!([calendar(FIRST, "Личный")]),
+        ),
+        source(),
+        destination(),
+        Step::ok(&event_path, original),
+        source(),
+        destination(),
+        Step::ok(&event_path, moved),
+        source(),
+        destination(),
+        Step::ok(&event_path, event(SECOND, START, END, "Изменённая")),
+        source(),
+        Step::ok(format!("calendar/calendars/{SECOND}"), denied),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    let client = server.client(&fixture);
+    let snapshot = client
+        .event(&owner, generation, SECOND)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client
+            .confirm_event_move(&owner, generation, &snapshot, SECOND)
+            .await,
+        Ok(Some(snapshot.clone()))
+    );
+    assert_eq!(
+        client
+            .confirm_event_move(&owner, generation, &snapshot, SECOND)
+            .await
+            .unwrap()
+            .unwrap()
+            .calendar_id,
+        SECOND
+    );
+    assert_eq!(
+        client
+            .confirm_event_move(&owner, generation, &snapshot, SECOND)
+            .await,
+        Err(CalendarCreateError::Conflict)
+    );
+    assert_eq!(
+        client
+            .confirm_event_move(&owner, generation, &snapshot, SECOND)
+            .await,
+        Err(CalendarCreateError::Forbidden)
+    );
+    server.verify().await;
+}
+
+/// Проверяет, что незаписываемая цель и изменённый исходный снимок блокируют POST переноса.
+#[tokio::test]
+async fn calendar_move_rejects_stale_event_or_unwritable_destination_before_post() {
+    let source_path = format!("calendar/calendars/{FIRST}");
+    let destination_path = format!("calendar/calendars/{SECOND}");
+    let event_path = format!("calendar/events/{SECOND}");
+    let mut unwritable = calendar(SECOND, "Архив");
+    unwritable["read_only"] = json!(true);
+    let server = Server::start(vec![
+        Step::ok(&event_path, event(SECOND, START, END, "Исходное")),
+        Step::ok(
+            "calendar/calendars/?page_limit=100",
+            json!([calendar(FIRST, "Личный")]),
+        ),
+        Step::ok(&source_path, calendar(FIRST, "Личный")),
+        Step::ok(&destination_path, unwritable),
+        Step::ok(&source_path, calendar(FIRST, "Личный")),
+        Step::ok(&destination_path, calendar(SECOND, "Цель")),
+        Step::ok(&event_path, event(SECOND, START, END, "Изменённое")),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture);
+    let client = server.client(&fixture);
+    let snapshot = client
+        .event(&owner, generation, SECOND)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client
+            .move_event(&owner, generation, &snapshot, FIRST)
+            .await,
+        Err(CalendarCreateError::Validation)
+    );
+    assert!(matches!(
+        client
+            .move_event(
+                &owner,
+                SessionGeneration(generation.0 + 1),
+                &snapshot,
+                SECOND
+            )
+            .await,
+        Err(CalendarCreateError::Auth(_))
+    ));
+    assert_eq!(
+        client
+            .move_event(&owner, generation, &snapshot, SECOND)
+            .await,
+        Err(CalendarCreateError::Forbidden)
+    );
+    assert_eq!(
+        client
+            .move_event(&owner, generation, &snapshot, SECOND)
+            .await,
+        Err(CalendarCreateError::Conflict)
     );
     server.verify().await;
 }
