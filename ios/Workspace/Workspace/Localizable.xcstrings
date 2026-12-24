@@ -1,6 +1,174 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Reply": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
+    },
+    "Attachment unavailable": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вложение недоступно" } } }
+    },
+    "Mail folders": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Папки почты"}}}
+    },
+    "Mail filters": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Фильтры почты"}}}
+    },
+    "Search mail": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Поиск по почте"}}}
+    },
+    "Searches loaded messages": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Поиск по загруженным письмам"}}}
+    },
+    "Refresh mail": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Обновить почту"}}}
+    },
+    "Deleted messages can’t be recovered.": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Удалённые письма нельзя восстановить."}}}
+    },
+    "Delete permanently?": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Удалить навсегда?"}}}
+    },
+    "Delete permanently": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Удалить навсегда"}}}
+    },
+    "Connect a mailbox to see your mail.": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Подключите почтовый ящик, чтобы увидеть письма."}}}
+    },
+    "Connect a mailbox to send mail.": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Подключите почтовый ящик для отправки писем."}}}
+    },
+    "Connect mailbox": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Подключить ящик"}}}
+    },
+    "Couldn’t complete the mail action": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Не удалось выполнить действие с письмами"}}}
+    },
+    "Couldn’t update %lld messages": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Не удалось обновить письма (%lld)"}}}
+    },
+    "The server may have applied the change. Check the refreshed list before trying again.": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Сервер мог применить изменения. Проверьте обновлённый список перед повтором."}}}
+    },
+    "No messages": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Писем нет"}}}
+    },
+    "No search results": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Ничего не найдено"}}}
+    },
+    "No drafts": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Черновиков нет"}}}
+    },
+    "Outbox is empty": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "В исходящих пусто"}}}
+    },
+    "Move to folder": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Переместить в папку"}}}
+    },
+    "More mail actions": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Другие действия с письмами"}}}
+    },
+    "Mark as read": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Отметить прочитанным"}}}
+    },
+    "Mark as unread": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Отметить непрочитанным"}}}
+    },
+    "Move to spam": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Переместить в спам"}}}
+    },
+    "Move to trash": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Переместить в корзину"}}}
+    },
+    "Star": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Добавить в избранное"}}}
+    },
+    "Starred": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Избранное"}}}
+    },
+    "Remove star": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Убрать из избранного"}}}
+    },
+    "Select all loaded messages": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Выбрать все загруженные письма"}}}
+    },
+    "Cancel selection": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Отменить выделение"}}}
+    },
+    "Empty trash": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Очистить корзину"}}}
+    },
+    "Empty trash?": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Очистить корзину?"}}}
+    },
+    "Empty": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Очистить"}}}
+    },
+    "Mailbox": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Почтовый ящик"}}}
+    },
+    "New folder": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Новая папка"}}}
+    },
+    "Sent": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Отправленные"}}}
+    },
+    "Archive": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Архив"}}}
+    },
+    "Spam": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Спам"}}}
+    },
+    "Trash": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Корзина"}}}
+    },
+    "Restore": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Восстановить"}}}
+    },
+    "Disabled": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Отключён"}}}
+    },
+    "Synchronizing mailbox": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Синхронизация ящика"}}}
+    },
+    "Mailbox error": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Ошибка почтового ящика"}}}
+    },
+    "Mailbox status unavailable": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Статус ящика недоступен"}}}
+    },
+    "Expanded": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Развёрнуто"}}}
+    },
+    "Collapsed": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Свёрнуто"}}}
+    },
+    "Email address": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Почтовый адрес"}}}
+    },
+    "Username (optional)": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Имя пользователя (необязательно)"}}}
+    },
+    "Incoming mail (IMAP)": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Входящая почта (IMAP)"}}}
+    },
+    "Outgoing mail (SMTP)": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Исходящая почта (SMTP)"}}}
+    },
+    "Couldn’t connect the mailbox": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Не удалось подключить почтовый ящик"}}}
+    },
+    "Server": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Сервер"}}}
+    },
+    "Port": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Порт"}}}
+    },
+    "Encryption": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Шифрование"}}}
+    },
+    "Reply all": {
+      "localizations": {"ru": {"stringUnit": {"state": "translated", "value": "Ответить всем"}}}
+    },
     "Connecting": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Подключение" } } }
     },
