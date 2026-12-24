@@ -58,8 +58,16 @@ pub struct MobileAuth {
     #[cfg(test)]
     calendar_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-календаря.
     mail_profile: Arc<()>,               // Различает ссылки разных экземпляров профиля.
+    mail_client: Arc<Mutex<MailClientCache>>, // Общие блокировки почтовых команд профиля.
     #[cfg(test)]
     mail_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-сервера.
+}
+
+/// Хранит общий клиент до закрытия профиля.
+#[derive(Default)]
+struct MailClientCache {
+    client: Option<MailClient>, // Клиент с общими блокировками команд.
+    closed: bool,               // После закрытия новые клиенты не создаются.
 }
 
 /// Общий Auth и открытые подписки одной оболочки.
@@ -71,6 +79,7 @@ struct OpenAuth {
     runtime: Option<ProfileRuntime>, // Фоновая работа профиля. Тесты Auth могут открыть профиль без неё.
     folder_subscriptions: Vec<Weak<MobileFolderSubscription>>, // Подписки на папки рабочего профиля.
     chat_subscriptions: Vec<Weak<MobileChatListSubscription>>, // Подписки на чаты рабочего профиля.
+    mail_subscriptions: Vec<Weak<crate::MobileMailSubscription>>, // Подписки на почту.
 }
 
 impl MobileAuth {
@@ -94,6 +103,7 @@ impl MobileAuth {
             #[cfg(test)]
             calendar_ca: None,
             mail_profile: Arc::new(()),
+            mail_client: Arc::new(Mutex::new(MailClientCache::default())),
             #[cfg(test)]
             mail_ca: None,
             state: Arc::new(Mutex::new(Some(OpenAuth {
@@ -104,6 +114,7 @@ impl MobileAuth {
                 history_subscriptions: Vec::new(),
                 chat_subscriptions: Vec::new(),
                 folder_subscriptions: Vec::new(),
+                mail_subscriptions: Vec::new(),
             }))),
         }
     }
@@ -796,6 +807,7 @@ impl MobileAuth {
         F: Future<Output = Result<T, MobileMailError>>,
     {
         let auth = self.with_mail_session(session, Auth::clone)?;
+        let shared_client = self.mail_client.clone();
         #[cfg(test)]
         let private_ca = self.mail_ca.clone();
         let result = on_worker(move || {
@@ -804,13 +816,26 @@ impl MobileAuth {
                 .build()
                 .map_err(|_| MobileMailError::Unavailable)?;
             runtime.block_on(async move {
-                #[cfg(test)]
-                let client = match private_ca {
-                    Some(certificate) => MailClient::with_private_ca(auth, &certificate),
-                    None => MailClient::new(auth),
-                }?;
-                #[cfg(not(test))]
-                let client = MailClient::new(auth)?;
+                // Все вызовы используют одни блокировки команд, включая одновременные экраны.
+                let client = {
+                    let mut shared = shared_client.lock().unwrap();
+                    if shared.closed {
+                        return Err(MobileMailError::StaleSession);
+                    }
+                    if let Some(client) = shared.client.as_ref() {
+                        client.clone()
+                    } else {
+                        #[cfg(test)]
+                        let client = match private_ca {
+                            Some(certificate) => MailClient::with_private_ca(auth, &certificate),
+                            None => MailClient::new(auth),
+                        }?;
+                        #[cfg(not(test))]
+                        let client = MailClient::new(auth)?;
+                        shared.client = Some(client.clone());
+                        client
+                    }
+                };
                 operation(client).await
             })
         })
@@ -1280,7 +1305,19 @@ impl MobileAuth {
             }
             state.take()
         };
+        {
+            let mut cache = self.mail_client.lock().unwrap();
+            cache.closed = true;
+            cache.client.take();
+        }
         if let Some(state) = state {
+            for subscription in state
+                .mail_subscriptions
+                .into_iter()
+                .filter_map(|entry| entry.upgrade())
+            {
+                subscription.close();
+            }
             if let Some(history) = &state.history {
                 history.encryption.select_session(None);
             }
@@ -1466,3 +1503,410 @@ pub(crate) async fn on_worker<T: Send + 'static>(
 #[cfg(test)]
 #[path = "push_registration/tests.rs"]
 mod push_tests;
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Возвращает каталог физических папок и подключений.
+    pub async fn mail_catalog(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<crate::MobileMailCatalog, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                let mailboxes = client
+                    .list_mailboxes(&session.owner, session.generation)
+                    .await?;
+                let folders = client
+                    .list_folders(&session.owner, session.generation)
+                    .await?;
+                let initial_folder = mail::select_inbox(&mailboxes, &folders)
+                    .or_else(|| folders.first())
+                    .map(|folder| folder.id.to_string());
+                Ok(crate::MobileMailCatalog {
+                    mailboxes: mailboxes.into_iter().map(Into::into).collect(),
+                    folders: folders.into_iter().map(Into::into).collect(),
+                    initial_folder,
+                })
+            }
+        })
+        .await
+    }
+    /// Читает физическую папку с выбранным фильтром.
+    pub async fn load_mail_folder(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        folder: String,
+        filter: crate::MobileMailFilter,
+    ) -> Result<crate::MobileMailPage, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let id = crate::mail_compose::id(&folder)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_extended::folder(client, session, id, filter)
+        })
+        .await
+    }
+    /// Читает весь ящик с выбранным фильтром.
+    pub async fn load_mail_mailbox(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        filter: crate::MobileMailFilter,
+    ) -> Result<crate::MobileMailPage, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let id = crate::mail_compose::id(&mailbox)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_extended::mailbox(client, session, id, filter)
+        })
+        .await
+    }
+    /// Изменяет письмо из подтверждённой строки.
+    pub async fn change_mail_message(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        message: Arc<MobileMailMessageRef>,
+        action: crate::MobileMailAction,
+        destination: Option<String>,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        message.scope.validate(&session)?;
+        self.run_mail(&session, move |client| {
+            crate::mail_extended::change(client, message, action, destination)
+        })
+        .await
+    }
+    /// Удаляет письмо навсегда только из его текущей корзины.
+    pub async fn delete_trashed_mail_message(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        message: Arc<MobileMailMessageRef>,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        message.scope.validate(&session)?;
+        self.run_mail(&session, move |client| async move {
+            let s = &message.scope;
+            client
+                .delete_trashed_message(
+                    &s.session.owner,
+                    s.session.generation,
+                    message.id,
+                    s.folder,
+                )
+                .await?;
+            Ok(())
+        })
+        .await
+    }
+    /// Создаёт пользовательскую папку с UUID попытки.
+    pub async fn create_mail_folder(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        name: String,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = if mailbox.is_empty() {
+            None
+        } else {
+            Some(crate::mail_compose::id(&mailbox)?)
+        };
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                let request = workspace_core::mail::CreateFolder {
+                    id: uuid::Uuid::new_v4(),
+                    mailbox_id: mailbox,
+                    name,
+                };
+                client
+                    .create_folder(&session.owner, session.generation, &request)
+                    .await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+    /// Подключает IMAP/SMTP с проверкой результата в Core.
+    pub async fn connect_mail_mailbox(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        connection: crate::MobileMailboxConnection,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let request = workspace_core::mail::ConnectMailbox {
+            id: crate::mail_compose::id(&connection.id)?,
+            email: connection.email,
+            username: connection.username,
+            password: connection.password,
+            imap: connection.imap.into(),
+            smtp: connection.smtp.into(),
+        };
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                client
+                    .connect_mailbox(&session.owner, session.generation, &request)
+                    .await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+    /// Скачивает подтверждённое вложение выбранного письма.
+    pub async fn download_mail_attachment(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        message: Arc<MobileMailMessageRef>,
+        urn: String,
+    ) -> Result<Vec<u8>, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        message.scope.validate(&session)?;
+        self.run_mail(&session, move |client| {
+            crate::mail_extended::download(client, message, urn)
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Открывает полную редакцию выбранного черновика.
+    pub async fn load_mail_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+    ) -> Result<crate::mail_compose::MobileMailComposeDraft, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                Ok(
+                    crate::mail_compose::load_full(&client, &session, mailbox, id)
+                        .await?
+                        .into(),
+                )
+            }
+        })
+        .await
+    }
+    /// Сохраняет полную форму письма.
+    pub async fn save_mail_compose_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+        fields: crate::mail_compose::MobileMailComposeFields,
+        expected: Option<crate::mail_compose::MobileMailComposeFields>,
+    ) -> Result<crate::mail_compose::MobileMailComposeDraft, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| {
+                crate::mail_compose::save_full(client, session, mailbox, id, fields, expected)
+            }
+        })
+        .await
+    }
+    /// Отправляет подтверждённую полную редакцию без повторной отправки при неизвестном исходе.
+    pub async fn send_mail_compose_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+        fields: crate::mail_compose::MobileMailComposeFields,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        let storage = self
+            .cache_reset
+            .as_ref()
+            .and_then(|(_, s)| s.upgrade())
+            .ok_or(MobileMailError::Unavailable)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                if storage
+                    .mail_send_pending(&session.owner, mailbox, id)
+                    .map_err(|_| MobileMailError::Unavailable)?
+                {
+                    return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                }
+                let current = match crate::mail_compose::load_full(&client, &session, mailbox, id)
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(MobileMailError::NotFound) => {
+                        return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                    }
+                    Err(error) => return Err(error),
+                };
+                crate::mail_compose::verify_revision(&fields, &current)?;
+                let fields =
+                    crate::mail_compose::restore_body(fields.full_fields()?, &current.fields);
+                client
+                    .send_draft_guarded(
+                        &session.owner,
+                        session.generation,
+                        id,
+                        &fields,
+                        &storage,
+                        mailbox,
+                    )
+                    .await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+    /// Удаляет черновик после сверки его редакции.
+    pub async fn delete_mail_draft(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        id: String,
+        expected: crate::mail_compose::MobileMailComposeFields,
+    ) -> Result<(), MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        let id = crate::mail_compose::id(&id)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                let current =
+                    crate::mail_compose::load_full(&client, &session, mailbox, id).await?;
+                crate::mail_compose::verify_revision(&expected, &current)?;
+                client
+                    .delete_draft_guarded(
+                        &session.owner,
+                        session.generation,
+                        id,
+                        mailbox,
+                        &current.fields,
+                    )
+                    .await?;
+                Ok(())
+            }
+        })
+        .await
+    }
+    /// Готовит ответ из проверенного письма.
+    pub async fn reply_mail_fields(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        message: Arc<MobileMailMessageRef>,
+        mailbox: String,
+        mode: crate::mail_compose::MobileMailReplyMode,
+    ) -> Result<crate::mail_compose::MobileMailComposeFields, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        message.scope.validate(&session)?;
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        self.run_mail(&session, move |client| {
+            crate::mail_compose::reply(client, message, mailbox, mode)
+        })
+        .await
+    }
+    /// Загружает файл с доступом владельца.
+    pub async fn upload_mail_attachment(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        name: String,
+        bytes: Vec<u8>,
+    ) -> Result<String, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| async move {
+                let boxes = client
+                    .list_mailboxes(&session.owner, session.generation)
+                    .await?;
+                if !boxes.iter().any(|m| m.id == mailbox && m.can_send()) {
+                    return Err(MobileMailError::Denied);
+                }
+                Ok(client
+                    .upload_attachment(&session.owner, session.generation, name, bytes)
+                    .await?
+                    .urn)
+            }
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Читает страницу полных черновиков выбранного ящика.
+    pub async fn mail_compose_drafts(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        mailbox: String,
+        cursor: Option<Arc<crate::MobileDraftCursor>>,
+    ) -> Result<crate::mail_compose::MobileComposeDraftPage, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mailbox = crate::mail_compose::id(&mailbox)?;
+        if let Some(cursor) = &cursor {
+            cursor.validate(&session, mailbox)?;
+        }
+        self.run_mail(&session, {
+            let session = session.clone();
+            move |client| crate::mail_compose::full_drafts(client, session, mailbox, cursor)
+        })
+        .await
+    }
+}
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Подключает экран к существующему журналу почты этого профиля.
+    pub fn subscribe_mail(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Arc<crate::MobileMailSubscription>, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mut state = self.state.lock().unwrap();
+        let state = state.as_mut().ok_or(MobileMailError::StaleSession)?;
+        state
+            .auth
+            .with_confirmed_generation(&session.owner, session.generation, || ())
+            .map_err(MobileMailError::from)?;
+        let services = state.history.as_ref().ok_or(MobileMailError::Unavailable)?;
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let subscription = Arc::new(crate::MobileMailSubscription::new(
+            state.auth.clone(),
+            session,
+            services.sync.subscribe(),
+            stop,
+        ));
+        state
+            .mail_subscriptions
+            .retain(|entry| entry.strong_count() > 0);
+        state.mail_subscriptions.push(Arc::downgrade(&subscription));
+        Ok(subscription)
+    }
+}

@@ -18,6 +18,7 @@ mod login;
 mod login_storage;
 mod mail;
 mod mail_compose;
+mod mail_extended;
 mod mobile_auth;
 mod organization;
 mod own_profile;
@@ -61,9 +62,11 @@ pub use mail::{
     MobileMailPage, MobileMailRow,
 };
 pub use mail_compose::{
-    MobileDraftCursor, MobileDraftPage, MobileMailDraft, MobileMailFields, MobileMailSender,
-    MobileOutgoingCursor, MobileOutgoingMail, MobileOutgoingPage,
+    MobileComposeDraftPage, MobileDraftCursor, MobileDraftPage, MobileMailComposeDraft,
+    MobileMailComposeFields, MobileMailDraft, MobileMailFields, MobileMailReplyMode,
+    MobileMailSender, MobileOutgoingCursor, MobileOutgoingMail, MobileOutgoingPage,
 };
+pub use mail_extended::*;
 pub use mobile_auth::MobileAuth;
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
 pub use own_profile::{MobileOwnIdentity, MobileOwnProfile, MobileProfilePresence};
