@@ -2,3 +2,6 @@
 /.kotlin/
 /local.properties
 **/build/
+
+# Локальная конфигурация Firebase для подготовленной сборки.
+google-services.json

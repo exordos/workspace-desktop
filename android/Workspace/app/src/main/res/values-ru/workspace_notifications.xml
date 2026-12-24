@@ -1,0 +1,10 @@
+<resources>
+    <string name="workspace_notification_title">Уведомления</string>
+    <string name="workspace_notification_channel">Сообщения Workspace</string>
+    <string name="workspace_notification_allowed">Уведомления разрешены в Android.</string>
+    <string name="workspace_notification_not_allowed">Требуется разрешение Android.</string>
+    <string name="workspace_notification_transport_unavailable">Доставка push в этой сборке недоступна.</string>
+    <string name="workspace_notification_request">Разрешить уведомления</string>
+    <string name="workspace_notification_open_settings">Настройки уведомлений Android</string>
+    <string name="workspace_notification_settings_unavailable">Не удалось открыть настройки уведомлений.</string>
+</resources>

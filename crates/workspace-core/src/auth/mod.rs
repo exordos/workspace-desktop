@@ -247,7 +247,7 @@ impl Auth {
             context,
             generation,
             |state| state.status == SessionStatus::Active,
-            commit,
+            |_| commit(),
         )
     }
 
@@ -272,16 +272,28 @@ impl Auth {
         generation: SessionGeneration,
         read: impl FnOnce() -> T,
     ) -> Result<T, AuthError> {
+        self.with_generation(context, generation, Self::is_confirmed, |_| read())
+    }
+
+    /// Возвращает стабильный UUID уже подтверждённого входа для точного текущего поколения.
+    pub fn confirmed_login_instance(
+        &self,
+        context: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<Uuid, AuthError> {
         self.with_generation(
             context,
             generation,
-            |state| {
-                state.status == SessionStatus::Active
-                    || (state.status == SessionStatus::TemporarilyUnavailable
-                        && state.token_version != 0)
-            },
-            read,
-        )
+            Self::is_confirmed,
+            Self::login_instance,
+        )?
+        .ok_or(StoreError.into())
+    }
+
+    /// Отличает проверенный вход от записи, которую ещё восстанавливает Auth.
+    fn is_confirmed(state: &AccountState) -> bool {
+        state.status == SessionStatus::Active
+            || (state.status == SessionStatus::TemporarilyUnavailable && state.token_version != 0)
     }
 
     /// Проверяет владельца, поколение и допустимый статус под блокировкой аккаунта.
@@ -290,17 +302,18 @@ impl Auth {
         context: &OwnerContext,
         generation: SessionGeneration,
         allows: impl FnOnce(&AccountState) -> bool,
-        action: impl FnOnce() -> T,
+        action: impl FnOnce(&AccountRecord) -> T,
     ) -> Result<T, AuthError> {
         let slot = self.account_slot(&context.account_id)?;
         let state = slot.lock().unwrap();
-        if state.generation != generation
-            || state.record.as_ref().map(|record| &record.context) != Some(context)
-            || !allows(&state)
-        {
-            return Err(AuthError::SessionUnavailable);
-        }
-        Ok(action())
+        let record = state
+            .record
+            .as_ref()
+            .filter(|record| {
+                &record.context == context && state.generation == generation && allows(&state)
+            })
+            .ok_or(AuthError::SessionUnavailable)?;
+        Ok(action(record))
     }
 
     /// Сразу отдаёт текущий список сессий, а после изменений — его свежую версию.

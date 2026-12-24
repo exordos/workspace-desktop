@@ -61,7 +61,8 @@ impl From<PushRegistrationStatus> for MobilePushRegistrationStatus {
                 registration_id: id.to_string(),
             },
             PushRegistrationStatus::PermissionDenied => Self::PermissionDenied,
-            PushRegistrationStatus::ServerDisabled => Self::ServerDisabled,
+            PushRegistrationStatus::ServerDisabled
+            | PushRegistrationStatus::ProviderUnavailable => Self::ServerDisabled,
         }
     }
 }

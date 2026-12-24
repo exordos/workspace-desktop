@@ -56,6 +56,7 @@ pub use mail_recovery::{
 };
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
 pub use own_profile::{OwnIdentity, OwnProfileDetails, OwnProfilePresence};
+pub use profile::push::{AndroidPushDelivery, AndroidPushError, AndroidPushRegistration};
 pub use profile::{WorkspaceProfile, open_profile};
 pub use secret_store::{AndroidSecretStore, SecretStoreError};
 pub use sections::{SectionReadError, SectionWriteError};

@@ -27,7 +27,9 @@ pub(super) struct Registration {
 struct Entries {
     login: Option<Uuid>, // UUID сохранённого входа, которому принадлежат действующие записи.
     active: BTreeMap<String, Uuid>, // Идентификатор приложения и его действующий UUID.
-    pending: Vec<Uuid>,  // Отозванные UUID, для которых нужно подтвердить DELETE.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    fcm_installations: BTreeMap<String, Uuid>, // Последний UUID Workspace для FCM каждого приложения.
+    pending: Vec<Uuid>, // Отозванные UUID, для которых нужно подтвердить DELETE.
 }
 
 /// Открытый журнал одного пользователя, сервера, организации и проекта.
@@ -117,19 +119,40 @@ impl<'a> Journal<'a> {
         })
     }
 
+    /// Меняет UUID регистрации при переходе на другую установку Workspace по тому же адресу.
+    pub(super) fn adopt_fcm_installation(
+        &mut self,
+        application_id: &str,
+        installation: Uuid,
+    ) -> Result<(), StoreError> {
+        if self.entries.fcm_installations.get(application_id) == Some(&installation) {
+            return Ok(());
+        }
+        self.retire(Some(application_id))?;
+        self.entries
+            .fcm_installations
+            .insert(application_id.to_owned(), installation);
+        self.save()
+    }
+
     /// Сначала сохраняет отзыв. После этого UUID уже не может использоваться для нового PUT.
     pub(super) fn retire(&mut self, application_id: Option<&str>) -> Result<(), StoreError> {
         let before = self.entries.pending.len();
+        let installations = self.entries.fcm_installations.len();
         if let Some(application_id) = application_id {
+            self.entries.fcm_installations.remove(application_id);
             self.entries
                 .pending
                 .extend(self.entries.active.remove(application_id));
         } else {
+            self.entries.fcm_installations.clear();
             self.entries
                 .pending
                 .extend(std::mem::take(&mut self.entries.active).into_values());
         }
-        if self.entries.pending.len() != before {
+        if self.entries.pending.len() != before
+            || self.entries.fcm_installations.len() != installations
+        {
             self.save()?;
         }
         Ok(())
@@ -172,7 +195,10 @@ impl<'a> Journal<'a> {
 
     /// Записывает журнал целиком. Пустая запись больше не нужна.
     fn save(&self) -> Result<(), StoreError> {
-        if self.entries.active.is_empty() && self.entries.pending.is_empty() {
+        if self.entries.active.is_empty()
+            && self.entries.pending.is_empty()
+            && self.entries.fcm_installations.is_empty()
+        {
             self.store.remove(&self.key)
         } else {
             let value = serde_json::to_string(&self.entries).map_err(|_| StoreError)?;

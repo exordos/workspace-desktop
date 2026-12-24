@@ -9,6 +9,8 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.WorkspaceTls
+import com.exordos.workspace.android.notifications.WorkspaceNotificationTaps
+import com.exordos.workspace.android.notifications.isWorkspaceNotificationTap
 import com.exordos.workspace.android.shell.WorkspaceEditingSession
 import java.io.File
 import kotlinx.coroutines.Dispatchers
@@ -18,6 +20,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import uniffi.workspace_android.AndroidPushDelivery
+import uniffi.workspace_android.AndroidPushException
+import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.SessionException
 import uniffi.workspace_android.SessionSnapshot
 import uniffi.workspace_android.SessionStatus
@@ -37,17 +42,37 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
         private set
     private var preferredAccount by mutableStateOf<String?>(null)
     private var profileJob: Job? = null
+    private var pushProfile: WorkspaceProfile? = null
+    private var pushJob: Job? = null
+    private var pushOwners = emptySet<Pair<OwnerContext, ULong>>()
     var pendingLink by mutableStateOf<WorkspaceLinkRequest?>(null)
         private set
     private var linkSequence = 0L
+    private var acceptedLink = 0L
+    private val notificationTaps = WorkspaceNotificationTaps(application)
 
-    /** Принимает только объявленный Android route, детали адреса проверяет Core. */
+    /** Принимает ссылку или одноразовый переход, детали адреса проверяет Core. */
     fun acceptIntent(intent: Intent?) {
         val uri = intent?.data ?: return
+        if (intent.isWorkspaceNotificationTap()) {
+            val sequence = ++linkSequence
+            viewModelScope.launch {
+                val target = withContext(Dispatchers.IO) { notificationTaps.take(intent) } ?: return@launch
+                ensureActive()
+                publishLink(WorkspaceLinkRequest(sequence, target.address, target))
+            }
+            return
+        }
         if (intent.action != Intent.ACTION_VIEW || uri.scheme != "ew" || uri.host != "open") return
         val address = uri.toString()
         if (address.length > 8192) return
-        pendingLink = WorkspaceLinkRequest(++linkSequence, address)
+        publishLink(WorkspaceLinkRequest(++linkSequence, address))
+    }
+
+    private fun publishLink(request: WorkspaceLinkRequest) {
+        if (request.id <= acceptedLink) return
+        acceptedLink = request.id
+        pendingLink = request
     }
 
     fun finishIntent(id: Long) {
@@ -93,6 +118,14 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
                     accept = { opened = it },
                 )
                 val current = checkNotNull(opened)
+                val pushFiles = WorkspaceSecretFiles(File(root, "workspace-push-secrets"), "workspace-push-secrets")
+                try {
+                    current.attachPushLifecycle(WorkspaceProtectedStore(pushFiles))
+                    ensureActive()
+                    pushProfile = current
+                } catch (_: AndroidPushException) {
+                    // Основная сессия остаётся доступной при сбое локального журнала уведомлений.
+                }
                 val stream = current.subscribeToSessions()
                 subscription = stream
                 val preferred = readPreferredAccount(current::preferredAccount)
@@ -108,11 +141,14 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
                         } finally {
                             restoring = false
                             refreshEditingSession()
+                            schedulePushCleanup(current)
                         }
                     }
                     while (true) {
+                        val previousOwners = confirmedPushOwners()
                         sessions = stream.next() ?: break
                         refreshEditingSession()
+                        if (confirmedPushOwners() != previousOwners) schedulePushCleanup(current)
                     }
                 }
             } catch (failure: SessionException) {
@@ -120,6 +156,9 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
             } finally {
                 restoring = false
                 profile = null
+                pushProfile = null
+                pushJob?.cancel()
+                pushOwners = emptySet()
                 refreshEditingSession()
                 try {
                     try {
@@ -149,8 +188,34 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
             val active = selectedSession?.takeIf { it.status == SessionStatus.ACTIVE }
             if (active == null) current.wakeRealtime()
             else current.resumeWorkspace(active.owner, active.generation)
+            schedulePushCleanup(current)
         } catch (_: SessionException) {
             // Следующее обновление снимка покажет состояние профиля.
+        }
+    }
+
+    private fun confirmedPushOwners() = sessions.asSequence()
+        .filter { it.status == SessionStatus.ACTIVE }
+        .map { it.owner to it.generation }
+        .toSet()
+
+    /** Передаёт Core только сверку прежних регистраций этого приложения. */
+    private fun schedulePushCleanup(current: WorkspaceProfile) {
+        if (restoring || pushProfile !== current || profile !== current) return
+        val owners = confirmedPushOwners()
+        if (pushJob?.isActive == true && owners == pushOwners) return
+        pushJob?.cancel()
+        pushOwners = owners
+        val applicationId = getApplication<Application>().packageName
+        pushJob = viewModelScope.launch {
+            for ((owner, generation) in owners) {
+                if (profile !== current || (owner to generation) !in confirmedPushOwners()) continue
+                try {
+                    current.reconcileAndroidPush(owner, generation, applicationId, AndroidPushDelivery.ProviderUnavailable)
+                } catch (_: AndroidPushException) {
+                    // Core оставляет допустимый повтор для следующего подтверждённого входа.
+                }
+            }
         }
     }
 
@@ -184,6 +249,7 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
 
     /** Завершает выбранный вход и сохраняет запасной, если Core ещё не выбрал другой. */
     suspend fun logout(profile: WorkspaceProfile, target: SessionSnapshot) {
+        withContext(Dispatchers.IO) { notificationTaps.revoke(target.owner) }
         profile.logout(target.owner, target.generation)
         val current = readPreferredAccount(profile::preferredAccount)
         val fallback = sessions.firstOrNull {

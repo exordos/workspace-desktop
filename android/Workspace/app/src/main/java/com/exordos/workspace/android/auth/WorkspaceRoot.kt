@@ -27,6 +27,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.exordos.workspace.android.OrganizationCheck
 import com.exordos.workspace.android.R
+import com.exordos.workspace.android.notifications.WorkspaceNotificationSettings
 import com.exordos.workspace.android.WorkspaceApp
 import com.exordos.workspace.android.shell.ConnectedWorkspaceShell
 import com.exordos.workspace.android.shell.WorkspaceSection
@@ -203,10 +204,17 @@ internal fun WorkspaceRoot(
     LaunchedEffect(profile, routableLink, currentRoute, candidates, working) {
         if (routableLink != null && currentRoute == null && !working && linkTarget == null) {
             var unresolved = false
-            val matches = candidates.filter { it.status == SessionStatus.ACTIVE }.mapNotNull { account ->
+            val matches = candidates.filter(routableLink::canResolveWith).mapNotNull { account ->
                 try {
-                    profile.resolveWorkspaceTopicLink(account.owner, account.generation, routableLink.address)
-                        ?.let { account to WorkspaceTopicDestination(it.streamId, it.topicId) }
+                    val tap = routableLink.notification
+                    val destination = if (tap == null) {
+                        profile.resolveWorkspaceTopicLink(account.owner, account.generation, routableLink.address)
+                    } else {
+                        profile.resolveAndroidNotificationTopic(
+                            account.owner, account.generation, tap.loginInstanceId, routableLink.address,
+                        )
+                    }
+                    destination?.let { account to WorkspaceTopicDestination(it.streamId, it.topicId) }
                 } catch (_: SectionReadException) {
                     unresolved = true
                     null
@@ -272,6 +280,7 @@ internal fun WorkspaceRoot(
                                 session.profile.clearProfileMediaCache(session.owner, session.generation)
                             },
                         )
+                        WorkspaceNotificationSettings()
                     }
                 }
             } else null,

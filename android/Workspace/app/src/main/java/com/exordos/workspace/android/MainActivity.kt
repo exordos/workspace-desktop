@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import com.exordos.workspace.android.auth.WorkspaceProfileViewModel
 import com.exordos.workspace.android.auth.WorkspaceRoot
+import com.exordos.workspace.android.notifications.isWorkspaceNotificationTap
 import com.exordos.workspace.android.shell.WorkspaceDocumentExportHost
 import com.exordos.workspace.android.shell.WorkspaceDocumentExports
 import kotlinx.coroutines.Dispatchers
@@ -27,7 +28,7 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
-        if (savedInstanceState == null) profileModel.acceptIntent(intent)
+        if (savedInstanceState == null || intent.isWorkspaceNotificationTap()) profileModel.acceptIntent(intent)
         setContent {
             WorkspaceDocumentExports(documentExports) {
                 WorkspaceRoot(profileModel, ::checkOrganizationSettings)

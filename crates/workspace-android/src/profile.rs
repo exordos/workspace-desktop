@@ -1,10 +1,11 @@
 //! Открывает общий профиль Android и передаёт Kotlin команды входа и выбора аккаунта.
 
 mod media_cache;
+pub(crate) mod push;
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use tokio::sync::{Semaphore, watch};
@@ -16,6 +17,7 @@ use workspace_core::{
     iam_http::WorkspaceIamHttp,
     mail::MailClient,
     messenger::MessengerSource,
+    push_registration::{PushLogin, PushRegistration},
     runtime::Runtime,
     storage::{Storage, media::MediaCachePolicy},
     sync::Sync as WorkspaceSync,
@@ -44,7 +46,8 @@ pub(crate) struct ProfileServices {
     pub(crate) mail_attachment_routes: MailAttachmentRoutes, // Отзывает открытые почтовые копии при изменениях.
     pub(crate) media_closed: watch::Sender<bool>,            // Отзывает файлы при закрытии профиля.
     pub(crate) encryption: ProfileProtection, // Подключение устройства или причина недоступности защиты.
-    runtime: ProfileRuntime,                  // Восстановление и фоновое чтение событий.
+    push: OnceLock<Arc<PushRegistration>>, // Журнал системной доставки при подключённом хранилище.
+    runtime: ProfileRuntime,               // Восстановление и фоновое чтение событий.
 }
 
 /// Рабочий профиль приложения, который используется всеми Kotlin-экранами.
@@ -105,6 +108,7 @@ impl WorkspaceProfile {
                 mail_attachment_routes: MailAttachmentRoutes::default(),
                 media_closed: watch::channel(false).0,
                 encryption,
+                push: OnceLock::new(),
                 runtime,
             }))),
         }))
@@ -238,8 +242,26 @@ impl WorkspaceProfile {
         let services = self.services()?;
         let confirmed = on_blocking(move || {
             let auth = &services.auth;
-            let (owner, generation) =
-                auth.complete_login_with_generation(LoginAttemptId(attempt_id), &project_id)?;
+            let attempt = LoginAttemptId(attempt_id);
+            let PushLogin {
+                owner,
+                generation,
+                retirement,
+            } = if let Some(push) = services.push.get() {
+                push.complete_login(auth, attempt, &project_id)?
+            } else {
+                let (owner, generation) =
+                    auth.complete_login_with_generation(attempt, &project_id)?;
+                PushLogin {
+                    owner,
+                    generation,
+                    retirement: None,
+                }
+            };
+            if let Some((push, retirement)) = services.push.get().cloned().zip(retirement) {
+                let _executor = services.enter_realtime();
+                tokio::spawn(async move { push.finish_retirement(retirement).await });
+            }
             auth.snapshot()
                 .into_iter()
                 .find(|snapshot| snapshot.context == owner && snapshot.generation == generation)
@@ -265,7 +287,12 @@ impl WorkspaceProfile {
 
     /// Запускает Bootstrap и ждёт результат восстановления сохранённых аккаунтов.
     pub async fn restore(&self) -> Result<(), SessionError> {
-        self.services()?.runtime.restore().await
+        let services = self.services()?;
+        services.runtime.restore().await?;
+        if let Some(push) = services.push.get().cloned() {
+            on_blocking(move || push.resume_displacements(&services.auth)).await?;
+        }
+        Ok(())
     }
 
     /// Повторяет восстановление конкретного временно недоступного поколения.
@@ -284,10 +311,23 @@ impl WorkspaceProfile {
     /// Закрывает только выбранное поколение и завершает удаление секретов.
     pub async fn logout(&self, owner: OwnerContext, generation: u64) -> Result<(), SessionError> {
         let services = self.services()?;
-        let owner = owner.into();
+        let owner: workspace_core::context::OwnerContext = owner.into();
         let generation = SessionGeneration(generation);
+        let push_result = if let Some(push) = services.push.get() {
+            let push = push.clone();
+            let auth = services.auth.clone();
+            let owner = owner.clone();
+            let task = {
+                let _executor = services.enter_realtime();
+                tokio::spawn(async move { push.logout(&auth, &owner, generation).await })
+            };
+            Some(task.await.map_err(|_| SessionError::WorkerUnavailable)?)
+        } else {
+            None
+        };
         on_blocking(move || {
-            let result = services.auth.logout_generation(&owner, generation);
+            let result =
+                push_result.unwrap_or_else(|| services.auth.logout_generation(&owner, generation));
             if let Some(encryption) = services.encryption.ready()
                 && let Some(activation) = encryption.engine.current_activation()
                 && activation.session().owner == owner
@@ -385,6 +425,9 @@ impl WorkspaceProfile {
         if let Some(services) = services {
             services.mail_attachment_routes.close_all();
             on_blocking(move || {
+                if let Some(push) = services.push.get() {
+                    push.close();
+                }
                 if let Some(encryption) = services.encryption.ready() {
                     encryption.engine.wait_for_key_operations();
                 }

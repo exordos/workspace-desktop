@@ -1,4 +1,4 @@
-//! Сверяет доставку APNs в контексте входа Workspace.
+//! Сверяет мобильную доставку в контексте входа Workspace.
 //! Хранит UUID регистрации, отзывает ключ превью при отключении и повторяет незавершённое снятие.
 
 mod http;
@@ -32,6 +32,7 @@ use self::{http::PushHttp, journal::Journal};
 const REPLACEMENT_REFRESH_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOVAL_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_TOKEN_BYTES: usize = 2048; // Сервер принимает не более 4096 шестнадцатеричных символов.
+const MAX_FCM_TOKEN_BYTES: usize = 4096;
 
 /// Окружение APNs, указанное в профиле подписи приложения.
 #[derive(Clone, Copy)]
@@ -73,19 +74,64 @@ pub enum ApnsDelivery {
     },
 }
 
+/// Адрес FCM. Формат поставщика сохраняется, значение не выводится в диагностике.
+pub struct FcmToken(Zeroizing<String>); // Непрозрачный токен установки.
+
+impl FcmToken {
+    /// Принимает непустой токен без пробельных и управляющих символов.
+    pub fn from_string(token: String) -> Result<Self, PushRegistrationError> {
+        let token = Zeroizing::new(token);
+        if token.is_empty()
+            || token.len() > MAX_FCM_TOKEN_BYTES
+            || !token.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(PushRegistrationError::InvalidInput);
+        }
+        Ok(Self(token))
+    }
+}
+
+/// Состояние разрешения и поставщика адреса Android.
+pub enum FcmDelivery {
+    Denied,            // Пользователь или ОС запрещает доставку.
+    Unavailable,       // Установка не получила адрес FCM.
+    Allowed(FcmToken), // Подтверждённый системный токен.
+}
+
+/// Адрес, подготовленный для одного сетевого запроса.
+struct PushAddress {
+    transport: &'static str,  // Имя транспорта из контракта Workspace.
+    token: Zeroizing<String>, // Токен в исходном формате транспорта.
+}
+
+/// Результат проверки разрешения до обращения к Workspace.
+enum Delivery {
+    Denied,               // Текущую регистрацию нужно отозвать.
+    Unavailable,          // Получение токена ещё невозможно.
+    Allowed(PushAddress), // Можно сверить регистрацию.
+}
+
+/// Выбирает серверную настройку и значение поля platform.
+#[derive(Clone, Copy)]
+enum Platform {
+    Ios,     // Публичный флаг APNs.
+    Android, // Флаг FCM и UUID установки Workspace.
+}
+
 /// Итог сверки для одного входа и приложения.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PushRegistrationStatus {
-    Registered(Uuid), // Workspace подтвердил регистрацию с этим UUID.
-    PermissionDenied, // Доставка запрещена на устройстве.
-    ServerDisabled,   // Сервер не объявляет поддержку APNs.
+    Registered(Uuid),    // Workspace подтвердил регистрацию с этим UUID.
+    PermissionDenied,    // Доставка запрещена на устройстве.
+    ServerDisabled,      // Сервер не объявляет поддержку выбранного транспорта.
+    ProviderUnavailable, // Установка не получила токен поставщика.
 }
 
 /// Ошибка сверки. Детали HTTP-ответов и секреты остаются внутри ядра.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 pub enum PushRegistrationError {
     #[error("invalid push registration input")]
-    InvalidInput, // Неподходящий адрес APNs или идентификатор приложения.
+    InvalidInput, // Неподходящий токен или идентификатор приложения.
     #[error("push registration belongs to a stale session")]
     StaleSession, // Вход или его поколение изменились.
     #[error("push registration storage is unavailable")]
@@ -305,28 +351,99 @@ impl PushRegistration {
         application_id: &str,
         delivery: ApnsDelivery,
     ) -> Result<PushRegistrationStatus, PushRegistrationError> {
+        let delivery = match delivery {
+            ApnsDelivery::Denied => Delivery::Denied,
+            ApnsDelivery::Allowed { environment, token } => Delivery::Allowed(PushAddress {
+                transport: match environment {
+                    ApnsEnvironment::Sandbox => "apns_sandbox",
+                    ApnsEnvironment::Production => "apns",
+                },
+                token: token.hex(),
+            }),
+        };
+        self.reconcile_address(
+            auth,
+            owner,
+            generation,
+            application_id,
+            Platform::Ios,
+            delivery,
+        )
+        .await
+    }
+
+    /// Сверяет FCM по тому же журналу, что APNs, сохраняя исходный текст адреса.
+    pub async fn reconcile_fcm(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        application_id: &str,
+        delivery: FcmDelivery,
+    ) -> Result<PushRegistrationStatus, PushRegistrationError> {
+        let delivery = match delivery {
+            FcmDelivery::Denied => Delivery::Denied,
+            FcmDelivery::Unavailable => Delivery::Unavailable,
+            FcmDelivery::Allowed(token) => Delivery::Allowed(PushAddress {
+                transport: "fcm",
+                token: token.0,
+            }),
+        };
+        self.reconcile_address(
+            auth,
+            owner,
+            generation,
+            application_id,
+            Platform::Android,
+            delivery,
+        )
+        .await
+    }
+
+    /// Сверяет разрешение, настройки сервера и точный вход под блокировкой аккаунта.
+    async fn reconcile_address(
+        &self,
+        auth: &Auth,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        application_id: &str,
+        platform: Platform,
+        delivery: Delivery,
+    ) -> Result<PushRegistrationStatus, PushRegistrationError> {
         if application_id.is_empty()
             || application_id.len() > 255
-            || !application_id
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+            || !application_id.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric()
+                    || matches!(byte, b'.' | b'-')
+                    || matches!(platform, Platform::Android) && byte == b'_'
+            })
         {
             return Err(PushRegistrationError::InvalidInput);
         }
         let lock = self.lock_for(&owner.account_id);
         let _guard = lock.lock().await;
         self.check_open()?;
-        if matches!(delivery, ApnsDelivery::Denied) {
-            self.update_journal(auth, owner, generation, |journal| {
-                journal.retire(Some(application_id))
-            })?;
-            self.retry_deletes(auth, owner, generation).await?;
-            return Ok(PushRegistrationStatus::PermissionDenied);
-        }
+        let address = match delivery {
+            Delivery::Denied => {
+                self.update_journal(auth, owner, generation, |journal| {
+                    journal.retire(Some(application_id))
+                })?;
+                self.retry_deletes(auth, owner, generation).await?;
+                return Ok(PushRegistrationStatus::PermissionDenied);
+            }
+            Delivery::Unavailable => {
+                auth.with_confirmed_generation(owner, generation, || ())?;
+                self.retry_local_displacements(auth, Some(&owner.account_id));
+                self.retry_deletes(auth, owner, generation).await?;
+                return Ok(PushRegistrationStatus::ProviderUnavailable);
+            }
+            Delivery::Allowed(address) => address,
+        };
         auth.with_confirmed_generation(owner, generation, || ())?;
-        let supported = self.http.enabled(owner).await;
+        let supported = self.http.support(owner, platform).await;
         auth.with_confirmed_generation(owner, generation, || ())?;
-        if !supported? {
+        let support = supported?;
+        if matches!(support, http::Support::Disabled) {
             self.update_journal(auth, owner, generation, |journal| {
                 journal.retire(Some(application_id))
             })?;
@@ -334,6 +451,18 @@ impl PushRegistration {
             return Ok(PushRegistrationStatus::ServerDisabled);
         }
 
+        if let http::Support::Fcm(installation) = support {
+            let access = auth
+                .access_token_for_generation(owner, Service::Messenger, generation)
+                .await?;
+            let verified = self.http.verify_fcm_owner(owner, &access).await;
+            self.check_open()?;
+            auth.with_confirmed_generation(owner, generation, || ())?;
+            verified?;
+            self.update_journal(auth, owner, generation, |journal| {
+                journal.adopt_fcm_installation(application_id, installation)
+            })?;
+        }
         self.retry_deletes(auth, owner, generation).await?;
         let access = auth
             .access_token_for_generation(owner, Service::Messenger, generation)
@@ -341,7 +470,10 @@ impl PushRegistration {
         let registration = self.update_journal(auth, owner, generation, |journal| {
             journal.registration(application_id)
         })?;
-        let result = self.http.put(owner, &access, &registration, delivery).await;
+        let result = self
+            .http
+            .put(owner, &access, &registration, platform, address)
+            .await;
         self.check_open()?;
         auth.with_confirmed_generation(owner, generation, || ())?;
         result?;

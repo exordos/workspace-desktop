@@ -1,0 +1,10 @@
+<resources>
+    <string name="workspace_notification_title">Notifications</string>
+    <string name="workspace_notification_channel">Workspace messages</string>
+    <string name="workspace_notification_allowed">Android permission granted.</string>
+    <string name="workspace_notification_not_allowed">Android permission is needed.</string>
+    <string name="workspace_notification_transport_unavailable">Push delivery is unavailable in this build.</string>
+    <string name="workspace_notification_request">Allow notifications</string>
+    <string name="workspace_notification_open_settings">Android notification settings</string>
+    <string name="workspace_notification_settings_unavailable">Couldn’t open notification settings.</string>
+</resources>

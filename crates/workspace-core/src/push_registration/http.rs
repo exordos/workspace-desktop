@@ -1,4 +1,4 @@
-//! Выполняет публичную проверку поддержки APNs и авторизованные PUT и DELETE регистрации.
+//! Проверяет поддержку транспорта и выполняет авторизованные операции регистрации.
 
 use reqwest::{Certificate, Client, Method, RequestBuilder, StatusCode, header::ACCEPT};
 use serde::{Deserialize, Serialize};
@@ -9,24 +9,40 @@ use crate::{
     workspace_direct::{WorkspaceRoute, https_origin},
 };
 
-use super::{ApnsDelivery, ApnsEnvironment, PushRegistrationError, journal::Registration};
+use super::{Platform, PushAddress, PushRegistrationError, journal::Registration};
 
 /// Клиент Workspace для регистрации мобильной доставки.
 pub(super) struct PushHttp(Client); // HTTPS с системной проверкой сервера, без редиректов.
 
-/// Часть публичных настроек, объявляющая поддержку APNs.
+/// Публичные настройки мобильной доставки Workspace.
 #[derive(Deserialize)]
 struct Settings {
     #[serde(default)]
     apns_push_notifications_enabled: bool, // Старый сервер не возвращает поле.
+    #[serde(default)]
+    push_notifications_enabled: bool, // Флаг FCM из договора Android.
+    organization_uuid: Option<serde_json::Value>, // UUID установки для проверки области FCM.
+}
+
+/// Настройка, подтверждённая для выбранной платформы.
+pub(super) enum Support {
+    Disabled,  // Сервер не включает доставку для этого транспорта.
+    Apns,      // Сервер включает доставку APNs.
+    Fcm(Uuid), // Сервер включает FCM и подтвердил UUID установки.
+}
+
+/// Минимальное представление пользователя из проверки /me.
+#[derive(Deserialize)]
+struct OwnUser {
+    uuid: Uuid, // UUID пользователя токена сессии Messenger.
 }
 
 /// Тело регистрации из серверного контракта Workspace.
 #[derive(Serialize)]
 struct WireDevice<'a> {
-    transport: &'static str,        // apns или apns_sandbox.
-    platform: &'static str,         // ios для обоих окружений.
-    registration_token: &'a str,    // Байты APNs в lowercase hex.
+    transport: &'static str,        // Имя APNs или FCM.
+    platform: &'static str,         // iOS или Android.
+    registration_token: &'a str,    // Hex APNs или исходный текст FCM.
     encryption: WireEncryption<'a>, // Публичные данные для шифрования превью.
 }
 
@@ -59,12 +75,16 @@ impl PushHttp {
     }
 
     /// Читает настройку без токена доступа.
-    pub(super) async fn enabled(
+    pub(super) async fn support(
         &self,
         owner: &OwnerContext,
-    ) -> Result<bool, PushRegistrationError> {
+        platform: Platform,
+    ) -> Result<Support, PushRegistrationError> {
         let mut url = https_origin(&owner.server).ok_or(PushRegistrationError::InvalidInput)?;
-        url.set_path("/api/workspace/v1/messenger/server_settings");
+        url.set_path(match platform {
+            Platform::Ios => "/api/workspace/v1/messenger/server_settings",
+            Platform::Android => "/api/workspace/v1/messenger/server_settings/",
+        });
         let response = self
             .0
             .get(url)
@@ -76,7 +96,55 @@ impl PushHttp {
             return Err(status_error(response.status()));
         }
         let settings: Settings = response.json().await.map_err(network_error)?;
-        Ok(settings.apns_push_notifications_enabled)
+        match platform {
+            Platform::Ios if settings.apns_push_notifications_enabled => Ok(Support::Apns),
+            Platform::Android if settings.push_notifications_enabled => {
+                let Some(installation) = settings
+                    .organization_uuid
+                    .as_ref()
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+                    .filter(|value| !value.is_nil())
+                else {
+                    return Ok(Support::Disabled);
+                };
+                if owner.organization_id != owner.server
+                    && Uuid::parse_str(&owner.organization_id).ok() != Some(installation)
+                {
+                    return Err(PushRegistrationError::Rejected);
+                }
+                Ok(Support::Fcm(installation))
+            }
+            _ => Ok(Support::Disabled),
+        }
+    }
+
+    /// Подтверждает пользователя токена Messenger до регистрации FCM.
+    pub(super) async fn verify_fcm_owner(
+        &self,
+        owner: &OwnerContext,
+        access: &str,
+    ) -> Result<(), PushRegistrationError> {
+        let expected =
+            Uuid::parse_str(&owner.user_id).map_err(|_| PushRegistrationError::InvalidInput)?;
+        let mut url = https_origin(&owner.server).ok_or(PushRegistrationError::InvalidInput)?;
+        url.set_path("/api/workspace/v1/messenger/me/");
+        let response = self
+            .0
+            .get(url)
+            .header(ACCEPT, "application/json")
+            .bearer_auth(access)
+            .send()
+            .await
+            .map_err(network_error)?;
+        if response.status() != StatusCode::OK {
+            return Err(status_error(response.status()));
+        }
+        let current: OwnUser = response.json().await.map_err(network_error)?;
+        if current.uuid != expected {
+            return Err(PushRegistrationError::Rejected);
+        }
+        Ok(())
     }
 
     /// Отправляет адрес и открытый ключ. Подтверждает UUID и точного владельца ответа.
@@ -85,25 +153,22 @@ impl PushHttp {
         owner: &OwnerContext,
         access: &str,
         registration: &Registration,
-        delivery: ApnsDelivery,
+        platform: Platform,
+        address: PushAddress,
     ) -> Result<(), PushRegistrationError> {
-        let ApnsDelivery::Allowed { environment, token } = delivery else {
-            return Err(PushRegistrationError::InvalidInput);
-        };
         let project_id =
             Uuid::parse_str(&owner.project_id).map_err(|_| PushRegistrationError::InvalidInput)?;
         let user_uuid =
             Uuid::parse_str(&owner.user_id).map_err(|_| PushRegistrationError::InvalidInput)?;
-        let token = token.hex();
         let response = self
             .request(Method::PUT, owner, access, registration.id)?
             .json(&WireDevice {
-                transport: match environment {
-                    ApnsEnvironment::Sandbox => "apns_sandbox",
-                    ApnsEnvironment::Production => "apns",
+                transport: address.transport,
+                platform: match platform {
+                    Platform::Ios => "ios",
+                    Platform::Android => "android",
                 },
-                platform: "ios",
-                registration_token: &token,
+                registration_token: &address.token,
                 encryption: WireEncryption {
                     kind: "HPKE",
                     algorithm: "HPKE-v1-BASE-X25519-HKDF-SHA256-AES-256-GCM",

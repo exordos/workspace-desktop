@@ -5,7 +5,11 @@ use workspace_core::{
     storage::HistoryScope,
 };
 
-use crate::{profile::WorkspaceProfile, sections::SectionReadError, session::OwnerContext};
+use crate::{
+    profile::WorkspaceProfile,
+    sections::{SectionReadError, parse_resource},
+    session::OwnerContext,
+};
 
 /// Точная тема, которую можно открыть через штатное действие истории.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
@@ -16,6 +20,50 @@ pub struct WorkspaceTopicLink {
 
 #[uniffi::export(async_runtime = "tokio")]
 impl WorkspaceProfile {
+    /// Даёт уведомлению стабильный UUID подтверждённого входа для холодного запуска.
+    pub fn capture_android_notification_login(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<String, SectionReadError> {
+        Ok(self
+            .services()?
+            .auth
+            .confirmed_login_instance(&owner.into(), SessionGeneration(generation))?
+            .to_string())
+    }
+
+    /// Разрешает переход только из исходного входа и заново подтверждает доступ к теме.
+    pub async fn resolve_android_notification_topic(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        login_instance_id: String,
+        address: String,
+    ) -> Result<Option<WorkspaceTopicLink>, SectionReadError> {
+        let Ok(login_instance) = parse_resource(&login_instance_id) else {
+            return Ok(None);
+        };
+        let current = self.services()?;
+        let context = owner.clone().into();
+        let session = SessionGeneration(generation);
+        if current.auth.confirmed_login_instance(&context, session)? != login_instance {
+            return Ok(None);
+        }
+        let target = self
+            .resolve_workspace_topic_link(owner, generation, address)
+            .await?;
+        if self
+            .services()?
+            .auth
+            .confirmed_login_instance(&context, session)?
+            != login_instance
+        {
+            return Ok(None);
+        }
+        Ok(target)
+    }
+
     /// Принимает ссылку `ew://` на конкретную тему доступного входа и проверяет её на сервере.
     pub async fn resolve_workspace_topic_link(
         &self,

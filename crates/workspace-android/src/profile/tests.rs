@@ -68,6 +68,7 @@ const FILE_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e7304336
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
+mod push_lifecycle;
 mod rich_mail;
 
 /// Подменяет системное хранилище для проверки Android-адаптера без Keystore на Windows.
@@ -293,7 +294,8 @@ type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 /// Управляет состоянием двух записей локального сервера между подтверждениями.
 #[derive(Default)]
 struct FixtureReviewState {
-    rich: rich_mail::Fixture, // Редакция HTML и тип оригинала.
+    push: Option<push_lifecycle::Fixture>, // Локальный договор доставки по отдельному сценарию.
+    rich: rich_mail::Fixture,              // Редакция HTML и тип оригинала.
 
     topic_done: AtomicBool, // Фактический признак завершённости тестовой темы.
     avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
@@ -506,6 +508,13 @@ fn fixture_response(
     media_draft: &Mutex<Option<Value>>,
     review: &FixtureReviewState,
 ) -> (&'static str, Value) {
+    if let Some(response) = review
+        .push
+        .as_ref()
+        .and_then(|push| push.respond(method, path, user, &payload))
+    {
+        return response;
+    }
     let label = match user {
         A => "Alice",
         B => "Bob",
