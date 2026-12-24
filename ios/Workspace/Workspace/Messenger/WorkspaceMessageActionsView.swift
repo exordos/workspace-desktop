@@ -8,6 +8,9 @@ struct WorkspaceMessageReactionChips: View {
     let loadNames: (String, @MainActor (String, String) -> Void) async -> Void
     @State private var names: [String: String] = [:]
     @State private var selectedReaction: String?
+    private static let tapTarget: CGFloat = 44
+    private static let topInset: CGFloat = 4
+    private static let bottomInset = WorkspaceMetrics.Chat.rowPadding
 
     /// Возвращает участников только для полного списка с подтверждёнными именами.
     private func participants(_ reaction: WorkspaceMessageReaction) -> [String]? {
@@ -91,13 +94,16 @@ struct WorkspaceMessageReactionChips: View {
         .font(.caption)
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
+        .frame(minHeight: Self.tapTarget - Self.topInset - Self.bottomInset)
         .foregroundStyle(WorkspaceColors.primaryText)
         .background(
             reaction.isOwn ? WorkspaceColors.Chat.accent : WorkspaceColors.Chat.reactionFill,
             in: Capsule()
         )
-        // Высота ряда совпадает с капсулой, чтобы следующий пузырь сохранял обычный отступ.
-        .frame(minWidth: 44, alignment: .top)
+        // Прозрачные отступы входят в область нажатия между сообщениями.
+        .padding(.top, Self.topInset)
+        .padding(.bottom, Self.bottomInset)
+        .frame(minWidth: Self.tapTarget)
         .contentShape(Rectangle())
 
         if let request = actions.toggle(reaction.emoji) {
