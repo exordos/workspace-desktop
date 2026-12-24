@@ -395,6 +395,16 @@ impl ChatConversation {
         &self,
         id: &str,
     ) -> Result<(MessageTarget, HistoryMessage), SectionWriteError> {
+        self.scoped_action_target(id, HistoryMessage::read_eligible)
+            .await
+    }
+
+    /// Находит подтверждённое размещение требуемого формата под тем же доступом к окну.
+    pub(super) async fn scoped_action_target(
+        &self,
+        id: &str,
+        accepts: fn(&HistoryMessage) -> bool,
+    ) -> Result<(MessageTarget, HistoryMessage), SectionWriteError> {
         let message_id = parse_resource(id)?;
         let services = self.services()?;
         let state = self.state.lock().await;
@@ -407,7 +417,7 @@ impl ChatConversation {
                 window
                     .messages
                     .into_iter()
-                    .find(|row| row.id == message_id && row.read_eligible())
+                    .find(|row| row.id == message_id && accepts(row))
             })
             .ok_or(SectionWriteError::NotFound)?;
         self.services()?;

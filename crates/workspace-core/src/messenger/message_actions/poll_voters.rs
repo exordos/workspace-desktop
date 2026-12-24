@@ -12,6 +12,7 @@ use crate::{
     context::{OwnerContext, SessionGeneration},
     messenger::MessengerSource,
     runtime::SourceError,
+    storage::PollPlacementFence,
     sync::{Sync, SyncError},
 };
 
@@ -37,6 +38,20 @@ pub struct PollVotersQuery {
 pub struct PollVotersPage {
     pub voter_ids: Vec<Uuid>,           // UUID участников в порядке ответа.
     pub next_page_marker: Option<Uuid>, // Исключающий курсор, если сервер видит продолжение.
+}
+
+/// Имя участника, сверенное со справочником текущего аккаунта.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PollVoter {
+    pub id: Uuid,             // UUID участника из разрешённой страницы.
+    pub name: Option<String>, // Доступное имя из справочника, если оно раскрыто.
+}
+
+/// Страница с разрешёнными реквизитами участников.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NamedPollVotersPage {
+    pub voters: Vec<PollVoter>,         // Участники в серверном порядке.
+    pub next_page_marker: Option<Uuid>, // Исключающий курсор продолжения.
 }
 
 /// Доступный вариант и серверное превью его голосовавших.
@@ -175,6 +190,50 @@ impl MessengerSource {
         target: MessageTarget,
         query: PollVotersQuery,
     ) -> Result<PollVotersPage, PollVotersError> {
+        self.confirmed_poll_voters(sync, owner, generation, target, query)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    /// Загружает имена только для участников страницы с действующим допуском Core.
+    pub async fn poll_voters_with_names(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        query: PollVotersQuery,
+    ) -> Result<NamedPollVotersPage, PollVotersError> {
+        let (page, placement) = self
+            .confirmed_poll_voters(sync, owner, generation, target, query)
+            .await?;
+        let mut voters = Vec::with_capacity(page.voter_ids.len());
+        for id in page.voter_ids {
+            check_placement(sync, owner, generation, target, query.option, &placement)?;
+            let name = self
+                .reference_user_profile(sync, owner, generation, id)
+                .await
+                .ok()
+                .flatten()
+                .map(|profile| profile.display_name);
+            voters.push(PollVoter { id, name });
+        }
+        check_placement(sync, owner, generation, target, query.option, &placement)?;
+        Ok(NamedPollVotersPage {
+            voters,
+            next_page_marker: page.next_page_marker,
+        })
+    }
+
+    /// Возвращает страницу вместе с исходным допуском для следующих шагов чтения.
+    async fn confirmed_poll_voters(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        query: PollVotersQuery,
+    ) -> Result<(PollVotersPage, (i64, PollPlacementFence)), PollVotersError> {
         if !target.is_valid()
             || query.option.question_id.is_nil()
             || query.option.option_id.is_nil()
@@ -185,31 +244,52 @@ impl MessengerSource {
         }
 
         let auth = sync.auth();
-        let check_placement = || {
-            auth.with_active_generation(owner, generation, || {
-                let storage = sync.storage();
-                let revision = storage.media_access_revision(owner, target.scope)?;
-                let placement = storage.prepare_poll_voters(owner, target, query.option)?;
-                Ok::<_, SyncError>(placement.map(|placement| (revision, placement)))
-            })?
-            .map_err(PollVotersError::from)
-        };
-        let placement = check_placement()?.ok_or(PollVotersError::Unavailable)?;
+        let placement = poll_placement(sync, owner, generation, target, query.option)?
+            .ok_or(PollVotersError::Unavailable)?;
         let token = auth
             .access_token_for_generation(owner, Service::Messenger, generation)
             .await?;
-        if check_placement()?.as_ref() != Some(&placement) {
-            return Err(PollVotersError::Unavailable);
-        }
+        check_placement(sync, owner, generation, target, query.option, &placement)?;
         let result = self
             .rest
             .poll_voters(auth, owner, generation, &token, target, query)
             .await;
-        if check_placement()? != Some(placement) {
-            return Err(PollVotersError::Unavailable);
-        }
-        result
+        check_placement(sync, owner, generation, target, query.option, &placement)?;
+        Ok((result?, placement))
     }
+}
+
+/// Читает версию доступности и точное разрешённое размещение опроса.
+fn poll_placement(
+    sync: &Sync,
+    owner: &OwnerContext,
+    generation: SessionGeneration,
+    target: MessageTarget,
+    option: PollOption,
+) -> Result<Option<(i64, PollPlacementFence)>, PollVotersError> {
+    sync.auth()
+        .with_active_generation(owner, generation, || {
+            let storage = sync.storage();
+            let revision = storage.media_access_revision(owner, target.scope)?;
+            let placement = storage.prepare_poll_voters(owner, target, option)?;
+            Ok::<_, SyncError>(placement.map(|placement| (revision, placement)))
+        })?
+        .map_err(PollVotersError::from)
+}
+
+/// Отклоняет имена после смены входа, доступа или публикации опроса.
+fn check_placement(
+    sync: &Sync,
+    owner: &OwnerContext,
+    generation: SessionGeneration,
+    target: MessageTarget,
+    option: PollOption,
+    expected: &(i64, PollPlacementFence),
+) -> Result<(), PollVotersError> {
+    if poll_placement(sync, owner, generation, target, option)?.as_ref() != Some(expected) {
+        return Err(PollVotersError::Unavailable);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

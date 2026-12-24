@@ -1,0 +1,36 @@
+<resources>
+    <string name="chat_unread_go_to">Go to first unread message</string>
+    <string name="chat_unread_empty">No unread messages.</string>
+    <string name="chat_unread_unavailable">The first unread message cannot be displayed.</string>
+    <string name="chat_unread_divider">Unread messages</string>
+    <string name="chat_history_later">Newer messages</string>
+    <string name="chat_format_bold">Bold</string>
+    <string name="chat_format_italic">Italic</string>
+    <string name="chat_format_strike">Strikethrough</string>
+    <string name="chat_format_code">Inline code</string>
+    <string name="chat_format_failed">Couldn’t format this selection.</string>
+    <string name="chat_composer_actions">More message types</string>
+    <string name="chat_stickers">Stickers</string>
+    <string name="chat_sticker">Sticker</string>
+    <string name="chat_sticker_search">Find stickers</string>
+    <string name="chat_sticker_favorites">Favorites</string>
+    <string name="chat_sticker_gifs">GIFs</string>
+    <string name="chat_sticker_favorite">Add to favorites</string>
+    <string name="chat_sticker_unfavorite">Remove from favorites</string>
+    <string name="chat_sticker_empty">No matching stickers.</string>
+    <string name="chat_sticker_more">Load more</string>
+    <string name="chat_sticker_queued">Sticker queued.</string>
+    <string name="chat_sticker_image_failed">Sticker image unavailable</string>
+    <string name="chat_poll_create">Create poll</string>
+    <string name="chat_poll_question">Question</string>
+    <string name="chat_poll_option">Option %d</string>
+    <string name="chat_poll_remove_option">Remove</string>
+    <string name="chat_poll_add_option">Add option</string>
+    <string name="chat_poll_sent">Poll sent.</string>
+    <string name="chat_poll_voters_open">Voters</string>
+    <string name="chat_poll_voter_name_unavailable">Name unavailable</string>
+    <string name="chat_poll_voters_loading">Loading voters…</string>
+    <string name="chat_poll_voters_failed">Couldn’t load voters.</string>
+    <string name="chat_poll_voters_partial">Voters loaded: %d</string>
+    <string name="chat_poll_voters_total">Total voters: %d</string>
+</resources>

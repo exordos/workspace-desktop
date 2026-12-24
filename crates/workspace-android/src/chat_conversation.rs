@@ -4,7 +4,10 @@ mod calls;
 mod media;
 mod message_actions;
 mod operations;
+mod polls;
 mod quotes;
+mod stickers;
+mod unread;
 
 pub use calls::{
     AndroidWorkspaceCallMedia, WorkspaceCallEntry, WorkspaceCallError, WorkspaceCallSession,
@@ -15,7 +18,14 @@ pub use message_actions::{
     ChatForwardEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
 };
 pub use operations::ChatTextDraft;
+pub use polls::{
+    ChatPoll, ChatPollChoice, ChatPollQuestion, ChatPollVoter, ChatPollVotersPage, ChatPreparedPoll,
+};
 pub use quotes::ChatQuoteEntry;
+pub use stickers::{
+    ChatStickerCategory, ChatStickerEntry, ChatStickerImage, ChatStickerPage, ChatStickerQuery,
+};
+pub use unread::ChatUnreadAnchor;
 
 use std::{
     collections::HashMap,
@@ -33,7 +43,7 @@ use workspace_core::{
     },
     runtime::SourceError,
     storage::{DeliveryStatus, DraftVersion, HistoryEdge, HistoryScope},
-    sync::{PrepareSendError, SyncError, SyncUpdate},
+    sync::{PrepareSendError, SyncChange, SyncError, SyncUpdate},
 };
 
 use crate::{
@@ -59,6 +69,9 @@ pub struct ChatMessageEntry {
     pub id: String,                                // Публичный UUID размещения.
     pub call_id: Option<String>,                   // UUID встречи подтверждённой сервером карточки.
     pub body: Option<String>, // Открытый Markdown. None для защищённого или иного формата.
+    pub sticker_id: Option<String>, // UUID отдельной карточки стикера из нативного Markdown.
+    pub poll: Option<ChatPoll>, // Доступная карточка обычного опроса.
+    pub native_formatting: bool, // Нативный источник разрешает проекцию Markdown.
     pub display_body: Option<String>, // Текст для показа без самостоятельных ссылок на цитаты.
     pub quotes: Vec<ChatQuoteEntry>, // Цитаты в порядке сообщения, без доступа к посторонней истории.
     pub forwards: Vec<ChatForwardEntry>, // Карточки пересылки, включая доступный обычный текст.
@@ -85,6 +98,10 @@ pub struct ChatMessageEntry {
 pub struct ChatConversationSnapshot {
     pub rows: Vec<ChatMessageEntry>, // Видимые строки по порядку, без дублей очереди и истории.
     pub has_older: bool,             // Сервер подтвердил доступность предыдущей страницы.
+    pub has_newer: bool,             // После открытой границы есть более новые сообщения.
+    pub stickers_available: bool,    // Нативная цель разрешает текущий маршрут стикеров.
+    pub formatting_available: bool,  // Точная цель поддерживает нативный Markdown редактора.
+    pub polls_available: bool,       // Открытая нативная тема допускает новый опрос.
     pub composer_available: bool,    // Согласовано отправлять обычный текст в текущем назначении.
     pub attachments_available: bool, // История и назначение подтвердили возможность прикрепить обычный файл.
     pub calls_available: bool, // Обычная нативная тема и идентичность устройства подтверждены.
@@ -201,6 +218,18 @@ impl ChatConversation {
                 _ = closed.changed() => return Ok(None),
                 update = reader.updates.recv() => match update {
                     Ok(update) if update.context != self.owner || update.generation != self.generation => continue,
+                    Ok(update) => {
+                        if let SyncChange::HistoryMessageCreated { scope, .. } = update.change
+                            && scope.stream_id == self.scope.stream_id
+                            && self.scope.topic_id.is_none_or(|topic| Some(topic) == scope.topic_id)
+                        {
+                            tokio::select! {
+                                biased;
+                                _ = closed.changed() => return Ok(None),
+                                _ = self.refresh_created_history() => {}
+                            }
+                        }
+                    }
                     Err(broadcast::error::RecvError::Closed) => return Ok(None),
                     _ => {}
                 },
@@ -312,6 +341,43 @@ impl ChatConversation {
             .ok_or(SectionReadError::StaleSession)
     }
 
+    /// После подтверждённого создания сверяет изменившийся край, не подменяя окно с явным маркером.
+    async fn refresh_created_history(&self) -> Result<(), SectionReadError> {
+        let services = self.services()?;
+        let mut state = self.state.lock().await;
+        let current = services.sync.refresh_history_window(
+            &self.owner,
+            self.generation,
+            self.scope,
+            state.window_id,
+        )?;
+        if current.is_some_and(|window| window.newer == HistoryEdge::Unchecked) {
+            self.refresh_newer_edge(&services, &mut state).await?;
+        }
+        Ok(())
+    }
+
+    /// Сверяет неизвестный край через общий запрос Core по последней сохранённой строке.
+    async fn refresh_newer_edge(
+        &self,
+        services: &ProfileServices,
+        state: &mut ConversationState,
+    ) -> Result<(), SectionReadError> {
+        let window = services
+            .source
+            .refresh_history_newer(
+                &services.sync,
+                &self.owner,
+                self.generation,
+                self.scope,
+                state.window_id,
+            )
+            .await?;
+        self.services()?;
+        state.window_id = window.id;
+        Ok(())
+    }
+
     /// Публикует изменения окна, даже если локальная догрузка не дала нового события Runtime.
     fn publish_change(&self) {
         self.changed
@@ -341,6 +407,10 @@ impl ChatConversation {
         } else {
             &hidden_sources
         };
+        let native_composer = state
+            .send_target
+            .as_ref()
+            .is_some_and(CurrentPlainSendTarget::supports_reply);
         let mut rows: Vec<_> = window
             .messages
             .iter()
@@ -360,6 +430,8 @@ impl ChatConversation {
                 let actions_available =
                     actions_ready && !deletion_pending && message.read_eligible();
                 let markdown = message.body.markdown();
+                let sticker_id = markdown
+                    .and_then(workspace_core::messenger::sticker_reference::standalone_sticker_id);
                 let (display_body, quotes) =
                     quotes::project_quotes(markdown, message.topic_id, sources);
                 let (display_body, forwards) = message_actions::project_forwards(display_body);
@@ -374,6 +446,9 @@ impl ChatConversation {
                         _ => None,
                     },
                     body: markdown.map(str::to_owned),
+                    sticker_id: sticker_id.map(|id| id.to_string()),
+                    poll: polls::project_poll(message, actions_ready && !deletion_pending),
+                    native_formatting: message.metadata.native_source == Some(true),
                     display_body,
                     quotes,
                     forwards,
@@ -404,6 +479,7 @@ impl ChatConversation {
                     can_forward: actions_available
                         && markdown.is_some_and(message_actions::can_forward),
                     can_edit: actions_available
+                        && sticker_id.is_none()
                         && is_text_only_edit_candidate(&self.owner, message),
                     can_delete: actions_available
                         && history_delete_target(&self.owner, self.scope, message).is_some(),
@@ -426,6 +502,13 @@ impl ChatConversation {
                         id: entry.snapshot.public_id.to_string(),
                         call_id: None,
                         body: markdown.map(str::to_owned),
+                        sticker_id: markdown
+                            .and_then(
+                                workspace_core::messenger::sticker_reference::standalone_sticker_id,
+                            )
+                            .map(|id| id.to_string()),
+                        poll: None,
+                        native_formatting: native_composer,
                         display_body,
                         quotes,
                         forwards,
@@ -459,6 +542,13 @@ impl ChatConversation {
         Ok(ChatConversationSnapshot {
             rows,
             has_older: matches!(window.older, HistoryEdge::More(_)),
+            has_newer: window.newer != HistoryEdge::End,
+            stickers_available: native_composer,
+            formatting_available: native_composer,
+            polls_available: state
+                .send_target
+                .as_ref()
+                .is_some_and(CurrentPlainSendTarget::poll_allowed),
             composer_available: state.send_target.is_some(),
             attachments_available: state.send_target.is_some() && self.media_access.is_some(),
             calls_available: services.call_device.is_some()

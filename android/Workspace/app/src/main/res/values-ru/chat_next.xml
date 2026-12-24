@@ -1,0 +1,36 @@
+<resources>
+    <string name="chat_unread_go_to">Перейти к первому непрочитанному сообщению</string>
+    <string name="chat_unread_empty">Нет непрочитанных сообщений.</string>
+    <string name="chat_unread_unavailable">Первое непрочитанное сообщение недоступно для показа.</string>
+    <string name="chat_unread_divider">Непрочитанные сообщения</string>
+    <string name="chat_history_later">Более новые сообщения</string>
+    <string name="chat_format_bold">Полужирный</string>
+    <string name="chat_format_italic">Курсив</string>
+    <string name="chat_format_strike">Зачёркнутый</string>
+    <string name="chat_format_code">Встроенный код</string>
+    <string name="chat_format_failed">Не удалось отформатировать выделенный текст.</string>
+    <string name="chat_composer_actions">Другие типы сообщений</string>
+    <string name="chat_stickers">Стикеры</string>
+    <string name="chat_sticker">Стикер</string>
+    <string name="chat_sticker_search">Поиск стикеров</string>
+    <string name="chat_sticker_favorites">Избранное</string>
+    <string name="chat_sticker_gifs">GIF</string>
+    <string name="chat_sticker_favorite">Добавить в избранное</string>
+    <string name="chat_sticker_unfavorite">Удалить из избранного</string>
+    <string name="chat_sticker_empty">Стикеры не найдены.</string>
+    <string name="chat_sticker_more">Показать ещё</string>
+    <string name="chat_sticker_queued">Стикер добавлен в очередь.</string>
+    <string name="chat_sticker_image_failed">Изображение стикера недоступно</string>
+    <string name="chat_poll_create">Создать опрос</string>
+    <string name="chat_poll_question">Вопрос</string>
+    <string name="chat_poll_option">Вариант %d</string>
+    <string name="chat_poll_remove_option">Удалить</string>
+    <string name="chat_poll_add_option">Добавить вариант</string>
+    <string name="chat_poll_sent">Опрос отправлен.</string>
+    <string name="chat_poll_voters_open">Голосовавшие</string>
+    <string name="chat_poll_voter_name_unavailable">Имя недоступно</string>
+    <string name="chat_poll_voters_loading">Загружаем голоса…</string>
+    <string name="chat_poll_voters_failed">Не удалось загрузить голоса.</string>
+    <string name="chat_poll_voters_partial">Загружено голосов: %d</string>
+    <string name="chat_poll_voters_total">Всего голосов: %d</string>
+</resources>

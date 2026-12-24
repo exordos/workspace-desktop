@@ -6,8 +6,8 @@ mod stars;
 mod votes;
 
 pub use poll_voters::{
-    PollOption, PollOptionVoters, PollVotersError, PollVotersPage, PollVotersQuery,
-    poll_option_voters,
+    NamedPollVotersPage, PollOption, PollOptionVoters, PollVoter, PollVotersError, PollVotersPage,
+    PollVotersQuery, poll_option_voters,
 };
 pub use stars::StarError;
 pub(in crate::messenger) use stars::{StarRequests, run_star_checks};

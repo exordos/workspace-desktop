@@ -15,6 +15,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -115,12 +116,20 @@ private fun ChatConversationContent(
     var attempt by remember { mutableIntStateOf(0) }
     var handle by remember { mutableStateOf<ChatConversation?>(null) }
     var snapshot by remember { mutableStateOf<ChatConversationSnapshot?>(null) }
+    var snapshotSerial by remember { mutableLongStateOf(0L) }
     var problem by remember { mutableStateOf<SectionProblem?>(null) }
     var leaving by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
     var confirmAttachmentLeave by remember { mutableStateOf(false) }
     var visibleMessages by remember { mutableStateOf(emptySet<String>()) }
     var pagingBusy by remember { mutableStateOf(false) }
+    var unreadJump by remember(handle) { mutableStateOf<Pair<String, Long>?>(null) }
+    var unreadBoundary by remember(handle) { mutableStateOf<String?>(null) }
+    var unreadNotice by remember(handle) { mutableStateOf<Int?>(null) }
+    var extraNotice by remember(handle) { mutableStateOf<Int?>(null) }
+    var stickersOpen by rememberSaveable(editors.presentationKey, streamId, topicId) { mutableStateOf(false) }
+    var pollOpen by rememberSaveable(editors.presentationKey, streamId, topicId) { mutableStateOf(false) }
+    var pollVoters by remember(handle) { mutableStateOf<ChatPollOptionTarget?>(null) }
     var commandProblem by remember { mutableStateOf<Int?>(null) }
     var composingAction by remember { mutableStateOf<Pair<ChatMessageAction, ChatMessageEntry>?>(null) }
     var actionText by remember { mutableStateOf("") }
@@ -133,6 +142,8 @@ private fun ChatConversationContent(
     val historyViewState = rememberSaveableStateHolder()
     var forwardPicker by remember(handle) { mutableStateOf<String?>(null) }
     val forward = remember(editors, streamId, topicId) { editors.chatForward(streamId, topicId) }
+    val pollSubmission = remember(editors, streamId, topicId) { editors.chatPoll(streamId, topicId) }
+    val stickerSubmission = remember(editors, streamId, topicId) { editors.chatStickerSubmission(streamId, topicId) }
     val scope = rememberCoroutineScope()
     val resolver = LocalContext.current.contentResolver
     val files = remember(handle) { ChatComposerFiles(scope) }
@@ -212,6 +223,7 @@ private fun ChatConversationContent(
                         val next = opening.value.next() ?: break
                         ensureActive()
                         snapshot = next
+                        snapshotSerial++
                     }
                     ensureActive()
                     snapshot = null
@@ -283,13 +295,13 @@ private fun ChatConversationContent(
         }
     }
 
-    fun loadOlder(current: ChatConversation) {
+    fun changeHistory(action: suspend () -> Unit) {
         if (pagingBusy) return
         pagingBusy = true
         commandProblem = null
         scope.launch {
             try {
-                val result = readWorkspaceSection { current.loadOlder() }
+                val result = readWorkspaceSection(action)
                 if (result is SectionRead.Failed) {
                     if (result.problem == SectionProblem.Unavailable) commandProblem = R.string.chat_history_failed
                     else problem = result.problem
@@ -297,6 +309,34 @@ private fun ChatConversationContent(
             } finally {
                 pagingBusy = false
             }
+        }
+    }
+
+    fun openFirstUnread(current: ChatConversation) {
+        if (pagingBusy || unreadJump != null || !editors.active || handle !== current) return
+        val nextSnapshot = snapshotSerial + 1
+        unreadNotice = null
+        changeHistory {
+            val anchor = current.focusFirstUnread()
+            currentCoroutineContext().ensureActive()
+            if (!editors.active || handle !== current) return@changeHistory
+            when {
+                anchor == null -> unreadNotice = R.string.chat_unread_empty
+                !anchor.inWindow -> unreadNotice = R.string.chat_unread_unavailable
+                else -> {
+                    unreadBoundary = anchor.messageId
+                    unreadJump = anchor.messageId to nextSnapshot
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(unreadJump) {
+        val requested = unreadJump ?: return@LaunchedEffect
+        delay(3_000)
+        if (unreadJump == requested) {
+            unreadJump = null
+            unreadNotice = R.string.chat_unread_unavailable
         }
     }
 
@@ -329,8 +369,10 @@ private fun ChatConversationContent(
             it.id in visibleMessages && it.read == false && it.delivery == CoreDelivery.CONFIRMED
         }.map { it.id }
     }
-    LaunchedEffect(current, resumed, peerDetails, showCalls, eligible) {
-        if (current != null && resumed && !peerDetails && !showCalls && eligible.isNotEmpty()) {
+    val historyExposed = resumed && !peerDetails && !showCalls && filePreview == null &&
+        !stickersOpen && !pollOpen && pollVoters == null
+    LaunchedEffect(current, historyExposed, pagingBusy, unreadJump, eligible) {
+        if (current != null && historyExposed && !pagingBusy && unreadJump == null && eligible.isNotEmpty()) {
             try {
                 current.markVisibleMessages(eligible)
             } catch (_: SectionWriteException) {
@@ -413,6 +455,9 @@ private fun ChatConversationContent(
             forwards = row.forwards.map { ChatForwardUi(it.author, it.source, it.body) },
             starred = row.starred == true,
             callId = row.callId,
+            stickerId = row.stickerId,
+            poll = row.poll,
+            renderFormatting = row.nativeFormatting && row.displayBody != null,
             timeLabel = row.sentAt?.let {
                 try {
                     formatter.format(Instant.parse(it))
@@ -431,6 +476,8 @@ private fun ChatConversationContent(
         )
     }
     val context = composingAction
+    val stickerLoader = remember(current) { current?.let { it::loadChatSticker } }
+    val extrasAllowed = context == null && current != null && !draft.sending && !draft.uncertain && !acting && !leaving
     val actionFlags = data?.rows.orEmpty().associate { row ->
         row.id to buildSet {
             if (row.canReply) add(ChatMessageAction.Reply)
@@ -537,6 +584,8 @@ private fun ChatConversationContent(
                         !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
                 composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
                 topicColor = topicColor,
+                formattingAvailable = current != null && data?.formattingAvailable == true && !draft.sending && !draft.uncertain &&
+                    !acting && !leaving && !actionUncertain,
             ),
             onBack = { leave() },
             onDraftChanged = {
@@ -560,11 +609,42 @@ private fun ChatConversationContent(
             callStatuses = if (canOpenCalls) callChecks.statuses else emptyMap(),
             onCallRetry = if (canOpenCalls) callChecks::retry else null,
             onRetry = { attempt++ },
-            onLoadEarlier = current?.takeIf { data?.hasOlder == true && !pagingBusy }?.let { { loadOlder(it) } },
+            onLoadEarlier = current?.takeIf { data?.hasOlder == true }
+                ?.let { { changeHistory(it::loadOlder) } },
+            onLoadLater = current?.takeIf { data?.hasNewer == true }
+                ?.let { { changeHistory(it::loadNewer) } },
+            onFindUnread = current?.takeIf { data != null }
+                ?.let { { openFirstUnread(it) } },
+            historyActionBusy = pagingBusy || unreadJump != null,
+            unreadBoundary = unreadBoundary,
+            jumpToUnread = unreadJump?.takeIf { snapshotSerial >= it.second }?.first,
+            onUnreadPositioned = { id, visible ->
+                if (unreadJump?.first == id) {
+                    visibleMessages = visible
+                    unreadJump = null
+                }
+            },
+            loadSticker = stickerLoader,
+            onAddSticker = if (extrasAllowed && data?.stickersAvailable == true) ({ stickersOpen = true }) else null,
+            onAddPoll = if (extrasAllowed && data?.pollsAvailable == true) ({ pollOpen = true }) else null,
+            onPollVote = if (current == null || acting) null else { target ->
+                if (editors.active && handle === current && data?.rows.orEmpty().any { row ->
+                        val poll = row.poll
+                        row.id == target.messageId && poll?.canVote == true && poll.questions.any { question ->
+                            question.id == target.questionId && question.options.any { it.id == target.optionId && it.selected == target.selected }
+                        }
+                    }
+                ) {
+                    runAction { current.voteInChatPoll(target.messageId, target.questionId, target.optionId, !target.selected) }
+                }
+            },
+            onPollVoters = if (current == null) null else ({ target: ChatPollOptionTarget -> pollVoters = target }),
             commandProblem = (commandProblem ?: draft.sendProblem ?: forward.failure)?.let { stringResource(it) },
             commandNotice = when {
                 forward.pending -> stringResource(R.string.chat_forward_queueing)
                 forward.queued -> stringResource(R.string.chat_forward_queued)
+                extraNotice != null -> extraNotice?.let { stringResource(it) }
+                unreadNotice != null -> unreadNotice?.let { stringResource(it) }
                 else -> null
             },
             onVisibleMessages = { visibleMessages = it },
@@ -632,6 +712,61 @@ private fun ChatConversationContent(
                 onClose = { filePreview = null },
             )
         }
+    }
+    val stickersAllowed = data?.stickersAvailable == true
+    val pollsAllowed = data?.pollsAvailable == true
+    LaunchedEffect(stickersAllowed, pollsAllowed, data != null) {
+        if (data != null && !stickersAllowed) stickersOpen = false
+        if (data != null && !pollsAllowed) pollOpen = false
+    }
+    LaunchedEffect(pollSubmission.completed) {
+        if (pollSubmission.completed) {
+            pollOpen = false
+            extraNotice = R.string.chat_poll_sent
+            pollSubmission.consumeCompletion()
+        }
+    }
+    if (stickersOpen && current != null && stickerLoader != null && stickersAllowed) {
+        ChatStickerPicker(
+            list = current::listChatStickers,
+            load = stickerLoader,
+            favorite = current::setChatStickerFavorite,
+            send = { current.sendChatSticker(it) },
+            onSent = {
+                stickersOpen = false
+                extraNotice = R.string.chat_sticker_queued
+            },
+            onDismiss = { stickersOpen = false },
+            submission = stickerSubmission,
+            submissionScope = editors.scope,
+        )
+    }
+    if (pollOpen && current != null && pollsAllowed) {
+        ChatPollComposer(
+            state = pollSubmission,
+            onSubmit = {
+                if (editors.active && handle === current) {
+                    pollSubmission.submit(editors.scope, current::prepareChatPoll) { current.sendChatPoll(it) }
+                }
+            },
+            onDismiss = { pollOpen = false },
+        )
+    }
+    val voterTarget = pollVoters
+    val votersAllowed = voterTarget != null && data?.rows.orEmpty().any { row ->
+        row.id == voterTarget.messageId && row.poll?.questions.orEmpty().any { question ->
+            question.id == voterTarget.questionId && question.options.any { it.id == voterTarget.optionId && it.canInspectVoters }
+        }
+    }
+    LaunchedEffect(votersAllowed) { if (!votersAllowed) pollVoters = null }
+    if (current != null && voterTarget != null && votersAllowed) {
+        ChatPollVotersDialog(
+            target = voterTarget,
+            load = { marker ->
+                current.loadChatPollVoters(voterTarget.messageId, voterTarget.questionId, voterTarget.optionId, marker)
+            },
+            onDismiss = { pollVoters = null },
+        )
     }
     val forwarding = forwardPicker
     if (forwarding != null && current != null && ChatMessageAction.Forward in actionFlags[forwarding].orEmpty()) {

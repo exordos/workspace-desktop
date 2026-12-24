@@ -6,6 +6,7 @@ mod calendar_write;
 mod chat_catalog;
 mod chat_conversation;
 mod chat_creation;
+mod chat_formatting;
 mod incoming_links;
 mod login;
 mod mail;
@@ -38,11 +39,17 @@ pub use chat_catalog::{
 };
 pub use chat_conversation::{
     AndroidWorkspaceCallMedia, ChatConversation, ChatConversationSnapshot, ChatMessageDelivery,
-    ChatMessageEntry, ChatQuoteEntry, ChatReaction, ChatReactionOption, ChatReactionToggle,
-    ChatTextDraft, ChatUploadedAttachment, WorkspaceCallEntry, WorkspaceCallError,
-    WorkspaceCallSession, WorkspaceCallStatus, chat_quick_reactions,
+    ChatMessageEntry, ChatPoll, ChatPollChoice, ChatPollQuestion, ChatPollVoter,
+    ChatPollVotersPage, ChatPreparedPoll, ChatQuoteEntry, ChatReaction, ChatReactionOption,
+    ChatReactionToggle, ChatStickerCategory, ChatStickerEntry, ChatStickerImage, ChatStickerPage,
+    ChatStickerQuery, ChatTextDraft, ChatUnreadAnchor, ChatUploadedAttachment, WorkspaceCallEntry,
+    WorkspaceCallError, WorkspaceCallSession, WorkspaceCallStatus, chat_quick_reactions,
 };
 pub use chat_creation::{DirectChatPeer, chat_catalog_matches};
+pub use chat_formatting::{
+    ChatFormattedSelection, ChatStyleSpan, ChatStyledText, ChatTextStyle, format_chat_selection,
+    render_chat_formatting,
+};
 pub use incoming_links::WorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject};
 pub use mail::{

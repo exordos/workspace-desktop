@@ -11,6 +11,8 @@ import com.exordos.workspace.android.calendar.CalendarEditorState
 import com.exordos.workspace.android.calendar.CalendarMoveState
 import com.exordos.workspace.android.chat.ChatDraftSession
 import com.exordos.workspace.android.chat.ChatForwardState
+import com.exordos.workspace.android.chat.ChatPollSubmission
+import com.exordos.workspace.android.chat.ChatStickerSubmission
 import com.exordos.workspace.android.mail.MailDraftEditorState
 import com.exordos.workspace.android.mail.MailEditorRoute
 import com.exordos.workspace.android.mail.WorkspaceMailFolderCreation
@@ -21,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import uniffi.workspace_android.CalendarDayEntry
+import uniffi.workspace_android.ChatPreparedPoll
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.WorkspaceProfile
 
@@ -39,6 +42,8 @@ internal class WorkspaceEditingSession(
     private val chatForwards = mutableMapOf<Pair<String, String?>, ChatForwardState>()
     private val callCreations = mutableMapOf<Pair<String, String?>, String>()
     private var revokeCall: (() -> Unit)? = null
+    private val chatPolls = mutableMapOf<Pair<String, String?>, ChatPollSubmission<ChatPreparedPoll>>()
+    private val chatStickerSubmissions = mutableMapOf<Pair<String, String?>, ChatStickerSubmission>()
     var mailRoute by mutableStateOf<MailEditorRoute?>(null)
         private set
     var mailDraft by mutableStateOf<MailDraftEditorState?>(null)
@@ -81,6 +86,12 @@ internal class WorkspaceEditingSession(
     fun untrackCall(revoke: () -> Unit) {
         if (revokeCall === revoke) revokeCall = null
     }
+
+    fun chatPoll(streamId: String, topicId: String?): ChatPollSubmission<ChatPreparedPoll> =
+        chatPolls.getOrPut(streamId to topicId) { ChatPollSubmission(ChatPreparedPoll::close) }
+
+    fun chatStickerSubmission(streamId: String, topicId: String?): ChatStickerSubmission =
+        chatStickerSubmissions.getOrPut(streamId to topicId) { ChatStickerSubmission() }
 
     fun releaseChatDraft(streamId: String, topicId: String?, draft: ChatDraftSession) {
         val key = streamId to topicId
@@ -142,6 +153,9 @@ internal class WorkspaceEditingSession(
         chatDrafts.clear()
         chatForwards.clear()
         callCreations.clear()
+        chatPolls.values.forEach { it.close() }
+        chatPolls.clear()
+        chatStickerSubmissions.clear()
         closeMail()
         closeCalendar()
         calendarResult = null

@@ -69,6 +69,7 @@ const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
 mod attachment_preview;
+mod chat_stickers_polls;
 mod push_lifecycle;
 mod rich_mail;
 mod workspace_calls;
@@ -296,10 +297,12 @@ type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 /// Управляет состоянием двух записей локального сервера между подтверждениями.
 #[derive(Default)]
 struct FixtureReviewState {
+    chat_extras: Option<chat_stickers_polls::Fixture>, // Каталог и опросы локального сценария.
+    unread_anchor: bool, // Первый ответ непрочитанного для отдельной фикстуры.
     preview: Option<attachment_preview::Fixture>, // Формат вложения и создание папки.
     push: Option<push_lifecycle::Fixture>, // Локальный договор доставки по отдельному сценарию.
     calls: Option<workspace_calls::Fixture>, // Локальный договор Calls по отдельному сценарию.
-    rich: rich_mail::Fixture,              // Редакция HTML и тип оригинала.
+    rich: rich_mail::Fixture, // Редакция HTML и тип оригинала.
 
     topic_done: AtomicBool, // Фактический признак завершённости тестовой темы.
     avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
@@ -468,6 +471,20 @@ async fn serve_sections_with_state(
                 if matches!(method, "POST" | "PUT" | "DELETE") {
                     capture.lock().unwrap().push((method.into(), user.clone()));
                 }
+                if method == "GET"
+                    && let Some(bytes) = review
+                        .chat_extras
+                        .as_ref()
+                        .and_then(|chat| chat.raster(path, &user))
+                {
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: image/gif\r\nContent-Length: {}\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.get_mut().write_all(headers.as_bytes()).await;
+                    let _ = stream.get_mut().write_all(bytes).await;
+                    return;
+                }
                 let inline = user == A && path == file(&rich_mail::RASTER);
                 if inline {
                     capture
@@ -534,6 +551,13 @@ fn fixture_response(
         .preview
         .as_ref()
         .and_then(|preview| preview.respond(method, path, user, &payload))
+    {
+        return response;
+    }
+    if let Some(response) = review
+        .chat_extras
+        .as_ref()
+        .and_then(|chat| chat.respond(method, path, query, user, &payload))
     {
         return response;
     }
@@ -625,6 +649,15 @@ fn fixture_response(
             if query.contains(&format!("stream_uuid={ALT_CHAT}")) =>
         {
             json!([])
+        }
+        "/api/workspace/v1/messenger/messages/"
+            if review.unread_anchor && query.contains("read=false") =>
+        {
+            assert!(query.contains("sort_dir=asc") && query.contains("page_limit=1"));
+            let mut row = own_message();
+            row["read"] = json!(false);
+            row["source_name"] = json!("native");
+            json!([row])
         }
         "/api/workspace/v1/messenger/messages/" => {
             if review.protected {
@@ -748,6 +781,48 @@ fn fixture_response(
         _ => return ("503 Service Unavailable", Value::Null),
     };
     ("200 OK", body)
+}
+
+/// Переход использует первую серверную строку и не ставит отметку прочтения.
+#[tokio::test]
+async fn first_unread_opens_the_confirmed_row_without_marking_it_read() {
+    let remote = Arc::new(FixtureReviewState {
+        unread_anchor: true,
+        ..Default::default()
+    });
+    let (origin, server, writes) =
+        serve_sections_with_state(FixtureDelays::default(), remote).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::<TestSecrets>::default());
+    profile.restore().await.unwrap();
+    let selected = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let chat = profile
+        .open_chat_conversation(
+            selected.owner,
+            selected.generation,
+            CHAT.into(),
+            Some(TOPIC.into()),
+        )
+        .await
+        .unwrap();
+    let anchor = chat.focus_first_unread().await.unwrap().unwrap();
+    assert_eq!(
+        (anchor.message_id.as_str(), anchor.topic_id.as_str()),
+        (CHAT_MESSAGE, TOPIC)
+    );
+    assert!(anchor.in_window);
+    assert!(
+        chat.next()
+            .await
+            .unwrap()
+            .unwrap()
+            .rows
+            .iter()
+            .any(|row| row.id == CHAT_MESSAGE)
+    );
+    assert!(writes.lock().unwrap().is_empty());
+    profile.shutdown().await.unwrap();
+    server.abort();
 }
 
 /// Открывает HTML-черновики только по GET черновика и проверяет точный ящик.

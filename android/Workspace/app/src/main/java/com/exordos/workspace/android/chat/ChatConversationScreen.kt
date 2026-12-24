@@ -30,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -48,6 +49,8 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
@@ -104,6 +107,9 @@ sealed interface ChatHistoryRow {
         val forwards: List<ChatForwardUi> = emptyList(),
         val starred: Boolean = false,
         val callId: String? = null,
+        val stickerId: String? = null,
+        val poll: uniffi.workspace_android.ChatPoll? = null,
+        val renderFormatting: Boolean = false,
     ) : ChatHistoryRow {
         override val key: String = "message:$id"
     }
@@ -119,6 +125,7 @@ data class ChatConversationState(
     val composerVisible: Boolean = true,
     val topicColor: Color? = null,
     val protectedMode: Boolean = false,
+    val formattingAvailable: Boolean = false,
 )
 
 /** История и черновик из текущего показа. Сеть и правила чтения принадлежат Core. */
@@ -151,10 +158,21 @@ fun ChatConversationScreen(
     callStatuses: Map<String, WorkspaceCallStatusUi> = emptyMap(),
     onCallRetry: ((String) -> Unit)? = null,
     onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)? = null,
+    onLoadLater: (() -> Unit)? = null,
+    onFindUnread: (() -> Unit)? = null,
+    historyActionBusy: Boolean = false,
+    unreadBoundary: String? = null,
+    jumpToUnread: String? = null,
+    onUnreadPositioned: (String, Set<String>) -> Unit = { _, _ -> },
+    onAddSticker: (() -> Unit)? = null,
+    onAddPoll: (() -> Unit)? = null,
+    loadSticker: (suspend (String) -> uniffi.workspace_android.ChatStickerImage)? = null,
+    onPollVote: ((ChatPollOptionTarget) -> Unit)? = null,
+    onPollVoters: ((ChatPollOptionTarget) -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
-        ChatConversationHeading(state, onBack, onPeerDetails, onCalls)
+        ChatConversationHeading(state, onBack, onPeerDetails, onCalls, onFindUnread, historyActionBusy)
         if (state.status == ChatCatalogStatus.Failed) {
             TextButton(onClick = onRetry, modifier = Modifier.fillMaxWidth().testTag("chatHistoryRetry")) {
                 Text(stringResource(R.string.chat_history_failed))
@@ -175,6 +193,8 @@ fun ChatConversationScreen(
                     state.newestFirst, onLoadEarlier, onRetryMessage, onVisibleMessages,
                     actions, onMessageAction, onReaction, onSaveAttachment, onCall, callStatuses, onCallRetry,
                     onPreviewAttachment,
+                    onLoadLater, historyActionBusy, unreadBoundary, jumpToUnread, onUnreadPositioned,
+                    loadSticker, onPollVote, onPollVoters,
                 )
             }
         }
@@ -221,7 +241,10 @@ fun ChatConversationScreen(
         }
         if (state.composerVisible) {
             if (preparedFiles.isNotEmpty()) ChatAttachmentTray(preparedFiles, onRemoveAttachment)
-            ConversationComposer(state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles.isNotEmpty())
+            ConversationComposer(
+                state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles.isNotEmpty(),
+                state.formattingAvailable, onAddSticker, onAddPoll,
+            )
         }
     }
 }
@@ -233,6 +256,8 @@ private fun ChatConversationHeading(
     onBack: () -> Unit,
     onPeerDetails: (() -> Unit)?,
     onCalls: (() -> Unit)?,
+    onFindUnread: (() -> Unit)?,
+    historyActionBusy: Boolean,
 ) {
     Row(
         Modifier.fillMaxWidth().heightIn(min = 56.dp)
@@ -278,6 +303,14 @@ private fun ChatConversationHeading(
                 }
             }
         }
+        if (onFindUnread != null) {
+            val label = stringResource(R.string.chat_unread_go_to)
+            IconButton(
+                onClick = onFindUnread,
+                enabled = !historyActionBusy,
+                modifier = Modifier.testTag("chatFindUnread").semantics { contentDescription = label },
+            ) { Text("↓", color = WorkspaceSecondary) }
+        }
         if (onPeerDetails != null) {
             val label = stringResource(R.string.chat_details_peer)
             IconButton(
@@ -303,18 +336,29 @@ private fun ConversationHistory(
     callStatuses: Map<String, WorkspaceCallStatusUi>,
     onCallRetry: ((String) -> Unit)?,
     onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
+    onLoadLater: (() -> Unit)?,
+    historyActionBusy: Boolean,
+    unreadBoundary: String?,
+    jumpToUnread: String?,
+    onUnreadPositioned: (String, Set<String>) -> Unit,
+    loadSticker: (suspend (String) -> uniffi.workspace_android.ChatStickerImage)?,
+    onPollVote: ((ChatPollOptionTarget) -> Unit)?,
+    onPollVoters: ((ChatPollOptionTarget) -> Unit)?,
 ) {
     val listState = rememberLazyListState()
     val currentCallback by rememberUpdatedState(onVisibleMessages)
+    val positioned by rememberUpdatedState(onUnreadPositioned)
     LaunchedEffect(listState) {
-        snapshotFlow {
-            val layout = listState.layoutInfo
-            layout.visibleItemsInfo.asSequence().filter { item ->
-                isChatMessageVisible(item.offset, item.size, layout.viewportStartOffset, layout.viewportEndOffset)
-            }.mapNotNull { item ->
-                (item.key as? String)?.takeIf { it.startsWith("message:") }?.removePrefix("message:")
-            }.toSet()
-        }.collect { currentCallback(it) }
+        snapshotFlow { visibleChatMessages(listState.layoutInfo) }.collect { currentCallback(it) }
+    }
+    LaunchedEffect(jumpToUnread, messages, onLoadLater != null) {
+        if (jumpToUnread != null) {
+            val index = messages.indexOfFirst { it is ChatHistoryRow.Message && it.id == jumpToUnread }
+            if (index >= 0) {
+                listState.scrollToItem(index + if (onLoadLater == null) 0 else 1)
+                positioned(jumpToUnread, visibleChatMessages(listState.layoutInfo))
+            }
+        }
     }
     LazyColumn(
         Modifier.fillMaxSize().padding(horizontal = 12.dp).testTag("chatHistory"),
@@ -323,6 +367,14 @@ private fun ConversationHistory(
         contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
     ) {
+        if (onLoadLater != null) {
+            item(key = "load-later") {
+                TextButton(onClick = onLoadLater, enabled = !historyActionBusy,
+                    modifier = Modifier.fillMaxWidth().testTag("chatLoadLater")) {
+                    Text(stringResource(R.string.chat_history_later))
+                }
+            }
+        }
         items(messages, key = { it.key }) { row ->
             when (row) {
                 is ChatHistoryRow.DateDivider -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -333,12 +385,20 @@ private fun ConversationHistory(
                         style = WorkspaceCaption,
                     )
                 }
-                is ChatHistoryRow.Message -> {
+                is ChatHistoryRow.Message -> Column {
+                    if (row.id == unreadBoundary) {
+                        Text(
+                            stringResource(R.string.chat_unread_divider),
+                            Modifier.align(Alignment.CenterHorizontally).testTag("chatUnreadBoundary"),
+                            color = WorkspaceAccent,
+                            style = WorkspaceCaption,
+                        )
+                    }
                     val callId = row.callId
                     if (callId == null) {
                         MessageBubble(
                             row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction,
-                            onSaveAttachment, onPreviewAttachment,
+                            onSaveAttachment, onPreviewAttachment, loadSticker, onPollVote, onPollVoters,
                         )
                     } else {
                         WorkspaceCallCard(
@@ -353,13 +413,22 @@ private fun ConversationHistory(
         }
         if (onLoadEarlier != null) {
             item(key = "load-earlier") {
-                TextButton(onClick = onLoadEarlier, modifier = Modifier.fillMaxWidth().testTag("chatLoadEarlier")) {
+                TextButton(onClick = onLoadEarlier, enabled = !historyActionBusy,
+                    modifier = Modifier.fillMaxWidth().testTag("chatLoadEarlier")) {
                     Text(stringResource(R.string.chat_history_earlier))
                 }
             }
         }
     }
 }
+
+/** Передаёт Core только сообщения, видимые в текущем измеренном окне списка. */
+private fun visibleChatMessages(layout: androidx.compose.foundation.lazy.LazyListLayoutInfo): Set<String> =
+    layout.visibleItemsInfo.asSequence().filter { item ->
+        isChatMessageVisible(item.offset, item.size, layout.viewportStartOffset, layout.viewportEndOffset)
+    }.mapNotNull { item ->
+        (item.key as? String)?.takeIf { it.startsWith("message:") }?.removePrefix("message:")
+    }.toSet()
 
 /** Учитывает часть пузыря в области просмотра, включая пузырь выше самого экрана. */
 internal fun isChatMessageVisible(offset: Int, size: Int, viewportStart: Int, viewportEnd: Int): Boolean {
@@ -378,6 +447,9 @@ private fun MessageBubble(
     onReaction: ((String, String) -> Unit)?,
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
     onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
+    loadSticker: (suspend (String) -> uniffi.workspace_android.ChatStickerImage)?,
+    onPollVote: ((ChatPollOptionTarget) -> Unit)?,
+    onPollVoters: ((ChatPollOptionTarget) -> Unit)?,
 ) {
     var menu by remember(message.id) { mutableStateOf(false) }
     var confirmDelete by remember(message.id) { mutableStateOf(false) }
@@ -444,7 +516,17 @@ private fun MessageBubble(
                         ?.let { preview -> { preview(message.id, file) } },
                 )
             }
-            if (message.body.isNotEmpty()) Text(message.body, color = WorkspaceText, style = WorkspaceBody)
+            when {
+                message.stickerId != null && loadSticker != null -> ChatStickerArt(
+                    message.stickerId, stringResource(R.string.chat_sticker), loadSticker, Modifier.size(112.dp),
+                )
+                message.poll != null -> ChatPollCard(message.id, message.poll, onPollVote, onPollVoters)
+                message.body.isNotEmpty() && message.renderFormatting -> {
+                    val styled = remember(message.body) { styledChatMessage(message.body) }
+                    Text(styled, color = WorkspaceText, style = WorkspaceBody)
+                }
+                message.body.isNotEmpty() -> Text(message.body, color = WorkspaceText, style = WorkspaceBody)
+            }
             Row(
                 modifier = Modifier.align(Alignment.End),
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -531,8 +613,36 @@ private fun ConversationComposer(
     onSend: () -> Unit,
     onAttach: (() -> Unit)?,
     hasFiles: Boolean,
+    formattingAvailable: Boolean,
+    onAddSticker: (() -> Unit)?,
+    onAddPoll: (() -> Unit)?,
 ) {
     val label = stringResource(R.string.chat_message_placeholder)
+    var field by remember {
+        mutableStateOf(TextFieldValue(draft, TextRange(draft.length)))
+    }
+    var formatError by remember { mutableStateOf(false) }
+    val current = if (field.text == draft) field else TextFieldValue(draft, TextRange(draft.length))
+    SideEffect { if (field.text != draft) field = current }
+    if (formattingAvailable && !current.selection.collapsed) {
+        ChatFormattingBar { style ->
+            try {
+                val formatted = formatChatInput(current, style)
+                field = formatted
+                onDraftChanged(formatted.text)
+                formatError = false
+            } catch (_: uniffi.workspace_android.SectionWriteException) {
+                formatError = true
+            }
+        }
+    }
+    if (formatError) {
+        Text(
+            stringResource(R.string.chat_format_failed),
+            Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
+            color = WorkspaceError,
+        )
+    }
     Row(
         Modifier.fillMaxWidth().background(WorkspaceSurface).padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -542,9 +652,14 @@ private fun ConversationComposer(
             IconButton(onClick = onAttach, modifier = Modifier.testTag("chatAttach")
                 .semantics { contentDescription = attach }) { Text("📎︎", color = WorkspaceSecondary) }
         }
+        if (onAddSticker != null || onAddPoll != null) ChatComposerActions(onAddSticker, onAddPoll)
         BasicTextField(
-            value = draft,
-            onValueChange = onDraftChanged,
+            value = current,
+            onValueChange = { edited ->
+                field = edited
+                if (edited.text != draft) onDraftChanged(edited.text)
+                formatError = false
+            },
             modifier = Modifier.weight(1f).testTag("chatComposer").semantics { contentDescription = label },
             textStyle = WorkspaceBody.copy(color = WorkspaceText),
             cursorBrush = SolidColor(WorkspaceAccent),
@@ -578,5 +693,40 @@ internal fun ChatBackButton(onBack: () -> Unit) {
     val label = stringResource(R.string.chat_back)
     IconButton(onClick = onBack, modifier = Modifier.testTag("chatBack").semantics { contentDescription = label }) {
         Text("‹", Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary, style = WorkspaceLabel)
+    }
+}
+
+/** Собирает доступные дополнительные действия редактора в одной кнопке. */
+@Composable
+private fun ChatComposerActions(onAddSticker: (() -> Unit)?, onAddPoll: (() -> Unit)?) {
+    var expanded by remember { mutableStateOf(false) }
+    val label = stringResource(R.string.chat_composer_actions)
+    Box {
+        IconButton(onClick = { expanded = true }, modifier = Modifier.testTag("chatComposerActions")
+            .semantics { contentDescription = label }) {
+            Text("⋯", Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (onAddSticker != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.chat_stickers)) },
+                    modifier = Modifier.testTag("chatOpenStickers"),
+                    onClick = {
+                        expanded = false
+                        onAddSticker()
+                    },
+                )
+            }
+            if (onAddPoll != null) {
+                DropdownMenuItem(
+                    text = { Text(stringResource(R.string.chat_poll_create)) },
+                    modifier = Modifier.testTag("chatCreatePoll"),
+                    onClick = {
+                        expanded = false
+                        onAddPoll()
+                    },
+                )
+            }
+        }
     }
 }
