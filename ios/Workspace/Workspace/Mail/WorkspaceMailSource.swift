@@ -1,16 +1,27 @@
 import Foundation
 
-/// Единственная точка подключения списка входящих для выбранного сеанса.
+/// Команды списка и чтения привязаны к одному владельцу и поколению.
 struct WorkspaceMailSource: Sendable {
     let scopeID: WorkspaceSignedInScope.ID
-    let loadInbox: @Sendable () async throws -> WorkspaceMailInbox
-    var compose: WorkspaceMailComposeSource? = nil
+    let catalog: @Sendable () async throws -> MobileMailCatalog
+    let page: @Sendable (WorkspaceMailDestination, MobileMailFilter) async throws -> WorkspaceMailPage
+    var createFolder: (@Sendable (String, String) async throws -> Void)?
+    var connect: (@Sendable (MobileMailboxConnection) async throws -> Void)?
+    var compose: WorkspaceMailComposeSource?
+    var subscribe: (@Sendable () throws -> MobileMailSubscription)?
 }
 
-/// Ядро отличает отсутствие настройки от настроенного, но пустого ящика.
-enum WorkspaceMailInbox: Sendable {
-    case unconfigured
-    case page(WorkspaceMailPage)
+enum WorkspaceMailDestination: Equatable, Sendable {
+    case folder(String)
+    case starred(String)
+    case drafts(String)
+    case outbox(String)
+
+    var id: String {
+        switch self {
+        case let .folder(id), let .starred(id), let .drafts(id), let .outbox(id): id
+        }
+    }
 }
 
 /// Строки в порядке ядра и команда продолжения с его непрозрачным курсором.
@@ -23,16 +34,23 @@ struct WorkspaceMailPage: Sendable {
 struct WorkspaceMailRow: Identifiable, Sendable {
     let id: String
     let from: String
+    var mailboxID: String? = nil
+    var folderID: String? = nil
     let subject: String?
     let preview: String?
     let date: Date?
-    let isRead: Bool
+    var isRead: Bool
+    var isStarred = false
+    var message: MobileMailMessageRef?
     let loadDetail: @Sendable () async throws -> WorkspaceMailDetail
+    var change: (@Sendable (MobileMailAction, String?) async throws -> Void)?
+    var delete: (@Sendable () async throws -> Void)?
 }
 
-/// Содержимое передаётся готовым обычным текстом без ресурсов письма.
+/// Подготовленное Core содержимое письма и подтверждённые ссылки на его ресурсы.
 struct WorkspaceMailDetail: Sendable {
     let from: String
+    var fromAddress: String? = nil
     let subject: String?
     let date: Date?
     let to: [String]
@@ -41,6 +59,14 @@ struct WorkspaceMailDetail: Sendable {
     var safeHTML: String? = nil
     var imageRefs: [WorkspaceMailImageReference] = []
     var loadRemoteImage: (@Sendable (String) async -> Data?)? = nil
+    var attachments: [WorkspaceMailAttachment] = []
+}
+
+struct WorkspaceMailAttachment: Identifiable, Sendable {
+    let id: String
+    let name: String
+    let sizeBytes: UInt64?
+    let download: @Sendable () async throws -> Data
 }
 
 /// Ссылка на картинку из очищенного документа письма.
@@ -50,20 +76,39 @@ struct WorkspaceMailImageReference: Sendable {
     let inlinePng: (@Sendable () async -> Data?)?
 }
 
-/// Причины, которые меняют доступность повторной попытки.
+/// UI различает отказ в доступе, временный сбой и запись с неизвестным результатом.
 enum WorkspaceMailSourceError: Error, Equatable {
     case denied
     case staleSession
     case notFound
     case unavailable
+    case uncertain
 }
 
 extension WorkspaceMailSource {
-    /// Привязывает все чтения к подтверждённому владельцу и поколению из оболочки.
+    /// Привязывает операции к подтверждённому владельцу и поколению из оболочки.
     static func live(auth: MobileAuth, owner: OwnerContext, generation: UInt64) -> Self {
         let reader = WorkspaceLiveMailReader(auth: auth, owner: owner, generation: generation)
         let scopeID = WorkspaceSignedInScope(context: owner, generation: generation, projectName: nil).id
-        return Self(scopeID: scopeID, loadInbox: { try await reader.loadInbox() }, compose: .live(auth: auth, owner: owner, generation: generation))
+        return Self(
+            scopeID: scopeID,
+            catalog: {
+                try await mappedMailCall { try await auth.mailCatalog(owner: owner, generation: generation) }
+            },
+            page: { try await reader.loadPage($0, $1) },
+            createFolder: { mailbox, name in
+                try await mappedMailCall {
+                    try await auth.createMailFolder(owner: owner, generation: generation, mailbox: mailbox, name: name)
+                }
+            },
+            connect: { connection in
+                try await mappedMailCall {
+                    try await auth.connectMailMailbox(owner: owner, generation: generation, connection: connection)
+                }
+            },
+            compose: .live(auth: auth, owner: owner, generation: generation),
+            subscribe: { try auth.subscribeMail(owner: owner, generation: generation) }
+        )
     }
 }
 
@@ -73,30 +118,31 @@ private struct WorkspaceLiveMailReader: Sendable {
     let owner: OwnerContext
     let generation: UInt64
 
-    func loadInbox() async throws -> WorkspaceMailInbox {
-        do {
-            switch try await auth.loadMailInbox(owner: owner, generation: generation) {
-            case .unconfigured: return .unconfigured
-            case let .page(page): return .page(mapPage(page))
+    func loadPage(_ destination: WorkspaceMailDestination, _ filter: MobileMailFilter) async throws -> WorkspaceMailPage {
+        try await mappedMailCall {
+            switch destination {
+            case let .folder(id):
+                return mapPage(try await auth.loadMailFolder(owner: owner, generation: generation, folder: id, filter: filter))
+            case let .starred(id):
+                return mapPage(try await auth.loadMailMailbox(owner: owner, generation: generation, mailbox: id, filter: .starred))
+            case .drafts, .outbox:
+                throw WorkspaceMailSourceError.unavailable
             }
-        } catch {
-            throw mapError(error)
         }
     }
 
     private func loadMore(_ cursor: MobileMailCursor) async throws -> WorkspaceMailPage {
-        do {
-            return mapPage(try await auth.loadMoreMail(owner: owner, generation: generation, cursor: cursor))
-        } catch {
-            throw mapError(error)
+        try await mappedMailCall {
+            mapPage(try await auth.loadMoreMail(owner: owner, generation: generation, cursor: cursor))
         }
     }
 
     private func loadDetail(_ message: MobileMailMessageRef) async throws -> WorkspaceMailDetail {
-        do {
+        try await mappedMailCall {
             let item = try await auth.loadMailMessage(owner: owner, generation: generation, message: message)
             return WorkspaceMailDetail(
-                from: item.row.fromAddress,
+                from: mailSender(item.row),
+                fromAddress: item.row.fromAddress,
                 subject: item.row.subject,
                 date: mailDate(item.row),
                 to: item.toAddresses,
@@ -118,14 +164,21 @@ private struct WorkspaceLiveMailReader: Sendable {
                     return WorkspaceMailImageReference(
                         index: reference.index, remoteURL: reference.remoteUrl, inlinePng: inline
                     )
+                },
+                attachments: item.attachments.map { attachment in
+                    WorkspaceMailAttachment(id: attachment.urn, name: attachment.name, sizeBytes: attachment.sizeBytes) {
+                        try await mappedMailCall {
+                            Data(try await auth.downloadMailAttachment(
+                                owner: owner, generation: generation, message: message, urn: attachment.urn
+                            ))
+                        }
+                    }
                 }
             )
-        } catch {
-            throw mapError(error)
         }
     }
 
-    /// Привязывает продолжение и чтение к непрозрачным ссылкам ядра.
+    /// Привязывает продолжение, чтение и запись к ссылке Core.
     private func mapPage(_ page: MobileMailPage) -> WorkspaceMailPage {
         let next: (@Sendable () async throws -> WorkspaceMailPage)?
         if let cursor = page.next {
@@ -135,31 +188,57 @@ private struct WorkspaceLiveMailReader: Sendable {
         }
 
         let rows = page.rows.map { row in
-            WorkspaceMailRow(
+            let message = row.message
+            return WorkspaceMailRow(
                 id: row.id,
-                from: row.fromAddress,
+                from: mailSender(row),
+                mailboxID: row.mailboxId,
+                folderID: row.folderId,
                 subject: row.subject,
                 preview: row.preview,
                 date: mailDate(row),
                 isRead: row.read,
-                loadDetail: { [message = row.message] in try await loadDetail(message) }
+                isStarred: row.starred,
+                message: message,
+                loadDetail: { try await loadDetail(message) },
+                change: { action, destination in
+                    try await mappedMailCall {
+                        try await auth.changeMailMessage(
+                            owner: owner, generation: generation, message: message, action: action, destination: destination
+                        )
+                    }
+                },
+                delete: {
+                    try await mappedMailCall {
+                        try await auth.deleteTrashedMailMessage(owner: owner, generation: generation, message: message)
+                    }
+                }
             )
         }
         return WorkspaceMailPage(rows: rows, next: next)
+    }
+
+    private func mailSender(_ row: MobileMailRow) -> String {
+        row.fromAddress
     }
 
     /// Использует время отправки, если оно доступно, иначе дату записи.
     private func mailDate(_ row: MobileMailRow) -> Date? {
         row.sentAt.flatMap(workspaceMessengerDate) ?? workspaceMessengerDate(row.createdAt)
     }
+}
 
-    /// UI получает только известный класс ошибки без деталей транспорта.
-    private func mapError(_ error: any Error) -> WorkspaceMailSourceError {
-        switch error as? MobileMailError {
-        case .Denied: .denied
-        case .StaleSession: .staleSession
-        case .NotFound: .notFound
-        case .Unavailable, .Uncertain, .Conflict, .Unsupported, nil: .unavailable
+/// UI получает только известный класс ошибки без деталей транспорта.
+private func mappedMailCall<Value>(_ operation: () async throws -> Value) async throws -> Value {
+    do {
+        return try await operation()
+    } catch let error as MobileMailError {
+        switch error {
+        case .Denied: throw WorkspaceMailSourceError.denied
+        case .StaleSession: throw WorkspaceMailSourceError.staleSession
+        case .NotFound: throw WorkspaceMailSourceError.notFound
+        case .Uncertain: throw WorkspaceMailSourceError.uncertain
+        case .Unavailable, .Conflict, .Unsupported: throw WorkspaceMailSourceError.unavailable
         }
     }
 }
@@ -172,7 +251,7 @@ struct WorkspaceMailComposeSource: Sendable {
     let outgoing: @Sendable (String) async throws -> WorkspaceOutgoingPage
     let copy: @Sendable (String, String) async throws -> WorkspaceMailForm
     let drafts: @Sendable (String) async throws -> WorkspaceDraftPage
-    let pending: @Sendable (String, String) async throws -> Bool
+    var composer: WorkspaceMailComposerSource? = nil
 }
 
 /// Адрес подключённого отправителя.
@@ -240,9 +319,7 @@ extension WorkspaceMailComposeSource {
                                                                  mailbox: mailbox, id: id))
             },
             drafts: { try await reader.drafts($0, cursor: nil) },
-            pending: { mailbox, id in
-                try await auth.mailSendPending(owner: owner, generation: generation, mailbox: mailbox, id: id)
-            }
+            composer: .live(auth: auth, owner: owner, generation: generation)
         )
     }
 }

@@ -46,14 +46,15 @@ final class WorkspaceMailTests: XCTestCase {
     /// Настроенный пустой ящик отличается от отсутствия настройки и отказа в доступе.
     func testInboxAvailabilityStates() async {
         let scope = makeScope()
-        let scenarios: [(WorkspaceMailModel.Status, @Sendable () async throws -> WorkspaceMailInbox)] = [
-            (.ready, { .page(.init(rows: [], next: nil)) }),
-            (.unconfigured, { .unconfigured }),
+        let scenarios: [(WorkspaceMailModel.Status, @Sendable () async throws -> MobileMailCatalog)] = [
+            (.ready, { Self.catalog() }),
+            (.unconfigured, { MobileMailCatalog(mailboxes: [], folders: []) }),
             (.denied, { throw WorkspaceMailSourceError.denied }),
         ]
 
         for (status, load) in scenarios {
-            let model = WorkspaceMailModel(scopeID: scope, source: .init(scopeID: scope, loadInbox: load))
+            let model = WorkspaceMailModel(scopeID: scope, source: .init(scopeID: scope, catalog: load,
+                page: { _, _ in .init(rows: [], next: nil) }))
             await model.loadInbox(attempt: model.inboxAttempt)
             XCTAssertEqual(model.status, status)
             XCTAssertTrue(model.rows.isEmpty)
@@ -67,11 +68,11 @@ final class WorkspaceMailTests: XCTestCase {
         let row = makeRow(id: "review", body: "Plain text for the review")
         let scripted = ScriptedMailInbox([
             .failure(.unavailable),
-            .success(.page(.init(rows: [row], next: nil))),
+            .success(.init(rows: [row], next: nil)),
         ])
         let model = WorkspaceMailModel(
             scopeID: scope,
-            source: .init(scopeID: scope, loadInbox: { try await scripted.load() })
+            source: makeSource(scope, page: { _, _ in try await scripted.load() })
         )
 
         let first = model.inboxAttempt
@@ -96,8 +97,8 @@ final class WorkspaceMailTests: XCTestCase {
             .failure(.unavailable),
             .success(.init(rows: [first, second], next: nil)),
         ])
-        let source = WorkspaceMailSource(scopeID: scope) {
-            .page(.init(rows: [first], next: { try await replies.load() }))
+        let source = makeSource(scope) { _, _ in
+            .init(rows: [first], next: { try await replies.load() })
         }
         let model = WorkspaceMailModel(scopeID: scope, source: source)
         await model.loadInbox(attempt: model.inboxAttempt)
@@ -123,7 +124,7 @@ final class WorkspaceMailTests: XCTestCase {
         let delayed = DelayedMailInbox(started: expectation(description: "Старый запрос ждёт ответа"))
         let model = WorkspaceMailModel(
             scopeID: scope,
-            source: .init(scopeID: scope, loadInbox: { await delayed.load() })
+            source: makeSource(scope, page: { _, _ in await delayed.load() })
         )
         let attempt = model.inboxAttempt
         let first = Task { await model.loadInbox(attempt: attempt) }
@@ -131,7 +132,7 @@ final class WorkspaceMailTests: XCTestCase {
         first.cancel()
 
         await model.loadInbox(attempt: attempt)
-        await delayed.finish(.page(.init(rows: [makeRow(id: "old")], next: nil)))
+        await delayed.finish(.init(rows: [makeRow(id: "old")], next: nil))
         await first.value
 
         XCTAssertEqual(model.status, .ready)
@@ -144,10 +145,10 @@ final class WorkspaceMailTests: XCTestCase {
         let new = makeScope(generation: 2)
         let unexpected = expectation(description: "Старый сеанс получил запрос")
         unexpected.isInverted = true
-        let source = WorkspaceMailSource(scopeID: old) {
+        let source = WorkspaceMailSource(scopeID: old, catalog: {
             unexpected.fulfill()
-            return .unconfigured
-        }
+            return Self.catalog()
+        }, page: { _, _ in .init(rows: [], next: nil) })
         let model = WorkspaceMailModel(scopeID: new, source: source)
 
         await model.loadInbox(attempt: model.inboxAttempt)
@@ -161,8 +162,8 @@ final class WorkspaceMailTests: XCTestCase {
     func testRevokedAccessClearsInboxOnPageRequest() async throws {
         let scope = makeScope()
         let row = makeRow(id: "private")
-        let source = WorkspaceMailSource(scopeID: scope) {
-            .page(.init(rows: [row], next: { throw WorkspaceMailSourceError.staleSession }))
+        let source = makeSource(scope) { _, _ in
+            .init(rows: [row], next: { throw WorkspaceMailSourceError.staleSession })
         }
         let model = WorkspaceMailModel(scopeID: scope, source: source)
 
@@ -175,6 +176,60 @@ final class WorkspaceMailTests: XCTestCase {
         XCTAssertEqual(model.status, .denied)
         XCTAssertTrue(model.rows.isEmpty)
         XCTAssertFalse(model.hasMore)
+    }
+
+    /// Переключение папки отменяет применение списка старой папки и сбрасывает поиск.
+    func testSwitchFolderDiscardsLateRows() async {
+        let scope = makeScope()
+        let delayed = DelayedMailInbox(started: expectation(description: "Старая папка ещё загружается"))
+        let model = WorkspaceMailModel(scopeID: scope, source: makeSource(scope) { destination, _ in
+            if destination == .folder("inbox") { return await delayed.load() }
+            return .init(rows: [], next: nil)
+        })
+        let first = Task { await model.loadInbox(attempt: model.inboxAttempt) }
+        await fulfillment(of: [delayed.started], timeout: 2)
+        model.search = "old"
+        model.open(.folder("archive"))
+        await model.loadInbox(attempt: model.inboxAttempt)
+        await delayed.finish(.init(rows: [makeRow(id: "old")], next: nil))
+        await first.value
+        XCTAssertEqual(model.folder?.id, "archive")
+        XCTAssertTrue(model.rows.isEmpty)
+        XCTAssertTrue(model.search.isEmpty)
+    }
+
+    /// Повтор групповой команды касается только строк с ошибкой.
+    func testPartialBatchKeepsFailedSelection() async {
+        let scope = makeScope()
+        var success = makeRow(id: "success")
+        success.change = { _, _ in }
+        var failed = makeRow(id: "failed")
+        failed.change = { _, _ in throw WorkspaceMailSourceError.unavailable }
+        let rows = [success, failed]
+        let model = WorkspaceMailModel(scopeID: scope, source: makeSource(scope) { _, _ in
+            .init(rows: rows, next: nil)
+        })
+        await model.loadInbox(attempt: model.inboxAttempt)
+        model.toggleSelection(success)
+        model.toggleSelection(failed)
+        let changed = await model.execute(.change(.read), rows: model.selectedRows)
+        XCTAssertFalse(changed)
+        XCTAssertEqual(model.notice, .partial(1))
+        XCTAssertEqual(model.selected, ["failed"])
+    }
+
+    private func makeSource(
+        _ scope: WorkspaceSignedInScope.ID,
+        page: @escaping @Sendable (WorkspaceMailDestination, MobileMailFilter) async throws -> WorkspaceMailPage
+    ) -> WorkspaceMailSource {
+        .init(scopeID: scope, catalog: { Self.catalog() }, page: page)
+    }
+
+    nonisolated private static func catalog() -> MobileMailCatalog {
+        MobileMailCatalog(mailboxes: [], folders: [
+            MobileMailFolder(id: "inbox", mailbox: nil, name: "Inbox", kind: .inbox, unreadCount: 0),
+            MobileMailFolder(id: "archive", mailbox: nil, name: "Archive", kind: .archive, unreadCount: 0)
+        ])
     }
 
     private func makeScope(generation: UInt64 = 1) -> WorkspaceSignedInScope.ID {
@@ -197,13 +252,13 @@ final class WorkspaceMailTests: XCTestCase {
 }
 
 private actor ScriptedMailInbox {
-    private var replies: [Result<WorkspaceMailInbox, WorkspaceMailSourceError>]
+    private var replies: [Result<WorkspaceMailPage, WorkspaceMailSourceError>]
 
-    init(_ replies: [Result<WorkspaceMailInbox, WorkspaceMailSourceError>]) {
+    init(_ replies: [Result<WorkspaceMailPage, WorkspaceMailSourceError>]) {
         self.replies = replies
     }
 
-    func load() throws -> WorkspaceMailInbox {
+    func load() throws -> WorkspaceMailPage {
         try replies.removeFirst().get()
     }
 }
@@ -223,15 +278,15 @@ private actor ScriptedMailPage {
 /// Имитирует ядро, которое может отдать старый ответ после отмены ожидания.
 private actor DelayedMailInbox {
     nonisolated let started: XCTestExpectation
-    private var pending: CheckedContinuation<WorkspaceMailInbox, Never>?
+    private var pending: CheckedContinuation<WorkspaceMailPage, Never>?
     private var didDelay = false
 
     init(started: XCTestExpectation) {
         self.started = started
     }
 
-    func load() async -> WorkspaceMailInbox {
-        if didDelay { return .page(.init(rows: [], next: nil)) }
+    func load() async -> WorkspaceMailPage {
+        if didDelay { return .init(rows: [], next: nil) }
         didDelay = true
         return await withCheckedContinuation { pending in
             self.pending = pending
@@ -239,7 +294,7 @@ private actor DelayedMailInbox {
         }
     }
 
-    func finish(_ inbox: WorkspaceMailInbox) {
+    func finish(_ inbox: WorkspaceMailPage) {
         pending?.resume(returning: inbox)
         pending = nil
     }
