@@ -347,7 +347,9 @@ final class WorkspaceHistoryModel {
     private(set) var protectedInfo: MobileProtectedChatInfo?
     private(set) var protectedInfoFailed = false
     private var requestingKeys: Set<String> = [] {
-        didSet { rebuildDisplayHistory() }
+        didSet {
+            if requestingKeys != oldValue { rebuildDisplayHistory() }
+        }
     }
     private(set) var protectedBusy = false
     private var protectedRevision = UUID()
