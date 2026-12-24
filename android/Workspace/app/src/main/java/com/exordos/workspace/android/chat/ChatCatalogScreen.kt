@@ -1,15 +1,18 @@
 package com.exordos.workspace.android.chat
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -28,24 +31,36 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.sp
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.WorkspaceAccent
 import com.exordos.workspace.android.shell.WorkspaceBody
@@ -54,7 +69,6 @@ import com.exordos.workspace.android.shell.WorkspaceDivider
 import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSearchField
 import com.exordos.workspace.android.shell.WorkspaceSecondary
-import com.exordos.workspace.android.shell.WorkspaceSectionHeader
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
 
@@ -78,6 +92,8 @@ data class ChatCatalogRow(
     val hasMention: Boolean = false,
     val pinned: Boolean = false,
     val canOpen: Boolean = true,
+    val avatarColor: Color? = null,
+    val avatarRevision: String? = null,
 )
 
 enum class ChatCatalogStatus { Loading, Ready, Failed }
@@ -101,28 +117,27 @@ fun ChatCatalogScreen(
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
     onRetryFolders: (() -> Unit)? = null,
+    topics: ChatChannelState? = null,
+    onTopicQueryChanged: ((String) -> Unit)? = null,
+    onDismissTopics: () -> Unit = {},
+    onOpenTopic: (ChatCatalogTarget.Topic) -> Unit = {},
+    avatarFor: (@Composable (ChatCatalogRow) -> ImageBitmap?)? = null,
 ) {
+    BackHandler(enabled = topics != null, onBack = onDismissTopics)
     Column(modifier.fillMaxSize().testTag("chatCatalog")) {
-        WorkspaceSectionHeader(
-            title = stringResource(R.string.workspace_section_chat),
-            trailing = onCreate?.let { create ->
-                {
-                    IconButton(onClick = create, modifier = Modifier.testTag("chatCatalogCreate")) {
-                        Image(
-                            painterResource(R.drawable.workspace_compose),
-                            contentDescription = stringResource(R.string.chat_catalog_create),
-                            modifier = Modifier.size(32.dp),
-                        )
-                    }
-                }
-            },
+        ChatCatalogHeader(
+            title = topics?.title ?: stringResource(R.string.workspace_section_chat),
+            summary = topics?.summary,
+            onBack = onDismissTopics.takeIf { topics != null },
+            onCreate = onCreate,
         )
-        if (onQueryChanged != null) {
+        val searchChanged = if (topics == null) onQueryChanged else onTopicQueryChanged
+        if (searchChanged != null) {
             WorkspaceSearchField(
-                value = state.query,
-                onValueChange = onQueryChanged,
-                label = stringResource(R.string.chat_catalog_search),
-                modifier = Modifier.padding(horizontal = 12.dp).testTag("chatCatalogSearch"),
+                value = topics?.query ?: state.query,
+                onValueChange = searchChanged,
+                label = stringResource(if (topics == null) R.string.chat_catalog_search else R.string.chat_topics_search),
+                modifier = Modifier.padding(horizontal = 12.dp).testTag(if (topics == null) "chatCatalogSearch" else "chatTopicSearch"),
             )
         }
         if (state.folders.isNotEmpty()) {
@@ -140,33 +155,105 @@ fun ChatCatalogScreen(
             ChatCatalogStatus.Failed -> CatalogRetry(onRetry)
             ChatCatalogStatus.Ready -> Unit
         }
-        if (state.rows.isNotEmpty()) {
-            key(state.selectedFolderId) {
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
-                        .testTag("chatCatalogRows"),
-                    state = rememberLazyListState(),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp),
-                ) {
-                    items(state.rows, key = { row -> row.target.listKey() }) { row ->
-                        ChatRow(row, onOpen)
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().testTag("chatCatalogBody")) {
+            val railWidth = minOf(74.dp, maxWidth / 4)
+            if (state.rows.isNotEmpty()) {
+                key(state.selectedFolderId) {
+                    val listState = rememberLazyListState()
+                    val visibleKeys by remember(listState) {
+                        derivedStateOf { listState.layoutInfo.visibleItemsInfo.mapTo(HashSet()) { it.key } }
+                    }
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 12.dp).testTag("chatCatalogRows"),
+                        state = listState,
+                        contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 12.dp),
+                    ) {
+                        items(state.rows, key = { row -> row.target.listKey() }) { row ->
+                            val selected = (row.target as? ChatCatalogTarget.Channel)?.channelId == topics?.channelId
+                            val avatar = row.avatar ?: if (row.target.listKey() in visibleKeys) avatarFor?.invoke(row) else null
+                            ChatRow(row, avatar, onOpen, (railWidth - 12.dp).takeIf { topics != null }, selected)
+                        }
+                    }
+                }
+            } else if (state.status != ChatCatalogStatus.Failed && topics == null) {
+                Box(Modifier.fillMaxSize().padding(20.dp), contentAlignment = Alignment.Center) {
+                    if (state.status == ChatCatalogStatus.Loading) {
+                        CircularProgressIndicator(Modifier.testTag("chatCatalogLoading"))
+                    } else {
+                        val emptyLabel = if (state.query.isBlank()) R.string.chat_catalog_empty
+                        else R.string.chat_catalog_no_matches
+                        Text(
+                            stringResource(emptyLabel),
+                            modifier = Modifier.testTag("chatCatalogEmpty"),
+                            color = WorkspaceSecondary,
+                            style = WorkspaceBody,
+                        )
                     }
                 }
             }
-        } else if (state.status != ChatCatalogStatus.Failed) {
-            Box(Modifier.weight(1f).fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                if (state.status == ChatCatalogStatus.Loading) {
-                    CircularProgressIndicator(Modifier.testTag("chatCatalogLoading"))
-                } else {
-                    val emptyLabel = if (state.query.isBlank()) R.string.chat_catalog_empty
-                    else R.string.chat_catalog_no_matches
-                    Text(
-                        stringResource(emptyLabel),
-                        modifier = Modifier.testTag("chatCatalogEmpty"),
-                        color = WorkspaceSecondary,
-                        style = WorkspaceBody,
+            ChatTopicDrawer(topics, railWidth, onDismissTopics, onOpenTopic, onRetry)
+        }
+    }
+}
+
+/** Подпись канала помещается в высоту закрытого заголовка и не сдвигает каталог. */
+@Composable
+private fun ChatCatalogHeader(
+    title: String,
+    summary: String?,
+    onBack: (() -> Unit)?,
+    onCreate: (() -> Unit)?,
+) {
+    val density = LocalDensity.current
+    val titleStyle = with(density) {
+        val fontLimit = if (summary == null) 44.dp else 28.dp
+        val lineLimit = if (summary == null) 52.dp else 30.dp
+        WorkspaceLabel.copy(
+            fontSize = minOf(16f, fontLimit.toSp().value).sp,
+            lineHeight = minOf(if (summary == null) 20f else 18f, lineLimit.toSp().value).sp,
+        )
+    }
+    Box(Modifier.fillMaxWidth().height(56.dp).testTag("chatCatalogHeader").padding(horizontal = 4.dp)) {
+        Column(
+            Modifier.align(Alignment.Center).padding(horizontal = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                title,
+                Modifier.testTag("chatCatalogTitle").semantics { heading() },
+                color = WorkspaceText,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                style = titleStyle,
+            )
+            if (summary != null) {
+                val summaryStyle = with(density) {
+                    WorkspaceCaption.copy(
+                        fontSize = minOf(12f, 20.dp.toSp().value).sp,
+                        lineHeight = minOf(14f, 22.dp.toSp().value).sp,
                     )
                 }
+                Text(
+                    summary,
+                    Modifier.testTag("chatCatalogSummary"),
+                    color = WorkspaceSecondary,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = summaryStyle,
+                )
+            }
+        }
+        if (onBack != null) Box(Modifier.align(Alignment.CenterStart)) { ChatBackButton(onBack) }
+        if (onCreate != null) {
+            IconButton(onClick = onCreate, modifier = Modifier.align(Alignment.CenterEnd).testTag("chatCatalogCreate")) {
+                Image(
+                    painterResource(R.drawable.workspace_compose),
+                    contentDescription = stringResource(R.string.chat_catalog_create),
+                    modifier = Modifier.size(32.dp),
+                )
             }
         }
     }
@@ -179,7 +266,7 @@ private fun ChatFolderStrip(
     onSelect: (String?) -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().selectableGroup().horizontalScroll(rememberScrollState())
+        Modifier.fillMaxWidth().testTag("chatFolderStrip").selectableGroup().horizontalScroll(rememberScrollState())
             .padding(horizontal = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(24.dp),
     ) {
@@ -213,25 +300,56 @@ private fun ChatFolderStrip(
 }
 
 @Composable
-private fun ChatRow(row: ChatCatalogRow, onOpen: (ChatCatalogTarget) -> Unit) {
+private fun ChatRow(
+    row: ChatCatalogRow,
+    avatar: ImageBitmap?,
+    onOpen: (ChatCatalogTarget) -> Unit,
+    exposedWidth: Dp?,
+    selected: Boolean,
+) {
     val rowShape = RoundedCornerShape(8.dp)
+    val avatarOnly = exposedWidth != null
+    val detailsSemantics = if (avatarOnly) Modifier.clearAndSetSemantics {} else Modifier
     Row(
         Modifier.fillMaxWidth().heightIn(min = 64.dp).clip(rowShape)
             .testTag("chatRow-${row.target.listKey()}")
-            .then(if (row.canOpen) Modifier.clickable(role = Role.Button, onClick = { onOpen(row.target) }) else Modifier)
+            .then(if (row.canOpen && !avatarOnly) Modifier.clickable(role = Role.Button, onClick = { onOpen(row.target) }) else Modifier)
+            .drawBehind {
+                if (exposedWidth != null && selected) {
+                    drawRoundRect(WorkspaceSurface, size = Size(exposedWidth.toPx().coerceAtLeast(0f), size.height), cornerRadius = CornerRadius(8.dp.toPx()))
+                }
+            }
             .padding(horizontal = 8.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val avatarModifier = Modifier.size(40.dp).clip(CircleShape)
-        if (row.avatar != null) {
-            Image(row.avatar, contentDescription = null, modifier = avatarModifier, contentScale = ContentScale.Crop)
-        } else {
-            Box(avatarModifier.background(WorkspaceSurface), contentAlignment = Alignment.Center) {
-                Text(row.initials, color = WorkspaceText, style = WorkspaceLabel, maxLines = 1)
+        val avatarAction = if (avatarOnly) {
+            val tag = when (val target = row.target) {
+                is ChatCatalogTarget.Channel -> "chatTopicChannel-${target.channelId}"
+                is ChatCatalogTarget.Direct -> "chatTopicDirect-${target.chatId}"
+                is ChatCatalogTarget.Topic -> "chatTopicShortcut-${target.topicId}"
+            }
+            Modifier.testTag(tag).selectable(selected, enabled = row.canOpen, role = Role.Button, onClick = { onOpen(row.target) })
+                .semantics { contentDescription = row.title }
+        } else Modifier
+        Box(Modifier.size(40.dp).then(avatarAction)) {
+            val image = Modifier.fillMaxSize().clip(CircleShape)
+            if (avatar != null) {
+                Image(avatar, contentDescription = null, modifier = image, contentScale = ContentScale.Crop)
+            } else {
+                val background = row.avatarColor ?: WorkspaceSurface
+                val foreground = if (background.luminance() > 0.175f) Color.Black else Color.White
+                Box(image.background(background), contentAlignment = Alignment.Center) {
+                    Text(row.initials, color = foreground, style = WorkspaceLabel, maxLines = 1)
+                }
+            }
+            if (avatarOnly && (row.hasMention || row.unreadCount > 0)) {
+                Box(Modifier.align(Alignment.BottomEnd)) {
+                    UnreadBadge(row.unreadCount, row.hasMention)
+                }
             }
         }
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(start = 4.dp).then(detailsSemantics)) {
             Text(row.title, color = WorkspaceText, style = WorkspaceLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 row.previewAuthor?.let {
@@ -242,7 +360,7 @@ private fun ChatRow(row: ChatCatalogRow, onOpen: (ChatCatalogTarget) -> Unit) {
                 }
             }
         }
-        Column(horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Column(modifier = detailsSemantics, horizontalAlignment = Alignment.End, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (row.pinned) {
                     Image(
@@ -256,16 +374,16 @@ private fun ChatRow(row: ChatCatalogRow, onOpen: (ChatCatalogTarget) -> Unit) {
             row.lastActivity?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
         }
     }
-    HorizontalDivider(Modifier.padding(horizontal = 8.dp), color = WorkspaceDivider)
+    HorizontalDivider(Modifier.padding(start = exposedWidth ?: 8.dp, end = 8.dp), color = WorkspaceDivider)
 }
 
 @Composable
-internal fun UnreadBadge(count: Int, mention: Boolean) {
+internal fun UnreadBadge(count: Int, mention: Boolean, passive: Boolean = false) {
     val description = if (mention) stringResource(R.string.chat_catalog_mention)
     else pluralStringResource(R.plurals.chat_catalog_unread, count, count)
     Text(
         text = if (mention) "@" else count.toString(),
-        modifier = Modifier.clip(CircleShape).background(Color(0xFFCE0000))
+        modifier = Modifier.clip(CircleShape).background(if (passive && !mention) WorkspaceSurface else Color(0xFFCE0000))
             .padding(horizontal = 6.dp).semantics { contentDescription = description },
         color = WorkspaceText,
         style = WorkspaceCaption,

@@ -37,7 +37,7 @@ impl UserProfile {
 }
 
 /// Читает UUID файла из ссылки на аватар Workspace.
-fn avatar_file_id(reference: &str) -> Option<Uuid> {
+pub(crate) fn avatar_file_id(reference: &str) -> Option<Uuid> {
     Uuid::parse_str(reference.strip_prefix("urn:image:")?)
         .ok()
         .filter(|id| !id.is_nil())

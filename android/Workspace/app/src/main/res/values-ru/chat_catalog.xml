@@ -14,6 +14,14 @@
     <string name="chat_back">Назад</string>
     <string name="chat_topics_search">Найти тему</string>
     <string name="chat_topics_empty">Тем нет</string>
+    <string name="chat_topics_show_more">Ещё темы</string>
+    <string name="chat_topics_show_all">Показать все темы</string>
+    <string name="chat_topics_show_less">Свернуть темы</string>
+    <string name="chat_topic_preview_you">Вы</string>
+    <string name="chat_topic_notification_muted">Уведомления темы отключены</string>
+    <string name="chat_topic_notification_enabled">Уведомления темы включены</string>
+    <string name="chat_topic_notification_followed">Вы следите за темой</string>
+    <string name="chat_topic_notification_inherited">Уведомления по настройкам канала</string>
     <string name="chat_topic_create">Новая тема</string>
     <string name="chat_history_failed">Не удалось загрузить сообщения. Повторить</string>
     <string name="chat_history_empty">Сообщений пока нет</string>

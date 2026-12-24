@@ -48,8 +48,6 @@ import com.exordos.workspace.android.chat.ChatCatalogScreen
 import com.exordos.workspace.android.chat.ChatCatalogState
 import com.exordos.workspace.android.chat.ChatCatalogStatus
 import com.exordos.workspace.android.chat.ChatCatalogTarget
-import com.exordos.workspace.android.chat.ChatChannelScreen
-import com.exordos.workspace.android.chat.ChatChannelShortcut
 import com.exordos.workspace.android.chat.ChatChannelState
 import com.exordos.workspace.android.chat.ChatConversationScreen
 import com.exordos.workspace.android.chat.ChatConversationState
@@ -109,7 +107,7 @@ class WorkspaceSectionsTest {
         compose.onNodeWithTag("chatRow-direct:anna").assertDoesNotExist()
         capture("and-chat-folders")
         compose.onNodeWithTag("chatRow-channel:17").performClick()
-        compose.onNodeWithTag("chatChannel").assertIsDisplayed()
+        compose.onNodeWithTag("chatTopicDrawer").assertIsDisplayed()
         capture("workspace-chat-topics")
         compose.onNodeWithTag("chatTopic-Мобильная версия").performClick()
         compose.onNodeWithTag("chatConversation").assertIsDisplayed()
@@ -118,7 +116,7 @@ class WorkspaceSectionsTest {
         compose.onNodeWithTag("chatSend").performClick()
         compose.onNodeWithText("Compose smoke").assertIsDisplayed()
         compose.onNodeWithTag("chatBack").performClick()
-        compose.onNodeWithTag("chatChannel").assertIsDisplayed()
+        compose.onNodeWithTag("chatTopicDrawer").assertIsDisplayed()
         compose.onNodeWithTag("chatBack").performClick()
 
         compose.onNodeWithTag("workspaceTab-Mail").performClick().assertIsSelected()
@@ -399,26 +397,6 @@ private fun FixtureContent() {
     ) { selected ->
         when (selected) {
             WorkspaceSection.Chat -> when (val target = openedChat) {
-                is ChatCatalogTarget.Channel -> ChatChannelScreen(
-                    state = ChatChannelState(
-                        title = "Команда продукта",
-                        summary = "5 участников",
-                        channelId = target.channelId,
-                        query = topicQuery,
-                        status = ChatCatalogStatus.Ready,
-                        topics = fixtureTopics.filter { it.topic.contains(topicQuery, ignoreCase = true) },
-                        shortcuts = listOf(ChatChannelShortcut(target.channelId, "Команда продукта", "КП")),
-                    ),
-                    onBack = { openedChat = null },
-                    onQueryChanged = { topicQuery = it },
-                    onChannelSelected = { openedChat = ChatCatalogTarget.Channel(it) },
-                    onOpenTopic = {
-                        enteredFromChannel = true
-                        openedChat = it
-                    },
-                    onRetry = {},
-                    onCreateTopic = {},
-                )
                 is ChatCatalogTarget.Topic, is ChatCatalogTarget.Direct -> ChatConversationScreen(
                     state = ChatConversationState(
                         title = if (target is ChatCatalogTarget.Topic) "Команда продукта" else "Анна Волкова",
@@ -444,7 +422,8 @@ private fun FixtureContent() {
                     },
                     onRetry = {},
                 )
-                null -> {
+                is ChatCatalogTarget.Channel, null -> {
+                    val channel = target
                     ChatCatalogScreen(
                         state = ChatCatalogState(
                             query = chatQuery,
@@ -457,13 +436,32 @@ private fun FixtureContent() {
                             },
                         ),
                         onQueryChanged = { chatQuery = it },
-                        onFolderSelected = { chatFolder = it },
+                        onFolderSelected = {
+                            openedChat = null
+                            chatFolder = it
+                        },
                         onOpen = {
                             enteredFromChannel = false
                             openedChat = it
                         },
                         onCreate = {},
                         onRetry = {},
+                        topics = channel?.let {
+                            ChatChannelState(
+                                title = "Команда продукта",
+                                summary = "5 участников",
+                                channelId = it.channelId,
+                                query = topicQuery,
+                                status = ChatCatalogStatus.Ready,
+                                topics = fixtureTopics.filter { topic -> topic.topic.contains(topicQuery, ignoreCase = true) },
+                            )
+                        },
+                        onTopicQueryChanged = { topicQuery = it },
+                        onDismissTopics = { openedChat = null },
+                        onOpenTopic = {
+                            enteredFromChannel = true
+                            openedChat = it
+                        },
                     )
                 }
             }

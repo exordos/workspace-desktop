@@ -2,6 +2,7 @@
 //! Сначала описаны данные для окна, затем загрузка и разбор ответов сервера.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
 };
@@ -14,7 +15,7 @@ use crate::{
     auth::{Auth, AuthError, Service, SessionSnapshot},
     context::{OwnerContext, SessionGeneration},
     runtime::SourceError,
-    storage::{Storage, StorageError},
+    storage::{HistoryTime, Storage, StorageError},
     sync::Sync,
 };
 
@@ -61,6 +62,7 @@ pub struct ChatMetadata {
     pub direct_peer_id: Option<Uuid>,   // Собеседник в личном чате.
     pub direct_peer_username: Option<String>, // Имя учётной записи собеседника для поиска.
     pub direct_peer_email: Option<String>, // Доступный адрес собеседника для поиска.
+    pub avatar_file_id: Option<Uuid>,   // Фото разговора или собеседника на сервере Workspace.
     pub last_message_id: Option<Uuid>,  // UUID последнего известного сообщения разговора.
     #[serde(skip)]
     pub preview: Option<SidebarPreview>, // Превью того же сообщения для текущего входа.
@@ -81,12 +83,47 @@ pub struct TopicMetadata {
     pub is_default: bool,              // Тема используется по умолчанию в своём канале.
     pub color: Option<u32>,            // Цвет темы в формате RGB, если его вернул сервер.
     pub last_message_id: Option<Uuid>, // UUID последнего известного сообщения темы.
+    pub updated_at: Option<String>,    // Нормализованное время обновления темы в UTC.
     #[serde(skip)]
     pub preview: Option<SidebarPreview>, // Превью того же сообщения для текущего входа.
     pub notification_mode: Option<String>, // Режим уведомлений темы из ответа сервера.
     pub unread_count: Option<u64>,     // Все непрочитанные сообщения, если известны.
     pub active_unread_count: Option<u64>, // Непрочитанные, влияющие на уведомления.
     pub passive_unread_count: Option<u64>, // Остальные непрочитанные сообщения.
+}
+
+impl Chat {
+    /// Группирует открытые, приглушённые и завершённые темы по активности для списка тем.
+    pub fn topics_in_sidebar_order(&self, unread_first: bool) -> Vec<&Topic> {
+        let parent_muted = self.metadata.notification_mode.as_deref() == Some("muted");
+        let mut topics: Vec<_> = self.topics.iter().collect();
+        topics.sort_by_key(|&topic| {
+            let metadata = &topic.metadata;
+            let muted = match metadata.notification_mode.as_deref() {
+                Some("mute") => true,
+                Some("default") | None => parent_muted,
+                _ => false,
+            };
+            let group = if metadata.is_done { 2 } else { u8::from(muted) };
+            let unread =
+                unread_first && group == 0 && metadata.active_unread_count.unwrap_or(0) > 0;
+            let activity = topic
+                .confirmed_preview()
+                .map(|message| message.created_at.as_str())
+                .or(metadata.updated_at.as_deref());
+            (group, Reverse(unread), Reverse(activity))
+        });
+        topics
+    }
+}
+
+impl Topic {
+    /// Возвращает превью только для точного последнего сообщения этой темы.
+    pub fn confirmed_preview(&self) -> Option<&SidebarPreview> {
+        self.metadata.preview.as_ref().filter(|preview| {
+            preview.topic_id == self.id && Some(preview.message_id) == self.metadata.last_message_id
+        })
+    }
 }
 
 /// Абсолютные серверные счётчики одной строки каталога.
@@ -414,6 +451,11 @@ impl Catalog {
                         is_default: topic.is_default,
                         color: topic.color,
                         last_message_id: topic.last_message_uuid,
+                        updated_at: topic
+                            .updated_at
+                            .as_deref()
+                            .and_then(HistoryTime::parse)
+                            .map(|time| time.as_str().to_owned()),
                         preview: None,
                         notification_mode: topic.notification_mode,
                         unread_count: topic.unread_count,
@@ -458,6 +500,14 @@ impl Catalog {
                             .map(str::trim)
                             .filter(|email| !email.is_empty())
                             .map(str::to_owned),
+                        avatar_file_id: chat
+                            .avatar
+                            .as_deref()
+                            .and_then(crate::directory::avatar_file_id)
+                            .or_else(|| {
+                                peer.and_then(|profile| profile.avatar.as_deref())
+                                    .and_then(crate::directory::avatar_file_id)
+                            }),
                         last_message_id: chat.last_message_uuid,
                         preview: None,
                         color: chat.color,
@@ -516,6 +566,7 @@ struct WireChat {
     encryption: Option<serde_json::Value>, // Явное состояние шифрования от сервера.
     default_topic_uuid: Option<Uuid>,      // Тема по умолчанию, указанная сервером.
     last_message_uuid: Option<Uuid>,       // Последнее сообщение в разговоре.
+    avatar: Option<String>,                // Ссылка на фото разговора из того же снимка.
     color: Option<u32>,                    // Цвет разговора в формате RGB.
     #[serde(default)]
     invite_only: bool, // Вступление по приглашению.
@@ -539,6 +590,7 @@ struct WireTopic {
     #[serde(default)]
     is_default: bool, // Тема используется по умолчанию.
     last_message_uuid: Option<Uuid>, // Последнее сообщение в теме.
+    updated_at: Option<String>, // Время изменения темы из REST.
     notification_mode: Option<String>, // Режим уведомлений темы.
     unread_count: Option<u64>, // Все непрочитанные сообщения.
     active_unread_count: Option<u64>, // Активные непрочитанные сообщения.
@@ -553,6 +605,7 @@ struct WireUser {
     first_name: Option<String>, // Имя пользователя, если заполнено.
     last_name: Option<String>,  // Фамилия пользователя, если заполнена.
     email: Option<String>,      // Адрес пользователя, доступный в проекте.
+    avatar: Option<String>,     // Ссылка на фото из общей загрузки справочника.
 }
 
 impl WireUser {
@@ -583,6 +636,111 @@ mod tests {
         context::{AccountId, SessionGeneration},
         storage::{Cursor, EventWrite, HistoryChange},
     };
+
+    /// Группы важнее активности, а признак непрочитанного влияет только на открытые темы.
+    #[test]
+    fn sidebar_topic_order_uses_group_and_confirmed_activity() {
+        let updated = |day| HistoryTime::parse(&format!("2026-10-{day}T12:00:00Z"));
+        let topic = |id, name: &str, mode: &str, is_done, unread, day| Topic {
+            id: Uuid::from_u128(id),
+            name: name.into(),
+            metadata: TopicMetadata {
+                is_done,
+                notification_mode: Some(mode.into()),
+                active_unread_count: Some(unread),
+                updated_at: updated(day).map(|time| time.as_str().to_owned()),
+                ..Default::default()
+            },
+        };
+        let mut chat = Chat {
+            id: Uuid::from_u128(10),
+            name: "Канал".into(),
+            direct: false,
+            topics: vec![
+                topic(1, "А завершена", "unmute", true, 5, 28),
+                topic(2, "Б открыта", "follow", false, 1, 21),
+                topic(3, "М приглушена", "default", false, 9, 29),
+                topic(4, "Я открыта", "unmute", false, 0, 20),
+            ],
+            metadata: ChatMetadata {
+                notification_mode: Some("muted".into()),
+                ..Default::default()
+            },
+        };
+        let newest = &mut chat.topics[3];
+        let message = Uuid::from_u128(11);
+        newest.metadata.last_message_id = Some(message);
+        newest.metadata.preview = Some(SidebarPreview {
+            message_id: message,
+            topic_id: newest.id,
+            author_id: Uuid::nil(),
+            author_name: None,
+            created_at: updated(22).unwrap(),
+            text: "Последнее сообщение".into(),
+        });
+        let ids = |chat: &Chat, unread_first| {
+            chat.topics_in_sidebar_order(unread_first)
+                .iter()
+                .map(|topic| topic.id.as_u128())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&chat, false), [4, 2, 3, 1]);
+        assert_eq!(ids(&chat, true), [2, 4, 3, 1]);
+        chat.topics[3].metadata.last_message_id = None;
+        assert_eq!(ids(&chat, false), [2, 4, 3, 1]);
+    }
+
+    /// Берёт фото разговора или собеседника из уже загруженных строк и отклоняет внешний URL.
+    #[test]
+    fn catalog_resolves_workspace_avatars_without_separate_profile_requests() {
+        let project = Uuid::from_u128(1);
+        let user = Uuid::from_u128(2);
+        let peer = Uuid::from_u128(3);
+        let channel_file = Uuid::from_u128(4);
+        let peer_file = Uuid::from_u128(5);
+        let stream = |id, private, direct_user, avatar: String| {
+            serde_json::from_value(json!({
+                "uuid": Uuid::from_u128(id), "project_id": project, "user_uuid": user,
+                "name": "Чат", "private": private, "direct_user_uuid": direct_user,
+                "is_archived": false, "avatar": avatar,
+            }))
+            .unwrap()
+        };
+        let profile = serde_json::from_value(json!({
+            "uuid": peer, "username": "Собеседник", "avatar": format!("urn:image:{peer_file}"),
+        }))
+        .unwrap();
+        let chats = Catalog::assemble(
+            vec![
+                stream(10, false, None, format!("urn:image:{channel_file}")),
+                stream(
+                    11,
+                    true,
+                    Some(peer),
+                    "https://external.test/avatar.png".into(),
+                ),
+                stream(
+                    12,
+                    false,
+                    Some(peer),
+                    "https://external.test/avatar.png".into(),
+                ),
+            ],
+            vec![],
+            &HashMap::from([(peer, profile)]),
+        );
+        let avatar = |id| {
+            chats
+                .iter()
+                .find(|chat| chat.id == Uuid::from_u128(id))
+                .unwrap()
+                .metadata
+                .avatar_file_id
+        };
+        assert_eq!(avatar(10), Some(channel_file));
+        assert_eq!(avatar(11), Some(peer_file));
+        assert_eq!(avatar(12), None);
+    }
 
     /// Сохраняет обычную и завершённую темы личного чата с отметкой темы по умолчанию.
     #[test]

@@ -31,6 +31,24 @@ impl MessagePreview {
         &self.0
     }
 
+    /// Возвращает авторский текст для компактной строки, скрывая адреса и служебные вставки.
+    pub fn visible_text(&self) -> Option<String> {
+        let text: String = self
+            .parts()
+            .iter()
+            .map(|part| match part {
+                PreviewPart::Text(text) => text.as_str(),
+                _ => " ",
+            })
+            .collect();
+        let text = text
+            .split_whitespace()
+            .filter(|word| !contains_address(word))
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Проверяет, осталась ли хотя бы одна видимая часть.
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
@@ -227,6 +245,46 @@ impl MessagePreview {
             }
         }
     }
+}
+
+/// Скрывает сырые ссылки, в том числе если адрес оказался подписью или частью обычного текста.
+fn contains_address(word: &str) -> bool {
+    let bare = word.trim_start_matches(['(', '[', '<', '"', '\'', '*', '`']);
+    if bare
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("www."))
+        && bare.len() > 4
+    {
+        return true;
+    }
+    word.match_indices(':').any(|(index, _)| {
+        let scheme = word[..index]
+            .rsplit(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '+' | '-' | '.'))
+            .next()
+            .unwrap_or_default();
+        let address = &word[index + 1..];
+        // Слова с двоеточием тоже встречаются в обычных сообщениях.
+        scheme.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && !address.is_empty()
+            && (address.starts_with('/')
+                || matches!(
+                    scheme.to_ascii_lowercase().as_str(),
+                    "mailto"
+                        | "tel"
+                        | "sms"
+                        | "urn"
+                        | "data"
+                        | "javascript"
+                        | "vbscript"
+                        | "blob"
+                        | "magnet"
+                        | "geo"
+                        | "about"
+                        | "http"
+                        | "https"
+                        | "ftp"
+                ))
+    })
 }
 
 impl From<&str> for MessagePreview {

@@ -439,6 +439,28 @@ impl Storage {
         catalog_counts::read_catalog(&connection, owner)
     }
 
+    /// Проверяет точный файл строки до освобождения общей с отзывом доступа блокировки.
+    pub(crate) fn with_catalog_avatar<T>(
+        &self,
+        owner: &OwnerContext,
+        stream_id: Uuid,
+        file_id: Uuid,
+        read: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let found: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messenger_catalog AS catalog, json_each(catalog.snapshot) AS chat
+              WHERE catalog.account_id = ?1 AND catalog.server = ?2 AND catalog.organization_id = ?3
+                AND catalog.project_id = ?4 AND catalog.user_id = ?5
+                AND json_extract(chat.value, '$.id') = ?6
+                AND json_extract(chat.value, '$.metadata.avatar_file_id') = ?7)",
+            params![owner.account_id.0, owner.server, owner.organization_id, owner.project_id,
+                owner.user_id, stream_id.to_string(), file_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(found.then(read))
+    }
+
     /// Возвращает версию каталога перед началом сетевого запроса.
     pub(crate) fn catalog_revision(&self, owner: &OwnerContext) -> Result<i64, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
@@ -1113,6 +1135,9 @@ impl Storage {
                 folder_changed = result.folders;
                 catalog_changed |= result.catalog;
             }
+            if let Some(AvatarEvent::FileDeleted { file_id }) = change.avatar {
+                catalog_changed |= remove_catalog_avatar(&transaction, owner, file_id)?;
+            }
         }
 
         let (counts_changed, count_read_scope) = if source == crate::messenger::SOURCE_ID
@@ -1428,6 +1453,25 @@ fn remove_catalog_last_message(
                     changed = true;
                 }
             }
+        }
+        changed
+    })
+}
+
+/// Убирает удалённый файл из строк каталога до публикации следующего снимка.
+fn remove_catalog_avatar(
+    connection: &Connection,
+    owner: &OwnerContext,
+    file_id: Uuid,
+) -> Result<bool, StorageError> {
+    update_catalog_after_removal(connection, owner, false, |chats| {
+        let mut changed = false;
+        for chat in chats
+            .iter_mut()
+            .filter(|chat| chat.metadata.avatar_file_id == Some(file_id))
+        {
+            chat.metadata.avatar_file_id = None;
+            changed = true;
         }
         changed
     })

@@ -14,6 +14,14 @@
     <string name="chat_back">Back</string>
     <string name="chat_topics_search">Find topics</string>
     <string name="chat_topics_empty">No topics</string>
+    <string name="chat_topics_show_more">More topics</string>
+    <string name="chat_topics_show_all">Show all topics</string>
+    <string name="chat_topics_show_less">Show fewer topics</string>
+    <string name="chat_topic_preview_you">You</string>
+    <string name="chat_topic_notification_muted">Topic notifications muted</string>
+    <string name="chat_topic_notification_enabled">Topic notifications on</string>
+    <string name="chat_topic_notification_followed">Following this topic</string>
+    <string name="chat_topic_notification_inherited">Uses channel notification settings</string>
     <string name="chat_topic_create">New topic</string>
     <string name="chat_history_failed">Couldn’t load messages. Try again</string>
     <string name="chat_history_empty">No messages yet</string>

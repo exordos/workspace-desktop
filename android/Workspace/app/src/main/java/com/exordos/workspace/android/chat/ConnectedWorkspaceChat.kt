@@ -9,7 +9,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.auth.WorkspaceTopicDestination
@@ -23,6 +25,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.workspace_android.ChatCatalogEntry
 import uniffi.workspace_android.ChatCatalogSnapshot
+import uniffi.workspace_android.ChatCatalogSubscription
 import uniffi.workspace_android.ChatCatalogStatus as CoreCatalogStatus
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.SectionReadException
@@ -41,6 +44,7 @@ internal fun ConnectedWorkspaceChat(
     onHistoryVisibilityChanged: (Boolean) -> Unit,
 ) {
     var snapshot by remember { mutableStateOf<ChatCatalogSnapshot?>(null) }
+    var avatarSubscription by remember { mutableStateOf<ChatCatalogSubscription?>(null) }
     var problem by remember { mutableStateOf<SectionProblem?>(null) }
     var resubscribe by remember { mutableIntStateOf(0) }
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -51,6 +55,8 @@ internal fun ConnectedWorkspaceChat(
     var catalogQuery by rememberSaveable { mutableStateOf("") }
     var selectedFolder by rememberSaveable { mutableStateOf<String?>(null) }
     var topicQuery by rememberSaveable(channelId) { mutableStateOf("") }
+    var lastOpenedTopic by rememberSaveable(channelId) { mutableStateOf<String?>(null) }
+    val catalogState = rememberSaveableStateHolder()
     val scope = rememberCoroutineScope()
     LaunchedEffect(profile, owner, generation, resubscribe) {
         problem = null
@@ -61,6 +67,7 @@ internal fun ConnectedWorkspaceChat(
             return@LaunchedEffect
         }
         try {
+            avatarSubscription = subscription
             while (true) {
                 val next = subscription.next() ?: break
                 ensureActive()
@@ -71,6 +78,7 @@ internal fun ConnectedWorkspaceChat(
             snapshot = null
             problem = SectionProblem.Stale
         } finally {
+            if (avatarSubscription === subscription) avatarSubscription = null
             subscription.stop()
             subscription.close()
         }
@@ -138,6 +146,31 @@ internal fun ConnectedWorkspaceChat(
         }
     }
 
+    val drawer = channel?.let { current ->
+        ChatChannelState(
+            title = current.title,
+            summary = null,
+            channelId = current.id,
+            query = topicQuery,
+            status = status,
+            topics = current.topics.filter { chatCatalogMatches(topicQuery, it.title) }.map { topic ->
+                ChatTopicRow(
+                    id = topic.id,
+                    topic = topic.title,
+                    preview = topic.preview,
+                    previewAuthor = if (topic.previewAuthorIsOwn) {
+                        stringResource(R.string.chat_topic_preview_you)
+                    } else topic.previewAuthor,
+                    unreadCount = knownUnreadCount(topic.unreadCount),
+                    color = topic.color?.let { rgb -> Color((rgb or 0xFF000000u).toInt()) },
+                    done = topic.isDone,
+                    selected = lastOpenedTopic == topic.id,
+                    passiveUnread = topic.activeUnreadCount == 0UL && (topic.passiveUnreadCount ?: 0UL) > 0UL,
+                    notificationMode = topic.notificationMode,
+                )
+            },
+        )
+    }
     val error = problem
     when {
         error != null -> WorkspaceSectionProblem(
@@ -165,35 +198,14 @@ internal fun ConnectedWorkspaceChat(
             title = historyTitle,
             subtitle = historyEntry?.topics?.firstOrNull { it.id == topicId }?.title,
             onBack = {
+                lastOpenedTopic = topicId
                 historyChannel = null
                 historyTopic = null
                 directTitle = null
             },
         )
-        channel != null -> ChatChannelScreen(
-            state = ChatChannelState(
-                title = channel.title,
-                summary = null,
-                channelId = channel.id,
-                query = topicQuery,
-                status = status,
-                topics = channel.topics.filter { chatCatalogMatches(topicQuery, it.title) }
-                    .map { ChatTopicRow(it.id, it.title, unreadCount = knownUnreadCount(it.unreadCount)) },
-                shortcuts = rows.filter { !it.direct }.map {
-                    ChatChannelShortcut(it.id, it.title, chatInitials(it.title))
-                },
-            ),
-            onBack = { channelId = null },
-            onQueryChanged = { topicQuery = it },
-            onChannelSelected = { channelId = it },
-            onOpenTopic = {
-                directTitle = null
-                historyChannel = it.channelId
-                historyTopic = it.topicId
-            },
-            onRetry = ::retry,
-        )
-        else -> ChatCatalogScreen(
+        else -> catalogState.SaveableStateProvider("chat-catalog") {
+            ChatCatalogScreen(
             state = ChatCatalogState(
                 catalogQuery,
                 folders.orEmpty().map {
@@ -209,11 +221,15 @@ internal fun ConnectedWorkspaceChat(
                 filtered.map { it.toUiRow() },
             ),
             onQueryChanged = { catalogQuery = it },
-            onFolderSelected = { selectedFolder = it },
+            onFolderSelected = {
+                channelId = null
+                selectedFolder = it
+            },
             onOpen = { target ->
                 when (target) {
                     is ChatCatalogTarget.Channel -> channelId = target.channelId
                     is ChatCatalogTarget.Direct -> {
+                        channelId = null
                         historyChannel = target.chatId
                         historyTopic = null
                     }
@@ -223,7 +239,9 @@ internal fun ConnectedWorkspaceChat(
                     }
                 }
             },
-            onCreate = { picker = true },
+            onCreate = if (channel == null) {
+                { picker = true }
+            } else null,
             onRetry = ::retry,
             onRetryFolders = if (snapshot?.folderRefreshFailed == true) {
                 {
@@ -233,7 +251,17 @@ internal fun ConnectedWorkspaceChat(
                     }
                 }
             } else null,
-        )
+            topics = drawer,
+            onTopicQueryChanged = { topicQuery = it },
+            onDismissTopics = { channelId = null },
+            onOpenTopic = {
+                directTitle = null
+                historyChannel = it.channelId
+                historyTopic = it.topicId
+            },
+            avatarFor = { row -> chatCatalogAvatar(avatarSubscription, row) },
+            )
+        }
     }
 }
 
@@ -244,6 +272,8 @@ private fun ChatCatalogEntry.toUiRow(): ChatCatalogRow = ChatCatalogRow(
     title = title,
     initials = chatInitials(title),
     unreadCount = knownUnreadCount(unreadCount),
+    avatarColor = color?.let { rgb -> Color((rgb or 0xFF000000u).toInt()) },
+    avatarRevision = avatarRevision,
 )
 
 private fun chatInitials(title: String): String =

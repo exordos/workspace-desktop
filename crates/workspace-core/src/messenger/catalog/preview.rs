@@ -82,6 +82,14 @@ impl SidebarPreview {
         &self.text
     }
 
+    /// Возвращает доступный обычный текст для строки списка без защищённого содержимого.
+    pub fn visible_text(&self) -> Option<String> {
+        match self.body() {
+            SidebarPreviewBody::Summary(summary) => summary.visible_text(),
+            _ => None,
+        }
+    }
+
     /// Подготавливает безопасную короткую подпись под точным ключом стрима.
     /// Вызывать в фоновом потоке с уже проверенной строкой каталога.
     pub fn prepare_summary(

@@ -11,7 +11,7 @@ use workspace_core::{
     bootstrap::chat_catalog,
     messenger::{
         MessengerSource,
-        catalog::{ChatMetadata, MessagePreview, SidebarPreview},
+        catalog::{ChatMetadata, MessagePreview, SidebarPreview, SidebarPreviewBody},
     },
     runtime::Runtime,
     storage::{HistoryTime, Storage},

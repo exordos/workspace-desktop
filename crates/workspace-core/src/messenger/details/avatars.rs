@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, Semaphore};
 use uuid::Uuid;
 
 use crate::{
@@ -20,14 +20,25 @@ pub use crate::directory::{AvatarFormat as SidebarAvatarFormat, AvatarImage as S
 
 const ENTRY_LIMIT: usize = 128;
 const BYTE_LIMIT: usize = 64 * 1024 * 1024;
+const PARALLEL_DOWNLOAD_LIMIT: usize = 4;
 
 type AvatarKey = (OwnerContext, SessionGeneration, Uuid);
 type AvatarEntry = Arc<OnceCell<Arc<SidebarAvatar>>>;
 
 /// Объединяет загрузки одного файла. Старые файлы вытесняются при достижении лимита.
-#[derive(Default)]
 pub(crate) struct AvatarCache {
     entries: Mutex<VecDeque<(AvatarKey, AvatarEntry)>>, // Последнее обращение находится в конце.
+    permits: Semaphore, // Ограничивает одновременные загрузки разных файлов.
+}
+
+impl Default for AvatarCache {
+    /// Создаёт кэш и общий лимит загрузок для одного экземпляра Sync.
+    fn default() -> Self {
+        Self {
+            entries: Mutex::default(),
+            permits: Semaphore::new(PARALLEL_DOWNLOAD_LIMIT),
+        }
+    }
 }
 
 impl AvatarCache {
@@ -110,6 +121,12 @@ impl MessengerSource {
         })?;
         let result = entry
             .get_or_try_init(|| async {
+                let _permit = sync
+                    .avatar_cache
+                    .permits
+                    .acquire()
+                    .await
+                    .expect("avatar semaphore");
                 let token = auth
                     .access_token_for_generation(owner, Service::Messenger, generation)
                     .await?;
@@ -123,5 +140,34 @@ impl MessengerSource {
         sync.avatar_cache.trim();
         auth.with_active_generation(owner, generation, || ())?;
         result
+    }
+
+    /// Читает изображение, пока точный файл относится к доступной строке каталога этого входа.
+    pub async fn catalog_avatar(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        stream_id: Uuid,
+        file_id: Uuid,
+    ) -> Option<Vec<u8>> {
+        let auth = sync.auth();
+        auth.with_active_generation(owner, generation, || {
+            sync.storage()
+                .with_catalog_avatar(owner, stream_id, file_id, || ())
+        })
+        .ok()?
+        .ok()??;
+        let image = self
+            .sidebar_avatar(sync, owner, generation, file_id)
+            .await
+            .ok()?;
+        // Между началом GET и его ответом журнал мог отозвать строку или заменить её снимок.
+        auth.with_active_generation(owner, generation, || {
+            sync.storage()
+                .with_catalog_avatar(owner, stream_id, file_id, || image.bytes.clone())
+        })
+        .ok()?
+        .ok()?
     }
 }

@@ -18,7 +18,12 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
-use workspace_core::auth::{IamClient, IamError, IamProject, IamToken};
+use workspace_core::{
+    auth::{IamClient, IamError, IamProject, IamToken},
+    messenger::SOURCE_ID,
+    storage::Cursor,
+    sync::Event,
+};
 
 const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
@@ -41,6 +46,8 @@ const FOREIGN_CHAT_MESSAGE: &str = "00000000-0000-0000-0000-000000000015";
 const REACTION: &str = "00000000-0000-0000-0000-000000000016";
 const ALT_CHAT: &str = "00000000-0000-0000-0000-000000000017";
 const ALT_TOPIC: &str = "00000000-0000-0000-0000-000000000018";
+const AVATAR_A: &str = "00000000-0000-0000-0000-000000000019";
+const AVATAR_B: &str = "00000000-0000-0000-0000-000000000020";
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
@@ -65,6 +72,96 @@ impl AndroidSecretStore for TestSecrets {
         self.0.lock().unwrap().remove(&key);
         Ok(())
     }
+}
+
+/// Загружает только запрошенную строку и не переиспользует фото после отзыва или между входами.
+#[tokio::test]
+async fn catalog_avatar_checks_owner_row_revision_and_subscription() {
+    let (origin, server, requests) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let bob = sign_in(&profile, &origin, "bob", None).await;
+    let a = profile
+        .subscribe_to_chat_catalog(alice.owner.clone(), alice.generation)
+        .unwrap();
+    let b = profile
+        .subscribe_to_chat_catalog(bob.owner.clone(), bob.generation)
+        .unwrap();
+    for (catalog, expected) in [(&a, AVATAR_A), (&b, AVATAR_B)] {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                let snapshot = catalog.next().await.unwrap();
+                if snapshot.status == ChatCatalogStatus::Ready {
+                    let rows = snapshot.rows.unwrap();
+                    assert_eq!(
+                        rows.iter()
+                            .find(|row| row.id == CHAT)
+                            .unwrap()
+                            .avatar_revision
+                            .as_deref(),
+                        Some(expected)
+                    );
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert!(requests.lock().unwrap().is_empty());
+    assert_eq!(b.load_avatar(CHAT.into(), AVATAR_A.into()).await, None);
+    assert_eq!(a.load_avatar(ALT_CHAT.into(), AVATAR_A.into()).await, None);
+    assert!(requests.lock().unwrap().is_empty());
+    let (first, shared) = tokio::join!(
+        a.load_avatar(CHAT.into(), AVATAR_A.into()),
+        a.load_avatar(CHAT.into(), AVATAR_A.into()),
+    );
+    assert_eq!(first.as_deref(), Some(&b"GIF89aAlice"[..]));
+    assert_eq!(first, shared);
+    assert_eq!(
+        b.load_avatar(CHAT.into(), AVATAR_B.into()).await.as_deref(),
+        Some(&b"GIF89aBob"[..])
+    );
+    assert_eq!(
+        requests.lock().unwrap().as_slice(),
+        [("avatar".into(), A.into()), ("avatar".into(), B.into())]
+    );
+
+    let services = profile.services().unwrap();
+    services
+        .sync
+        .apply(
+            &alice.owner.clone().into(),
+            SessionGeneration(alice.generation),
+            SOURCE_ID,
+            Event::FileDeleted {
+                cursor: Cursor {
+                    epoch_generation: "fixture".into(),
+                    epoch_version: 1,
+                },
+                file_id: AVATAR_A.parse().unwrap(),
+            },
+        )
+        .unwrap();
+    assert_eq!(a.load_avatar(CHAT.into(), AVATAR_A.into()).await, None);
+    assert!(b.load_avatar(CHAT.into(), AVATAR_B.into()).await.is_some());
+
+    b.stop();
+    assert_eq!(b.load_avatar(CHAT.into(), AVATAR_B.into()).await, None);
+    let previous_b = profile
+        .subscribe_to_chat_catalog(bob.owner.clone(), bob.generation)
+        .unwrap();
+    profile.logout(bob.owner, bob.generation).await.unwrap();
+    assert_eq!(
+        previous_b.load_avatar(CHAT.into(), AVATAR_B.into()).await,
+        None
+    );
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    drop(services);
+    profile.shutdown().await.unwrap();
+    server.abort();
 }
 
 /// Выдаёт изолированные токены двух вымышленных аккаунтов.
@@ -203,6 +300,38 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
                 } else {
                     serde_json::from_slice(&bytes).unwrap()
                 };
+                if method == "GET" && path.starts_with("/api/workspace/v1/messenger/files/") {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .push(("avatar".into(), user.clone()));
+                    let file = if user == A { AVATAR_A } else { AVATAR_B };
+                    let body: &[u8] = if path.ends_with(&format!("/{file}/actions/download")) {
+                        if user == A {
+                            b"GIF89aAlice"
+                        } else {
+                            b"GIF89aBob"
+                        }
+                    } else {
+                        b""
+                    };
+                    let status = if body.is_empty() {
+                        "403 Forbidden"
+                    } else {
+                        "200 OK"
+                    };
+                    let headers = format!(
+                        "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: image/gif\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    stream
+                        .get_mut()
+                        .write_all(headers.as_bytes())
+                        .await
+                        .unwrap();
+                    stream.get_mut().write_all(body).await.unwrap();
+                    return;
+                }
                 if matches!(method, "POST" | "PUT" | "DELETE") {
                     capture.lock().unwrap().push((method.into(), user.clone()));
                 }
@@ -254,7 +383,8 @@ fn fixture_response(
             json!({"uuid":if local {LOCAL_DRAFT} else {HTML_DRAFT},"folder_uuid":DRAFTS,"external_account_uuid":(!local).then_some(MAILBOX),"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","updated_at":"2026-10-14T12:15:00Z","from_address":"sender@example.test","to_addresses":["recipient@example.test"],"cc_addresses":[],"bcc_addresses":[],"subject":"Format","read":false,"starred":false,"draft":true,"delivery_status":"draft","attachment_urns":["urn:file:fixture"],"payload":{"kind":"multipart","parts":[{"kind":"html","content":"<p>Visible body</p>"}]}})
         }
         "/api/workspace/v1/messenger/streams/" => {
-            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false}])
+            let avatar = format!("urn:image:{}", if user == A { AVATAR_A } else { AVATAR_B });
+            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"avatar":avatar},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false}])
         }
         "/api/workspace/v1/messenger/stream_topics/" => {
             json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user},{"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"name":"Spare topic","project_id":PROJECT,"user_uuid":user}])
