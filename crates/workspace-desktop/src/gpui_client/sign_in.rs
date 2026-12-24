@@ -23,6 +23,7 @@ use super::{
 gpui::actions!(workspace_sign_in, [Back]);
 
 const KEY_CONTEXT: &str = "WorkspaceSignIn";
+const PUBLIC_ORGANIZATION_URL: &str = "https://workspace.exordos.com";
 
 /// Шаг формы и данные, которые нужны, пока он открыт.
 enum Step {
@@ -738,6 +739,40 @@ impl SignIn {
             )
     }
 
+    /// Предлагает подставить адрес организации, указанный при сборке.
+    fn default_organization_action(
+        &self,
+        palette: Palette,
+        language: Language,
+        cx: &Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let address = option_env!("DEFAULT_LOGIN_ORGANIZATION_URL")
+            .unwrap_or(PUBLIC_ORGANIZATION_URL)
+            .trim();
+        if !matches!(self.step, Step::Server) || address.is_empty() {
+            return None;
+        }
+
+        let caption = if address == PUBLIC_ORGANIZATION_URL {
+            "Exordos Core Public"
+        } else {
+            language.tr("desktop.auth.defaultOrganization")
+        };
+        let target = cx.weak_entity();
+        Some(
+            Button::new("sign-in-default-organization", caption)
+                .render(palette, None, move |_, app| {
+                    let _ = target.update(app, |view, cx| {
+                        view.server
+                            .update(cx, |input, cx| input.set_text(address, cx));
+                        view.set_issue(None, cx);
+                        cx.notify();
+                    });
+                })
+                .debug_selector(|| "sign-in-default-organization".into()),
+        )
+    }
+
     /// Предлагает перейти к регистрации, если сервер сообщил адрес страницы.
     fn registration_action(
         &self,
@@ -800,6 +835,7 @@ impl SignIn {
             .flex()
             .flex_col()
             .gap_2()
+            .children(self.default_organization_action(palette, language, cx))
             .child(
                 submit
                     .render(palette, None, move |_, app| {
