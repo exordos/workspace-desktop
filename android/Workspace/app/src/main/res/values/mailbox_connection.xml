@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_connection_title">Connect mailbox</string>
+    <string name="mailbox_connection_email">Email address</string>
+    <string name="mailbox_connection_username">Username (optional)</string>
+    <string name="mailbox_connection_password">Password</string>
+    <string name="mailbox_connection_imap">Incoming mail (IMAP)</string>
+    <string name="mailbox_connection_smtp">Outgoing mail (SMTP)</string>
+    <string name="mailbox_connection_server">Server</string>
+    <string name="mailbox_connection_port">Port</string>
+    <string name="mailbox_connection_encryption">Encryption</string>
+    <string name="mailbox_connection_tls">TLS</string>
+    <string name="mailbox_connection_starttls">STARTTLS</string>
+    <string name="mailbox_connection_connect">Connect</string>
+    <string name="mailbox_connection_verify">Check</string>
+    <string name="mailbox_connection_verify_action">Check mailbox connection</string>
+    <string name="mailbox_connection_close">Close</string>
+    <string name="mailbox_connection_resubmit">Retry connection</string>
+    <string name="mailbox_connection_unknown">Workspace may have connected the mailbox. Check the result.</string>
+    <string name="mailbox_connection_unconfirmed">The mailbox has not appeared yet. Check again or enter the password to retry.</string>
+    <string name="mailbox_connection_conflict">This attempt matches a different mailbox. Review the settings before connecting again.</string>
+    <string name="mailbox_status_new">Waiting for synchronization</string>
+    <string name="mailbox_status_syncing">Synchronizing</string>
+    <string name="mailbox_status_active">Connected</string>
+    <string name="mailbox_status_error">Connection error</string>
+    <string name="mailbox_status_unknown">Connection status unavailable</string>
+    <string name="mailbox_status_disabled">Disabled</string>
+    <string name="mailbox_refresh">Refresh mailboxes and folders</string>
+    <string name="mailbox_refresh_failed">Couldn’t refresh all mailboxes and folders. Try again.</string>
+</resources>

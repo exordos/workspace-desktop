@@ -7,7 +7,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -41,11 +40,28 @@ import uniffi.workspace_android.MailDelivery
 import uniffi.workspace_android.MailMessageEntry
 import uniffi.workspace_android.MailPageCursor
 import uniffi.workspace_android.MailReplyMode
-import uniffi.workspace_android.MailOutgoingMailboxEntry
+import uniffi.workspace_android.MailMailboxEntry
 import uniffi.workspace_android.OwnerContext
-import uniffi.workspace_android.SectionReadException
 import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.WorkspaceProfile
+
+/** Хранит подтверждённый каталог, пока временный сбой не сменится ответом сервера. */
+internal data class WorkspaceMailboxCatalog(
+    val rows: List<MailMailboxEntry> = emptyList(),
+    val refreshFailed: Boolean = false,
+) {
+    fun include(confirmed: MailMailboxEntry) =
+        copy(rows = (listOf(confirmed) + rows).distinctBy { it.mailboxId })
+
+    fun apply(result: SectionRead<List<MailMailboxEntry>>): WorkspaceMailboxCatalog = when (result) {
+        is SectionRead.Data -> WorkspaceMailboxCatalog(result.value)
+        is SectionRead.Failed -> WorkspaceMailboxCatalog(
+            rows = if (result.problem == SectionProblem.Unavailable) rows else emptyList(),
+            refreshFailed = true,
+        )
+        SectionRead.Loading -> this
+    }
+}
 
 /** Читает только ящики активного входа. Выбранные папка и письмо принадлежат его показу. */
 @Composable
@@ -63,7 +79,25 @@ internal fun ConnectedWorkspaceMail(
     var recovery by rememberSaveable { mutableStateOf<String?>(null) }
     var folderNotice by remember { mutableStateOf<Int?>(null) }
     var createFolderVisible by rememberSaveable { mutableStateOf(false) }
+    var mailboxConnectionVisible by remember { mutableStateOf(false) }
+    var mailboxCatalog by remember { mutableStateOf(WorkspaceMailboxCatalog()) }
+    var folderRefreshFailed by remember { mutableStateOf(false) }
     val creation = editors.mailFolderCreation
+    val connection = editors.mailboxConnection
+    val confirmedMailbox = connection.result
+    LaunchedEffect(confirmedMailbox) {
+        if (confirmedMailbox != null && editors.active) {
+            mailboxCatalog = mailboxCatalog.include(confirmedMailbox)
+            mailboxConnectionVisible = false
+            connection.consumeResult()
+            folderReadAttempt++
+        }
+    }
+    LaunchedEffect(editors, foldersVisible, folderReadAttempt) {
+        if (!foldersVisible || !editors.active) return@LaunchedEffect
+        val result = readWorkspaceSection { profile.loadMailMailboxes(owner, generation) }
+        if (editors.active) mailboxCatalog = mailboxCatalog.apply(result)
+    }
     val newFolder = creation.result
     LaunchedEffect(newFolder) {
         if (newFolder != null && editors.active) {
@@ -80,8 +114,11 @@ internal fun ConnectedWorkspaceMail(
         }
     }
     LaunchedEffect(profile, owner, generation, folderReadAttempt) {
-        foldersRead = readWorkspaceSection { profile.loadMailFolders(owner, generation) }
-        val result = foldersRead
+        val result = readWorkspaceSection { profile.loadMailFolders(owner, generation) }
+        folderRefreshFailed = result is SectionRead.Failed && result.problem == SectionProblem.Unavailable &&
+            foldersRead is SectionRead.Data
+        if (folderRefreshFailed) return@LaunchedEffect
+        foldersRead = result
         if (result is SectionRead.Data && result.value.none { it.id == folderId }) {
             folderId = result.value.firstOrNull { it.inbox }?.id ?: result.value.firstOrNull()?.id
             openedMessage = null
@@ -130,6 +167,11 @@ internal fun ConnectedWorkspaceMail(
                     onPending = { recovery = MailRecoveryRoute.Pending.name },
                     onOutgoing = { recovery = MailRecoveryRoute.Outgoing.name },
                     onCreateFolder = { createFolderVisible = true },
+                    mailboxes = mailboxCatalog.rows,
+                    onConnectMailbox = { mailboxConnectionVisible = true },
+                    checkingMailboxConnection = connection.pending != null,
+                    onRefresh = { folderReadAttempt++ },
+                    refreshFailed = mailboxCatalog.refreshFailed || folderRefreshFailed,
                 )
                 activeFolder != null && messageId != null -> ConnectedMailMessage(
                     profile, owner, generation, activeFolder, messageId,
@@ -172,16 +214,9 @@ internal fun ConnectedWorkspaceMail(
         }
     }
     if (foldersVisible && createFolderVisible && editors.active) {
-        val mailboxes by produceState<List<MailOutgoingMailboxEntry>>(emptyList(), profile, owner, generation) {
-            value = try {
-                profile.loadMailOutgoingMailboxes(owner, generation)
-            } catch (_: SectionReadException) {
-                emptyList()
-            }
-        }
         val visibleMailboxIds = (foldersRead as? SectionRead.Data)?.value.orEmpty().mapNotNull { it.mailboxId }.toSet()
         val targets = listOf(WorkspaceMailFolderTarget(null, stringResource(R.string.mail_folder_workspace))) +
-            mailboxes.mapNotNull { row ->
+            mailboxCatalog.rows.mapNotNull { row ->
                 row.address?.takeIf { it.isNotBlank() && row.mailboxId in visibleMailboxIds }
                     ?.let { WorkspaceMailFolderTarget(row.mailboxId, it) }
             }.distinctBy { it.mailboxId }
@@ -194,6 +229,25 @@ internal fun ConnectedWorkspaceMail(
                 }
             },
             onClose = { creation.dismiss(); createFolderVisible = false },
+        )
+    }
+    if (foldersVisible && mailboxConnectionVisible && editors.active) {
+        WorkspaceMailboxConnectionDialog(
+            state = connection,
+            onSubmit = { attempt, password ->
+                connection.submit(editors.scope, authorized = { editors.active }, attempt, password) { params, secret ->
+                    profile.connectMailMailbox(owner, generation, params, secret)
+                }
+            },
+            onVerify = {
+                connection.verify(editors.scope, authorized = { editors.active }) { attempt ->
+                    profile.confirmMailMailboxConnection(owner, generation, attempt)
+                }
+            },
+            onClose = {
+                connection.dismiss()
+                mailboxConnectionVisible = false
+            },
         )
     }
 }

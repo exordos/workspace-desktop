@@ -67,16 +67,11 @@ impl WorkspaceProfile {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<Vec<MailOutgoingMailboxEntry>, SectionReadError> {
-        let services = self.services()?;
-        let rows = services
-            .mail
-            .list_mailboxes(&owner.into(), SessionGeneration(generation))
-            .await?;
-        self.services()?;
+        let rows = self.load_mail_mailboxes(owner, generation).await?;
         Ok(rows
             .into_iter()
             .map(|mailbox| MailOutgoingMailboxEntry {
-                mailbox_id: mailbox.id.to_string(),
+                mailbox_id: mailbox.mailbox_id,
                 address: mailbox.address,
             })
             .collect())

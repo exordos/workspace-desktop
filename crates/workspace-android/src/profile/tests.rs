@@ -70,6 +70,7 @@ const TO: &str = "2026-10-15T00:00:00Z";
 
 mod attachment_preview;
 mod chat_stickers_polls;
+mod mailbox_connection;
 mod push_lifecycle;
 mod rich_mail;
 mod workspace_calls;
@@ -303,6 +304,7 @@ struct FixtureReviewState {
     push: Option<push_lifecycle::Fixture>, // Локальный договор доставки по отдельному сценарию.
     calls: Option<workspace_calls::Fixture>, // Локальный договор Calls по отдельному сценарию.
     rich: rich_mail::Fixture, // Редакция HTML и тип оригинала.
+    mailbox: Option<mailbox_connection::Fixture>, // Подтверждение новых почтовых подключений.
 
     topic_done: AtomicBool, // Фактический признак завершённости тестовой темы.
     avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
@@ -558,6 +560,13 @@ fn fixture_response(
         .chat_extras
         .as_ref()
         .and_then(|chat| chat.respond(method, path, query, user, &payload))
+    {
+        return response;
+    }
+    if let Some(response) = review
+        .mailbox
+        .as_ref()
+        .and_then(|mailbox| mailbox.respond(method, path, user, &payload))
     {
         return response;
     }

@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_connection_title">Подключить ящик</string>
+    <string name="mailbox_connection_email">Адрес почты</string>
+    <string name="mailbox_connection_username">Логин (необязательно)</string>
+    <string name="mailbox_connection_password">Пароль</string>
+    <string name="mailbox_connection_imap">Входящая почта (IMAP)</string>
+    <string name="mailbox_connection_smtp">Исходящая почта (SMTP)</string>
+    <string name="mailbox_connection_server">Сервер</string>
+    <string name="mailbox_connection_port">Порт</string>
+    <string name="mailbox_connection_encryption">Шифрование</string>
+    <string name="mailbox_connection_tls">TLS</string>
+    <string name="mailbox_connection_starttls">STARTTLS</string>
+    <string name="mailbox_connection_connect">Подключить</string>
+    <string name="mailbox_connection_verify">Проверить</string>
+    <string name="mailbox_connection_verify_action">Проверить подключение ящика</string>
+    <string name="mailbox_connection_close">Закрыть</string>
+    <string name="mailbox_connection_resubmit">Повторить подключение</string>
+    <string name="mailbox_connection_unknown">Workspace мог подключить ящик. Проверьте результат.</string>
+    <string name="mailbox_connection_unconfirmed">Ящик пока не появился. Проверьте ещё раз или введите пароль, чтобы повторить подключение.</string>
+    <string name="mailbox_connection_conflict">Этой попытке соответствует другой ящик. Проверьте настройки перед новым подключением.</string>
+    <string name="mailbox_status_new">Ожидает синхронизации</string>
+    <string name="mailbox_status_syncing">Синхронизация</string>
+    <string name="mailbox_status_active">Подключён</string>
+    <string name="mailbox_status_error">Ошибка подключения</string>
+    <string name="mailbox_status_unknown">Статус подключения недоступен</string>
+    <string name="mailbox_status_disabled">Отключён</string>
+    <string name="mailbox_refresh">Обновить ящики и папки</string>
+    <string name="mailbox_refresh_failed">Не удалось обновить все ящики и папки. Попробуйте ещё раз.</string>
+</resources>

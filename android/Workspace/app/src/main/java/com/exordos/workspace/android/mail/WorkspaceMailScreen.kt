@@ -55,6 +55,7 @@ import com.exordos.workspace.android.shell.WorkspaceBackground
 import com.exordos.workspace.android.shell.WorkspaceBody
 import com.exordos.workspace.android.shell.WorkspaceCaption
 import com.exordos.workspace.android.shell.WorkspaceDivider
+import com.exordos.workspace.android.shell.WorkspaceError
 import com.exordos.workspace.android.shell.WorkspaceInput
 import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSearchField
@@ -64,6 +65,8 @@ import com.exordos.workspace.android.shell.WorkspaceSelected
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
 import com.exordos.workspace.android.shell.WorkspaceToolbarButton
+import uniffi.workspace_android.MailMailboxEntry
+import uniffi.workspace_android.MailboxConnectionStatus
 
 data class MailFolder(val mailboxId: String?, val id: String, val title: String)
 
@@ -251,14 +254,30 @@ fun WorkspaceMailFolders(
     onPending: (() -> Unit)? = null,
     onOutgoing: (() -> Unit)? = null,
     onCreateFolder: (() -> Unit)? = null,
+    mailboxes: List<MailMailboxEntry> = emptyList(),
+    onConnectMailbox: (() -> Unit)? = null,
+    checkingMailboxConnection: Boolean = false,
+    onRefresh: (() -> Unit)? = null,
+    refreshFailed: Boolean = false,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailFolders")) {
         WorkspaceSectionHeader(
             stringResource(R.string.mail_open_folders),
             leading = { MailAction("‹", stringResource(R.string.mail_back), onBack) },
+            trailing = onRefresh?.let { { MailAction("↻", stringResource(R.string.mailbox_refresh), it) } },
         )
         LazyColumn {
+            if (refreshFailed) {
+                item {
+                    Text(
+                        stringResource(R.string.mailbox_refresh_failed),
+                        color = WorkspaceError,
+                        style = WorkspaceCaption,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    )
+                }
+            }
             if (onDrafts != null) {
                 item {
                     TextButton(onClick = onDrafts, modifier = Modifier.fillMaxWidth().testTag("mailDrafts")) {
@@ -280,11 +299,25 @@ fun WorkspaceMailFolders(
                     }
                 }
             }
-            items(folders, key = { it.mailboxId to it.id }) { folder ->
-                TextButton(
-                    onClick = { onFolder(folder) },
-                    modifier = Modifier.fillMaxWidth().testTag("mailFolder-${folder.id}"),
-                ) { Text(folder.title, color = WorkspaceText, style = WorkspaceBody) }
+            val knownMailboxes = mailboxes.map { it.mailboxId }.toSet()
+            val foldersByMailbox = folders.groupBy { it.mailboxId }
+            items(folders.filter { it.mailboxId !in knownMailboxes }, key = { "folder-${it.mailboxId}-${it.id}" }) { folder ->
+                MailFolderButton(folder, onFolder)
+            }
+            mailboxes.forEachIndexed { index, mailbox ->
+                item(key = "mailbox-${mailbox.mailboxId}") {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        Text(
+                            mailbox.address ?: stringResource(R.string.mail_outgoing_mailbox_number, index + 1),
+                            color = WorkspaceText,
+                            style = WorkspaceLabel,
+                        )
+                        Text(stringResource(mailbox.connectionStatus()), color = WorkspaceSecondary, style = WorkspaceCaption)
+                    }
+                }
+                items(foldersByMailbox[mailbox.mailboxId].orEmpty(), key = { "folder-${it.mailboxId}-${it.id}" }) { folder ->
+                    MailFolderButton(folder, onFolder)
+                }
             }
             if (onCreateFolder != null) {
                 item {
@@ -293,7 +326,35 @@ fun WorkspaceMailFolders(
                     }
                 }
             }
+            if (onConnectMailbox != null) {
+                item {
+                    TextButton(onClick = onConnectMailbox, modifier = Modifier.fillMaxWidth().testTag("mailConnectMailbox")) {
+                        val label = if (checkingMailboxConnection) R.string.mailbox_connection_verify_action else R.string.mailbox_connection_title
+                        Text(stringResource(label), style = WorkspaceLabel)
+                    }
+                }
+            }
         }
+    }
+}
+
+@Composable
+private fun MailFolderButton(folder: MailFolder, onFolder: (MailFolder) -> Unit) {
+    TextButton(onClick = { onFolder(folder) }, modifier = Modifier.fillMaxWidth().testTag("mailFolder-${folder.id}")) {
+        Text(folder.title, color = WorkspaceText, style = WorkspaceBody)
+    }
+}
+
+@StringRes
+private fun MailMailboxEntry.connectionStatus(): Int = if (disabled) {
+    R.string.mailbox_status_disabled
+} else {
+    when (status) {
+        MailboxConnectionStatus.NEW -> R.string.mailbox_status_new
+        MailboxConnectionStatus.SYNCING -> R.string.mailbox_status_syncing
+        MailboxConnectionStatus.ACTIVE -> R.string.mailbox_status_active
+        MailboxConnectionStatus.ERROR -> R.string.mailbox_status_error
+        MailboxConnectionStatus.UNKNOWN -> R.string.mailbox_status_unknown
     }
 }
 

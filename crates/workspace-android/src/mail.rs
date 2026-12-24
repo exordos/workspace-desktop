@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod actions;
+pub(crate) mod mailbox_connection;
 
 const PAGE_SIZE: NonZeroU32 = NonZeroU32::new(50).unwrap();
 
