@@ -89,7 +89,7 @@ internal fun ConnectedWorkspaceShell(
             ) { section ->
                 when (section) {
                     WorkspaceSection.Chat -> ConnectedWorkspaceChat(
-                        profile, owner, generation, topicDestination, onTopicHandled,
+                        profile, owner, generation, editors, topicDestination, onTopicHandled,
                     ) { chatHistoryVisible = it }
                     WorkspaceSection.Mail -> ConnectedWorkspaceMail(profile, owner, generation, editors)
                     WorkspaceSection.Calendar -> ConnectedWorkspaceCalendar(profile, owner, generation, editors)

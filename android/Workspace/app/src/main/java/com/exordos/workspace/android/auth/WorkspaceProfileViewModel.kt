@@ -154,6 +154,7 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
 
     /** Переключает текущий показ для ссылки, не записывая предпочтение без действия пользователя. */
     fun selectForIncomingLink(target: SessionSnapshot): Boolean {
+        if (editingSession?.blocksIncomingLink == true) return false
         val active = sessions.any {
             it.owner == target.owner && it.generation == target.generation && it.status == SessionStatus.ACTIVE
         }

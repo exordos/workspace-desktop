@@ -1,6 +1,10 @@
 <resources>
     <string name="chat_catalog_search">Find chats</string>
+    <string name="chat_catalog_all">All chats</string>
+    <string name="chat_catalog_folders_retry">Retry loading folders</string>
     <string name="chat_catalog_create">Start a chat</string>
+    <string name="chat_peer_search">Find a person</string>
+    <string name="chat_peer_empty">No people found</string>
     <string name="chat_catalog_empty">No chats yet</string>
     <string name="chat_catalog_no_matches">No chats match your search</string>
     <string name="chat_catalog_failed">Couldn’t load chats</string>
@@ -21,6 +25,14 @@
     <string name="chat_message_not_sent">Failed to send</string>
     <string name="chat_message_uncertain">Awaiting confirmation</string>
     <string name="chat_message_unsupported">This message can’t be displayed</string>
+    <string name="chat_message_actions">Message actions</string>
+    <string name="chat_message_reply">Reply</string>
+    <string name="chat_quote_unavailable">Quoted message unavailable</string>
+    <string name="chat_message_react">React</string>
+    <string name="chat_message_edit">Edit</string>
+    <string name="chat_message_delete">Delete</string>
+    <string name="chat_message_delete_confirmation">Delete this message?</string>
+    <string name="chat_message_cancel">Cancel</string>
     <plurals name="chat_catalog_unread">
         <item quantity="one">%d unread message</item>
         <item quantity="other">%d unread messages</item>

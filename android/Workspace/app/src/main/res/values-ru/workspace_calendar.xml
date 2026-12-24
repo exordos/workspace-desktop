@@ -1,4 +1,13 @@
 <resources>
+    <string name="calendar_select_date">Выбрать дату</string>
+    <string name="calendar_period_heading">%1$s (%2$s)</string>
+    <string name="calendar_you">Вы</string>
+    <string name="calendar_participants_loading">Загрузка доступных участников…</string>
+    <string name="calendar_participants_failed">Не удалось загрузить доступных участников</string>
+    <string name="calendar_participants_invalid">Уберите недоступных участников, чтобы сохранить изменения состава.</string>
+    <string name="calendar_participants_search">Имя или никнейм</string>
+    <string name="calendar_participants_no_matches">Участники не найдены</string>
+    <string name="calendar_participants_allow_edit">Участники могут редактировать встречу</string>
     <string name="calendar_mode_day">День</string>
     <string name="calendar_mode_week">Неделя</string>
     <string name="calendar_mode_month">Месяц</string>

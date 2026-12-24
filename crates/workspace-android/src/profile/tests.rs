@@ -13,7 +13,7 @@ use rustls::{
 use serde_json::{Value, json};
 use std::{collections::HashMap, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     time::timeout,
 };
@@ -37,6 +37,10 @@ const MAILBOX: &str = "00000000-0000-0000-0000-000000000011";
 const DRAFTS: &str = "00000000-0000-0000-0000-000000000012";
 const HTML_DRAFT: &str = "00000000-0000-0000-0000-000000000013";
 const LOCAL_DRAFT: &str = "00000000-0000-0000-0000-000000000014";
+const FOREIGN_CHAT_MESSAGE: &str = "00000000-0000-0000-0000-000000000015";
+const REACTION: &str = "00000000-0000-0000-0000-000000000016";
+const ALT_CHAT: &str = "00000000-0000-0000-0000-000000000017";
+const ALT_TOPIC: &str = "00000000-0000-0000-0000-000000000018";
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
@@ -139,8 +143,11 @@ fn open_fixture(directory: &Path, secrets: Arc<TestSecrets>) -> Arc<WorkspacePro
     .unwrap()
 }
 
+/// Методы записи и локальные тестовые пользователи, принятые HTTPS-фикстурой.
+type FixtureWrites = Arc<Mutex<Vec<(String, String)>>>;
+
 /// Запускает локальное HTTPS и отдаёт разные записи по подтверждённому токену.
-async fn serve_sections() -> (String, tokio::task::JoinHandle<()>) {
+async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let config = ServerConfig::builder_with_provider(ring::default_provider().into())
@@ -153,9 +160,12 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>) {
         )
         .unwrap();
     let tls = TlsAcceptor::from(Arc::new(config));
+    let writes = FixtureWrites::default();
+    let capture = writes.clone();
     let worker = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let tls = tls.clone();
+            let capture = capture.clone();
             tokio::spawn(async move {
                 let Ok(socket) = tls.accept(socket).await else {
                     return;
@@ -164,30 +174,44 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>) {
                 let mut request = String::new();
                 stream.read_line(&mut request).await.unwrap();
                 let mut user = String::new();
+                let mut length = 0;
                 loop {
                     let mut header = String::new();
                     if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
                         break;
                     }
-                    if let Some((name, value)) = header.trim().split_once(':')
-                        && name.eq_ignore_ascii_case("authorization")
-                    {
-                        user = value
-                            .trim()
-                            .strip_prefix("Bearer ")
-                            .unwrap_or_default()
-                            .into();
+                    if let Some((name, value)) = header.trim().split_once(':') {
+                        if name.eq_ignore_ascii_case("authorization") {
+                            user = value
+                                .trim()
+                                .strip_prefix("Bearer ")
+                                .unwrap_or_default()
+                                .into();
+                        } else if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
                     }
                 }
-                let path = request
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap_or_default()
-                    .split('?')
-                    .next()
-                    .unwrap_or_default();
-                let (status, data) = fixture_response(path, &user);
-                let body = data.to_string();
+                let mut request = request.split_whitespace();
+                let method = request.next().unwrap_or_default();
+                let target = request.next().unwrap_or_default();
+                let (path, query) = target.split_once('?').unwrap_or((target, ""));
+                let mut bytes = vec![0; length];
+                stream.read_exact(&mut bytes).await.unwrap();
+                let payload = if bytes.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(&bytes).unwrap()
+                };
+                if matches!(method, "POST" | "PUT" | "DELETE") {
+                    capture.lock().unwrap().push((method.into(), user.clone()));
+                }
+                let (status, data) = fixture_response(method, path, query, &user, payload);
+                let body = if status.starts_with("204") {
+                    String::new()
+                } else {
+                    data.to_string()
+                };
                 let response = format!(
                     "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
@@ -200,11 +224,17 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>) {
             });
         }
     });
-    (origin, worker)
+    (origin, worker, writes)
 }
 
 /// Возвращает договорённые ответы разделов для каждого из двух токенов.
-fn fixture_response(path: &str, user: &str) -> (&'static str, Value) {
+fn fixture_response(
+    method: &str,
+    path: &str,
+    query: &str,
+    user: &str,
+    payload: Value,
+) -> (&'static str, Value) {
     let label = match user {
         A => "Alice",
         B => "Bob",
@@ -212,6 +242,10 @@ fn fixture_response(path: &str, user: &str) -> (&'static str, Value) {
     };
     let event = || json!({"uuid":EVENT,"calendar_uuid":CALENDAR,"project_id":PROJECT,"payload":{"kind":"event","title":label,"starts_at":"2026-10-14T12:00:00Z","ends_at":"2026-10-14T13:00:00Z"}});
     let message = || json!({"uuid":MESSAGE,"folder_uuid":FOLDER,"external_account_uuid":MAILBOX,"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","from_address":"sender@example.test","to_addresses":[],"cc_addresses":[],"bcc_addresses":[],"subject":label,"read":false,"starred":false,"draft":false,"delivery_status":"received","attachment_urns":[],"payload":{"kind":"multipart","parts":[{"kind":"text","content":label}]}});
+    let chat_message = |id, author, text: &str, time| json!({"uuid":id,"stream_uuid":CHAT,"topic_uuid":TOPIC,"project_id":PROJECT,"user_uuid":user,"author_uuid":author,"created_at":time,"payload":{"kind":"markdown","content":text}});
+    let own_message = || chat_message(CHAT_MESSAGE, user, label, "2026-10-14T12:00:00Z");
+    let foreign_message =
+        || chat_message(FOREIGN_CHAT_MESSAGE, A, "Shared", "2026-10-14T12:00:01Z");
     let body = match path {
         path if path == format!("/api/workspace/v1/mail/drafts/{HTML_DRAFT}")
             || path == format!("/api/workspace/v1/mail/drafts/{LOCAL_DRAFT}") =>
@@ -220,10 +254,10 @@ fn fixture_response(path: &str, user: &str) -> (&'static str, Value) {
             json!({"uuid":if local {LOCAL_DRAFT} else {HTML_DRAFT},"folder_uuid":DRAFTS,"external_account_uuid":(!local).then_some(MAILBOX),"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","updated_at":"2026-10-14T12:15:00Z","from_address":"sender@example.test","to_addresses":["recipient@example.test"],"cc_addresses":[],"bcc_addresses":[],"subject":"Format","read":false,"starred":false,"draft":true,"delivery_status":"draft","attachment_urns":["urn:file:fixture"],"payload":{"kind":"multipart","parts":[{"kind":"html","content":"<p>Visible body</p>"}]}})
         }
         "/api/workspace/v1/messenger/streams/" => {
-            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false}])
+            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false}])
         }
         "/api/workspace/v1/messenger/stream_topics/" => {
-            json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user}])
+            json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user},{"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"name":"Spare topic","project_id":PROJECT,"user_uuid":user}])
         }
         path if path.ends_with(CHAT) => {
             json!({"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
@@ -231,9 +265,45 @@ fn fixture_response(path: &str, user: &str) -> (&'static str, Value) {
         path if path.ends_with(TOPIC) => {
             json!({"uuid":TOPIC,"stream_uuid":CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":false,"notification_mode":"default"})
         }
-        "/api/workspace/v1/messenger/messages/" => {
-            json!([{"uuid":CHAT_MESSAGE,"stream_uuid":CHAT,"topic_uuid":TOPIC,"project_id":PROJECT,"user_uuid":user,"author_uuid":user,"created_at":"2026-10-14T12:00:00Z","payload":{"kind":"markdown","content":label}}])
+        path if path.ends_with(ALT_CHAT) => {
+            json!({"uuid":ALT_CHAT,"name":"Второй канал","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
         }
+        path if path.ends_with(ALT_TOPIC) => {
+            json!({"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":false,"notification_mode":"default"})
+        }
+        "/api/workspace/v1/messenger/messages/"
+            if query.contains(&format!("stream_uuid={ALT_CHAT}")) =>
+        {
+            json!([])
+        }
+        "/api/workspace/v1/messenger/messages/" => {
+            json!([own_message(), foreign_message()])
+        }
+        path if path.ends_with(CHAT_MESSAGE) => match method {
+            "GET" => own_message(),
+            "PUT" if user == A => {
+                let mut row = own_message();
+                assert_eq!(payload["payload"]["kind"], "markdown");
+                row["payload"] = payload["payload"].clone();
+                row["updated_at"] = json!("2026-10-14T12:10:00Z");
+                row
+            }
+            "DELETE" if user == A => return ("204 No Content", Value::Null),
+            _ => return ("403 Forbidden", Value::Null),
+        },
+        path if path.ends_with(FOREIGN_CHAT_MESSAGE) => foreign_message(),
+        "/api/workspace/v1/messenger/message_reactions/" => match method {
+            "GET" => json!([]),
+            "POST" if user == A => {
+                assert_eq!(payload["message_uuid"], CHAT_MESSAGE);
+                assert_eq!(payload["emoji_name"], "thumbs_up");
+                return (
+                    "201 Created",
+                    json!({"uuid":REACTION,"project_id":PROJECT,"user_uuid":user,"message_uuid":CHAT_MESSAGE,"emoji_name":"thumbs_up"}),
+                );
+            }
+            _ => return ("403 Forbidden", Value::Null),
+        },
         path if path.ends_with(user) => {
             json!({"uuid":user,"username":label,"email":"member@example.test","status":"active","status_text":label})
         }
@@ -261,7 +331,7 @@ fn fixture_response(path: &str, user: &str) -> (&'static str, Value) {
 /// Открывает HTML-черновики только по GET черновика и проверяет точный ящик.
 #[tokio::test]
 async fn reopens_html_and_local_drafts_for_reading_without_edit_handles() {
-    let (origin, server) = serve_sections().await;
+    let (origin, server, _) = serve_sections().await;
     let directory = tempfile::tempdir().unwrap();
     let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
     profile.restore().await.unwrap();
@@ -316,7 +386,7 @@ async fn sign_in(
 /// Проверяет Core-профиль, изоляцию трёх разделов, восстановление и отзыв одного входа.
 #[tokio::test]
 async fn sections_use_the_confirmed_owner_before_and_after_restore() {
-    let (origin, server) = serve_sections().await;
+    let (origin, server, _) = serve_sections().await;
     let directory = tempfile::tempdir().unwrap();
     let secrets = Arc::new(TestSecrets::default());
     let profile = open_fixture(directory.path(), secrets.clone());
@@ -497,5 +567,297 @@ async fn sections_use_the_confirmed_owner_before_and_after_restore() {
         "Bob"
     );
     restored.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Черновик обычной темы переживает переключение, отправку старой версии и перезапуск.
+#[tokio::test]
+async fn restores_chat_draft_with_owner_and_preserves_a_newer_edit() {
+    let (origin, server, _) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(TestSecrets::default());
+    let profile = open_fixture(directory.path(), secrets.clone());
+    profile.restore().await.unwrap();
+    let alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let bob = sign_in(&profile, &origin, "bob", None).await;
+    let open = |profile: Arc<WorkspaceProfile>, session: SessionSnapshot| async move {
+        profile
+            .open_chat_conversation(
+                session.owner,
+                session.generation,
+                CHAT.into(),
+                Some(TOPIC.into()),
+            )
+            .await
+            .unwrap()
+    };
+
+    let viewer = open(profile.clone(), alice.clone()).await;
+    let first = viewer.save_text_draft("Alice".into(), None).await.unwrap();
+    let next = viewer
+        .save_text_draft("Alice edited".into(), Some(first.clone()))
+        .await
+        .unwrap();
+    assert_eq!(next.id, first.id);
+    assert!(next.version > first.version);
+    assert_eq!(
+        viewer
+            .send_text_with_draft("   ".into(), next.clone())
+            .await,
+        Err(crate::sections::SectionWriteError::InvalidInput)
+    );
+    assert_eq!(viewer.load_text_draft().await.unwrap(), Some(next.clone()));
+    viewer
+        .send_text_with_draft(first.text.clone(), first)
+        .await
+        .unwrap();
+    viewer.stop();
+    assert_eq!(
+        viewer.load_text_draft().await,
+        Err(SectionReadError::StaleSession)
+    );
+    let other_chat = profile
+        .open_chat_conversation(
+            alice.owner.clone(),
+            alice.generation,
+            ALT_CHAT.into(),
+            Some(ALT_TOPIC.into()),
+        )
+        .await
+        .unwrap();
+    assert!(other_chat.load_text_draft().await.unwrap().is_none());
+    let other_draft = other_chat
+        .save_text_draft("Другой канал".into(), None)
+        .await
+        .unwrap();
+    assert_ne!(other_draft.id, next.id);
+    other_chat.stop();
+
+    profile
+        .save_preferred_account(bob.owner.clone(), bob.generation)
+        .await
+        .unwrap();
+    let viewer = open(profile.clone(), bob.clone()).await;
+    assert!(viewer.load_text_draft().await.unwrap().is_none());
+    viewer.save_text_draft("Bob".into(), None).await.unwrap();
+    viewer.stop();
+    profile
+        .save_preferred_account(alice.owner.clone(), alice.generation)
+        .await
+        .unwrap();
+    let viewer = open(profile.clone(), alice.clone()).await;
+    assert_eq!(viewer.load_text_draft().await.unwrap(), Some(next.clone()));
+    viewer.stop();
+    profile.shutdown().await.unwrap();
+    drop(profile);
+
+    let restored = open_fixture(directory.path(), secrets);
+    let sessions = restored.subscribe_to_sessions().unwrap();
+    restored.restore().await.unwrap();
+    let accounts = sessions.next().await.unwrap();
+    let alice = accounts
+        .iter()
+        .find(|account| account.owner == alice.owner)
+        .unwrap()
+        .clone();
+    let viewer = open(restored.clone(), alice.clone()).await;
+    assert_eq!(viewer.load_text_draft().await.unwrap(), Some(next.clone()));
+    viewer
+        .send_text_with_draft(next.text.clone(), next)
+        .await
+        .unwrap();
+    let saved = viewer.load_text_draft().await.unwrap();
+    assert!(saved.is_none_or(|draft| draft.text.is_empty()));
+    viewer.stop();
+    let other_chat = restored
+        .open_chat_conversation(
+            alice.owner,
+            alice.generation,
+            ALT_CHAT.into(),
+            Some(ALT_TOPIC.into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        other_chat.load_text_draft().await.unwrap(),
+        Some(other_draft)
+    );
+    other_chat.stop();
+    let bob = accounts
+        .iter()
+        .find(|account| account.owner == bob.owner)
+        .unwrap()
+        .clone();
+    let viewer = open(restored.clone(), bob).await;
+    assert_eq!(viewer.load_text_draft().await.unwrap().unwrap().text, "Bob");
+    viewer.stop();
+    restored.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Подтверждает действия в открытой теме, запрет чужой правки и отзыв старого входа.
+#[tokio::test]
+async fn chat_actions_respect_the_owner_and_its_generation() {
+    use crate::{ChatReactionToggle, sections::SectionWriteError};
+
+    let (origin, server, writes) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let bob = sign_in(&profile, &origin, "bob", None).await;
+    let open = |session: SessionSnapshot| {
+        let profile = profile.clone();
+        async move {
+            profile
+                .open_chat_conversation(
+                    session.owner,
+                    session.generation,
+                    CHAT.into(),
+                    Some(TOPIC.into()),
+                )
+                .await
+                .unwrap()
+        }
+    };
+
+    profile
+        .save_preferred_account(alice.owner.clone(), alice.generation)
+        .await
+        .unwrap();
+    let a = open(alice.clone()).await;
+    let snapshot = a.next().await.unwrap().unwrap();
+    let row = snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == CHAT_MESSAGE)
+        .unwrap();
+    assert!(row.can_reply && row.can_react && row.can_edit && row.can_delete);
+    assert!(
+        crate::chat_quick_reactions()
+            .iter()
+            .any(|reaction| reaction.emoji == "thumbs_up")
+    );
+    assert_eq!(
+        a.toggle_reaction(CHAT_MESSAGE.into(), "thumbs_up".into())
+            .await,
+        Ok(ChatReactionToggle::Added)
+    );
+    let reply = a
+        .reply_text(CHAT_MESSAGE.into(), "Ответ".into())
+        .await
+        .unwrap();
+    let snapshot = a.next().await.unwrap().unwrap();
+    let reply = snapshot.rows.iter().find(|row| row.id == reply).unwrap();
+    assert_eq!(reply.delivery, ChatMessageDelivery::Waiting);
+    assert_eq!(reply.display_body.as_deref(), Some("Ответ"));
+    assert!(
+        reply
+            .body
+            .as_ref()
+            .unwrap()
+            .starts_with("[Alice](urn:quote:")
+    );
+    assert_eq!(reply.quotes[0].source_id, CHAT_MESSAGE);
+    assert_eq!(reply.quotes[0].author.as_deref(), Some("Alice"));
+    assert_eq!(reply.quotes[0].excerpt.as_deref(), Some("Alice"));
+
+    profile
+        .save_preferred_account(bob.owner.clone(), bob.generation)
+        .await
+        .unwrap();
+    let b = open(bob.clone()).await;
+    let snapshot = b.next().await.unwrap().unwrap();
+    let foreign = snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == FOREIGN_CHAT_MESSAGE)
+        .unwrap();
+    assert!(!foreign.own && !foreign.can_edit && !foreign.can_delete);
+    assert_eq!(
+        b.edit_text_message(
+            FOREIGN_CHAT_MESSAGE.into(),
+            "Shared".into(),
+            None,
+            "Чужая правка".into()
+        )
+        .await,
+        Err(SectionWriteError::Denied)
+    );
+    assert_eq!(
+        b.delete_text_message(FOREIGN_CHAT_MESSAGE.into()).await,
+        Err(SectionWriteError::Denied)
+    );
+    assert_eq!(
+        b.toggle_reaction(REACTION.into(), "thumbs_up".into()).await,
+        Err(SectionWriteError::NotFound)
+    );
+    let reply = b
+        .reply_text(FOREIGN_CHAT_MESSAGE.into(), "Без имени".into())
+        .await
+        .unwrap();
+    let snapshot = b.next().await.unwrap().unwrap();
+    let reply = snapshot.rows.iter().find(|row| row.id == reply).unwrap();
+    assert_eq!(reply.display_body.as_deref(), Some("Без имени"));
+    assert!(reply.body.as_ref().unwrap().starts_with("[…](urn:quote:"));
+    assert_eq!(reply.quotes[0].source_id, FOREIGN_CHAT_MESSAGE);
+    assert!(reply.quotes[0].author.is_none());
+    assert_eq!(reply.quotes[0].excerpt.as_deref(), Some("Shared"));
+    b.stop();
+
+    profile
+        .save_preferred_account(alice.owner.clone(), alice.generation)
+        .await
+        .unwrap();
+    assert_eq!(
+        a.edit_text_message(CHAT_MESSAGE.into(), "Old".into(), None, "Правка".into())
+            .await,
+        Err(SectionWriteError::Conflict)
+    );
+    a.edit_text_message(CHAT_MESSAGE.into(), "Alice".into(), None, "Правка".into())
+        .await
+        .unwrap();
+    let snapshot = a.next().await.unwrap().unwrap();
+    let row = snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == CHAT_MESSAGE)
+        .unwrap();
+    assert_eq!(row.body.as_deref(), Some("Правка"));
+    assert!(row.updated_at.is_some());
+    a.delete_text_message(CHAT_MESSAGE.into()).await.unwrap();
+    assert_eq!(
+        a.delete_text_message(CHAT_MESSAGE.into()).await,
+        Err(SectionWriteError::UnknownOutcome)
+    );
+    let snapshot = a.next().await.unwrap().unwrap();
+    let row = snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == CHAT_MESSAGE)
+        .unwrap();
+    assert!(row.deletion_pending && !row.can_delete);
+    assert_eq!(
+        *writes.lock().unwrap(),
+        [
+            ("POST".into(), A.into()),
+            ("PUT".into(), A.into()),
+            ("DELETE".into(), A.into())
+        ]
+    );
+
+    profile
+        .logout(alice.owner.clone(), alice.generation)
+        .await
+        .unwrap();
+    let current_alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    assert_ne!(current_alice.generation, alice.generation);
+    assert_eq!(
+        a.toggle_reaction(FOREIGN_CHAT_MESSAGE.into(), "thumbs_up".into())
+            .await,
+        Err(SectionWriteError::StaleSession)
+    );
+    a.stop();
+    profile.shutdown().await.unwrap();
     server.abort();
 }

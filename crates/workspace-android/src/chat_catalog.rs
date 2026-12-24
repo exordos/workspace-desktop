@@ -7,7 +7,8 @@ use tokio::sync::{Mutex, watch};
 use workspace_core::{
     bootstrap::{ChatList, ChatListStatus, ChatLists},
     context::{OwnerContext as CoreOwner, SessionGeneration},
-    messenger::catalog::Chat,
+    messenger::{FolderSnapshot, catalog::Chat, folders::FolderError},
+    runtime::SourceError,
 };
 
 use crate::{
@@ -34,6 +35,15 @@ pub struct ChatCatalogEntry {
     pub topics: Vec<ChatTopicEntry>, // Темы канала из того же снимка.
 }
 
+/// Подтверждённая папка разговоров текущего входа.
+#[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
+pub struct ChatFolderEntry {
+    pub id: String,                // UUID папки. Нулевой UUID обозначает все чаты.
+    pub title: String,             // Название папки по данным сервера.
+    pub unread_count: Option<u32>, // Прочитанный счётчик активного непрочитанного.
+    pub stream_ids: Vec<String>,   // UUID доступных разговоров в порядке Core.
+}
+
 /// Стадия обновления каталога в текущем входе.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Enum)]
 pub enum ChatCatalogStatus {
@@ -49,11 +59,14 @@ pub struct ChatCatalogSnapshot {
     pub generation: u64,                     // Поколение, которому принадлежит снимок.
     pub status: ChatCatalogStatus,           // Стадия обновления каталога.
     pub rows: Option<Vec<ChatCatalogEntry>>, // None до получения первого снимка.
+    pub folders: Option<Vec<ChatFolderEntry>>, // Подтверждённый состав папок, None до получения снимка.
+    pub folder_refresh_failed: bool,           // Core не смог обновить папки и ждёт повтор.
 }
 
 /// Хранит читателя каталога и последний переданный снимок.
 struct CatalogReader {
     lists: watch::Receiver<ChatLists>, // Списки, опубликованные Bootstrap.
+    folder_changes: watch::Receiver<u64>, // Сигнал изменения снимка папок или каталога.
     previous: Option<ChatCatalogSnapshot>, // Не публикуем одинаковый снимок повторно.
 }
 
@@ -87,6 +100,10 @@ impl WorkspaceProfile {
             generation,
             reader: Mutex::new(CatalogReader {
                 lists: services.catalog.subscribe(),
+                folder_changes: services
+                    .source
+                    .folders(services.storage.clone())
+                    .subscribe(),
                 previous: None,
             }),
             closed: watch::channel(false).0,
@@ -108,9 +125,21 @@ impl WorkspaceProfile {
                 services.catalog.retry(owner.clone(), generation)
             })?)
     }
+
+    /// Запрашивает повтор общего обновления папок для этого владельца.
+    pub fn retry_chat_folders(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<(), SectionReadError> {
+        let services = self.services()?;
+        let folders = services.source.folders(services.storage.clone());
+        folders.retry(&services.auth, &owner.into(), SessionGeneration(generation))?;
+        Ok(())
+    }
 }
 
-#[uniffi::export]
+#[uniffi::export(async_runtime = "tokio")]
 impl ChatCatalogSubscription {
     /// Ждёт новый снимок или возвращает None при отзыве исходного входа.
     pub async fn next(&self) -> Option<ChatCatalogSnapshot> {
@@ -118,24 +147,53 @@ impl ChatCatalogSubscription {
         let mut reader = self.reader.lock().await;
         let mut sessions = Box::pin(self.profile.upgrade()?.auth.subscribe());
         while !*closed.borrow() {
-            let snapshot = self
-                .profile
-                .upgrade()?
+            let list = reader.lists.borrow_and_update().get(&self.owner).cloned();
+            reader.folder_changes.borrow_and_update();
+            let services = self.profile.upgrade()?;
+            let (folder_data, failed) = {
+                let owner = self.owner.clone();
+                let generation = self.generation;
+                let auth = services.auth.clone();
+                let folders = services.source.folders(services.storage.clone());
+                tokio::task::spawn_blocking(move || {
+                    let result = folders.snapshot(&auth, &owner, generation);
+                    let failed = folders.refresh_failed(&owner, generation) || result.is_err();
+                    (result.ok(), failed)
+                })
+                .await
+                .ok()?
+            };
+            if *closed.borrow() {
+                return None;
+            }
+            let snapshot = services
                 .auth
                 .with_confirmed_generation(&self.owner, self.generation, || {
-                    let lists = reader.lists.borrow_and_update();
-                    snapshot(&self.owner, self.generation, lists.get(&self.owner))
+                    snapshot(
+                        &self.owner,
+                        self.generation,
+                        list.as_ref(),
+                        folder_data.as_ref(),
+                        failed,
+                    )
                 })
                 .ok()?;
+            drop(services);
             if reader.previous.as_ref() != Some(&snapshot) {
                 reader.previous = Some(snapshot.clone());
                 return Some(snapshot);
             }
+            let CatalogReader {
+                lists,
+                folder_changes,
+                ..
+            } = &mut *reader;
             tokio::select! {
                 biased;
                 _ = closed.changed() => return None,
                 session = sessions.next() => { session?; }
-                changed = reader.lists.changed() => { changed.ok()?; }
+                changed = lists.changed() => { changed.ok()?; }
+                changed = folder_changes.changed() => { changed.ok()?; }
             }
         }
         None
@@ -152,6 +210,8 @@ fn snapshot(
     owner: &CoreOwner,
     generation: SessionGeneration,
     list: Option<&ChatList>,
+    folders: Option<&FolderSnapshot>,
+    folder_refresh_failed: bool,
 ) -> ChatCatalogSnapshot {
     let list = list.filter(|list| list.generation == generation);
     let status = match list.map(|list| list.status) {
@@ -159,13 +219,50 @@ fn snapshot(
         Some(ChatListStatus::Failed) => ChatCatalogStatus::Failed,
         Some(ChatListStatus::Loading) | None => ChatCatalogStatus::Loading,
     };
+    let chats = list.and_then(|list| list.chats.as_deref());
+    let folders = folders.and_then(|snapshot| {
+        let chats = chats.unwrap_or(&snapshot.chats);
+        Some(
+            snapshot
+                .folders
+                .as_ref()?
+                .iter()
+                .map(|folder| ChatFolderEntry {
+                    id: folder.id.to_string(),
+                    title: folder.title.clone(),
+                    unread_count: snapshot.unread_count(folder.id),
+                    stream_ids: snapshot
+                        .rows_for_catalog(folder.id, chats)
+                        .into_iter()
+                        .flatten()
+                        .map(|row| row.chat.id.to_string())
+                        .collect(),
+                })
+                .collect(),
+        )
+    });
     ChatCatalogSnapshot {
         owner: owner.clone().into(),
         generation: generation.0,
         status,
-        rows: list
-            .and_then(|list| list.chats.as_ref())
-            .map(|chats| chats.iter().map(chat_row).collect()),
+        rows: chats.map(|chats| chats.iter().map(chat_row).collect()),
+        folders,
+        folder_refresh_failed,
+    }
+}
+
+impl From<FolderError> for SectionReadError {
+    /// Передаёт потерю сессии, прав и остальные ошибки сверки папок.
+    fn from(error: FolderError) -> Self {
+        match error {
+            FolderError::Auth(error) => error.into(),
+            FolderError::ReadOnly
+            | FolderError::Source(SourceError::Unauthorized | SourceError::Forbidden) => {
+                Self::Denied
+            }
+            FolderError::Unavailable => Self::NotFound,
+            _ => Self::Unavailable,
+        }
     }
 }
 

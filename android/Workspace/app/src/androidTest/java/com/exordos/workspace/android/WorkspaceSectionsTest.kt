@@ -107,6 +107,7 @@ class WorkspaceSectionsTest {
         capture("workspace-chat-catalog")
         compose.onNodeWithTag("chatFolder-product").performClick().assertIsSelected()
         compose.onNodeWithTag("chatRow-direct:anna").assertDoesNotExist()
+        capture("and-chat-folders")
         compose.onNodeWithTag("chatRow-channel:17").performClick()
         compose.onNodeWithTag("chatChannel").assertIsDisplayed()
         capture("workspace-chat-topics")

@@ -7,11 +7,12 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthError, Service},
     context::{OwnerContext, SessionGeneration},
+    directory::UserProfile,
     runtime::SourceError,
     sync::Sync,
 };
 
-use super::MessengerSource;
+use super::{MessengerSource, details::DetailsError};
 
 /// Одна попытка создания канала с заранее выбранным UUID для безопасного повтора.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -67,6 +68,20 @@ pub enum ConversationCreationError {
 }
 
 impl MessengerSource {
+    /// Читает возможных собеседников и сортирует имена без учёта регистра.
+    pub async fn direct_chat_peers(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<Vec<(Uuid, UserProfile)>, DetailsError> {
+        let mut people = self.sidebar_directory(sync, owner, generation).await?;
+        let own = Uuid::parse_str(&owner.user_id).ok();
+        people.retain(|(id, _)| !id.is_nil() && Some(*id) != own);
+        people.sort_by_cached_key(|(_, profile)| profile.display_name.to_lowercase());
+        Ok(people)
+    }
+
     /// Открывает видимую личку или создаёт её по канонической паре пользователей.
     pub async fn open_or_create_direct(
         &self,

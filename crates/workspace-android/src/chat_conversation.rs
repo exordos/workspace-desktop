@@ -1,7 +1,17 @@
 //! Передаёт Kotlin историю лички или темы и очередь обычных сообщений Core.
 
+mod message_actions;
+mod operations;
+mod quotes;
+
+pub use message_actions::{
+    ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
+};
+pub use operations::ChatTextDraft;
+pub use quotes::ChatQuoteEntry;
+
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     sync::{Arc, Weak},
 };
 
@@ -11,10 +21,11 @@ use workspace_core::{
     context::{OwnerContext as CoreOwner, SessionGeneration},
     messenger::{
         history::OpenHistoryError,
+        message_actions::{history_delete_target, is_plain_edit_candidate},
         send::{CurrentPlainSendTarget, DirectSendError},
     },
     runtime::SourceError,
-    storage::{DeliveryStatus, HistoryEdge, HistoryScope},
+    storage::{DeliveryStatus, DraftVersion, HistoryEdge, HistoryScope},
     sync::{PrepareSendError, SyncError, SyncUpdate},
 };
 
@@ -39,10 +50,20 @@ pub enum ChatMessageDelivery {
 pub struct ChatMessageEntry {
     pub id: String,                    // Публичный UUID размещения.
     pub body: Option<String>,          // Открытый Markdown. None для защищённого или иного формата.
-    pub author_id: Option<String>,     // UUID автора, если сервер его указал.
-    pub own: bool,                     // Автор совпадает с текущим пользователем.
-    pub sent_at: Option<String>,       // Серверное время, если сообщение уже подтверждено.
+    pub display_body: Option<String>,  // Текст для показа без самостоятельных ссылок на цитаты.
+    pub quotes: Vec<ChatQuoteEntry>, // Цитаты в порядке сообщения, без доступа к посторонней истории.
+    pub author_id: Option<String>,   // UUID автора, если сервер его указал.
+    pub own: bool,                   // Автор совпадает с текущим пользователем.
+    pub sent_at: Option<String>,     // Серверное время, если сообщение уже подтверждено.
+    pub updated_at: Option<String>,  // Серверная редакция для проверки открытой правки.
+    pub read: Option<bool>,          // Флаг прочтения в текущем входе, если его сообщил сервер.
     pub delivery: ChatMessageDelivery, // Статус доставки и сверки в Core.
+    pub reactions: Vec<ChatReaction>, // Подтверждённые эмодзи и счётчики.
+    pub can_reply: bool,             // Тема отправки совпадает с темой обычного сообщения.
+    pub can_react: bool,             // Нативный Markdown подходит для реакции.
+    pub can_edit: bool,              // Своё обычное сообщение подходит для правки.
+    pub can_delete: bool,            // Свою строку ещё можно отправить на удаление.
+    pub deletion_pending: bool,      // Core уже ждёт подтверждения удаления этой строки.
 }
 
 /// Подтверждённое окно и исходящая очередь текущего разговора.
@@ -223,6 +244,22 @@ impl ChatConversation {
 
     /// Передаёт ровно одну обычную строку в устойчивую очередь после повторной сверки темы.
     pub async fn send_text(&self, text: String) -> Result<String, SectionWriteError> {
+        self.send_text_command(text, None).await
+    }
+
+    /// Отзывает маршрут и будит Kotlin, который ожидает следующий снимок.
+    pub fn stop(&self) {
+        self.closed.send_replace(true);
+    }
+}
+
+impl ChatConversation {
+    /// Проверяет назначение и записывает текст вместе с его сохранённой редакцией.
+    async fn send_text_command(
+        &self,
+        text: String,
+        draft: Option<(DraftVersion, &str)>,
+    ) -> Result<String, SectionWriteError> {
         let services = self.services()?;
         let mut state = self.state.lock().await;
         let frozen = state
@@ -239,17 +276,12 @@ impl ChatConversation {
             self.publish_change();
             return Err(SectionWriteError::Conflict);
         }
-        let saved = services.sync.prepare_current_plain_send(&target, text)?;
+        let saved = services
+            .sync
+            .prepare_current_plain_send_with_draft(&target, text, draft)?;
         Ok(saved.public_id.to_string())
     }
 
-    /// Отзывает маршрут и будит Kotlin, который ожидает следующий снимок.
-    pub fn stop(&self) {
-        self.closed.send_replace(true);
-    }
-}
-
-impl ChatConversation {
     /// Отдаёт службы только для незакрытого маршрута рабочего профиля.
     fn services(&self) -> Result<Arc<ProfileServices>, SectionReadError> {
         if *self.closed.borrow() {
@@ -275,10 +307,21 @@ impl ChatConversation {
             .sync
             .refresh_history_window(&self.owner, self.generation, self.scope, state.window_id)?
             .ok_or(SectionReadError::Unavailable)?;
-        let confirmed: HashSet<_> = window.messages.iter().map(|message| message.id).collect();
+        let confirmed: HashMap<_, _> = window
+            .messages
+            .iter()
+            .map(|message| (message.id, message))
+            .collect();
+        let actions_ready = !window.needs_refresh;
+        let hidden_sources = HashMap::new();
+        let sources = if actions_ready {
+            &confirmed
+        } else {
+            &hidden_sources
+        };
         let mut rows: Vec<_> = window
             .messages
-            .into_iter()
+            .iter()
             .filter(|message| {
                 !matches!(
                     message.body,
@@ -287,34 +330,82 @@ impl ChatConversation {
             })
             .map(|message| {
                 let author_id = message.metadata.author_id.map(|author| author.to_string());
+                let deletion_pending = services.source.awaits_history_deletion(
+                    &self.owner,
+                    self.generation,
+                    message.id,
+                );
+                let actions_available =
+                    actions_ready && !deletion_pending && message.read_eligible();
+                let markdown = message.body.markdown();
+                let (display_body, quotes) =
+                    quotes::project_quotes(markdown, message.topic_id, sources);
                 ChatMessageEntry {
                     id: message.id.to_string(),
-                    body: message.body.markdown().map(str::to_owned),
+                    body: markdown.map(str::to_owned),
+                    display_body,
+                    quotes,
                     own: author_id.as_deref() == Some(self.owner.user_id.as_str()),
                     author_id,
                     sent_at: Some(message.metadata.created_at.as_str().into()),
+                    updated_at: message
+                        .metadata
+                        .updated_at
+                        .as_ref()
+                        .map(|value| value.as_str().into()),
+                    read: message.read,
                     delivery: ChatMessageDelivery::Confirmed,
+                    reactions: message.reactions.iter().map(ChatReaction::from).collect(),
+                    can_reply: actions_available
+                        && message
+                            .body
+                            .markdown()
+                            .is_some_and(|text| !text.trim().is_empty())
+                        && state.send_target.as_ref().is_some_and(|target| {
+                            target.supports_reply()
+                                && target.history_scope().topic_id == Some(message.topic_id)
+                        }),
+                    can_react: actions_available,
+                    can_edit: actions_available && is_plain_edit_candidate(&self.owner, message),
+                    can_delete: actions_available
+                        && history_delete_target(&self.owner, self.scope, message).is_some(),
+                    deletion_pending,
                 }
             })
             .collect();
         rows.extend(
             outbox
                 .into_iter()
-                .filter(|entry| !confirmed.contains(&entry.snapshot.public_id))
-                .map(|entry| ChatMessageEntry {
-                    id: entry.snapshot.public_id.to_string(),
-                    body: entry.snapshot.body.markdown().map(str::to_owned),
-                    author_id: Some(self.owner.user_id.clone()),
-                    own: true,
-                    sent_at: None,
-                    delivery: match entry.status {
-                        DeliveryStatus::Waiting => ChatMessageDelivery::Waiting,
-                        DeliveryStatus::Sending => ChatMessageDelivery::Sending,
-                        DeliveryStatus::Unknown => ChatMessageDelivery::Uncertain,
-                        DeliveryStatus::Blocked(_) | DeliveryStatus::Rejected(_) => {
-                            ChatMessageDelivery::Failed
-                        }
-                    },
+                .filter(|entry| !confirmed.contains_key(&entry.snapshot.public_id))
+                .map(|entry| {
+                    let markdown = entry.snapshot.body.markdown();
+                    let (display_body, quotes) =
+                        quotes::project_quotes(markdown, entry.snapshot.topic_id, sources);
+                    ChatMessageEntry {
+                        id: entry.snapshot.public_id.to_string(),
+                        body: markdown.map(str::to_owned),
+                        display_body,
+                        quotes,
+                        author_id: Some(self.owner.user_id.clone()),
+                        own: true,
+                        sent_at: None,
+                        updated_at: None,
+                        read: None,
+                        reactions: Vec::new(),
+                        can_reply: false,
+                        can_react: false,
+                        can_edit: false,
+                        can_delete: false,
+                        deletion_pending: false,
+                        delivery: match entry.status {
+                            DeliveryStatus::Waiting => ChatMessageDelivery::Waiting,
+                            DeliveryStatus::Sending => ChatMessageDelivery::Sending,
+                            DeliveryStatus::Unknown => ChatMessageDelivery::Uncertain,
+                            DeliveryStatus::Blocked(_) | DeliveryStatus::Rejected(_) => {
+                                ChatMessageDelivery::Failed
+                            }
+                        },
+                    }
                 }),
         );
         self.services()?;

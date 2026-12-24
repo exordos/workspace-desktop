@@ -46,6 +46,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import uniffi.workspace_android.AndroidSecretStore
+import uniffi.workspace_android.ChatTextDraft
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.MailSenderEntry
 import uniffi.workspace_android.SectionWriteException
@@ -168,6 +169,8 @@ class WorkspaceConnectedSectionsTest {
             })
         }
         val original = WorkspaceEditingSession(profile, owner, 1UL)
+        val chatDraft = original.chatDraft("stream-a", "topic-a")
+        runBlocking { chatDraft.load { ChatTextDraft("stored-draft", 1UL, "Previous text") } }
         val sender = MailSenderEntry("mailbox", "draft-folder", "sender@example.com")
         val mail = MailDraftEditorState(MailEditorOpening(listOf(sender), sender, null), MailEditorRoute.New)
         val route = CalendarEditorRoute(LocalDate.of(2026, 10, 25), null)
@@ -193,12 +196,16 @@ class WorkspaceConnectedSectionsTest {
                 }
                 val first = requireNotNull(writes.poll(5, TimeUnit.SECONDS))
                 assertNull(writes.poll(100, TimeUnit.MILLISECONDS))
+                scenario.onActivity { chatDraft.change("Last keystroke") }
                 scenario.recreate()
                 scenario.onActivity { activity ->
                     val retained = ViewModelProvider(activity)[EditorFixtureViewModel::class.java].editors
                     assertSame(original, retained)
                     assertSame(draft, retained?.calendarDraft)
                     assertEquals("In memory", retained?.mailDraft?.fields?.body)
+                    assertSame(chatDraft, retained?.chatDraft("stream-a", "topic-a"))
+                    assertEquals("Last keystroke", chatDraft.text)
+                    assertEquals("", retained?.chatDraft("stream-a", "topic-b")?.text)
                     assertTrue(draft.busy)
                 }
                 reply.complete(Unit)
@@ -219,6 +226,7 @@ class WorkspaceConnectedSectionsTest {
                     assertTrue(state.editors?.presentationKey != original.presentationKey)
                     assertNull(state.editors?.calendarDraft)
                     assertNull(state.editors?.mailDraft)
+                    assertEquals("", state.editors?.chatDraft("stream-a", "topic-a")?.text)
                     assertNull(original.mailDraft)
                     assertNull(original.calendarDraft)
                 }

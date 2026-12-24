@@ -348,6 +348,38 @@ mod tests {
 mod participant_update_tests {
     use super::*;
 
+    /// Отличает старую карточку от полного пустого списка участников организатора.
+    #[test]
+    fn replacing_roster_requires_complete_metadata_and_organizer() {
+        use crate::calendar::can_replace_participants;
+
+        assert!(!can_replace_participants(None, false, None, "owner"));
+        assert!(!can_replace_participants(
+            Some("owner"),
+            false,
+            Some(false),
+            "owner"
+        ));
+        assert!(!can_replace_participants(
+            Some("owner"),
+            true,
+            None,
+            "owner"
+        ));
+        assert!(!can_replace_participants(
+            Some("owner"),
+            true,
+            Some(false),
+            "guest"
+        ));
+        assert!(can_replace_participants(
+            Some("OWNER"),
+            true,
+            Some(false),
+            "owner"
+        ));
+    }
+
     /// Отклоняет чужое событие и устаревший снимок организатора.
     #[test]
     fn rejects_other_owner_and_stale_event() {

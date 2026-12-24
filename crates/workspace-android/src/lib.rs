@@ -4,6 +4,7 @@ mod calendar;
 mod calendar_write;
 mod chat_catalog;
 mod chat_conversation;
+mod chat_creation;
 mod incoming_links;
 mod login;
 mod mail;
@@ -25,11 +26,14 @@ pub use calendar::CalendarDayEntry;
 pub use calendar_write::WritableCalendarEntry;
 pub use chat_catalog::{
     ChatCatalogEntry, ChatCatalogSnapshot, ChatCatalogStatus, ChatCatalogSubscription,
-    ChatTopicEntry,
+    ChatFolderEntry, ChatTopicEntry,
 };
 pub use chat_conversation::{
     ChatConversation, ChatConversationSnapshot, ChatMessageDelivery, ChatMessageEntry,
+    ChatQuoteEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, ChatTextDraft,
+    chat_quick_reactions,
 };
+pub use chat_creation::{DirectChatPeer, chat_catalog_matches};
 pub use incoming_links::WorkspaceTopicLink;
 pub use login::{LoginAttempt, LoginError, LoginProject};
 pub use mail::{

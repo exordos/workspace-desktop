@@ -1,10 +1,12 @@
 package com.exordos.workspace.android.shell
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.exordos.workspace.android.calendar.CalendarEditorRoute
 import com.exordos.workspace.android.calendar.CalendarEditorState
+import com.exordos.workspace.android.chat.ChatDraftSession
 import com.exordos.workspace.android.mail.MailDraftEditorState
 import com.exordos.workspace.android.mail.MailEditorRoute
 import java.util.concurrent.atomic.AtomicLong
@@ -25,6 +27,7 @@ internal class WorkspaceEditingSession(
     val presentationKey = presentations.incrementAndGet()
     private val job = SupervisorJob()
     val scope = CoroutineScope(job + Dispatchers.Main.immediate)
+    private val chatDrafts = mutableStateMapOf<Pair<String, String?>, ChatDraftSession>()
     var mailRoute by mutableStateOf<MailEditorRoute?>(null)
         private set
     var mailDraft by mutableStateOf<MailDraftEditorState?>(null)
@@ -37,6 +40,20 @@ internal class WorkspaceEditingSession(
         private set
 
     val editorVisible: Boolean get() = mailRoute != null || calendarRoute != null
+
+    // Внешняя ссылка может сменить аккаунт, пока чат ещё сохраняет последнее изменение.
+    val blocksIncomingLink: Boolean
+        get() = editorVisible || chatDrafts.values.any { it.needsFlush || it.sending }
+
+    fun chatDraft(streamId: String, topicId: String?): ChatDraftSession =
+        chatDrafts.getOrPut(streamId to topicId) { ChatDraftSession() }
+
+    fun releaseChatDraft(streamId: String, topicId: String?, draft: ChatDraftSession) {
+        val key = streamId to topicId
+        if (chatDrafts[key] === draft) chatDrafts.remove(key)
+    }
+
+    val active: Boolean get() = job.isActive
 
     fun openMail(route: MailEditorRoute) {
         closeMail()
@@ -78,6 +95,7 @@ internal class WorkspaceEditingSession(
 
     fun close() {
         scope.cancel()
+        chatDrafts.clear()
         closeMail()
         closeCalendar()
         calendarResult = null

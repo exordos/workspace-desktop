@@ -5,6 +5,7 @@ import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -23,6 +24,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -32,6 +34,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -74,6 +77,7 @@ sealed interface CalendarAgendaState {
     data object Loading : CalendarAgendaState
     data object Failed : CalendarAgendaState
     data class Ready(val slots: List<CalendarAgendaSlot>) : CalendarAgendaState
+    data class PeriodReady(val days: List<CalendarPeriodDay>) : CalendarAgendaState
 }
 
 /** Вид повестки. Выбор даты, часовой пояс и события приходят от владельца календаря. */
@@ -91,6 +95,8 @@ fun WorkspaceCalendarAgenda(
     mode: CalendarDisplayMode = CalendarDisplayMode.Day,
     availableModes: Set<CalendarDisplayMode> = setOf(CalendarDisplayMode.Day),
     onModeSelected: (CalendarDisplayMode) -> Unit = {},
+    periodDays: List<CalendarPeriodDay> = emptyList(),
+    onDaySelected: (java.time.LocalDate) -> Unit = {},
 ) {
     Column(modifier.fillMaxSize().testTag("workspaceCalendar")) {
         WorkspaceSectionHeader(
@@ -115,7 +121,12 @@ fun WorkspaceCalendarAgenda(
                 }
             }
             CalendarIcon("›", stringResource(R.string.calendar_next), onNext, "calendarNext")
+            onSelectDate?.let { select ->
+                CalendarIcon("", stringResource(R.string.calendar_select_date), select, "calendarDatePicker")
+            }
         }
+        val days = (state as? CalendarAgendaState.PeriodReady)?.days ?: periodDays
+        if (days.isNotEmpty()) CalendarDateGrid(days, mode, onDaySelected)
         when (state) {
             CalendarAgendaState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator()
@@ -128,6 +139,7 @@ fun WorkspaceCalendarAgenda(
                 TextButton(onClick = onRetry) { Text(stringResource(R.string.calendar_retry)) }
             }
             is CalendarAgendaState.Ready -> AgendaRows(state.slots, onOpenEvent)
+            is CalendarAgendaState.PeriodReady -> CalendarPeriodAgenda(state.days, mode, onOpenEvent)
         }
     }
 }
@@ -166,7 +178,13 @@ fun WorkspaceCalendarEvent(
                     HorizontalDivider(color = WorkspaceDivider)
                     event.organizer?.let { EventDetail(R.string.calendar_organizer, it) }
                     if (event.participants.isNotEmpty()) {
-                        EventDetail(R.string.calendar_participants, event.participants.joinToString())
+                        Text(stringResource(R.string.calendar_participants), color = WorkspaceSecondary, style = WorkspaceCaption)
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            for (name in event.participants) {
+                                Text(name, Modifier.clip(RoundedCornerShape(18.dp)).background(WorkspaceInput)
+                                    .padding(horizontal = 10.dp, vertical = 6.dp), color = WorkspaceText, style = WorkspaceBody)
+                            }
+                        }
                     }
                     event.repetition?.let { EventDetail(R.string.calendar_repetition, it) }
                     event.calendar?.let { EventDetail(R.string.workspace_section_calendar, it) }
@@ -218,6 +236,7 @@ private fun CalendarModeBar(
             Box(
                 Modifier.weight(1f).heightIn(min = 48.dp)
                     .background(if (selected) WorkspaceSelected else WorkspaceSurface)
+                    .testTag("calendarMode-${option.name}")
                     .selectable(selected, enabled = option in available, role = Role.Tab, onClick = { onSelect(option) })
                     .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.Center,
@@ -259,7 +278,7 @@ private fun AgendaRows(slots: List<CalendarAgendaSlot>, onOpenEvent: (CalendarEv
 }
 
 @Composable
-private fun EventCard(event: CalendarEventRow, onOpen: () -> Unit) {
+internal fun EventCard(event: CalendarEventRow, onOpen: () -> Unit) {
     val color = event.color ?: WorkspaceAccent
     Column(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
@@ -287,7 +306,9 @@ private fun CalendarIcon(
                 .background(if (primary) WorkspaceAccent else WorkspaceInput),
             contentAlignment = Alignment.Center,
         ) {
-            Text(
+            if (glyph.isEmpty()) {
+                Icon(painterResource(R.drawable.workspace_nav_calendar), null, Modifier.size(20.dp), tint = WorkspaceText)
+            } else Text(
                 glyph,
                 modifier = Modifier.clearAndSetSemantics {},
                 color = if (primary) WorkspaceBackground else WorkspaceText,

@@ -5,11 +5,8 @@ use std::collections::{HashMap, HashSet};
 use tokio::{sync::watch, task::JoinSet};
 use uuid::Uuid;
 use workspace_core::{
-    messenger::{
-        message_actions::MessageTarget,
-        read::{READ_OBSERVED_LIMIT, ReadBoundary, ReadRequestState},
-    },
-    storage::{HistoryScope, HistoryWindow},
+    messenger::read::{ReadRequestState, visible_read_candidates},
+    storage::HistoryScope,
 };
 
 use super::{MobileComposerAvailability, MobileHistoryStatus, Worker};
@@ -183,41 +180,13 @@ impl Worker {
     }
 }
 
-/// Собирает непрочитанные UUID в порядке Core и не переносит границу между темами.
-fn visible_read_candidates(
-    window: &HistoryWindow,
-    visible: &HashSet<Uuid>,
-) -> impl Iterator<Item = (ReadBoundary, Vec<Uuid>)> {
-    let mut topics = HashMap::<_, (ReadBoundary, Vec<Uuid>)>::new();
-    if !window.needs_refresh {
-        for row in &window.messages {
-            if row.read != Some(false) || !row.read_eligible() || !visible.contains(&row.id) {
-                continue;
-            }
-            let candidate = ReadBoundary {
-                target: MessageTarget {
-                    scope: window.scope,
-                    topic_id: row.topic_id,
-                    message_id: row.id,
-                },
-                created_at: row.metadata.created_at.clone(),
-            };
-            let (boundary, seen) = topics
-                .entry(row.topic_id)
-                .or_insert_with(|| (candidate.clone(), Vec::new()));
-            if seen.len() < READ_OBSERVED_LIMIT {
-                *boundary = candidate;
-                seen.push(row.id);
-            }
-        }
-    }
-    topics.into_values()
-}
-
 #[cfg(test)]
 mod tests {
-    use workspace_core::storage::{
-        HistoryEdge, HistoryMessage, HistoryMetadata, HistoryTime, MessageBody,
+    use workspace_core::{
+        messenger::{message_actions::MessageTarget, read::ReadBoundary},
+        storage::{
+            HistoryEdge, HistoryMessage, HistoryMetadata, HistoryTime, HistoryWindow, MessageBody,
+        },
     };
 
     use super::*;

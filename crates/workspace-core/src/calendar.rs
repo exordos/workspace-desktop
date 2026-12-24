@@ -60,6 +60,30 @@ pub struct CalendarEvent {
     pub location: Option<String>,            // Место встречи, если оно задано.
 }
 
+impl CalendarEvent {
+    /// Проверяет, что организатору доступен полный исходный снимок состава.
+    pub fn can_replace_participants(&self, user_id: &str) -> bool {
+        can_replace_participants(
+            self.owner_user_id.map(|id| id.to_string()).as_deref(),
+            self.participant_ids.is_some(),
+            self.participants_can_edit,
+            user_id,
+        )
+    }
+}
+
+/// Разрешает заменить состав только организатору, который видел список и право участников.
+pub fn can_replace_participants(
+    organizer_id: Option<&str>,
+    roster_known: bool,
+    participants_can_edit: Option<bool>,
+    user_id: &str,
+) -> bool {
+    organizer_id.is_some_and(|id| id.eq_ignore_ascii_case(user_id))
+        && roster_known
+        && participants_can_edit.is_some()
+}
+
 /// Задаёт непустое окно событий с включённым началом и исключённым концом.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CalendarRange {

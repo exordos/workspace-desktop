@@ -43,6 +43,13 @@ pub struct WorkspaceProfile {
     services: Mutex<Option<Arc<ProfileServices>>>, // None после закрытия профиля.
 }
 
+impl ProfileServices {
+    /// Запускает принятую Core работу на исполнителе текущего профиля.
+    pub(crate) fn enter_realtime(&self) -> tokio::runtime::EnterGuard<'_> {
+        self.runtime.enter()
+    }
+}
+
 impl WorkspaceProfile {
     /// Подключает клиенты разделов к одному Auth и одной базе профиля.
     fn new(

@@ -195,15 +195,15 @@ internal fun WorkspaceRoot(
     }
 
     val pendingLink = model.pendingLink
-    val editorVisible = model.editingSession?.editorVisible == true
+    val routableLink = pendingLink.readyToRoute(model.editingSession)
     val candidates = model.sessions
     var linkTarget by remember(profile, pendingLink) { mutableStateOf<Pair<SessionSnapshot, WorkspaceTopicDestination>?>(null) }
-    LaunchedEffect(profile, pendingLink, currentRoute, candidates, working, editorVisible) {
-        if (pendingLink != null && currentRoute == null && !working && linkTarget == null && !editorVisible) {
+    LaunchedEffect(profile, routableLink, currentRoute, candidates, working) {
+        if (routableLink != null && currentRoute == null && !working && linkTarget == null) {
             var unresolved = false
             val matches = candidates.filter { it.status == SessionStatus.ACTIVE }.mapNotNull { account ->
                 try {
-                    profile.resolveWorkspaceTopicLink(account.owner, account.generation, pendingLink.address)
+                    profile.resolveWorkspaceTopicLink(account.owner, account.generation, routableLink.address)
                         ?.let { account to WorkspaceTopicDestination(it.streamId, it.topicId) }
                 } catch (_: SectionReadException) {
                     unresolved = true
@@ -211,15 +211,13 @@ internal fun WorkspaceRoot(
                 }
             }
             ensureActive()
-            if (model.pendingLink?.id == pendingLink.id && route == null && !working &&
-                model.editingSession?.editorVisible != true
-            ) {
+            if (model.pendingLink.readyToRoute(model.editingSession)?.id == routableLink.id && route == null && !working) {
                 val match = matches.singleOrNull().takeUnless { unresolved }
                 if (match != null && model.selectForIncomingLink(match.first)) {
                     linkTarget = match
                 } else if (candidates.isNotEmpty() && candidates.none { it.status == SessionStatus.RESTORING }) {
                     error = R.string.auth_link_unavailable
-                    model.finishIntent(pendingLink.id)
+                    model.finishIntent(routableLink.id)
                 }
             }
         }

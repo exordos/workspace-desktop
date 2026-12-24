@@ -1,4 +1,13 @@
 <resources>
+    <string name="calendar_select_date">Choose a date</string>
+    <string name="calendar_period_heading">%1$s (%2$s)</string>
+    <string name="calendar_you">You</string>
+    <string name="calendar_participants_loading">Loading available participants…</string>
+    <string name="calendar_participants_failed">Couldn’t load available participants</string>
+    <string name="calendar_participants_invalid">Remove unavailable participants before saving changes to the guest list.</string>
+    <string name="calendar_participants_search">Name or username</string>
+    <string name="calendar_participants_no_matches">No matching participants</string>
+    <string name="calendar_participants_allow_edit">Participants can edit the event</string>
     <string name="calendar_mode_day">Day</string>
     <string name="calendar_mode_week">Week</string>
     <string name="calendar_mode_month">Month</string>

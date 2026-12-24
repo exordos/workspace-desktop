@@ -29,7 +29,7 @@ const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
 const API: &str = "/api/workspace/v1";
-const TOKEN: &str = "calendar-reader";
+const TOKEN: &str = "00000000-0000-0000-0000-000000000001";
 const FIRST: Uuid = Uuid::from_u128(101);
 const SECOND: Uuid = Uuid::from_u128(102);
 

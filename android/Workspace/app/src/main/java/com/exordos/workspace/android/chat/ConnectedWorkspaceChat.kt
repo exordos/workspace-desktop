@@ -10,10 +10,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.auth.WorkspaceTopicDestination
 import com.exordos.workspace.android.shell.SectionProblem
 import com.exordos.workspace.android.shell.SectionRead
+import com.exordos.workspace.android.shell.WorkspaceEditingSession
 import com.exordos.workspace.android.shell.WorkspaceSectionProblem
 import com.exordos.workspace.android.shell.readWorkspaceSection
 import com.exordos.workspace.android.shell.toProblem
@@ -25,6 +27,7 @@ import uniffi.workspace_android.ChatCatalogStatus as CoreCatalogStatus
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.SectionReadException
 import uniffi.workspace_android.WorkspaceProfile
+import uniffi.workspace_android.chatCatalogMatches
 
 /** Удерживает один читатель каталога на экран и закрывает нативный handle при уходе. */
 @Composable
@@ -32,6 +35,7 @@ internal fun ConnectedWorkspaceChat(
     profile: WorkspaceProfile,
     owner: OwnerContext,
     generation: ULong,
+    editors: WorkspaceEditingSession,
     topicDestination: WorkspaceTopicDestination? = null,
     onTopicHandled: (Boolean) -> Unit = {},
     onHistoryVisibilityChanged: (Boolean) -> Unit,
@@ -42,6 +46,11 @@ internal fun ConnectedWorkspaceChat(
     var channelId by rememberSaveable { mutableStateOf<String?>(null) }
     var historyChannel by rememberSaveable { mutableStateOf<String?>(null) }
     var historyTopic by rememberSaveable { mutableStateOf<String?>(null) }
+    var directTitle by rememberSaveable { mutableStateOf<String?>(null) }
+    var picker by rememberSaveable { mutableStateOf(false) }
+    var catalogQuery by rememberSaveable { mutableStateOf("") }
+    var selectedFolder by rememberSaveable { mutableStateOf<String?>(null) }
+    var topicQuery by rememberSaveable(channelId) { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     LaunchedEffect(profile, owner, generation, resubscribe) {
         problem = null
@@ -72,6 +81,20 @@ internal fun ConnectedWorkspaceChat(
     val historyId = historyChannel
     val topicId = historyTopic
     val historyEntry = rows.firstOrNull { it.id == historyId }
+    val historyTitle = historyEntry?.title ?: directTitle
+    val folders = snapshot?.folders
+    val currentFolder = folders?.firstOrNull { it.id == (selectedFolder ?: ALL_CHATS_ID) }
+    val ordered = remember(rows, currentFolder) {
+        val entries = rows.associateBy { it.id }
+        currentFolder?.streamIds?.mapNotNull(entries::get) ?: rows
+    }
+    LaunchedEffect(folders, selectedFolder) {
+        if (selectedFolder != null && folders != null && currentFolder == null) selectedFolder = null
+    }
+    val filtered = remember(ordered, catalogQuery) {
+        ordered.filter { row -> chatCatalogMatches(catalogQuery, row.title) ||
+            row.topics.any { chatCatalogMatches(catalogQuery, it.title) } }
+    }
     DisposableEffect(historyId != null) {
         onHistoryVisibilityChanged(historyId != null)
         onDispose { onHistoryVisibilityChanged(false) }
@@ -81,10 +104,13 @@ internal fun ConnectedWorkspaceChat(
         CoreCatalogStatus.FAILED -> ChatCatalogStatus.Failed
         CoreCatalogStatus.LOADING, null -> ChatCatalogStatus.Loading
     }
-    LaunchedEffect(status, topicDestination, rows) {
+    LaunchedEffect(status, topicDestination, rows, historyId) {
+        if (historyId != null) return@LaunchedEffect
         if (topicDestination != null && status == ChatCatalogStatus.Ready) {
             val stream = rows.firstOrNull { !it.direct && it.id == topicDestination.streamId }
             if (stream != null) {
+                picker = false
+                directTitle = null
                 channelId = stream.id
                 historyChannel = stream.id
                 historyTopic = topicDestination.topicId
@@ -97,7 +123,7 @@ internal fun ConnectedWorkspaceChat(
 
     LaunchedEffect(status, historyEntry, historyId, channel, channelId) {
         if (status == ChatCatalogStatus.Ready) {
-            if (historyId != null && historyEntry == null) {
+            if (historyId != null && historyEntry == null && directTitle == null) {
                 historyChannel = null
                 historyTopic = null
             }
@@ -119,17 +145,29 @@ internal fun ConnectedWorkspaceChat(
             problem = error,
             onRetry = { resubscribe++ },
         )
-        historyId != null && historyEntry != null -> ConnectedChatConversation(
+        picker -> ConnectedDirectChatPicker(
+            profile, owner, generation,
+            onOpen = { id, title ->
+                directTitle = title
+                historyChannel = id
+                historyTopic = null
+                picker = false
+            },
+            onBack = { picker = false },
+        )
+        historyId != null && historyTitle != null -> ConnectedChatConversation(
             profile = profile,
             owner = owner,
             generation = generation,
             streamId = historyId,
             topicId = topicId,
-            title = historyEntry.title,
-            subtitle = historyEntry.topics.firstOrNull { it.id == topicId }?.title,
+            editors = editors,
+            title = historyTitle,
+            subtitle = historyEntry?.topics?.firstOrNull { it.id == topicId }?.title,
             onBack = {
                 historyChannel = null
                 historyTopic = null
+                directTitle = null
             },
         )
         channel != null -> ChatChannelScreen(
@@ -137,26 +175,41 @@ internal fun ConnectedWorkspaceChat(
                 title = channel.title,
                 summary = null,
                 channelId = channel.id,
-                query = "",
+                query = topicQuery,
                 status = status,
-                topics = channel.topics.map { ChatTopicRow(it.id, it.title, unreadCount = knownUnreadCount(it.unreadCount)) },
+                topics = channel.topics.filter { chatCatalogMatches(topicQuery, it.title) }
+                    .map { ChatTopicRow(it.id, it.title, unreadCount = knownUnreadCount(it.unreadCount)) },
                 shortcuts = rows.filter { !it.direct }.map {
                     ChatChannelShortcut(it.id, it.title, chatInitials(it.title))
                 },
             ),
             onBack = { channelId = null },
-            onQueryChanged = null,
+            onQueryChanged = { topicQuery = it },
             onChannelSelected = { channelId = it },
             onOpenTopic = {
+                directTitle = null
                 historyChannel = it.channelId
                 historyTopic = it.topicId
             },
             onRetry = ::retry,
         )
         else -> ChatCatalogScreen(
-            state = ChatCatalogState("", emptyList(), null, status, rows.map { it.toUiRow() }),
-            onQueryChanged = null,
-            onFolderSelected = {},
+            state = ChatCatalogState(
+                catalogQuery,
+                folders.orEmpty().map {
+                    val all = it.id == ALL_CHATS_ID
+                    ChatCatalogFolder(
+                        id = it.id.takeUnless { all },
+                        title = if (all) stringResource(R.string.chat_catalog_all) else it.title,
+                        unreadCount = knownUnreadCount(it.unreadCount?.toULong()),
+                    )
+                },
+                selectedFolder.takeIf { currentFolder != null },
+                status,
+                filtered.map { it.toUiRow() },
+            ),
+            onQueryChanged = { catalogQuery = it },
+            onFolderSelected = { selectedFolder = it },
             onOpen = { target ->
                 when (target) {
                     is ChatCatalogTarget.Channel -> channelId = target.channelId
@@ -170,11 +223,21 @@ internal fun ConnectedWorkspaceChat(
                     }
                 }
             },
-            onCreate = null,
+            onCreate = { picker = true },
             onRetry = ::retry,
+            onRetryFolders = if (snapshot?.folderRefreshFailed == true) {
+                {
+                    scope.launch {
+                        val result = readWorkspaceSection { profile.retryChatFolders(owner, generation) }
+                        if (result is SectionRead.Failed) problem = result.problem
+                    }
+                }
+            } else null,
         )
     }
 }
+
+private const val ALL_CHATS_ID = "00000000-0000-0000-0000-000000000000"
 
 private fun ChatCatalogEntry.toUiRow(): ChatCatalogRow = ChatCatalogRow(
     target = if (direct) ChatCatalogTarget.Direct(id) else ChatCatalogTarget.Channel(id),

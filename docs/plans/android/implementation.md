@@ -15,6 +15,8 @@
 
 Gradle Wrapper закрепляет Gradle 9.2.1 и SHA-256 дистрибутива. Модуль использует AGP 9.0.1, Kotlin и Compose Compiler 2.3.10, Compose BOM 2025.07.00 и target SDK 36. Для сборки установи SDK-пакеты `platforms;android-36.1`, `build-tools;36.0.0`, `ndk;30.0.16248370` и `platform-tools`. Gradle собирает Rust для каждой ABI и генерирует Kotlin из метаданных `libworkspace_android.so`. [Конфигурация сборки](../../../android/Workspace/app/build.gradle.kts)
 
+Gradle передаёт `cargo` проверку изменений Rust для обеих Android ABI и хостового генератора. Для повторного прогона используй тот же `CARGO_TARGET_DIR` данного checkout. После изменения Rust API дождись записи общего модуля и его UniFFI-обвязки, затем повтори задачу `:app:generateDebugWorkspaceBindings` или сборку Debug. Так обе ABI и хостовый генератор получают одну ревизию исходников. [Задача генерации](../../../android/Workspace/app/build.gradle.kts)
+
 Подготовь `cargo-ndk` и Rust targets командами `cargo install cargo-ndk --version 4.1.2 --locked` и `rustup target add x86_64-linux-android aarch64-linux-android`. Настрой оболочку перед запуском. Пути ниже соответствуют проверенной машине с JDK Temurin 21.0.7. Укажи пути к своим SDK, JDK и каталогу сборки Cargo.
 
 ```powershell
@@ -114,6 +116,32 @@ Android получает список ящиков из доступных па�
 Gradle Wrapper выполнил `:app:assembleDebug :app:connectedDebugAndroidTest --offline` на `Workspace_Android_17`, `emulator-5560`, API 37, x86_64. Все 27 тестов прошли. Сценарий формы дождался фактического системного IME, проверил видимость кнопки и нажал её касанием. Отправка и сохранение проверены на локальной фикстуре. Также прошли проверки черновика для чтения, отмены после закрытия профиля и сохранения редактируемых полей при смене присутствия. В APK есть нативные библиотеки x86_64 и arm64-v8a.
 
 В `D:/workspace-android-foundation-artifacts` сохранены `and003-final-connected.xml` и `and003-final-app-debug.apk` с SHA-256 `389e175ae6be67117f73b38a817ea4444bb680dd8034cdeef73cac226e449fd0`. Системная настройка IME восстановлена. Вход с живыми учётными данными и проверка физического устройства остаются в дорожной карте.
+
+### Проверки Rust AND-CHAT
+
+Android получает папки вместе с каталогом, применяет поиск Core по названиям и открывает личку по выбранному участнику справочника. Подписка закреплена за владельцем и поколением. Экран передаёт Core UUID действительно показанных строк для отметок о прочтении. Обычный черновик сохраняется с версией одной темы. [Каталог и папки](../../../crates/workspace-android/src/chat_catalog.rs) · [Поиск и лички](../../../crates/workspace-android/src/chat_creation.rs) · [Чтение и черновик](../../../crates/workspace-android/src/chat_conversation/operations.rs)
+
+На Windows прошли `cargo check-architecture`, `cargo check --locked --offline -p workspace-android -p workspace-ios` и четыре теста `cargo test --locked --offline -p workspace-android profile::tests`. Фикстура двух входов A и B проверила возврат черновика после смены аккаунта и перезапуска, сохранение новых полей при отказе отправки и независимость черновика другого разговора. Она также проверила постановку ответа в устойчивую очередь, серверное подтверждение реакции и правки, отказ в действиях над чужой строкой и отсутствие второго DELETE во время сверки. Поздний вызов из предыдущего поколения получил ошибку сессии. Четыре теста `cargo test --locked --offline -p workspace-ios history::reading` прошли после переноса выбора видимых непрочитанных строк в Core. Доставка текста по WSS и создание лички на стенде остаются отдельными проверками. [Фикстура двух входов](../../../crates/workspace-android/src/profile/tests.rs) · [Действия истории](../../../crates/workspace-android/src/chat_conversation/message_actions.rs)
+
+В проверке цитат `cargo test --locked --offline -p workspace-android` прошли восемь тестов. При постановке ответа в очередь подпись берётся из доступного профиля автора. Если справочник не подтвердил имя, Core сохраняет совместимую нейтральную подпись, а Android получает пустое имя для локализованной карточки. Тест проверил отдельное отображаемое тело, сохранение исходного Markdown для правки и отсутствие имени и выдержки, когда оригинала нет в подтверждённом окне. [Разбор цитат](../../../crates/workspace-android/src/chat_conversation/quotes.rs) · [Фикстура двух входов](../../../crates/workspace-android/src/profile/tests.rs)
+
+### AND-CHAT на Android
+
+Редакция держится в памяти показа с точной привязкой к владельцу, поколению, стриму и теме. Core сохраняет версию черновика при задержанном автосохранении, уходе с маршрута или постановке текста в очередь. Пересоздание Activity оставляет последнее поле ввода в том же показе. Входящая ссылка ждёт записи, включая случай, когда во время сохранения пользователь вернул предыдущий текст. Ошибка записи остаётся видимой в чате. [Жизненный цикл черновика](../../../android/Workspace/app/src/main/java/com/exordos/workspace/android/chat/ConnectedChatConversation.kt) · [Проверки чата](../../../android/Workspace/app/src/androidTest/java/com/exordos/workspace/android/WorkspaceChatSliceTest.kt)
+
+Gradle Wrapper выполнил `:app:assembleDebug :app:assembleDebugAndroidTest` и подключённые проверки на `emulator-5560`, API 37, x86_64. В итоговом общем прогоне прошли 40 из 41 теста, включая все проверки чата и календаря. Старый `WorkspaceAuthScreensTest.credentialsRequireBothFields` не получил событие отправки формы в полном прогоне и при отдельном запуске класса. Такое же падение воспроизведено с APK `d1becdb` и тем же тестом. Сценарии чата и календаря использовали локальные фикстуры.
+
+APK содержит `libworkspace_android.so` и `libjnidispatch.so` для `arm64-v8a` и `x86_64`. Повторный инкрементальный assemble вернул тот же SHA-256 `22fd549207a6c5b64ddf3d9766b6e6dd5a2bb58c4aeaaf8c02a25698a45f8fbe`. В `D:/workspace-android-foundation-artifacts` сохранены `and-chat-cal-final-app-debug.apk`, `and-chat-cal-final-full-connected.xml`, `and-chat-cal-final-auth-rerun.xml`, `and003-baseline-auth-reproduction.log`, `and-chat-peer-picker.png`, `and-chat-reply.png` и `and-chat-folders.png`.
+
+### AND-CAL на Android
+
+Календарь переключает день, неделю и месяц, выбирает дату на полосе недели, в сетке месяца или системном календаре. Каждый видимый период запрашивается из Core по полуоткрытым локальным границам, преобразованным в UTC. Редактор фиксирует зону показа при открытии и сохраняет исходные UTC-границы и смещение при повторе часа. Серверный снимок содержит UTC-время без идентификатора исходной зоны.
+
+Список кандидатов для приглашения возвращает `calendar_participants`. Состав и право редактирования меняет организатор по полному исходному снимку. Для обычной правки старой карточки достаточно записываемого личного календаря и подтверждения PUT сервером. Локальный паспорт API описывает удаление разового события, а модель Core не даёт отличить такое событие от экземпляра серии. Удаление, редактирование серии и RSVP остаются открытыми.
+
+На Windows прошли `cargo check --locked --offline -p workspace-android`, `cargo check-architecture` и 18 сценариев Calendar по локальному HTTPS. После исправления совместимости старой карточки повторно прошли три модульных теста состава и два локальных HTTPS-теста записи. Они подтверждают PUT старого события без необязательных метаданных, отказ для недоступного участника или устаревшего снимка и явную очистку состава. На `emulator-5560`, API 37, x86_64, интегрированный `:app:connectedDebugAndroidTest` прошёл, включая пять тестов Calendar. Debug APK собран для x86_64 и arm64-v8a. Проверка календаря использовала локальные данные.
+
+В `D:/workspace-android-foundation-artifacts` сохранены `and-cal-day.png`, `and-cal-week.png`, `and-cal-month.png` и `and-cal-editor.png` с локальными данными для сверки с Figma. На них видны почасовая сетка, полоса недели, выбранная дата месяца и управление составом в редакторе. Ручной прогон для кадров сообщил таймаут закрытия Activity в тесте границ дат. Интегрированный Gradle-прогон этого сбоя не показал. После сверки цвета двух видов подписей редактора заданы явно.
 
 ## Проверки изменений
 

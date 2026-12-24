@@ -12,9 +12,10 @@ use crate::session::SessionError;
 
 /// Управляет общим запуском, восстановлением и остановкой рабочего профиля.
 pub(crate) struct ProfileRuntime {
-    start: watch::Sender<bool>, // Оболочка открыла подписку и разрешила восстановление.
+    executor: tokio::runtime::Handle, // Запускает работу Core на потоке этого профиля.
+    start: watch::Sender<bool>,       // Оболочка открыла подписку и разрешила восстановление.
     ready: watch::Receiver<Option<Result<(), SessionError>>>, // Итог первого восстановления.
-    wake: mpsc::Sender<()>,     // Один ожидающий сигнал возврата приложения.
+    wake: mpsc::Sender<()>,           // Один ожидающий сигнал возврата приложения.
     stop: Mutex<Option<oneshot::Sender<()>>>, // Передаёт сигнал при закрытии или освобождении профиля.
     worker: Mutex<Option<thread::JoinHandle<()>>>, // Поток, который завершает общие задачи Core.
 }
@@ -30,6 +31,7 @@ impl ProfileRuntime {
         let (publish, ready) = watch::channel(None);
         let (wake, wakes) = mpsc::channel(1);
         let (stop, mut shutdown) = oneshot::channel();
+        let executor_handle = executor.handle().clone();
         let worker = thread::Builder::new()
             .name("workspace-android-profile".into())
             .spawn(move || {
@@ -63,6 +65,7 @@ impl ProfileRuntime {
             })
             .map_err(|_| SessionError::WorkerUnavailable)?;
         Ok(Self {
+            executor: executor_handle,
             start,
             ready,
             wake,
@@ -80,6 +83,11 @@ impl ProfileRuntime {
             .await
             .map_err(|_| SessionError::WorkerUnavailable)?;
         (*result).ok_or(SessionError::WorkerUnavailable)?
+    }
+
+    /// Переносит запуск дочерней задачи с FFI на назначенный профильный поток.
+    pub(crate) fn enter(&self) -> tokio::runtime::EnterGuard<'_> {
+        self.executor.enter()
     }
 
     /// Передаёт сигнал пробуждения. Одного сигнала в очереди достаточно.

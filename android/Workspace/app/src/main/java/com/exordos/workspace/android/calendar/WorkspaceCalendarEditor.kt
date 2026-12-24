@@ -8,12 +8,16 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedTextField
@@ -26,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -36,6 +41,7 @@ import com.exordos.workspace.android.shell.WorkspaceError
 import com.exordos.workspace.android.shell.WorkspaceLeaveEditorDialog
 import com.exordos.workspace.android.shell.WorkspaceSecondary
 import com.exordos.workspace.android.shell.WorkspaceSectionHeader
+import com.exordos.workspace.android.shell.WorkspaceText
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
@@ -49,6 +55,8 @@ data class CalendarEditorFields(
     val calendarId: String?,
     val starts: LocalDateTime,
     val ends: LocalDateTime,
+    val participants: Set<String> = emptySet(),
+    val participantsCanEdit: Boolean = false,
 )
 
 /** Собирает локальные дату и время. Владелец передаёт поля операции с устойчивым UUID встречи. */
@@ -69,6 +77,12 @@ fun WorkspaceCalendarEditor(
     confirmLeave: Boolean = false,
     uncertainExit: Boolean = false,
     timeZone: String? = null,
+    participantOptions: List<CalendarEditorOption> = emptyList(),
+    showParticipants: Boolean = false,
+    participantPickerEnabled: Boolean = false,
+    participantSelectionValid: Boolean = true,
+    participantStatus: String? = null,
+    onRetryParticipants: (() -> Unit)? = null,
 ) {
     var leaving by remember { mutableStateOf(false) }
     fun requestBack() {
@@ -96,6 +110,10 @@ fun WorkspaceCalendarEditor(
                 label = { Text(stringResource(R.string.calendar_editor_title)) },
                 singleLine = true,
             )
+            if (showParticipants) CalendarEditorParticipants(
+                value, participantOptions, participantPickerEnabled && !busy && !retry && !requiresReload,
+                participantStatus, onRetryParticipants?.takeUnless { busy || retry || requiresReload }, onValueChange,
+            )
             if (!editing) {
                 CalendarEditorSelector(
                     calendars, value.calendarId, enabled = !busy && !retry && !requiresReload,
@@ -113,7 +131,7 @@ fun WorkspaceCalendarEditor(
         }
         Button(
             onClick = onSave,
-            enabled = !busy && !requiresReload && value.title.isNotBlank() && intervalValid &&
+            enabled = !busy && !requiresReload && value.title.isNotBlank() && intervalValid && participantSelectionValid &&
                 (editing || value.calendarId != null),
             modifier = Modifier.fillMaxWidth().padding(12.dp).testTag("calendarEditorSave"),
         ) {
@@ -134,6 +152,59 @@ fun WorkspaceCalendarEditor(
                 onBack()
             },
         )
+    }
+}
+
+/** Изменяет состав только выбором из справочника, сохраняя известные UUID исходной встречи. */
+@Composable
+private fun CalendarEditorParticipants(
+    value: CalendarEditorFields,
+    options: List<CalendarEditorOption>,
+    enabled: Boolean,
+    status: String?,
+    onRetry: (() -> Unit)?,
+    onValueChange: (CalendarEditorFields) -> Unit,
+) {
+    var query by remember { mutableStateOf("") }
+    val names = options.associate { it.id to it.title }
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(R.string.calendar_participants), color = WorkspaceSecondary)
+        if (enabled) {
+            OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth().testTag("calendarParticipantQuery"),
+                label = { Text(stringResource(R.string.calendar_participants_search)) }, singleLine = true)
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            for (id in value.participants) {
+                FilterChip(selected = true, enabled = enabled, onClick = {
+                    val remaining = value.participants - id
+                    onValueChange(value.copy(participants = remaining,
+                        participantsCanEdit = remaining.isNotEmpty() && value.participantsCanEdit))
+                }, label = { Text(names[id] ?: id) }, modifier = Modifier.testTag("calendarParticipantSelected-$id"))
+            }
+        }
+        if (enabled && query.isNotBlank()) {
+            val candidates = options.filter {
+                it.id !in value.participants && (it.title.contains(query.trim(), ignoreCase = true) ||
+                    it.id.contains(query.trim(), ignoreCase = true))
+            }.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.title }).take(8)
+            if (candidates.isEmpty()) Text(stringResource(R.string.calendar_participants_no_matches), color = WorkspaceSecondary)
+            for (candidate in candidates) {
+                TextButton(onClick = {
+                    onValueChange(value.copy(participants = value.participants + candidate.id))
+                    query = ""
+                }, modifier = Modifier.testTag("calendarParticipantChoice-${candidate.id}")) { Text(candidate.title) }
+            }
+        }
+        if (enabled || value.participants.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Checkbox(value.participantsCanEdit, { onValueChange(value.copy(participantsCanEdit = it)) },
+                    modifier = Modifier.testTag("calendarParticipantsCanEdit"),
+                    enabled = enabled && value.participants.isNotEmpty())
+                Text(stringResource(R.string.calendar_participants_allow_edit), color = WorkspaceText)
+            }
+        }
+        status?.let { Text(it, color = WorkspaceSecondary) }
+        if (onRetry != null) TextButton(onClick = onRetry) { Text(stringResource(R.string.calendar_retry)) }
     }
 }
 
@@ -192,7 +263,7 @@ private fun CalendarEditorTime(
     val dateLabel = DateTimeFormatter.ofLocalizedDate(FormatStyle.MEDIUM).withLocale(locale).format(value)
     val timeLabel = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale).format(value)
     Column {
-        Text(stringResource(label))
+        Text(stringResource(label), color = WorkspaceSecondary)
         TextButton(
             onClick = {
                 showPicker(DatePickerDialog(

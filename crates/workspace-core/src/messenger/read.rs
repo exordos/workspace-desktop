@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::{
     auth::{AuthError, Service},
     context::{OwnerContext, SessionGeneration},
-    storage::{HistoryReadFence, HistoryScope, HistoryTime},
+    storage::{HistoryReadFence, HistoryScope, HistoryTime, HistoryWindow},
     sync::{Sync, SyncError},
 };
 
@@ -35,6 +35,37 @@ mod tests;
 
 /// Сколько видимых UUID можно подтвердить одной проверкой серверной страницы.
 pub const READ_OBSERVED_LIMIT: usize = 128;
+/// Собирает непрочитанные UUID в порядке Core и не переносит границу между темами.
+pub fn visible_read_candidates(
+    window: &HistoryWindow,
+    visible: &HashSet<Uuid>,
+) -> impl Iterator<Item = (ReadBoundary, Vec<Uuid>)> {
+    let mut topics = HashMap::<_, (ReadBoundary, Vec<Uuid>)>::new();
+    if !window.needs_refresh {
+        for row in &window.messages {
+            if row.read != Some(false) || !row.read_eligible() || !visible.contains(&row.id) {
+                continue;
+            }
+            let candidate = ReadBoundary {
+                target: MessageTarget {
+                    scope: window.scope,
+                    topic_id: row.topic_id,
+                    message_id: row.id,
+                },
+                created_at: row.metadata.created_at.clone(),
+            };
+            let (boundary, seen) = topics
+                .entry(row.topic_id)
+                .or_insert_with(|| (candidate.clone(), Vec::new()));
+            if seen.len() < READ_OBSERVED_LIMIT {
+                *boundary = candidate;
+                seen.push(row.id);
+            }
+        }
+    }
+    topics.into_values()
+}
+
 const COALESCE_DELAY: Duration = Duration::from_millis(100);
 const RETRY_DELAY: Duration = Duration::from_millis(500);
 const RECEIPT_DEADLINE: Duration = Duration::from_secs(8);

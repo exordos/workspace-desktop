@@ -100,6 +100,7 @@ fun ChatCatalogScreen(
     onCreate: (() -> Unit)?,
     onRetry: () -> Unit,
     modifier: Modifier = Modifier,
+    onRetryFolders: (() -> Unit)? = null,
 ) {
     Column(modifier.fillMaxSize().testTag("chatCatalog")) {
         WorkspaceSectionHeader(
@@ -126,6 +127,11 @@ fun ChatCatalogScreen(
         }
         if (state.folders.isNotEmpty()) {
             ChatFolderStrip(state.folders, state.selectedFolderId, onFolderSelected)
+        }
+        if (onRetryFolders != null) {
+            TextButton(onClick = onRetryFolders, modifier = Modifier.testTag("chatFoldersRetry")) {
+                Text(stringResource(R.string.chat_catalog_folders_retry))
+            }
         }
         when (state.status) {
             ChatCatalogStatus.Loading -> if (state.rows.isNotEmpty()) {

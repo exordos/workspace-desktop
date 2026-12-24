@@ -7,6 +7,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.res.stringResource
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.messageResource
+import com.exordos.workspace.android.shell.SectionRead
 import com.exordos.workspace.android.shell.WorkspaceEditingSession
 import java.time.Instant
 import java.time.LocalDate
@@ -18,8 +19,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import uniffi.workspace_android.CalendarDayEntry
+import uniffi.workspace_android.CalendarParticipantChange
+import uniffi.workspace_android.CalendarParticipantEntry
 import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.WritableCalendarEntry
+import uniffi.workspace_android.calendarCanReplaceParticipants
 
 internal data class CalendarEditorRoute(val day: LocalDate, val expected: CalendarDayEntry?)
 
@@ -31,6 +35,7 @@ internal data class CalendarWriteRequest(
     val starts: Instant,
     val ends: Instant,
     val retry: Boolean,
+    val participants: CalendarParticipantChange?,
 )
 
 /** Удерживает редакцию и исходный UUID в памяти рабочего показа. */
@@ -38,6 +43,7 @@ internal class CalendarEditorState(
     val route: CalendarEditorRoute,
     private val zone: ZoneId,
     val calendars: List<WritableCalendarEntry>,
+    currentUser: String = "",
     private val write: suspend (WorkspaceEditingSession, CalendarWriteRequest) -> CalendarDayEntry = ::writeCalendarEvent,
 ) {
     private val expected = route.expected
@@ -46,7 +52,9 @@ internal class CalendarEditorState(
     private val oldEnd = expected?.endsAt?.parseCalendarInstant()
     private val from = oldStart?.atZone(zone)?.toLocalDateTime() ?: route.day.atTime(9, 0)
     private val to = oldEnd?.atZone(zone)?.toLocalDateTime() ?: from.plusHours(1)
-    private val initial = CalendarEditorFields(expected?.title.orEmpty(), expected?.calendarId ?: calendars.firstOrNull()?.id, from, to)
+    val mayChangeParticipants = expected == null || calendarCanReplaceParticipants(expected, currentUser)
+    private val initial = CalendarEditorFields(expected?.title.orEmpty(), expected?.calendarId ?: calendars.firstOrNull()?.id,
+        from, to, expected?.participantIds.orEmpty().toSet(), expected?.participantsCanEdit ?: false)
     var fields by mutableStateOf(initial)
     var error by mutableStateOf<Int?>(null)
         private set
@@ -62,18 +70,22 @@ internal class CalendarEditorState(
     val uncertain get() = retryCreate || error == R.string.workspace_write_unknown
     val zoneId get() = zone.id
 
-    fun submit(editors: WorkspaceEditingSession) {
+    fun submit(editors: WorkspaceEditingSession, allowedParticipants: Set<String>? = null) {
         if (busy || mustReopen) return
         val selected = fields
         val calendar = selected.calendarId ?: return
         val (starts, ends) = interval ?: return
+        if (!canSubmitParticipants(allowedParticipants)) return
+        val participantChange = if (participantFieldsChanged()) {
+            CalendarParticipantChange(selected.participants.sorted(), selected.participantsCanEdit)
+        } else null
         busy = true
         error = null
         command = editors.scope.launch {
             try {
                 val saved = write(
                     editors,
-                    CalendarWriteRequest(eventId, calendar, expected, selected.title, starts, ends, retryCreate),
+                    CalendarWriteRequest(eventId, calendar, expected, selected.title, starts, ends, retryCreate, participantChange),
                 )
                 ensureActive()
                 editors.completeCalendar(this@CalendarEditorState, saved)
@@ -93,6 +105,13 @@ internal class CalendarEditorState(
     fun close() {
         command?.cancel()
     }
+
+    fun canSubmitParticipants(allowedParticipants: Set<String>?): Boolean = !participantFieldsChanged() ||
+        (mayChangeParticipants && allowedParticipants != null && allowedParticipants.containsAll(fields.participants) &&
+            (expected != null || fields.participants.isNotEmpty()))
+
+    private fun participantFieldsChanged() = fields.participants != initial.participants ||
+        fields.participantsCanEdit != initial.participantsCanEdit
 }
 
 private suspend fun writeCalendarEvent(
@@ -103,18 +122,28 @@ private suspend fun writeCalendarEvent(
     return if (previous == null) {
         editors.profile.createCalendarEvent(
             editors.owner, editors.generation, request.eventId, request.calendarId,
-            request.title, request.starts.toString(), request.ends.toString(), request.retry,
+            request.title, request.starts.toString(), request.ends.toString(), request.retry, request.participants,
         )
     } else {
         editors.profile.updateCalendarEvent(
             editors.owner, editors.generation, previous, request.title, request.starts.toString(), request.ends.toString(),
+            request.participants,
         )
     }
 }
 
 @Composable
-internal fun ConnectedCalendarEditor(model: CalendarEditorState, editors: WorkspaceEditingSession) {
+internal fun ConnectedCalendarEditor(
+    model: CalendarEditorState,
+    editors: WorkspaceEditingSession,
+    participants: SectionRead<List<CalendarParticipantEntry>>,
+    onRetryParticipants: () -> Unit,
+) {
     val intervalValid = model.interval != null
+    val options = (participants as? SectionRead.Data)?.value
+        ?.map { CalendarEditorOption(it.id, it.name) }
+    val allowed = options?.mapTo(mutableSetOf()) { it.id }
+    val participantSelectionValid = model.canSubmitParticipants(allowed)
     WorkspaceCalendarEditor(
         value = model.fields,
         calendars = model.calendars.map { CalendarEditorOption(it.id, it.title) },
@@ -124,13 +153,25 @@ internal fun ConnectedCalendarEditor(model: CalendarEditorState, editors: Worksp
             ?: if (!intervalValid) stringResource(R.string.calendar_editor_invalid_time) else null,
         retry = model.retryCreate,
         onValueChange = { model.fields = it },
-        onSave = { model.submit(editors) },
+        onSave = { model.submit(editors, allowed) },
         onBack = editors::closeCalendar,
         requiresReload = model.mustReopen,
         intervalValid = intervalValid,
         confirmLeave = model.unsaved,
         uncertainExit = model.uncertain,
         timeZone = model.zoneId,
+        participantOptions = options.orEmpty(),
+        showParticipants = model.mayChangeParticipants || model.fields.participants.isNotEmpty(),
+        participantPickerEnabled = model.mayChangeParticipants && options != null,
+        participantSelectionValid = participantSelectionValid,
+        participantStatus = when {
+            !model.mayChangeParticipants -> null
+            participants is SectionRead.Loading -> stringResource(R.string.calendar_participants_loading)
+            participants is SectionRead.Failed -> stringResource(R.string.calendar_participants_failed)
+            !participantSelectionValid -> stringResource(R.string.calendar_participants_invalid)
+            else -> null
+        },
+        onRetryParticipants = onRetryParticipants.takeIf { participants is SectionRead.Failed && model.mayChangeParticipants },
     )
 }
 
@@ -149,7 +190,9 @@ internal fun calendarWriteInterval(
 
 private fun calendarWriteInstant(local: LocalDateTime, zone: ZoneId, preserved: Instant?): Instant? {
     if (preserved?.atZone(zone)?.toLocalDateTime() == local) return preserved
-    return zone.rules.getValidOffsets(local).firstOrNull()?.let { local.toInstant(it) }
+    val offsets = zone.rules.getValidOffsets(local)
+    val previousOffset = preserved?.atZone(zone)?.offset
+    return (offsets.firstOrNull { it == previousOffset } ?: offsets.firstOrNull())?.let { local.toInstant(it) }
 }
 
 private fun String.parseCalendarInstant(): Instant? = try {
