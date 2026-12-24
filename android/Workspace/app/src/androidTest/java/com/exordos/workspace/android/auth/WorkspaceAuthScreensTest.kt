@@ -3,8 +3,10 @@ package com.exordos.workspace.android.auth
 import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.imeAnimationTarget
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -13,6 +15,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -26,10 +29,11 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.exordos.workspace.android.R
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
-import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import uniffi.workspace_android.OwnProfileDetails
 import uniffi.workspace_android.OwnProfilePresence
 
@@ -39,14 +43,17 @@ class WorkspaceAuthScreensTest {
     val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
+    @OptIn(ExperimentalLayoutApi::class)
     fun credentialsRequireBothFields() = withSoftKeyboard {
         configureEdgeToEdgeWindow()
         var receivedLogin: String? = null
         var passwordLength = 0
-        val imeVisible = AtomicBoolean()
+        val ime = AtomicReference(ImeFrame(0, 0))
         compose.setContent {
-            val keyboardInset = WindowInsets.ime.getBottom(LocalDensity.current)
-            SideEffect { imeVisible.set(keyboardInset > 0) }
+            val density = LocalDensity.current
+            val current = WindowInsets.ime.getBottom(density)
+            val target = WindowInsets.imeAnimationTarget.getBottom(density)
+            SideEffect { ime.set(ImeFrame(current, target)) }
             WorkspaceCredentialsScreen(
                 organizationName = "Demo Workspace",
                 origin = "https://demo.example",
@@ -62,16 +69,45 @@ class WorkspaceAuthScreensTest {
         }
 
         compose.onNodeWithTag("authSubmit").assertIsNotEnabled()
-        compose.onNodeWithTag("authLogin").performTextInput("user@example.test")
+        val login = compose.onNodeWithTag("authLogin")
+        login.assertIsDisplayed().performTouchInput { click() }
+        login.assertIsFocused()
+        awaitSettledIme(ime)
+        login.performTextInput("user@example.test")
         compose.onNodeWithTag("authSubmit").assertIsNotEnabled()
-        compose.onNodeWithTag("authPassword").performScrollTo().assertIsDisplayed().performTouchInput { click() }
-        compose.onNodeWithTag("authPassword").performTextInput("fixture-password")
-        compose.waitUntil(5_000) { imeVisible.get() }
-        compose.onNodeWithTag("authSubmit").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
+        awaitSettledIme(ime)
+        val password = compose.onNodeWithTag("authPassword")
+        password.performScrollTo()
+        assertAboveKeyboard("authPassword", awaitSettledIme(ime))
+        password.performTouchInput { click() }
+        password.assertIsFocused()
+        password.performTextInput("fixture-password")
+        assertAboveKeyboard("authSubmit", awaitSettledIme(ime))
+        compose.onNodeWithTag("authSubmit").assertIsEnabled().performTouchInput { click() }
         compose.runOnIdle {
             assertEquals("user@example.test", receivedLogin)
             assertEquals(16, passwordLength)
         }
+    }
+
+    private data class ImeFrame(val currentBottom: Int, val targetBottom: Int) {
+        val settled: Boolean get() = currentBottom > 0 && currentBottom == targetBottom
+    }
+
+    /** Ждёт реальный положительный отступ IME и совпадение с конечной позицией анимации. */
+    private fun awaitSettledIme(ime: AtomicReference<ImeFrame>): ImeFrame {
+        compose.waitUntil(8_000) { ime.get().settled }
+        return ime.get()
+    }
+
+    /** Проверяет границы элемента относительно верхней границы клавиатуры перед физическим тапом. */
+    private fun assertAboveKeyboard(tag: String, ime: ImeFrame) {
+        val node = compose.onNodeWithTag(tag).assertIsDisplayed().fetchSemanticsNode()
+        val bounds = node.boundsInWindow
+        val height = compose.runOnIdle { compose.activity.windowManager.currentWindowMetrics.bounds.height() }
+        val keyboardTop = height - ime.currentBottom
+        assertTrue("$tag must fit completely above the IME: $bounds, IME top=$keyboardTop",
+            bounds.width > 0 && bounds.height + 1 >= node.size.height && bounds.bottom <= keyboardTop + 1)
     }
 
     @Suppress("DEPRECATION") // Как в манифесте MainActivity: Compose получает отступы IME в edge-to-edge.
