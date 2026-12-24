@@ -116,6 +116,7 @@ data class ChatConversationState(
     val canSend: Boolean,
     val composerVisible: Boolean = true,
     val topicColor: Color? = null,
+    val protectedMode: Boolean = false,
 )
 
 /** История и черновик из текущего показа. Сеть и правила чтения принадлежат Core. */
@@ -241,19 +242,30 @@ private fun ChatConversationHeading(
                 overflow = TextOverflow.Ellipsis,
             )
             state.subtitle?.let { subtitle ->
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.size(2.dp, 12.dp).clip(CircleShape).background(state.topicColor ?: WorkspaceAccent))
+                if (state.protectedMode) {
                     Text(
-                        "# $subtitle",
-                        modifier = Modifier.testTag("chatConversationTopic"),
-                        color = WorkspaceSecondary,
+                        subtitle,
+                        modifier = Modifier.testTag("chatProtectedLabel"),
+                        color = WorkspaceAccent,
                         style = WorkspaceCaption,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
+                } else {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.size(2.dp, 12.dp).clip(CircleShape).background(state.topicColor ?: WorkspaceAccent))
+                        Text(
+                            "# $subtitle",
+                            modifier = Modifier.testTag("chatConversationTopic"),
+                            color = WorkspaceSecondary,
+                            style = WorkspaceCaption,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

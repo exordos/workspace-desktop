@@ -53,6 +53,8 @@ pub enum EncryptedMessageError {
     StaleEdit, // Редактор начал работу с более старой версией сообщения.
     #[error("the default topic changed before the encrypted message was prepared")]
     TopicChanged, // Подтверждённая тема отличается от показанной редактором.
+    #[error("the protected conversation closed before enqueue")]
+    RouteClosed, // Экран или профиль закрылся до фиксации сообщения.
 }
 
 /// Доступ к локальным ключам того же профиля, на котором работает очередь.
@@ -100,7 +102,7 @@ impl MessengerSource {
         scope: HistoryScope,
         plaintext: String,
     ) -> Result<PreparedSend, EncryptedMessageError> {
-        self.prepare_encrypted_send_inner(sync, activation, scope, None, plaintext)
+        self.prepare_encrypted_send_inner(sync, activation, scope, None, plaintext, || Some(()))
             .await
     }
 
@@ -113,18 +115,47 @@ impl MessengerSource {
         expected_topic: Uuid,
         plaintext: String,
     ) -> Result<PreparedSend, EncryptedMessageError> {
-        self.prepare_encrypted_send_inner(sync, activation, scope, Some(expected_topic), plaintext)
-            .await
+        self.prepare_encrypted_send_inner(
+            sync,
+            activation,
+            scope,
+            Some(expected_topic),
+            plaintext,
+            || Some(()),
+        )
+        .await
+    }
+
+    /// Сохраняет сообщение только при действующем допуске открытого композера.
+    pub async fn prepare_encrypted_send_to_expected_checked<G>(
+        &self,
+        sync: &Sync,
+        activation: &EncryptionActivation,
+        scope: HistoryScope,
+        expected_topic: Uuid,
+        plaintext: String,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> Result<PreparedSend, EncryptedMessageError> {
+        self.prepare_encrypted_send_inner(
+            sync,
+            activation,
+            scope,
+            Some(expected_topic),
+            plaintext,
+            admit,
+        )
+        .await
     }
 
     /// Шифрует тело только после подтверждения области и ожидаемой темы.
-    async fn prepare_encrypted_send_inner(
+    async fn prepare_encrypted_send_inner<G>(
         &self,
         sync: &Sync,
         activation: &EncryptionActivation,
         scope: HistoryScope,
         expected_topic: Option<Uuid>,
         plaintext: String,
+        admit: impl FnOnce() -> Option<G>,
     ) -> Result<PreparedSend, EncryptedMessageError> {
         let plaintext = validated_plaintext(plaintext)?;
         let profile = self.encryption_profile(activation)?;
@@ -133,6 +164,7 @@ impl MessengerSource {
             .await?;
         let ciphertext = key.seal(&plaintext)?;
         let session = activation.session();
+        let _admitted = admit().ok_or(EncryptedMessageError::RouteClosed)?;
         Ok(profile.keys.authorize_outgoing(&key, true, || {
             sync.prepare_send_body(
                 &session.owner,

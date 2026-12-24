@@ -32,6 +32,8 @@ use workspace_core::{
     sync::Event,
 };
 
+mod protection;
+
 const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
@@ -238,6 +240,15 @@ fn token(user: &str, project: Option<&str>) -> IamToken {
 
 /// Открывает тот же профиль, что Android, с локальным IAM и явной CA только в тесте.
 fn open_fixture(directory: &Path, secrets: Arc<TestSecrets>) -> Arc<WorkspaceProfile> {
+    open_fixture_with_protection(directory, secrets, ProfileProtection::NotConfigured)
+}
+
+/// Подключает локальные сервисы и выбранное хранилище ключей без системного TLS другого хоста.
+fn open_fixture_with_protection(
+    directory: &Path,
+    secrets: Arc<TestSecrets>,
+    protection: ProfileProtection,
+) -> Arc<WorkspaceProfile> {
     let accounts = Arc::new(JsonAccountStore::open(directory).unwrap());
     let auth = Auth::new(
         Arc::new(TestIam),
@@ -245,13 +256,21 @@ fn open_fixture(directory: &Path, secrets: Arc<TestSecrets>) -> Arc<WorkspacePro
         Arc::new(AndroidSecrets(secrets)),
     );
     let ca = CertificateDer::from_pem_slice(CA).unwrap();
-    WorkspaceProfile::new(
+    let source = MessengerSource::with_private_ca(ca.as_ref()).unwrap();
+    let source = match protection.ready() {
+        Some(encryption) => {
+            source.with_chat_encryption(encryption.engine.clone(), encryption.device)
+        }
+        None => source,
+    };
+    WorkspaceProfile::new_with_encryption(
         directory,
         auth.clone(),
         Arc::new(Storage::open(directory.join("messenger.sqlite3")).unwrap()),
-        Arc::new(MessengerSource::with_private_ca(ca.as_ref()).unwrap()),
+        Arc::new(source),
         MailClient::with_private_ca(auth.clone(), ca.as_ref()).unwrap(),
         CalendarClient::with_private_ca(auth, ca.as_ref()).unwrap(),
+        protection,
     )
     .unwrap()
 }
@@ -276,6 +295,9 @@ struct FixtureReviewState {
     avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
     avatar_unavailable: AtomicBool, // Справочник временно отвечает 503.
     avatar_updated: AtomicBool, // Сервер принял загрузку нового аватара.
+    protected: bool,            // Локальный сервер показывает подтверждённый защищённый режим чата.
+    key_rotated: AtomicBool,    // Для новых сообщений теперь нужен другой ключ.
+    protected_ciphertext: Mutex<Option<String>>, // Готовый конверт из очереди Core для подтверждённой строки.
 }
 
 /// Подготавливает сигналы для одного будущего запроса.
@@ -508,7 +530,7 @@ fn fixture_response(
         }
         "/api/workspace/v1/messenger/streams/" => {
             let avatar = format!("urn:image:{}", if user == A { AVATAR_A } else { AVATAR_B });
-            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"avatar":avatar},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false}])
+            json!([{"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":review.protected,"avatar":avatar},{"uuid":ALT_CHAT,"name":"Spare","project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false}])
         }
         "/api/workspace/v1/messenger/stream_topics/" => {
             json!([{"uuid":TOPIC,"stream_uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"is_done":review.topic_done.load(Ordering::SeqCst)},{"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"name":"Spare topic","project_id":PROJECT,"user_uuid":user}])
@@ -517,7 +539,12 @@ fn fixture_response(
             json!({"uuid":PEER_CHAT,"name":"Bob","project_id":PROJECT,"user_uuid":A,"private":true,"direct_user_uuid":B,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
         }
         path if path.ends_with(CHAT) => {
-            json!({"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"private":false,"is_archived":false,"encryption":false,"notification_mode":"all_messages"})
+            let key = if review.key_rotated.load(Ordering::SeqCst) {
+                protection::ROTATED_CHAT_KEY
+            } else {
+                protection::CHAT_KEY
+            };
+            json!({"uuid":CHAT,"name":label,"project_id":PROJECT,"user_uuid":user,"owner":A,"private":false,"is_archived":false,"encryption":review.protected,"current_encryption_key_uuid":key,"notification_mode":"all_messages"})
         }
         path if path.ends_with(TOPIC) => {
             json!({"uuid":TOPIC,"stream_uuid":CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":review.topic_done.load(Ordering::SeqCst),"notification_mode":"default"})
@@ -535,12 +562,35 @@ fn fixture_response(
             json!({"uuid":ALT_TOPIC,"stream_uuid":ALT_CHAT,"project_id":PROJECT,"user_uuid":user,"is_done":false,"notification_mode":"default"})
         }
         "/api/workspace/v1/messenger/messages/"
+            if review.protected && method == "POST" && user == A =>
+        {
+            let topic_id: uuid::Uuid = TOPIC.parse().unwrap();
+            let public_id =
+                uuid::Uuid::new_v5(&topic_id, payload["uuid"].as_str().unwrap().as_bytes());
+            return (
+                "201 Created",
+                json!({
+                    "uuid":public_id, "stream_uuid":CHAT, "topic_uuid":TOPIC, "project_id":PROJECT,
+                    "user_uuid":A, "author_uuid":A, "source_name":"native", "payload":payload["payload"],
+                }),
+            );
+        }
+        "/api/workspace/v1/messenger/messages/"
             if query.contains(&format!("stream_uuid={ALT_CHAT}")) =>
         {
             json!([])
         }
         "/api/workspace/v1/messenger/messages/" => {
-            if user == A {
+            if review.protected {
+                let ciphertext = review.protected_ciphertext.lock().unwrap();
+                let messages: Vec<_> = ciphertext.iter().map(|ciphertext| {
+                    let mut row = own_message();
+                    row["author_uuid"] = json!(A);
+                    row["payload"] = json!({"kind":"e2ee", "key_uuid":protection::CHAT_KEY, "content":ciphertext});
+                    row
+                }).collect();
+                json!(messages)
+            } else if user == A {
                 json!([own_message(), foreign_message(), attachment_message()])
             } else {
                 json!([own_message(), foreign_message()])
@@ -560,6 +610,9 @@ fn fixture_response(
         },
         path if path.ends_with(FOREIGN_CHAT_MESSAGE) => foreign_message(),
         path if path.ends_with(MEDIA_MESSAGE) && user == A => attachment_message(),
+        path if review.protected && path.starts_with("/api/workspace/v1/messenger/messages/") => {
+            return ("404 Not Found", Value::Null);
+        }
         "/api/workspace/v1/messenger/files/" if method == "POST" && user == A => {
             let payload = payload.as_str().unwrap();
             assert!(payload.contains("hello"));

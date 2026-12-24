@@ -1,7 +1,13 @@
 //! Хранит транзакционные записи ключей чатов в системном хранилище клиента.
 //! Сначала описан адрес записи, затем доступ к хранилищу и операции Core.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::Mutex,
+};
 
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -14,6 +20,34 @@ use crate::context::OwnerContext;
 
 mod record;
 use record::{ChatRecord, Pending};
+
+/// Читает стабильный UUID локального профиля или атомарно создаёт его для нового устройства.
+pub fn device_id(directory: &Path) -> io::Result<Uuid> {
+    let path = directory.join("chat-device-id");
+    let parse = |value: &str| {
+        Uuid::parse_str(value.trim())
+            .ok()
+            .filter(|id| !id.is_nil())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid device UUID"))
+    };
+    match fs::read_to_string(&path) {
+        Ok(value) => parse(&value),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let id = Uuid::new_v4();
+            let mut file = tempfile::NamedTempFile::new_in(directory)?;
+            writeln!(file, "{id}")?;
+            file.as_file().sync_all()?;
+            match file.persist_noclobber(&path) {
+                Ok(_) => Ok(id),
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+                    parse(&fs::read_to_string(path)?)
+                }
+                Err(error) => Err(error.error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
 
 /// Одна запись на владельца, устройство и чат нужна, чтобы выдача и её квитанция менялись атомарно.
 #[derive(Clone, Copy)]

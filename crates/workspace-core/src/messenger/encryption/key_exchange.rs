@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::{
     auth::{AuthError, Service},
+    storage::HistoryScope,
     sync::Sync,
 };
 
@@ -94,6 +95,8 @@ pub enum KeyExchangeError {
     History(#[from] crate::storage::StorageError), // Локальная версия сообщения недоступна.
     #[error(transparent)]
     Grant(#[from] GrantError), // Локальный генератор или ключ HPKE не готовы.
+    #[error(transparent)]
+    CurrentKey(#[from] super::lifecycle::KeyLifecycleError), // Не удалось подтвердить точную текущую тему и ключ.
 }
 
 /// Штатные команды обмена ключами для выбранного аккаунта и локального устройства.
@@ -115,6 +118,29 @@ impl KeyExchange {
             sync,
             encryption,
         }
+    }
+
+    /// Подтверждает актуальное поколение и запрашивает его тем же сохранённым запросом устройства.
+    pub async fn request_current_key(
+        &self,
+        activation: &EncryptionActivation,
+        scope: HistoryScope,
+        device_name: &str,
+    ) -> Result<KeyRequestReceipt, KeyExchangeError> {
+        let current = self
+            .messenger
+            .local_stream_keys(&self.sync, activation, scope)
+            .await?;
+        self.request_key(
+            activation,
+            KeyRequestTarget {
+                stream_id: scope.stream_id,
+                topic_id: current.topic_id,
+                key_id: current.current_key_id,
+            },
+            device_name,
+        )
+        .await
     }
 
     /// Готовит запрос один раз и подтверждает его размещение в исходной теме.

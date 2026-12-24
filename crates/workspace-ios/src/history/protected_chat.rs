@@ -334,22 +334,9 @@ pub(super) async fn request_current(
         .ok_or(MobileHistoryError::WorkerUnavailable)?;
     executor
         .spawn(async move {
-            let data = services
-                .source
-                .local_stream_keys(&services.sync, &activation, scope)
-                .await
-                .map_err(|_| MobileHistoryError::MessageUnavailable)?;
             let exchange = KeyExchange::new(services.source, services.sync, services.encryption);
             exchange
-                .request_key(
-                    &activation,
-                    KeyRequestTarget {
-                        stream_id: scope.stream_id,
-                        topic_id: data.topic_id,
-                        key_id: data.current_key_id,
-                    },
-                    "Workspace iOS",
-                )
+                .request_current_key(&activation, scope, "Workspace iOS")
                 .await
                 .map_err(|_| MobileHistoryError::MessageUnavailable)?;
             Ok(())

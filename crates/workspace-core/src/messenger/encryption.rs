@@ -6,6 +6,7 @@ pub mod grant;
 pub mod key_exchange;
 pub mod key_service;
 pub mod lifecycle;
+pub mod receive;
 pub mod store;
 
 use std::{
@@ -329,6 +330,31 @@ impl MessageEncryption {
             .is_some_and(|selection| &selection.activation == activation)
     }
 
+    /// Начинает новый показ входа, даже если аккаунт и поколение совпадают с предыдущим экраном.
+    pub fn activate_fresh_session(&self, session: EncryptionSession) -> EncryptionActivation {
+        let mut selected = self.selection.lock().unwrap();
+        let activation = EncryptionActivation(Arc::new(session));
+        *selected = Some(Selection {
+            activation: activation.clone(),
+            keys: HashMap::new(),
+            pending_requests: HashMap::new(),
+        });
+        self.selection_changes.send_replace(());
+        activation
+    }
+
+    /// Отзывает разрешение старого экрана только пока оно всё ещё выбрано.
+    pub fn revoke_activation(&self, activation: &EncryptionActivation) {
+        let mut selected = self.selection.lock().unwrap();
+        if selected
+            .as_ref()
+            .is_some_and(|selection| &selection.activation == activation)
+        {
+            *selected = None;
+            self.selection_changes.send_replace(());
+        }
+    }
+
     /// Дожидается начатого обращения к системному хранилищу. Вызывается после отзыва на рабочем потоке.
     pub fn wait_for_key_operations(&self) {
         drop(self.store_operations.lock().unwrap());
@@ -362,6 +388,21 @@ impl MessageEncryption {
     ) -> Result<MessageDecryption, DecryptionError> {
         let _operation = self.store_operations.lock().unwrap();
         self.prepare_locked(activation, stream_id, key_id)
+    }
+
+    /// Читает открытый текст подтверждённого конверта только пока выбранный ключ доступен.
+    pub fn read_protected_body<T>(
+        &self,
+        activation: &EncryptionActivation,
+        stream_id: Uuid,
+        key_id: Uuid,
+        ciphertext: &str,
+        read: impl FnOnce(&str) -> T,
+    ) -> Result<T, DecryptionError> {
+        let prepared = self.prepare(activation, stream_id, key_id)?;
+        self.accept(prepared.decrypt(ciphertext))?
+            .with_body(read)
+            .ok_or(DecryptionError::Stale)
     }
 
     /// Проверяет наличие локального ключа чата для показа редактора; вызывать в рабочем потоке.

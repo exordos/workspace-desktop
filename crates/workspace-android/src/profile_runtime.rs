@@ -22,7 +22,11 @@ pub(crate) struct ProfileRuntime {
 
 impl ProfileRuntime {
     /// Готовит bootstrap. Сессии восстанавливаются после команды от Android.
-    pub(crate) fn new(runtime: Runtime, catalog: CatalogStartup) -> Result<Self, SessionError> {
+    pub(crate) fn new(
+        runtime: Runtime,
+        catalog: CatalogStartup,
+        protected_keys: Option<impl Future<Output = ()> + Send + 'static>,
+    ) -> Result<Self, SessionError> {
         let executor = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -45,6 +49,7 @@ impl ProfileRuntime {
                             }
                         }
                     }
+                    let mut keys = protected_keys.map(tokio::spawn);
                     let result: Result<(), RuntimeError> = bootstrap::run_with_wake(
                         runtime,
                         Some(catalog),
@@ -58,6 +63,10 @@ impl ProfileRuntime {
                         },
                     )
                     .await;
+                    if let Some(task) = keys.take() {
+                        task.abort();
+                        let _ = task.await;
+                    }
                     if result.is_err() {
                         publish.send_replace(Some(Err(SessionError::WorkerUnavailable)));
                     }

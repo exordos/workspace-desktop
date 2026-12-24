@@ -50,6 +50,7 @@ pub struct ChatCatalogEntry {
     pub title: String,                     // Название из общего каталога.
     pub direct: bool,                      // Признак личного разговора.
     pub forward_target_available: bool, // Core подтвердил обычный разговор для выбора назначения.
+    pub encrypted: bool,                // Сервер подтвердил режим защищённого разговора.
     pub unread_count: Option<u64>,      // Серверное число непрочитанных, если опубликовано.
     pub color: Option<u32>,             // RGB канала, если сервер передал допустимое значение.
     pub notification_mode: Option<String>, // Подтверждённый режим уведомлений канала.
@@ -319,6 +320,7 @@ fn chat_row(chat: &Chat, owner_id: &str) -> ChatCatalogEntry {
         title: chat.name.clone(),
         direct: chat.direct,
         forward_target_available: chat.can_offer_forward_target(),
+        encrypted: chat.metadata.encrypted == Some(true),
         unread_count: chat.metadata.unread_count,
         color: chat.metadata.color.filter(|color| *color <= 0xFF_FF_FF),
         notification_mode: chat

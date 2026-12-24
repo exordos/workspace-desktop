@@ -25,6 +25,7 @@ use crate::{
     login::{LoginAttempt, LoginError, PendingLogin},
     mail_attachment_route::MailAttachmentRoutes,
     profile_runtime::ProfileRuntime,
+    protected_chat::{AndroidChatKeyRecords, ProfileProtection},
     secret_store::{AndroidSecretStore, AndroidSecrets},
     session::{OwnerContext, SessionError, SessionSnapshot, SessionSubscription},
 };
@@ -42,7 +43,8 @@ pub(crate) struct ProfileServices {
     pub(crate) mail_downloads: Arc<Semaphore>, // Ограничивает загрузки и удерживаемые оригиналы почты.
     pub(crate) mail_attachment_routes: MailAttachmentRoutes, // Отзывает открытые почтовые копии при изменениях.
     pub(crate) media_closed: watch::Sender<bool>,            // Отзывает файлы при закрытии профиля.
-    runtime: ProfileRuntime, // Восстановление и фоновое чтение событий.
+    pub(crate) encryption: ProfileProtection, // Подключение устройства или причина недоступности защиты.
+    runtime: ProfileRuntime,                  // Восстановление и фоновое чтение событий.
 }
 
 /// Рабочий профиль приложения, который используется всеми Kotlin-экранами.
@@ -59,14 +61,15 @@ impl ProfileServices {
 }
 
 impl WorkspaceProfile {
-    /// Подключает клиенты разделов к одному Auth и одной базе профиля.
-    fn new(
+    /// Подключает клиенты и выбранное системное хранилище к одному профилю.
+    fn new_with_encryption(
         path: &Path,
         auth: Auth,
         storage: Arc<Storage>,
         source: Arc<MessengerSource>,
         mail: MailClient,
         calendar: CalendarClient,
+        encryption: ProfileProtection,
     ) -> Result<Arc<Self>, SessionError> {
         let (catalog, startup) = chat_catalog(source.catalog(storage.clone()));
         let sync = Arc::new(
@@ -80,7 +83,14 @@ impl WorkspaceProfile {
         );
         let runtime = Runtime::new(sync.clone(), vec![source.clone()])
             .map_err(|_| SessionError::WorkerUnavailable)?;
-        let runtime = ProfileRuntime::new(runtime, startup)?;
+        let keys = encryption.ready().map(|encryption| {
+            workspace_core::messenger::encryption::receive::receive_keys(
+                source.clone(),
+                sync.clone(),
+                encryption.engine.clone(),
+            )
+        });
+        let runtime = ProfileRuntime::new(runtime, startup, keys)?;
         Ok(Arc::new(Self {
             services: Mutex::new(Some(Arc::new(ProfileServices {
                 auth,
@@ -94,6 +104,7 @@ impl WorkspaceProfile {
                 mail_downloads: Arc::new(Semaphore::new(2)),
                 mail_attachment_routes: MailAttachmentRoutes::default(),
                 media_closed: watch::channel(false).0,
+                encryption,
                 runtime,
             }))),
         }))
@@ -115,6 +126,25 @@ pub async fn open_profile(
     profile_path: String,
     secrets: Arc<dyn AndroidSecretStore>,
 ) -> Result<Arc<WorkspaceProfile>, SessionError> {
+    open_profile_with_records(profile_path, secrets, None).await
+}
+
+/// Открывает тот же профиль с Android-портом защищённых записей чатов.
+#[uniffi::export(async_runtime = "tokio")]
+pub async fn open_protected_profile(
+    profile_path: String,
+    secrets: Arc<dyn AndroidSecretStore>,
+    chat_keys: Arc<dyn AndroidChatKeyRecords>,
+) -> Result<Arc<WorkspaceProfile>, SessionError> {
+    open_profile_with_records(profile_path, secrets, Some(chat_keys)).await
+}
+
+/// Собирает системные адаптеры и закрывает доступ при ошибке открытия защищённого профиля.
+async fn open_profile_with_records(
+    profile_path: String,
+    secrets: Arc<dyn AndroidSecretStore>,
+    chat_keys: Option<Arc<dyn AndroidChatKeyRecords>>,
+) -> Result<Arc<WorkspaceProfile>, SessionError> {
     on_blocking(move || {
         let path = Path::new(&profile_path);
         if !path.is_absolute() {
@@ -129,11 +159,20 @@ pub async fn open_profile(
             Arc::new(accounts),
             Arc::new(AndroidSecrets(secrets)),
         );
-        let source = Arc::new(MessengerSource::new().map_err(|_| SessionError::WorkerUnavailable)?);
+        let encryption = ProfileProtection::open(path, chat_keys);
+        let source = MessengerSource::new().map_err(|_| SessionError::WorkerUnavailable)?;
+        let source = Arc::new(match encryption.ready() {
+            Some(encryption) => {
+                source.with_chat_encryption(encryption.engine.clone(), encryption.device)
+            }
+            None => source,
+        });
         let mail = MailClient::new(auth.clone()).map_err(|_| SessionError::WorkerUnavailable)?;
         let calendar =
             CalendarClient::new(auth.clone()).map_err(|_| SessionError::WorkerUnavailable)?;
-        WorkspaceProfile::new(path, auth, storage, source, mail, calendar)
+        WorkspaceProfile::new_with_encryption(
+            path, auth, storage, source, mail, calendar, encryption,
+        )
     })
     .await?
 }
@@ -249,6 +288,14 @@ impl WorkspaceProfile {
         let generation = SessionGeneration(generation);
         on_blocking(move || {
             let result = services.auth.logout_generation(&owner, generation);
+            if let Some(encryption) = services.encryption.ready()
+                && let Some(activation) = encryption.engine.current_activation()
+                && activation.session().owner == owner
+                && activation.session().generation == generation
+            {
+                encryption.engine.revoke_activation(&activation);
+                encryption.engine.wait_for_key_operations();
+            }
             services
                 .mail_attachment_routes
                 .close_session(&owner, generation);
@@ -329,12 +376,21 @@ impl WorkspaceProfile {
             let mut profile = self.services.lock().unwrap();
             if let Some(services) = profile.as_ref() {
                 services.media_closed.send_replace(true);
+                if let Some(encryption) = services.encryption.ready() {
+                    encryption.engine.select_session(None);
+                }
             }
             profile.take()
         };
         if let Some(services) = services {
             services.mail_attachment_routes.close_all();
-            on_blocking(move || services.runtime.stop()).await??;
+            on_blocking(move || {
+                if let Some(encryption) = services.encryption.ready() {
+                    encryption.engine.wait_for_key_operations();
+                }
+                services.runtime.stop()
+            })
+            .await??;
         }
         Ok(())
     }

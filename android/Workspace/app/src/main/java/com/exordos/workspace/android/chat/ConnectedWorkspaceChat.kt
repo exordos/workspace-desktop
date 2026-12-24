@@ -203,6 +203,18 @@ internal fun ConnectedWorkspaceChat(
             },
             onBack = { picker = false },
         )
+        historyId != null && historyEntry?.encrypted == true -> ConnectedProtectedChat(
+            session = editors,
+            streamId = historyId,
+            topicId = topicId,
+            title = selectedTopic?.title ?: historyEntry.title,
+            onBack = {
+                lastOpenedTopic = topicId
+                historyChannel = null
+                historyTopic = null
+                directTitle = null
+            },
+        )
         historyId != null && historyTitle != null -> ConnectedChatConversation(
             profile = profile,
             owner = owner,

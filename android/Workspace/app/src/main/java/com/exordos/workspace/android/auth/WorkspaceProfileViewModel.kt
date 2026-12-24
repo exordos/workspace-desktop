@@ -23,7 +23,7 @@ import uniffi.workspace_android.SessionSnapshot
 import uniffi.workspace_android.SessionStatus
 import uniffi.workspace_android.SessionSubscription
 import uniffi.workspace_android.WorkspaceProfile
-import uniffi.workspace_android.openProfile
+import uniffi.workspace_android.openProtectedProfile
 
 /** Держит один профиль и подписку на снимки Core при пересоздании окна. */
 internal class WorkspaceProfileViewModel(application: Application) : AndroidViewModel(application) {
@@ -80,11 +80,13 @@ internal class WorkspaceProfileViewModel(application: Application) : AndroidView
                 }
                 val root = application.noBackupFilesDir
                 val files = WorkspaceSecretFiles(File(root, "workspace-secrets"), "workspace-auth-secrets")
+                val chatKeys = WorkspaceSecretFiles(File(root, "workspace-chat-key-records"), "workspace-chat-key-records")
                 acquireAuthHandle(
                     acquire = {
-                        openProfile(
+                        openProtectedProfile(
                             File(root, "workspace-profile").absolutePath,
                             WorkspaceProtectedStore(files),
+                            WorkspaceProtectedChatRecords(chatKeys),
                         )
                     },
                     release = ::releaseWorkspaceProfile,

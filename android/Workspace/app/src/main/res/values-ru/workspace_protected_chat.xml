@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="protected_chat_label">Защищённый чат</string>
+    <string name="protected_chat_paused">Защищённые сообщения скрыты, пока приложение в фоне.</string>
+    <string name="protected_chat_access_lost">У этого экрана больше нет доступа к защищённым сообщениям.</string>
+    <string name="protected_chat_unavailable">Не удалось открыть защищённую переписку.</string>
+    <string name="protected_chat_identity_unavailable">Защищённые чаты недоступны на этом устройстве.</string>
+    <string name="protected_chat_locked">Для отправки нужен доступ к текущему ключу чата.</string>
+    <string name="protected_chat_request">Запросить ключ</string>
+    <string name="protected_chat_requesting">Запрашиваем ключ…</string>
+    <string name="protected_chat_request_waiting">Запрос отправлен. Ожидаем подтверждения.</string>
+    <string name="protected_chat_send_unavailable">Отправка в этом чате недоступна.</string>
+    <string name="protected_chat_message_locked">Защищённое сообщение</string>
+    <string name="protected_chat_message_unavailable">Защищённое сообщение недоступно</string>
+</resources>

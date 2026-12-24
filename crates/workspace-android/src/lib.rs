@@ -17,6 +17,7 @@ mod organization;
 mod own_profile;
 mod profile;
 mod profile_runtime;
+mod protected_chat;
 mod secret_store;
 mod sections;
 mod session;

@@ -19,14 +19,27 @@ private const val TagBits = 128
 private const val Transformation = "AES/GCM/NoPadding"
 private val fileLock = Any()
 
-/** Хранит данные Auth в приватных файлах, защищённых ключом Android Keystore. */
+/** Хранит приватные записи профиля в файлах, защищённых ключом Android Keystore. */
 internal class WorkspaceSecretFiles(
     private val directory: File,
     private val keyAlias: String,
 ) {
-    fun load(key: String): String? = synchronized(fileLock) {
+    fun load(key: String): String? {
+        val plain = loadBytes(key) ?: return null
+        try {
+            return plain.decodeToString(throwOnInvalidSequence = true)
+        } finally {
+            plain.fill(0)
+        }
+    }
+
+    /** Возвращает исходные байты, оставляя null только для отсутствующей записи. */
+    fun loadBytes(key: String): ByteArray? = synchronized(fileLock) {
         val file = recordFile(key)
         if (!exists(file)) {
+            if (File(directory, "${file.baseFile.name}.new").exists()) {
+                throw IOException("Secret file has an unfinished first write")
+            }
             return@synchronized null
         }
         val record = file.readFully()
@@ -41,24 +54,24 @@ internal class WorkspaceSecretFiles(
             GCMParameterSpec(TagBits, record, 1, IvLength),
         )
         cipher.updateAAD(key.encodeToByteArray())
-        val plain = cipher.doFinal(record, 1 + IvLength, record.size - 1 - IvLength)
+        cipher.doFinal(record, 1 + IvLength, record.size - 1 - IvLength)
+    }
+
+    fun save(key: String, value: String) {
+        val plain = value.encodeToByteArray()
         try {
-            plain.decodeToString(throwOnInvalidSequence = true)
+            saveBytes(key, plain)
         } finally {
             plain.fill(0)
         }
     }
 
-    fun save(key: String, value: String) = synchronized(fileLock) {
+    /** Заменяет запись через тот же атомарный формат, сохраняя исходные байты. */
+    fun saveBytes(key: String, value: ByteArray) = synchronized(fileLock) {
         val cipher = Cipher.getInstance(Transformation)
         cipher.init(Cipher.ENCRYPT_MODE, getKey(create = true))
         cipher.updateAAD(key.encodeToByteArray())
-        val plain = value.encodeToByteArray()
-        val encrypted = try {
-            cipher.doFinal(plain)
-        } finally {
-            plain.fill(0)
-        }
+        val encrypted = cipher.doFinal(value)
         val iv = cipher.iv
         if (iv.size != IvLength) {
             throw IOException("Unexpected secret file initialization vector")
@@ -106,6 +119,7 @@ internal class WorkspaceSecretFiles(
                 ).setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     .setKeySize(256)
+                    .setRandomizedEncryptionRequired(true)
                     .build()
             )
         }.generateKey()

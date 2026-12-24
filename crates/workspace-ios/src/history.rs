@@ -206,13 +206,13 @@ pub struct MobileHistoryRow {
     pub id: String,                                          // Публичный UUID сообщения.
     pub call_id: Option<String>,                             // UUID встречи для карточки звонка.
     pub call_topic_id: Option<String>, // Точная тема серверной карточки звонка.
-    pub protection: MobileMessageProtection,                 // Доступность защищённого тела.
-    pub protection_key_id: Option<String>,                   // Точное поколение для запроса ключа.
+    pub protection: MobileMessageProtection, // Доступность защищённого тела.
+    pub protection_key_id: Option<String>, // Точное поколение для запроса ключа.
     pub key_request_id: Option<String>, // UUID запроса для связи со служебным ответом.
     pub protection_topic_id: Option<String>, // Тема исходного сообщения.
-    pub body: String,                   // Исходный текст для действий с сообщением.
-    pub render_body: Option<String>,    // Текст для показа без ссылок, заменённых карточками.
-    pub sent_at: String,                // Серверное время в UTC, пустая строка до подтверждения.
+    pub body: String,                  // Исходный текст для действий с сообщением.
+    pub render_body: Option<String>,   // Текст для показа без ссылок, заменённых карточками.
+    pub sent_at: String,               // Серверное время в UTC, пустая строка до подтверждения.
     pub delivery: MobileHistoryDelivery, // Текущее состояние доставки.
     pub direction: MobileHistoryDirection, // Сторона сообщения.
     pub received_attachments: Vec<MobileReceivedAttachment>, // Прямые вложения подтверждённой строки.
@@ -281,16 +281,18 @@ impl MobileHistoryRow {
                 (body.as_str(), MobileMessageProtection::Plain, None, None)
             }
             workspace_core::storage::MessageBody::Encrypted { key_id, ciphertext } => {
-                let access = address.activation.as_ref().and_then(|activation| {
+                decrypted = address.activation.as_ref().and_then(|activation| {
                     address
                         .encryption
-                        .prepare(activation, row.stream_id, *key_id)
+                        .read_protected_body(
+                            activation,
+                            row.stream_id,
+                            *key_id,
+                            ciphertext,
+                            str::to_owned,
+                        )
                         .ok()
-                        .and_then(|prepared| {
-                            address.encryption.accept(prepared.decrypt(ciphertext)).ok()
-                        })
                 });
-                decrypted = access.and_then(|access| access.with_body(str::to_owned));
                 let protection = if decrypted.is_some() {
                     MobileMessageProtection::Decrypted
                 } else {
@@ -516,7 +518,7 @@ pub enum MobileHistoryError {
     ActionBusy,              // Рабочий поток уже обрабатывает запрос.
     ActionFailed,            // Core не подтвердил действие.
     ActionUnconfirmed,       // Операция могла завершиться на сервере, нужна сверка.
-    CallEnded,              // Сервер подтвердил завершение встречи.
+    CallEnded,               // Сервер подтвердил завершение встречи.
 }
 
 impl fmt::Display for MobileHistoryError {
@@ -2370,19 +2372,18 @@ impl Worker {
                 workspace_core::storage::PreparedSendBody::Encrypted {
                     key_id, ciphertext, ..
                 } => {
-                    decrypted = address
-                        .activation
-                        .as_ref()
-                        .and_then(|activation| {
-                            address
-                                .encryption
-                                .prepare(activation, address.scope.stream_id, *key_id)
-                                .ok()
-                        })
-                        .and_then(|prepared| {
-                            address.encryption.accept(prepared.decrypt(ciphertext)).ok()
-                        })
-                        .and_then(|access| access.with_body(str::to_owned));
+                    decrypted = address.activation.as_ref().and_then(|activation| {
+                        address
+                            .encryption
+                            .read_protected_body(
+                                activation,
+                                address.scope.stream_id,
+                                *key_id,
+                                ciphertext,
+                                str::to_owned,
+                            )
+                            .ok()
+                    });
                     let protection = if decrypted.is_some() {
                         MobileMessageProtection::Decrypted
                     } else {
@@ -2750,8 +2751,15 @@ impl MobileHistorySubscription {
             return Err(MobileHistoryError::Closed);
         }
         let meet: Uuid = id.parse().map_err(|_| MobileHistoryError::InvalidMessage)?;
-        let topic: Uuid = topic_id.parse().map_err(|_| MobileHistoryError::InvalidTopic)?;
-        if self.address.scope.topic_id.is_some_and(|expected| expected != topic) {
+        let topic: Uuid = topic_id
+            .parse()
+            .map_err(|_| MobileHistoryError::InvalidTopic)?;
+        if self
+            .address
+            .scope
+            .topic_id
+            .is_some_and(|expected| expected != topic)
+        {
             return Err(MobileHistoryError::InvalidTopic);
         }
         let auth = self.auth.clone();

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="protected_chat_label">Protected chat</string>
+    <string name="protected_chat_paused">Protected messages are hidden while the app is in the background.</string>
+    <string name="protected_chat_access_lost">This screen no longer has access to protected messages.</string>
+    <string name="protected_chat_unavailable">Protected history could not be opened.</string>
+    <string name="protected_chat_identity_unavailable">Protected chat access is unavailable on this device.</string>
+    <string name="protected_chat_locked">Sending requires access to the current chat key.</string>
+    <string name="protected_chat_request">Request access</string>
+    <string name="protected_chat_requesting">Requesting access…</string>
+    <string name="protected_chat_request_waiting">Access requested. Waiting for approval.</string>
+    <string name="protected_chat_send_unavailable">Sending in this chat is unavailable.</string>
+    <string name="protected_chat_message_locked">Protected message</string>
+    <string name="protected_chat_message_unavailable">Protected message is unavailable</string>
+</resources>

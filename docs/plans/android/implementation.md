@@ -185,6 +185,16 @@ Chat открывает сведения канала, темы и собесе�
 
 В C прошли 23 теста `cargo test --locked --offline -p workspace-android` и `cargo check-architecture`. После сборки обеих Android ABI тестовый `emulator-5562`, API 37, x86_64, выполнил 29 инструментальных тестов. Прошли два теста Cache, два Visual, пять Calendar, четыре Mail, шесть Chat, три Avatar и семь сценариев разделов. Проверки использовали локальные данные. В `D:/workspace-android-foundation-artifacts` сохранены `and-visual-cache-C-app-debug.apk` (SHA-256 `be094836a33adf65f0280576fa9e698cf3d4b917e91db7faa7eb28f7e9283a31`), тестовый APK, `and-visual-cache-C-targeted.log` и `and-visual-cache-C-rust.log`.
 
+### Защищённые чаты на Android
+
+Android открывает защищённую историю по подтверждённому признаку из Core. Чтение и отправка привязаны к точному владельцу, поколению и текущему показу. Уход с экрана и переход приложения в фон отзывают доступ, а поздний ответ старого маршрута отбрасывается. Окно подключённой истории использует `FLAG_SECURE`. Если локального актуального ключа ещё нет, разрешённая история сохраняется, а запрашивать ключ можно явным действием. Android использует общие правила Core для отправки и ротации. Повреждённый идентификатор устройства переводит защищённый режим в недоступное состояние с сохранением обычного входа.
+
+Двоичные записи чата проходят через отдельную область Android Keystore и приватный каталог без backup. Адаптер переиспользует атомарный формат защищённого хранилища. Утрата ключа, недоступная запись или незавершённое первое сохранение приводят к отказу. Область Auth сохраняет прежний формат и отдельный ключ. [Системное хранилище](../../../android/Workspace/app/src/main/java/com/exordos/workspace/android/auth/WorkspaceSecretFiles.kt) · [Привязка экрана](../../../android/Workspace/app/src/main/java/com/exordos/workspace/android/chat/ConnectedProtectedChat.kt)
+
+В отдельном checkout Rust Android прошёл 26 тестов, включая fallback Core при ротации, запрос актуального ключа, отзыв истории и сохранение обычного входа при повреждении идентификатора. C прошёл `cargo check-architecture` и сборку обеих Android ABI. На `emulator-5562`, API 37, x86_64, AndroidJUnitRunner прошёл 16 целевых тестов защищённого экрана, нового и прежнего Keystore и соседних действий чата. Полный `:app:connectedDebugAndroidTest --offline` прошёл 83 из 83 без пропусков. Проверки использовали локальные сценарии, включая Android Keystore временного эмулятора.
+
+В `D:/workspace-android-foundation-artifacts` сохранены `and-protected-C-app-debug.apk` (SHA-256 `d47440e2aba6eb117cefb07a23b58cb86aa5605919e12b493f43f4af707be07b`), `and-protected-C-app-debug-androidTest.apk`, `and-protected-C-targeted.log`, `and-protected-C-full-connected.log` и `and-protected-C-final-connected.xml`.
+
 ## Проверки изменений
 
 - Из корня checkout запускать `cargo check-architecture` при затронутых манифестах и границах Rust-модулей. Для Rust-правок проверить формат и затронутые тесты Core/FFI. При изменении общей операции проверить вызовы Desktop и iOS по затронутым контрактам.
