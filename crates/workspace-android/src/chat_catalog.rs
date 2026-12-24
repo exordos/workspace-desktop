@@ -99,8 +99,9 @@ pub struct ChatCatalogSubscription {
     profile: std::sync::Weak<ProfileServices>, // Подписка не удерживает закрытый профиль.
     owner: CoreOwner,                          // Аккаунт и проект текущего экрана.
     generation: SessionGeneration,             // Поколение исходного входа.
-    reader: Mutex<CatalogReader>,              // Только один вызов читает снимок.
-    closed: watch::Sender<bool>,               // Отзывает подписку и будит читателя.
+    unread_first: Option<bool>, // None сохраняет прежний порядок, Some включает сортировку.
+    reader: Mutex<CatalogReader>, // Только один вызов читает снимок.
+    closed: watch::Sender<bool>, // Отзывает подписку и будит читателя.
 }
 
 #[uniffi::export]
@@ -111,26 +112,17 @@ impl WorkspaceProfile {
         owner: OwnerContext,
         generation: u64,
     ) -> Result<Arc<ChatCatalogSubscription>, SectionReadError> {
-        let services = self.services()?;
-        let owner = owner.into();
-        let generation = SessionGeneration(generation);
-        services
-            .auth
-            .with_confirmed_generation(&owner, generation, || ())?;
-        Ok(Arc::new(ChatCatalogSubscription {
-            profile: Arc::downgrade(&services),
-            owner,
-            generation,
-            reader: Mutex::new(CatalogReader {
-                lists: services.catalog.subscribe(),
-                folder_changes: services
-                    .source
-                    .folders(services.storage.clone())
-                    .subscribe(),
-                previous: None,
-            }),
-            closed: watch::channel(false).0,
-        }))
+        self.subscribe_to_catalog(owner, generation, None)
+    }
+
+    /// Подписывается на каталог с порядком, выбранным в настройках оформления.
+    pub fn subscribe_to_ordered_chat_catalog(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        unread_first: bool,
+    ) -> Result<Arc<ChatCatalogSubscription>, SectionReadError> {
+        self.subscribe_to_catalog(owner, generation, Some(unread_first))
     }
 
     /// Передаёт повтор в Bootstrap только для подтверждённого поколения.
@@ -159,6 +151,38 @@ impl WorkspaceProfile {
         let folders = services.source.folders(services.storage.clone());
         folders.retry(&services.auth, &owner.into(), SessionGeneration(generation))?;
         Ok(())
+    }
+}
+
+impl WorkspaceProfile {
+    /// Создаёт подписку на точное поколение входа с выбранной проекцией порядка.
+    fn subscribe_to_catalog(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+        unread_first: Option<bool>,
+    ) -> Result<Arc<ChatCatalogSubscription>, SectionReadError> {
+        let services = self.services()?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
+        services
+            .auth
+            .with_confirmed_generation(&owner, generation, || ())?;
+        Ok(Arc::new(ChatCatalogSubscription {
+            profile: Arc::downgrade(&services),
+            owner,
+            generation,
+            unread_first,
+            reader: Mutex::new(CatalogReader {
+                lists: services.catalog.subscribe(),
+                folder_changes: services
+                    .source
+                    .folders(services.storage.clone())
+                    .subscribe(),
+                previous: None,
+            }),
+            closed: watch::channel(false).0,
+        }))
     }
 }
 
@@ -217,6 +241,7 @@ impl ChatCatalogSubscription {
                         list.as_ref(),
                         folder_data.as_ref(),
                         failed,
+                        self.unread_first,
                     )
                 })
                 .ok()?;
@@ -254,6 +279,7 @@ fn snapshot(
     list: Option<&ChatList>,
     folders: Option<&FolderSnapshot>,
     folder_refresh_failed: bool,
+    unread_first: Option<bool>,
 ) -> ChatCatalogSnapshot {
     let list = list.filter(|list| list.generation == generation);
     let status = match list.map(|list| list.status) {
@@ -273,12 +299,16 @@ fn snapshot(
                     id: folder.id.to_string(),
                     title: folder.title.clone(),
                     unread_count: snapshot.unread_count(folder.id),
-                    stream_ids: snapshot
-                        .rows_for_catalog(folder.id, chats)
-                        .into_iter()
-                        .flatten()
-                        .map(|row| row.chat.id.to_string())
-                        .collect(),
+                    stream_ids: match unread_first {
+                        Some(unread_first) => {
+                            snapshot.ordered_rows_for_catalog(folder.id, chats, unread_first)
+                        }
+                        None => snapshot.rows_for_catalog(folder.id, chats),
+                    }
+                    .into_iter()
+                    .flatten()
+                    .map(|row| row.chat.id.to_string())
+                    .collect(),
                 })
                 .collect(),
         )
@@ -288,9 +318,13 @@ fn snapshot(
         generation: generation.0,
         status,
         rows: chats.map(|chats| {
+            let chats = match unread_first {
+                Some(unread_first) => FolderSnapshot::ordered_catalog(chats, unread_first),
+                None => chats.iter().collect(),
+            };
             chats
-                .iter()
-                .map(|chat| chat_row(chat, &owner.user_id))
+                .into_iter()
+                .map(|chat| chat_row(chat, &owner.user_id, unread_first.unwrap_or(false)))
                 .collect()
         }),
         folders,
@@ -314,7 +348,7 @@ impl From<FolderError> for SectionReadError {
 }
 
 /// Преобразует названия, UUID и счётчики, которые уже вернул Core.
-fn chat_row(chat: &Chat, owner_id: &str) -> ChatCatalogEntry {
+fn chat_row(chat: &Chat, owner_id: &str, unread_first: bool) -> ChatCatalogEntry {
     ChatCatalogEntry {
         id: chat.id.to_string(),
         title: chat.name.clone(),
@@ -331,7 +365,7 @@ fn chat_row(chat: &Chat, owner_id: &str) -> ChatCatalogEntry {
             .map(str::to_owned),
         avatar_revision: chat.metadata.avatar_file_id.map(|file| file.to_string()),
         topics: chat
-            .topics_in_sidebar_order(false)
+            .topics_in_sidebar_order(unread_first)
             .into_iter()
             .map(|topic| topic_row(topic, owner_id))
             .collect(),

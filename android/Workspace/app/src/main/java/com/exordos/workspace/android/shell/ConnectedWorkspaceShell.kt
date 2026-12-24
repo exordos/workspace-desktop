@@ -11,6 +11,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -21,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -65,8 +67,15 @@ internal fun ConnectedWorkspaceShell(
         var selection by rememberSaveable {
             mutableStateOf(WorkspaceSection.Chat.name)
         }
+        val context = LocalContext.current
+        val appearanceStore = remember(context) { WorkspaceAppearanceStore(context) }
+        var appearance by remember(owner.accountId, appearanceStore) {
+            mutableStateOf(appearanceStore.read(owner.accountId))
+        }
+        var appearanceOpen by rememberSaveable { mutableStateOf(false) }
         LaunchedEffect(topicDestination, editors.editorVisible) {
             if (!editors.editorVisible && topicDestination != null && WorkspaceSection.Chat in availableSections) {
+                appearanceOpen = false
                 selection = WorkspaceSection.Chat.name
             }
         }
@@ -79,13 +88,21 @@ internal fun ConnectedWorkspaceShell(
         val selected = editorSection?.takeIf { it in availableSections } ?: WorkspaceSection.entries.firstOrNull {
             it.name == selection && it in availableSections
         } ?: WorkspaceSection.entries.firstOrNull { it in availableSections }
-        if (selected != null) {
+        if (selected != null) CompositionLocalProvider(
+            LocalWorkspaceAppearance provides appearance,
+            LocalOpenWorkspaceAppearance provides { appearanceOpen = true },
+        ) {
             WorkspaceShell(
                 state = WorkspaceShellState(
                     presentation, selected, availableSections,
                     showBottomBar = !editors.editorVisible && (selected != WorkspaceSection.Chat || !chatHistoryVisible),
                 ),
-                onSectionSelected = { if (!editors.editorVisible) selection = it.name },
+                onSectionSelected = {
+                    if (!editors.editorVisible && it != selected) {
+                        appearanceOpen = false
+                        selection = it.name
+                    }
+                },
             ) { section ->
                 when (section) {
                     WorkspaceSection.Chat -> ConnectedWorkspaceChat(
@@ -93,7 +110,16 @@ internal fun ConnectedWorkspaceShell(
                     ) { chatHistoryVisible = it }
                     WorkspaceSection.Mail -> ConnectedWorkspaceMail(profile, owner, generation, editors)
                     WorkspaceSection.Calendar -> ConnectedWorkspaceCalendar(profile, owner, generation, editors)
-                    WorkspaceSection.Profile -> profileContent()
+                    WorkspaceSection.Profile -> if (appearanceOpen) {
+                        WorkspaceAppearanceScreen(
+                            appearance = appearance,
+                            onChange = {
+                                appearanceStore.write(owner.accountId, it)
+                                appearance = it
+                            },
+                            onBack = { appearanceOpen = false },
+                        )
+                    } else profileContent()
                     WorkspaceSection.Services -> {
                         if (servicesContent != null) servicesContent()
                         else WorkspaceSectionProblem(section.title, SectionProblem.Unavailable)

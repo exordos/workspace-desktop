@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_appearance">Appearance</string>
+    <string name="workspace_appearance_back">Back</string>
+    <string name="workspace_appearance_palette">Theme accents</string>
+    <string name="workspace_appearance_order">Channel and topic order</string>
+    <string name="workspace_appearance_recent">By latest message</string>
+    <string name="workspace_appearance_unread">Unread first</string>
+    <string name="workspace_appearance_folders">Folder layout</string>
+    <string name="workspace_appearance_horizontal">Horizontal tabs</string>
+    <string name="workspace_appearance_vertical">Vertical panel</string>
+    <string name="workspace_appearance_density">Chat list density</string>
+    <string name="workspace_appearance_standard">Standard</string>
+    <string name="workspace_appearance_compact">Compact</string>
+</resources>

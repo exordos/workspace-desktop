@@ -2,6 +2,7 @@
 //! После догонки журнала сверяет помеченные папки и каталог активного аккаунта.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
@@ -58,10 +59,32 @@ pub struct FolderSnapshot {
 }
 
 /// Строка разговора с настройками именно выбранной папки.
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct FolderRow<'a> {
     pub chat: &'a Chat,               // Имя, UUID и доступные темы из общего каталога.
     pub item: Option<&'a FolderItem>, // Связь, счётчики и закрепление. None для дополнения «Все чаты».
+}
+
+impl FolderRow<'_> {
+    /// Использует счётчик выбранной папки, а вне папки — активный счётчик каталога.
+    fn has_active_unread(&self) -> bool {
+        let metadata = &self.chat.metadata;
+        if metadata.notification_mode.as_deref() == Some("muted")
+            && !self.chat.topics.iter().any(|topic| {
+                matches!(
+                    topic.metadata.notification_mode.as_deref(),
+                    Some("unmute" | "follow")
+                )
+            })
+        {
+            return false;
+        }
+        self.item
+            .map(|item| u64::from(item.active_unread_count))
+            .or(metadata.active_unread_count)
+            .or(metadata.unread_count)
+            .is_some_and(|count| count > 0)
+    }
 }
 
 impl FolderSnapshot {
@@ -113,12 +136,158 @@ impl FolderSnapshot {
         Some(rows)
     }
 
+    /// Применяет выбранный порядок каналов внутри уже собранного состава папки.
+    pub fn ordered_rows_for_catalog<'a>(
+        &'a self,
+        folder_id: Uuid,
+        catalog: &'a [Chat],
+        unread_first: bool,
+    ) -> Option<Vec<FolderRow<'a>>> {
+        let rows = self.rows_for_catalog(folder_id, catalog)?;
+        Some(order_sidebar_channels(rows, unread_first))
+    }
+
+    /// Упорядочивает исходный каталог, когда снимок папок ещё не получен.
+    pub fn ordered_catalog(catalog: &[Chat], unread_first: bool) -> Vec<&Chat> {
+        let rows = catalog
+            .iter()
+            .map(|chat| FolderRow { chat, item: None })
+            .collect();
+        order_sidebar_channels(rows, unread_first)
+            .into_iter()
+            .map(|row| row.chat)
+            .collect()
+    }
+
     /// Находит папку в сохранённом полном снимке.
     fn folder(&self, folder_id: Uuid) -> Option<&Folder> {
         self.folders
             .as_ref()?
             .iter()
             .find(|folder| folder.id == folder_id)
+    }
+}
+
+/// Сортирует каналы внутри групп закрепления и оставляет личные чаты на исходных местах.
+fn order_sidebar_channels(mut rows: Vec<FolderRow<'_>>, unread_first: bool) -> Vec<FolderRow<'_>> {
+    for pinned in [true, false] {
+        let belongs = |row: &FolderRow<'_>| {
+            !row.chat.direct && row.item.is_some_and(|item| item.pinned_at.is_some()) == pinned
+        };
+        let mut channels: Vec<_> = rows.iter().filter(|row| belongs(row)).copied().collect();
+        channels.sort_by_key(|row| {
+            let metadata = &row.chat.metadata;
+            let unread = unread_first && row.has_active_unread();
+            // Если Core ещё не подтвердил последнее сообщение, оставляем исходный порядок среди таких строк.
+            let activity = metadata
+                .preview
+                .as_ref()
+                .filter(|preview| Some(preview.message_id) == metadata.last_message_id)
+                .map(|preview| preview.created_at.as_str());
+            (Reverse(unread), Reverse(activity))
+        });
+        for (slot, channel) in rows.iter_mut().filter(|row| belongs(row)).zip(channels) {
+            *slot = channel;
+        }
+    }
+    rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        messenger::{
+            catalog::{ChatMetadata, MessagePreview, SidebarPreview, SidebarPreviewBody},
+            folders::ChatType,
+        },
+        storage::HistoryTime,
+    };
+
+    /// Проверяет дату, приоритет непрочитанного, закрепление и места личных чатов.
+    #[test]
+    fn sidebar_channels_use_confirmed_activity_without_moving_direct_slots() {
+        let catalog: Vec<_> = (1..=7)
+            .map(|index| Chat {
+                id: Uuid::from_u128(index),
+                name: index.to_string(),
+                direct: index == 2,
+                topics: Vec::new(),
+                metadata: ChatMetadata {
+                    unread_count: (index != 4).then_some(u64::from([3, 5, 6, 7].contains(&index))),
+                    active_unread_count: match index {
+                        5 => Some(1),
+                        6 => Some(0), // Есть только пассивное непрочитанное в каталоге.
+                        _ => None,
+                    },
+                    notification_mode: (index == 7).then(|| "muted".to_owned()),
+                    last_message_id: Some(Uuid::from_u128(index + 20)),
+                    preview: match index {
+                        1 => Some((12, 21)),
+                        3 => Some((1, 23)),
+                        5 => Some((11, 25)),
+                        6 => Some((26, 26)),
+                        7 => Some((28, 99)), // Превью другой редакции не участвует в сортировке.
+                        _ => None,
+                    }
+                    .map(|(day, message_id)| SidebarPreview {
+                        message_id: Uuid::from_u128(message_id),
+                        topic_id: Uuid::nil(),
+                        author_id: Uuid::nil(),
+                        author_name: None,
+                        created_at: HistoryTime::parse(&format!("2026-10-{day:02}T12:00:00Z"))
+                            .unwrap(),
+                        text: SidebarPreviewBody::Summary(MessagePreview::default()),
+                    }),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        let pinned = |index: usize| index < 3;
+        let items: Vec<_> = catalog
+            .iter()
+            .enumerate()
+            .map(|(index, chat)| FolderItem {
+                id: chat.id,
+                stream_id: chat.id,
+                chat_type: if chat.direct {
+                    ChatType::Private
+                } else {
+                    ChatType::Stream
+                },
+                pinned_at: pinned(index).then(String::new),
+                order_index: None,
+                unread_count: u32::from([3, 4, 5, 6].contains(&chat.id.as_u128())),
+                active_unread_count: u32::from([3, 4, 6].contains(&chat.id.as_u128())),
+                passive_unread_count: u32::from(chat.id.as_u128() == 5),
+                created_at: String::new(),
+                updated_at: String::new(),
+            })
+            .collect();
+        let rows: Vec<_> = catalog
+            .iter()
+            .zip(&items)
+            .map(|(chat, item)| FolderRow {
+                chat,
+                item: Some(item),
+            })
+            .collect();
+        let order = |unread| {
+            order_sidebar_channels(rows.clone(), unread)
+                .iter()
+                .map(|row| row.chat.id.as_u128())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(false), [1, 2, 3, 6, 5, 4, 7]);
+        assert_eq!(order(true), [3, 2, 1, 6, 4, 5, 7]);
+        let ids = |unread| {
+            FolderSnapshot::ordered_catalog(&catalog, unread)
+                .into_iter()
+                .map(|chat| chat.id.as_u128())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), [6, 2, 1, 5, 3, 4, 7]);
+        assert_eq!(ids(true), [5, 2, 3, 6, 1, 4, 7]);
     }
 }
 

@@ -15,6 +15,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.auth.WorkspaceTopicDestination
+import com.exordos.workspace.android.shell.LocalWorkspaceAppearance
 import com.exordos.workspace.android.shell.SectionProblem
 import com.exordos.workspace.android.shell.SectionRead
 import com.exordos.workspace.android.shell.WorkspaceEditingSession
@@ -60,10 +61,11 @@ internal fun ConnectedWorkspaceChat(
     var lastOpenedTopic by rememberSaveable(channelId) { mutableStateOf<String?>(null) }
     val catalogState = rememberSaveableStateHolder()
     val scope = rememberCoroutineScope()
-    LaunchedEffect(profile, owner, generation, resubscribe) {
+    val appearance = LocalWorkspaceAppearance.current
+    LaunchedEffect(profile, owner, generation, resubscribe, appearance.unreadFirst) {
         problem = null
         val subscription = try {
-            profile.subscribeToChatCatalog(owner, generation)
+            profile.subscribeToOrderedChatCatalog(owner, generation, appearance.unreadFirst)
         } catch (error: SectionReadException) {
             problem = error.toProblem()
             return@LaunchedEffect
@@ -259,6 +261,8 @@ internal fun ConnectedWorkspaceChat(
                 selectedFolder.takeIf { currentFolder != null },
                 status,
                 filtered.map { it.toUiRow() },
+                verticalFolders = appearance.verticalFolders,
+                compactRows = appearance.compactRows,
             ),
             onQueryChanged = { catalogQuery = it },
             onFolderSelected = {

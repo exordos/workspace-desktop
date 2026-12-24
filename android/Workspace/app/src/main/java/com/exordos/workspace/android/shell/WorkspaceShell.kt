@@ -79,7 +79,7 @@ fun WorkspaceShell(
     content: @Composable (WorkspaceSection) -> Unit,
 ) {
     val keyboardVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
-    MaterialTheme(colorScheme = WorkspaceFeatureColorScheme) {
+    MaterialTheme(colorScheme = WorkspaceFeatureColorScheme.copy(primary = WorkspaceAccent)) {
         Column(
             modifier
                 .fillMaxSize()

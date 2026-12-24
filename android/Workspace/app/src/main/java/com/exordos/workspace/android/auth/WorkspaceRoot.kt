@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.dp
 import com.exordos.workspace.android.OrganizationCheck
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.notifications.WorkspaceNotificationSettings
+import com.exordos.workspace.android.shell.WorkspaceAppearanceEntry
 import com.exordos.workspace.android.WorkspaceApp
 import com.exordos.workspace.android.shell.ConnectedWorkspaceShell
 import com.exordos.workspace.android.shell.WorkspaceSection
@@ -281,6 +282,7 @@ internal fun WorkspaceRoot(
                             },
                         )
                         WorkspaceNotificationSettings()
+                        WorkspaceAppearanceEntry()
                     }
                 }
             } else null,

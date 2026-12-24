@@ -69,7 +69,8 @@ internal val WorkspaceSurface = Color(0xFF333333)
 internal val WorkspaceSelected = Color(0xFF4B4B4B)
 internal val WorkspaceText = Color.White
 internal val WorkspaceSecondary = Color(0xFF999999)
-internal val WorkspaceAccent = Color(0xFFFF8438)
+internal val WorkspaceAccent: Color
+    @Composable get() = LocalWorkspaceAppearance.current.palette.foreground
 internal val WorkspaceError = Color(0xFFFF7373)
 internal val WorkspaceDivider = Color.White.copy(alpha = 0.10f)
 internal val WorkspaceInput = Color.White.copy(alpha = 0.05f)
@@ -78,7 +79,7 @@ internal val WorkspaceFeatureColorScheme = darkColorScheme(
     onBackground = WorkspaceText,
     surface = WorkspaceSurface,
     onSurface = WorkspaceText,
-    primary = WorkspaceAccent,
+    primary = WorkspacePalette.Orange.foreground,
     onPrimary = WorkspaceBackground,
     error = WorkspaceError,
 )

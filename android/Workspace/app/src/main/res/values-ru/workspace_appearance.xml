@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="workspace_appearance">Внешний вид</string>
+    <string name="workspace_appearance_back">Назад</string>
+    <string name="workspace_appearance_palette">Настройка темы</string>
+    <string name="workspace_appearance_order">Порядок стримов и топиков</string>
+    <string name="workspace_appearance_recent">По последнему сообщению</string>
+    <string name="workspace_appearance_unread">Сначала непрочитанные</string>
+    <string name="workspace_appearance_folders">Отображение папок</string>
+    <string name="workspace_appearance_horizontal">Горизонтальные вкладки</string>
+    <string name="workspace_appearance_vertical">Вертикальная панель</string>
+    <string name="workspace_appearance_density">Плотность списка чатов</string>
+    <string name="workspace_appearance_standard">Стандартная</string>
+    <string name="workspace_appearance_compact">Компактная</string>
+</resources>
