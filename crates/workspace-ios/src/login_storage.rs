@@ -1,7 +1,13 @@
 //! Держит записи аккаунтов и секреты в памяти процесса на этапе первого входа.
 //! Сначала описаны операции с записями, затем операции с токенами.
 
-use std::{collections::HashMap, sync::Mutex};
+use std::{
+    collections::HashMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use workspace_core::{
     auth::{AccountRecord, AccountStore, SecretStore, StoreError},
@@ -11,8 +17,9 @@ use workspace_core::{
 /// Временные хранилища для Auth до подключения системных адаптеров.
 #[derive(Default)]
 pub(crate) struct LoginStorage {
+    pub(crate) fail_save: AtomicBool, // Имитирует сбой записи аккаунта в тестах смены проекта.
     accounts: Mutex<HashMap<AccountId, AccountRecord>>, // Записи аккаунтов без токенов.
-    secrets: Mutex<HashMap<String, String>>,            // Токены обновления по ключам Auth.
+    secrets: Mutex<HashMap<String, String>>, // Токены обновления по ключам Auth.
 }
 
 impl AccountStore for LoginStorage {
@@ -29,6 +36,9 @@ impl AccountStore for LoginStorage {
 
     /// Сохраняет запись по идентификатору аккаунта.
     fn save(&self, record: &AccountRecord) -> Result<(), StoreError> {
+        if self.fail_save.load(Ordering::SeqCst) {
+            return Err(StoreError);
+        }
         self.accounts
             .lock()
             .map_err(|_| StoreError)?

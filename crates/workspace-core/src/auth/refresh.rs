@@ -81,7 +81,7 @@ impl AccountState {
     }
 
     /// Возвращает токен доступа, пока не закончился его срок.
-    fn valid_access(&self, now: Instant) -> Option<String> {
+    pub(super) fn valid_access(&self, now: Instant) -> Option<String> {
         self.access
             .as_ref()
             .filter(|token| now < token.expires_at)

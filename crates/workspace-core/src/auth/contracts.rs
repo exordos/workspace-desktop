@@ -20,10 +20,21 @@ pub struct AccountRecord {
     pub context: OwnerContext, // Пользователь, сервер и выбранный проект.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>, // Логин последнего успешного входа. У старых записей его может не быть.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub push_login: Option<uuid::Uuid>, // UUID входа для push после восстановления; иначе берём его из ключа секрета.
     pub secret_key: String, // Ключ, по которому в защищённом хранилище лежит токен обновления.
     pub signed_out: bool,   // Признак начатого выхода. При запуске нужно продолжить очистку.
     #[serde(default)]
     pub retired_secret_keys: Vec<String>, // Ключи старых токенов, удаление которых ещё нужно подтвердить.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub displaced_push_logins: Vec<DisplacedPushLogin>, // Прежние входы до подтверждения локального отзыва.
+}
+
+/// Вход, чьи пуш-регистрации нужно отозвать после выхода или повторного входа.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DisplacedPushLogin {
+    pub owner: OwnerContext, // Точный владелец прежнего входа.
+    pub login: uuid::Uuid,   // UUID прежней записи входа. Токены здесь не хранятся.
 }
 
 /// Ошибка чтения, записи или удаления в хранилище авторизации.

@@ -215,6 +215,7 @@ fn record(user: &str) -> AccountRecord {
         format!("{PROFILE_SERVER}\0{user}").as_bytes(),
     );
     AccountRecord {
+        push_login: None,
         context: OwnerContext {
             account_id: AccountId(account_id.to_string()),
             server: PROFILE_SERVER.into(),
@@ -226,6 +227,7 @@ fn record(user: &str) -> AccountRecord {
         secret_key: format!("{account_id}:{}", Uuid::nil()),
         signed_out: false,
         retired_secret_keys: Vec::new(),
+        displaced_push_logins: Vec::new(),
     }
 }
 

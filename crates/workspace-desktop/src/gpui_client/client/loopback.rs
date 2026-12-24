@@ -1448,6 +1448,7 @@ fn saved_account(server: &Server, user: &str, nonce: Uuid) -> AccountRecord {
     let identity = format!("{}\0{user}", server.address);
     let account_id = Uuid::new_v5(&Uuid::NAMESPACE_URL, identity.as_bytes());
     AccountRecord {
+        push_login: None,
         context: OwnerContext {
             account_id: AccountId(account_id.to_string()),
             server: server.address.clone(),
@@ -1459,6 +1460,7 @@ fn saved_account(server: &Server, user: &str, nonce: Uuid) -> AccountRecord {
         secret_key: format!("{account_id}:{nonce}"),
         signed_out: false,
         retired_secret_keys: vec![],
+        displaced_push_logins: Vec::new(),
     }
 }
 

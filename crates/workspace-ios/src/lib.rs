@@ -24,6 +24,7 @@ mod organization;
 mod own_profile;
 mod profile;
 mod profile_runtime;
+mod push_registration;
 mod session;
 
 pub use activity::{MobileMention, MobileMentionError, MobileMentionPage};
@@ -69,6 +70,10 @@ pub use mail_extended::*;
 pub use mobile_auth::MobileAuth;
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
 pub use own_profile::{MobileOwnIdentity, MobileOwnProfile, MobileProfilePresence};
+pub use push_registration::{
+    MobileApnsEnvironment, MobilePushDelivery, MobilePushRegistrationError,
+    MobilePushRegistrationStatus,
+};
 pub use session::{SessionError, SessionSnapshot, SessionStatus, SessionSubscription};
 
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};

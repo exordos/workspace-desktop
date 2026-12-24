@@ -10,6 +10,7 @@ pub mod iam_http;
 pub mod mail;
 pub mod messenger;
 pub mod notification_target;
+pub mod push_registration;
 pub mod runtime;
 pub mod storage;
 pub mod sync;

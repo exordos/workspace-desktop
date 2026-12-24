@@ -6,7 +6,9 @@ use std::{
     time::Duration,
 };
 
-use workspace_core::auth::{IamClient, IamError, IamProject, IamToken, SecretStore, StoreError};
+use workspace_core::auth::{
+    Clock, IamClient, IamError, IamProject, IamToken, SecretStore, StoreError,
+};
 
 use crate::{MobileAuth, login_storage::LoginStorage};
 
@@ -17,6 +19,7 @@ use super::*;
 pub(crate) struct TestIam {
     server: Option<String>,        // HTTPS стенд для тестов REST, если задан.
     project: Option<&'static str>, // UUID проекта для фикстур полного каталога.
+    replacement_project: Option<&'static str>, // Второй проект для проверки замены входа.
     refreshes: AtomicUsize,        // Число продлений сохранённой сессии.
 }
 
@@ -36,21 +39,37 @@ impl IamClient for TestIam {
 
     /// Возвращает доступный обоим аккаунтам проект.
     fn projects(&self, _: &str, _: &str) -> Result<Vec<IamProject>, IamError> {
-        Ok(vec![IamProject {
-            id: self.project.unwrap_or("project").into(),
-            name: "Project".into(),
-            organization_id: None,
-        }])
+        Ok(std::iter::once(self.project.unwrap_or("project"))
+            .chain(self.replacement_project)
+            .map(|id| IamProject {
+                id: id.into(),
+                name: "Project".into(),
+                organization_id: None,
+            })
+            .collect())
     }
 
     /// Возвращает токен выбранного проекта для исходного пользователя.
     fn select_project(&self, _: &str, user: &str, project: &str) -> Result<IamToken, IamError> {
-        Ok(token(user, Some(project)))
+        let mut selected = token(user, Some(project));
+        if self.replacement_project.is_some() {
+            selected.access_token = format!("access-{user}-{project}");
+            selected.refresh_token = Some(format!("{user}:{project}"));
+        }
+        Ok(selected)
     }
 
     /// Возвращает токен сохранённого проекта и учитывает вызов.
     fn refresh(&self, _: &str, user: &str) -> Result<IamToken, IamError> {
         self.refreshes.fetch_add(1, Ordering::SeqCst);
+        if self.replacement_project.is_some()
+            && let Some((user, project)) = user.split_once(':')
+        {
+            let mut refreshed = token(user, Some(project));
+            refreshed.access_token = format!("refreshed-access-{user}-{project}");
+            refreshed.refresh_token = Some(format!("{user}:{project}"));
+            return Ok(refreshed);
+        }
         Ok(token(user, Some(self.project.unwrap_or("project"))))
     }
 }
@@ -79,13 +98,57 @@ pub(crate) fn auth_for_server(server: Option<String>) -> Auth {
 
 /// Создаёт Auth с заданным UUID проекта для проверки настоящего каталога.
 pub(crate) fn auth_for_project(server: Option<String>, project: Option<&'static str>) -> Auth {
-    let storage = Arc::new(LoginStorage::default());
+    auth_for_project_with_storage(server, project, Arc::new(LoginStorage::default()))
+}
+
+/// Подключает фиктивный IAM к сохранённым данным повторно открытого тестового профиля.
+pub(crate) fn auth_for_project_with_storage(
+    server: Option<String>,
+    project: Option<&'static str>,
+    storage: Arc<LoginStorage>,
+) -> Auth {
     let iam = TestIam {
         server,
         project,
         ..TestIam::default()
     };
     Auth::new(Arc::new(iam), storage.clone(), storage)
+}
+
+/// Даёт одному пользователю два проекта и выдаёт разные bearer-токены для проверки смены.
+pub(crate) fn auth_for_project_replacement(
+    server: String,
+    project: &'static str,
+    replacement_project: &'static str,
+) -> Auth {
+    auth_for_project_replacement_with_storage(
+        server,
+        project,
+        replacement_project,
+        Arc::new(LoginStorage::default()),
+        None,
+    )
+}
+
+/// Подключает тот же профиль и управляемые часы к фиктивному IAM смены проекта.
+pub(crate) fn auth_for_project_replacement_with_storage(
+    server: String,
+    project: &'static str,
+    replacement_project: &'static str,
+    storage: Arc<LoginStorage>,
+    clock: Option<Arc<dyn Clock>>,
+) -> Auth {
+    let iam = Arc::new(TestIam {
+        server: Some(server),
+        project: Some(project),
+        replacement_project: Some(replacement_project),
+        ..TestIam::default()
+    });
+    if let Some(clock) = clock {
+        Auth::with_clock(iam, storage.clone(), storage, clock)
+    } else {
+        Auth::new(iam, storage.clone(), storage)
+    }
 }
 
 /// Проводит вход через обе команды, которые вызываются мобильной оболочкой.
