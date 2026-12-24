@@ -698,7 +698,6 @@ private struct WorkspaceHistoryContent: View {
         Task { await model.openQuoteSource(id, quotedID: quotedID) }
     }
 
-    /// Проверяет активный экран и тот же адрес строки при открытии и подтверждении.
     /// Разрешает отчёты о видимости только для активной истории без открытого превью.
     private var visibilityActive: Bool {
         !positioning && !requestingMention && (mentionID == nil || openedMention)
@@ -706,6 +705,7 @@ private struct WorkspaceHistoryContent: View {
             && model.receivedAttachmentPreview?.presentation == nil && model.openedQuote == nil
     }
 
+    /// Проверяет активный экран и тот же адрес строки при открытии и подтверждении.
     private func canConfirmDelete(_ request: WorkspaceMessageActions.Request) -> Bool {
         appeared && activeTab && scenePhase == .active && visibility.contains(request.target.messageID)
             && model.rows.first(where: { $0.id == request.target.messageID })
