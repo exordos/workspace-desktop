@@ -77,10 +77,7 @@ impl PanelResizeHandle {
 
     /// Сбрасывает предпросмотр без подтверждения, когда экран убирает ручку.
     pub fn cancel(&self, window: &mut Window, app: &mut App) {
-        let gesture = std::mem::take(&mut *self.gesture.borrow_mut());
-        if gesture.active_start().is_some() {
-            app.stop_active_drag(window);
-        }
+        ResizeGesture::cancel(&self.gesture, window, app);
     }
 }
 
@@ -120,6 +117,14 @@ impl ResizeGesture {
         }
         self.last_width = Some(next);
         true
+    }
+
+    /// Отбрасывает предпросмотр и завершает перетаскивание этой ручки.
+    fn cancel(gesture: &RefCell<Self>, window: &mut Window, app: &mut App) {
+        let gesture = std::mem::take(&mut *gesture.borrow_mut());
+        if gesture.active_start().is_some() {
+            app.stop_active_drag(window);
+        }
     }
 
     /// Подтверждает ширину на отпускании или последнее изменение при остановке жеста.
@@ -313,20 +318,20 @@ fn resize_handle(width: Pixels, config: PanelResize<'_>, window: &Window) -> Sta
                     let commit = commit_resize.clone();
                     // При отпускании над соседним экраном обычный on_mouse_up ручки не сработает.
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, app| {
-                        if phase == DispatchPhase::Capture {
-                            let finished = ResizeGesture::finish(
+                        if phase != DispatchPhase::Capture {
+                            return;
+                        }
+                        // GPUI завершает перетаскивание при отпускании любой кнопки мыши.
+                        let finished = event.button == MouseButton::Left
+                            && ResizeGesture::finish(
                                 &gesture,
-                                |start| {
-                                    (event.button == MouseButton::Left)
-                                        .then(|| start.width_at(event.position.x, edge, &bounds))
-                                },
+                                |start| Some(start.width_at(event.position.x, edge, &bounds)),
                                 &*commit,
                                 window,
                                 app,
                             );
-                            if !finished && event.button == MouseButton::Left {
-                                *gesture.borrow_mut() = ResizeGesture::default();
-                            }
+                        if !finished {
+                            ResizeGesture::cancel(&gesture, window, app);
                         }
                     });
                 },

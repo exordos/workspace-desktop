@@ -1,4 +1,4 @@
-//! Проверяет включение ручки, направление левой границы и подтверждение после возврата мыши.
+//! Проверяет включение ручки, направление левой границы, подтверждение и отмену жеста.
 
 use gpui::{Modifiers, TestAppContext, point};
 
@@ -102,6 +102,46 @@ fn optional_left_handle_confirms_a_drag_back_to_its_start(cx: &mut TestAppContex
         assert_eq!(
             panel.read(app).changes,
             [(px(280.), false), (px(200.), false), (px(200.), true)]
+        );
+    });
+}
+
+/// Отпускание правой кнопки отбрасывает предпросмотр. Следующий жест работает штатно.
+#[gpui::test]
+fn releasing_another_mouse_button_cancels_the_preview(cx: &mut TestAppContext) {
+    let (panel, ui) = cx.add_window_view(|_, cx| TestPanel {
+        handle: PanelResizeHandle::new(cx.focus_handle()),
+        resizable: true,
+        width: px(200.),
+        changes: Vec::new(),
+    });
+    ui.run_until_parked();
+    let start = ui.debug_bounds(HANDLE).unwrap().center();
+    let outside = point(start.x - px(20.), start.y);
+    ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    assert!(ui.read(App::has_active_drag));
+    assert_eq!(ui.debug_bounds(PANEL).unwrap().size.width, px(220.));
+
+    ui.simulate_mouse_down(outside, MouseButton::Right, Modifiers::none());
+    ui.simulate_mouse_up(outside, MouseButton::Right, Modifiers::none());
+    assert!(!ui.read(App::has_active_drag));
+    assert_eq!(ui.debug_bounds(PANEL).unwrap().size.width, px(200.));
+    ui.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    ui.read(|app| {
+        let panel = panel.read(app);
+        assert_eq!(panel.handle.preview_width(), None);
+        assert_eq!(panel.changes, [(px(220.), false)]);
+    });
+
+    ui.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_move(outside, MouseButton::Left, Modifiers::none());
+    ui.simulate_mouse_up(outside, MouseButton::Left, Modifiers::none());
+    assert_eq!(ui.debug_bounds(PANEL).unwrap().size.width, px(220.));
+    ui.read(|app| {
+        assert_eq!(
+            panel.read(app).changes,
+            [(px(220.), false), (px(220.), false), (px(220.), true)]
         );
     });
 }
