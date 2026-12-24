@@ -3,8 +3,8 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, Stateful, Window, div, prelude::*,
-    px,
+    AnyElement, Context, Div, FocusHandle, Pixels, ScrollHandle, Stateful, Transformation, Window,
+    div, prelude::*, px, size,
 };
 
 use super::{
@@ -108,6 +108,7 @@ pub(super) const ICON_BUTTON_SIZE: Pixels = px(32.);
 pub(super) struct ToolbarExtras {
     pub file: Option<Stateful<Div>>, // Вложение в подтверждённом обычном разговоре.
     pub time: Div,                   // Вставка даты и времени в текст.
+    pub poll: Option<Stateful<Div>>, // Создание опроса в подтверждённой нативной теме.
     pub fragment: Option<Stateful<Div>>, // Защита выделения в поддерживаемом разговоре.
 }
 
@@ -181,7 +182,7 @@ impl Toolbar {
         window: &Window,
         cx: &Context<Composer>,
     ) -> Stateful<Div> {
-        let [file_focus, time_focus, fragment_focus, _, _] = &self.extras;
+        let [file_focus, time_focus, fragment_focus, poll_focus, _] = &self.extras;
         let mut items: Vec<(AnyElement, Option<&FocusHandle>)> = vec![(
             self.toggle(true, palette, language, cx).into_any_element(),
             Some(&self.toggle),
@@ -194,6 +195,9 @@ impl Toolbar {
             extras.time.ml(TOOLBAR_GAP).into_any_element(),
             Some(time_focus),
         ));
+        if let Some(poll) = extras.poll {
+            items.push((poll.ml(TOOLBAR_GAP).into_any_element(), Some(poll_focus)));
+        }
         items.push((separator(palette).into_any_element(), None));
 
         let target = cx.entity().downgrade();
@@ -323,6 +327,13 @@ pub(super) fn icon_button(
         .child(
             icon.element(px(COMPOSER_ACTION_ICON_SIZE), color)
                 .debug_selector(move || format!("{id}-icon"))
+                .when(
+                    matches!(icon, Icon::ComposerBold | Icon::ComposerItalic),
+                    |glyph| {
+                        // Высота букв совпадает с видимой высотой соседней зачёркнутой S.
+                        glyph.with_transformation(Transformation::scale(size(0.89, 0.89)))
+                    },
+                )
                 .when(!disabled, |glyph| {
                     glyph.group_hover(id, |style| style.text_color(palette.icon_hover))
                 }),

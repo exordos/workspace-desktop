@@ -235,6 +235,7 @@ workspace_icons! {
     Handshake => ("handshake.svg", "Руководитель."),
     Home => ("home.svg", "Переход к избранному."),
     HomeFilled => ("home_filled.svg", "Цветная карточка избранного."),
+    ActivityInbox => ("activity-inbox.svg", "Входящие в панели активности."),
     ActivityMarked => ("marker.svg", "Цветная карточка отмеченных сообщений."),
     ActivityMarkedCompact => ("marker_outline.svg", "Компактный переход к отмеченным сообщениям."),
     ActivityMentions => ("at.svg", "Переход к упоминаниям."),

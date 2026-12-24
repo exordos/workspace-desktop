@@ -413,9 +413,23 @@ fn native_topic_poll_retries_the_same_request_and_renders_once(cx: &mut TestAppC
     open_poll_topic(&client, ui);
     until(
         ui,
-        "автор подключился к WSS и может создать опрос",
-        |ui| ui.debug_bounds(ACTION).is_some() && server.state.ready.load(Ordering::SeqCst) != 0,
+        "автор подключился к WSS и видит редактор",
+        |ui| {
+            server.state.ready.load(Ordering::SeqCst) != 0
+                && ui.debug_bounds("composer-toolbar-toggle").is_some()
+        },
     );
+    assert!(ui.debug_bounds("composer-toolbar").is_none());
+    assert!(ui.debug_bounds(ACTION).is_none());
+    expand_poll_toolbar(ui);
+
+    let toolbar = ui.debug_bounds("composer-toolbar").unwrap();
+    let time = ui.debug_bounds("composer-insert-time").unwrap();
+    let poll = ui.debug_bounds(ACTION).unwrap();
+    let link = ui.debug_bounds("composer-format-link").unwrap();
+    assert_eq!(poll.top(), toolbar.top());
+    assert_eq!(poll.left() - time.right(), px(8.));
+    assert_eq!(link.left() - poll.right(), px(17.));
 
     click(ui, ACTION);
     until(
@@ -645,11 +659,24 @@ fn open_poll_topic(client: &Entity<Client>, ui: &mut VisualTestContext) -> Conve
     })
 }
 
-/// Публикует один вопрос через штатную форму автора.
-fn publish_from_composer(ui: &mut VisualTestContext) {
+/// Раскрывает панель редактора темы и ждёт, когда станет доступна команда опроса.
+fn expand_poll_toolbar(ui: &mut VisualTestContext) {
+    if ui.debug_bounds("composer-toolbar").is_none() {
+        until(
+            ui,
+            "доступна кнопка раскрытия редактора",
+            |ui| ui.debug_bounds("composer-toolbar-toggle").is_some(),
+        );
+        click(ui, "composer-toolbar-toggle");
+    }
     until(ui, "автор может создать опрос", |ui| {
         ui.debug_bounds(ACTION).is_some()
     });
+}
+
+/// Публикует один вопрос через штатную форму автора.
+fn publish_from_composer(ui: &mut VisualTestContext) {
+    expand_poll_toolbar(ui);
     click(ui, ACTION);
     until(
         ui,
