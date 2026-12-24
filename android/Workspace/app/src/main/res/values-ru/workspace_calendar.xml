@@ -1,0 +1,33 @@
+<resources>
+    <string name="calendar_mode_day">День</string>
+    <string name="calendar_mode_week">Неделя</string>
+    <string name="calendar_mode_month">Месяц</string>
+    <string name="calendar_previous">Предыдущая дата</string>
+    <string name="calendar_next">Следующая дата</string>
+    <string name="calendar_create_event">Создать встречу</string>
+    <string name="calendar_edit_event">Изменить встречу</string>
+    <string name="calendar_delete_event">Удалить встречу</string>
+    <string name="calendar_organizer">Организатор</string>
+    <string name="calendar_participants">Участники</string>
+    <string name="calendar_repetition">Повтор</string>
+    <string name="calendar_location">Место</string>
+    <string name="calendar_description">Описание</string>
+    <string name="calendar_failed">Не удалось загрузить календарь</string>
+    <string name="calendar_retry">Повторить</string>
+    <string name="calendar_empty">Встреч нет</string>
+    <string name="calendar_back">Назад</string>
+    <string name="calendar_editor_title">Название встречи</string>
+    <string name="calendar_editor_calendar">Выбрать календарь</string>
+    <string name="calendar_editor_starts">Начало</string>
+    <string name="calendar_editor_ends">Конец</string>
+    <string name="calendar_editor_save">Сохранить</string>
+    <string name="calendar_editor_saving">Сохранение…</string>
+    <string name="calendar_editor_time_zone">Часовой пояс: %s</string>
+    <string name="calendar_editor_invalid_time">Выберите допустимое начало и более позднее окончание в этом часовом поясе.</string>
+    <plurals name="calendar_event_count">
+        <item quantity="one">%d встреча</item>
+        <item quantity="few">%d встречи</item>
+        <item quantity="many">%d встреч</item>
+        <item quantity="other">%d встреч</item>
+    </plurals>
+</resources>

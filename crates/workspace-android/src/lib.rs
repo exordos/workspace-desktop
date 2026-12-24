@@ -1,12 +1,54 @@
-//! Связывает Android с общим ядром Workspace. Здесь доступна локальная проверка адреса организации.
+//! Связывает Android с общим ядром Workspace. Здесь подключены организация, профиль и рабочие разделы.
 
+mod calendar;
+mod calendar_write;
+mod chat_catalog;
+mod chat_conversation;
+mod incoming_links;
+mod login;
+mod mail;
+mod mail_compose;
+mod mail_recovery;
 mod organization;
+mod own_profile;
+mod profile;
+mod profile_runtime;
+mod secret_store;
+mod sections;
+mod session;
 #[cfg(target_os = "android")]
 mod tls;
 
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
 
+pub use calendar::CalendarDayEntry;
+pub use calendar_write::WritableCalendarEntry;
+pub use chat_catalog::{
+    ChatCatalogEntry, ChatCatalogSnapshot, ChatCatalogStatus, ChatCatalogSubscription,
+    ChatTopicEntry,
+};
+pub use chat_conversation::{
+    ChatConversation, ChatConversationSnapshot, ChatMessageDelivery, ChatMessageEntry,
+};
+pub use incoming_links::WorkspaceTopicLink;
+pub use login::{LoginAttempt, LoginError, LoginProject};
+pub use mail::{
+    MailDelivery, MailFolderEntry, MailFolderPage, MailMessageContent, MailMessageEntry,
+    MailPageCursor,
+};
+pub use mail_compose::{MailComposeFields, MailDraftReference, MailReplyMode, MailSenderEntry};
+pub use mail_recovery::{
+    MailDraftMailboxEntry, PendingMailSend, SavedMailDraft, SavedMailDraftCursor,
+    SavedMailDraftPage, SavedMailDraftRow,
+};
 pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
+pub use own_profile::{OwnIdentity, OwnProfileDetails, OwnProfilePresence};
+pub use profile::{WorkspaceProfile, open_profile};
+pub use secret_store::{AndroidSecretStore, SecretStoreError};
+pub use sections::{SectionReadError, SectionWriteError};
+pub use session::{
+    OwnerContext, SessionError, SessionSnapshot, SessionStatus, SessionSubscription,
+};
 
 uniffi::setup_scaffolding!();
 

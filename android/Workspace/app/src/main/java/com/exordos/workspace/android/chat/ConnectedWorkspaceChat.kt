@@ -1,0 +1,191 @@
+package com.exordos.workspace.android.chat
+
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import com.exordos.workspace.android.R
+import com.exordos.workspace.android.auth.WorkspaceTopicDestination
+import com.exordos.workspace.android.shell.SectionProblem
+import com.exordos.workspace.android.shell.SectionRead
+import com.exordos.workspace.android.shell.WorkspaceSectionProblem
+import com.exordos.workspace.android.shell.readWorkspaceSection
+import com.exordos.workspace.android.shell.toProblem
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import uniffi.workspace_android.ChatCatalogEntry
+import uniffi.workspace_android.ChatCatalogSnapshot
+import uniffi.workspace_android.ChatCatalogStatus as CoreCatalogStatus
+import uniffi.workspace_android.OwnerContext
+import uniffi.workspace_android.SectionReadException
+import uniffi.workspace_android.WorkspaceProfile
+
+/** Удерживает один читатель каталога на экран и закрывает нативный handle при уходе. */
+@Composable
+internal fun ConnectedWorkspaceChat(
+    profile: WorkspaceProfile,
+    owner: OwnerContext,
+    generation: ULong,
+    topicDestination: WorkspaceTopicDestination? = null,
+    onTopicHandled: (Boolean) -> Unit = {},
+    onHistoryVisibilityChanged: (Boolean) -> Unit,
+) {
+    var snapshot by remember { mutableStateOf<ChatCatalogSnapshot?>(null) }
+    var problem by remember { mutableStateOf<SectionProblem?>(null) }
+    var resubscribe by remember { mutableIntStateOf(0) }
+    var channelId by rememberSaveable { mutableStateOf<String?>(null) }
+    var historyChannel by rememberSaveable { mutableStateOf<String?>(null) }
+    var historyTopic by rememberSaveable { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(profile, owner, generation, resubscribe) {
+        problem = null
+        val subscription = try {
+            profile.subscribeToChatCatalog(owner, generation)
+        } catch (error: SectionReadException) {
+            problem = error.toProblem()
+            return@LaunchedEffect
+        }
+        try {
+            while (true) {
+                val next = subscription.next() ?: break
+                ensureActive()
+                if (next.owner != owner || next.generation != generation) break
+                snapshot = next
+            }
+            ensureActive()
+            snapshot = null
+            problem = SectionProblem.Stale
+        } finally {
+            subscription.stop()
+            subscription.close()
+        }
+    }
+
+    val rows = snapshot?.rows.orEmpty()
+    val channel = rows.firstOrNull { !it.direct && it.id == channelId }
+    val historyId = historyChannel
+    val topicId = historyTopic
+    val historyEntry = rows.firstOrNull { it.id == historyId }
+    DisposableEffect(historyId != null) {
+        onHistoryVisibilityChanged(historyId != null)
+        onDispose { onHistoryVisibilityChanged(false) }
+    }
+    val status = when (snapshot?.status) {
+        CoreCatalogStatus.READY -> ChatCatalogStatus.Ready
+        CoreCatalogStatus.FAILED -> ChatCatalogStatus.Failed
+        CoreCatalogStatus.LOADING, null -> ChatCatalogStatus.Loading
+    }
+    LaunchedEffect(status, topicDestination, rows) {
+        if (topicDestination != null && status == ChatCatalogStatus.Ready) {
+            val stream = rows.firstOrNull { !it.direct && it.id == topicDestination.streamId }
+            if (stream != null) {
+                channelId = stream.id
+                historyChannel = stream.id
+                historyTopic = topicDestination.topicId
+            }
+            onTopicHandled(stream != null)
+        } else if (topicDestination != null && status == ChatCatalogStatus.Failed) {
+            onTopicHandled(false)
+        }
+    }
+
+    LaunchedEffect(status, historyEntry, historyId, channel, channelId) {
+        if (status == ChatCatalogStatus.Ready) {
+            if (historyId != null && historyEntry == null) {
+                historyChannel = null
+                historyTopic = null
+            }
+            if (channelId != null && channel == null) channelId = null
+        }
+    }
+
+    fun retry() {
+        scope.launch {
+            val result = readWorkspaceSection { profile.retryChatCatalog(owner, generation) }
+            if (result is SectionRead.Failed) problem = result.problem
+        }
+    }
+
+    val error = problem
+    when {
+        error != null -> WorkspaceSectionProblem(
+            title = R.string.workspace_section_chat,
+            problem = error,
+            onRetry = { resubscribe++ },
+        )
+        historyId != null && historyEntry != null -> ConnectedChatConversation(
+            profile = profile,
+            owner = owner,
+            generation = generation,
+            streamId = historyId,
+            topicId = topicId,
+            title = historyEntry.title,
+            subtitle = historyEntry.topics.firstOrNull { it.id == topicId }?.title,
+            onBack = {
+                historyChannel = null
+                historyTopic = null
+            },
+        )
+        channel != null -> ChatChannelScreen(
+            state = ChatChannelState(
+                title = channel.title,
+                summary = null,
+                channelId = channel.id,
+                query = "",
+                status = status,
+                topics = channel.topics.map { ChatTopicRow(it.id, it.title, unreadCount = knownUnreadCount(it.unreadCount)) },
+                shortcuts = rows.filter { !it.direct }.map {
+                    ChatChannelShortcut(it.id, it.title, chatInitials(it.title))
+                },
+            ),
+            onBack = { channelId = null },
+            onQueryChanged = null,
+            onChannelSelected = { channelId = it },
+            onOpenTopic = {
+                historyChannel = it.channelId
+                historyTopic = it.topicId
+            },
+            onRetry = ::retry,
+        )
+        else -> ChatCatalogScreen(
+            state = ChatCatalogState("", emptyList(), null, status, rows.map { it.toUiRow() }),
+            onQueryChanged = null,
+            onFolderSelected = {},
+            onOpen = { target ->
+                when (target) {
+                    is ChatCatalogTarget.Channel -> channelId = target.channelId
+                    is ChatCatalogTarget.Direct -> {
+                        historyChannel = target.chatId
+                        historyTopic = null
+                    }
+                    is ChatCatalogTarget.Topic -> {
+                        historyChannel = target.channelId
+                        historyTopic = target.topicId
+                    }
+                }
+            },
+            onCreate = null,
+            onRetry = ::retry,
+        )
+    }
+}
+
+private fun ChatCatalogEntry.toUiRow(): ChatCatalogRow = ChatCatalogRow(
+    target = if (direct) ChatCatalogTarget.Direct(id) else ChatCatalogTarget.Channel(id),
+    title = title,
+    initials = chatInitials(title),
+    unreadCount = knownUnreadCount(unreadCount),
+)
+
+private fun chatInitials(title: String): String =
+    title.split(' ').asSequence().filter { it.isNotBlank() }.take(2)
+        .joinToString("") { word -> word.take(1).uppercase() }
+
+private fun knownUnreadCount(count: ULong?): Int =
+    count?.coerceAtMost(Int.MAX_VALUE.toULong())?.toInt() ?: 0

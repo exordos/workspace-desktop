@@ -9617,12 +9617,17 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 name = "workspace-android"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "jni 0.22.4",
  "rustls",
  "rustls-platform-verifier",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "uniffi",
+ "uuid",
  "workspace-core",
 ]
 

@@ -13,11 +13,13 @@ mod write;
 pub use attachments::{
     MAX_MAIL_ATTACHMENT_BYTES, MAX_MAIL_DOWNLOAD_BYTES, MailAttachment, MailAttachmentDownload,
 };
-pub use drafts::{DraftBody, DraftFields, DraftPage, DraftPageMarker, MailDraft};
+pub use drafts::{
+    DraftBody, DraftFields, DraftMailbox, DraftPage, DraftPageMarker, MailDraft, PendingMailSend,
+};
 pub(crate) use events::decode_change;
 pub use events::{MailChange, MailChangeKind, MailResource};
 pub use mailboxes::{ConnectMailbox, MailboxConnection, MailboxEndpoint, MailboxTls};
-pub use reply::{ReplyMode, reply_fields};
+pub use reply::{MailSender, ReplyMode, reply_fields};
 pub use write::{CreateFolder, MessageAction, can_move_message};
 
 use std::{future::Future, num::NonZeroU32};

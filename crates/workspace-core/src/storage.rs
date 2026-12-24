@@ -301,6 +301,8 @@ pub enum StorageError {
     InvalidDraftVersion, // Версия черновика вышла за диапазон.
     #[error("invalid messenger draft record")]
     InvalidDraftRecord, // Хранилище вернуло повреждённый UUID или версию.
+    #[error("invalid mail send reservation")]
+    InvalidMailSendReservation, // Сохранённый резерв содержит повреждённый UUID.
     #[error("the draft access scope changed")]
     StaleDraftAccess, // Доступ отозван или журнал сброшен после захвата области.
     #[error(transparent)]
@@ -329,11 +331,22 @@ impl Storage {
         mailbox: Uuid,
         draft: Uuid,
     ) -> Result<bool, StorageError> {
+        self.reserve_mail_send_attempt(owner, mailbox, draft, &Uuid::new_v4().to_string())
+    }
+
+    /// Запоминает конкретный POST, которому принадлежит новый резерв.
+    pub(crate) fn reserve_mail_send_attempt(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+        attempt: &str,
+    ) -> Result<bool, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
         let count = connection.execute(
-            "INSERT OR IGNORE INTO mail_send_guards(owner, mailbox, draft) VALUES (?1, ?2, ?3)",
-            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+            "INSERT OR IGNORE INTO mail_send_guards(owner, mailbox, draft, attempt) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string(), attempt],
         )?;
         Ok(count == 1)
     }
@@ -345,11 +358,25 @@ impl Storage {
         mailbox: Uuid,
         draft: Uuid,
     ) -> Result<(), StorageError> {
+        if let Some(attempt) = self.mail_send_attempt(owner, mailbox, draft)? {
+            self.finish_mail_send_attempt(owner, mailbox, draft, &attempt)?;
+        }
+        Ok(())
+    }
+
+    /// Убирает только тот резерв, который был у подтверждённого запроса.
+    pub(crate) fn finish_mail_send_attempt(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+        attempt: &str,
+    ) -> Result<(), StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
         connection.execute(
-            "DELETE FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
-            rusqlite::params![owner, mailbox.to_string(), draft.to_string()],
+            "DELETE FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3 AND attempt = ?4",
+            rusqlite::params![owner, mailbox.to_string(), draft.to_string(), attempt],
         )?;
         Ok(())
     }
@@ -361,13 +388,46 @@ impl Storage {
         mailbox: Uuid,
         draft: Uuid,
     ) -> Result<bool, StorageError> {
+        Ok(self.mail_send_attempt(owner, mailbox, draft)?.is_some())
+    }
+
+    /// Возвращает идентификатор резерва для очистки именно этого POST после сверки.
+    pub(crate) fn mail_send_attempt(
+        &self,
+        owner: &OwnerContext,
+        mailbox: Uuid,
+        draft: Uuid,
+    ) -> Result<Option<String>, StorageError> {
         let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
         let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
-        let count: i64 = connection.query_row(
-            "SELECT COUNT(*) FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
+        Ok(connection.query_row(
+            "SELECT attempt FROM mail_send_guards WHERE owner = ?1 AND mailbox = ?2 AND draft = ?3",
             rusqlite::params![owner, mailbox.to_string(), draft.to_string()], |row| row.get(0),
+        ).optional()?)
+    }
+
+    /// Читает ящик и черновик каждого незавершённого отправления указанного владельца.
+    pub(crate) fn list_mail_send_reservations(
+        &self,
+        owner: &OwnerContext,
+    ) -> Result<Vec<(Uuid, Uuid)>, StorageError> {
+        let connection = self.connection.lock().map_err(|_| StorageError::Poisoned)?;
+        let owner = serde_json::to_string(owner).map_err(|_| StorageError::Poisoned)?;
+        let mut query = connection.prepare(
+            "SELECT mailbox, draft FROM mail_send_guards WHERE owner = ?1 ORDER BY mailbox, draft",
         )?;
-        Ok(count > 0)
+        let mut rows = query.query([owner])?;
+        let mut reservations = Vec::new();
+        let parse = |value: String| {
+            Uuid::parse_str(&value)
+                .ok()
+                .filter(|id| !id.is_nil())
+                .ok_or(StorageError::InvalidMailSendReservation)
+        };
+        while let Some(row) = rows.next()? {
+            reservations.push((parse(row.get(0)?)?, parse(row.get(1)?)?));
+        }
+        Ok(reservations)
     }
 
     /// Читает сохранённый список чатов этого владельца. Отсутствие записи означает первый запуск.
@@ -483,6 +543,7 @@ impl Storage {
                 owner TEXT NOT NULL,
                 mailbox TEXT NOT NULL,
                 draft TEXT NOT NULL,
+                attempt TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (owner, mailbox, draft)
             );
             CREATE TABLE IF NOT EXISTS sync_cursors (
@@ -546,6 +607,16 @@ impl Storage {
             );",
         )?;
         catalog_counts::initialize(&transaction)?;
+        // Резервы старых клиентов остаются доступными для read-only сверки.
+        let has_mail_attempt: bool = transaction.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info('mail_send_guards') WHERE name = 'attempt')",
+            [], |row| row.get(0),
+        )?;
+        if !has_mail_attempt {
+            transaction.execute_batch(
+                "ALTER TABLE mail_send_guards ADD COLUMN attempt TEXT NOT NULL DEFAULT ''",
+            )?;
+        }
         // Старый кэш хранит только текст. У таких записей адрес остаётся неизвестным.
         let has_placement: bool = transaction.query_row(
             "SELECT EXISTS (SELECT 1 FROM pragma_table_info('sync_messages') WHERE name = 'stream_id')",
@@ -2385,5 +2456,54 @@ mod tests {
         ));
         assert_eq!(storage.message(&owner, "overflow").unwrap(), None);
         assert_eq!(storage.cursor(&owner, SOURCE).unwrap(), Some(last));
+    }
+
+    /// Переносит старый резерв и не снимает новую попытку с тем же UUID черновика.
+    #[test]
+    fn mail_send_attempt_fences_late_cleanup_and_reopens_legacy_reservations() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mail.sqlite3");
+        let owner = owner();
+        let mailbox = Uuid::from_u128(1);
+        let draft = Uuid::from_u128(2);
+        {
+            let connection = Connection::open(&path).unwrap();
+            connection.execute_batch("CREATE TABLE mail_send_guards (owner TEXT NOT NULL, mailbox TEXT NOT NULL, draft TEXT NOT NULL, PRIMARY KEY (owner, mailbox, draft));").unwrap();
+            connection
+                .execute(
+                    "INSERT INTO mail_send_guards VALUES (?1, ?2, ?3)",
+                    rusqlite::params![
+                        serde_json::to_string(&owner).unwrap(),
+                        mailbox.to_string(),
+                        draft.to_string()
+                    ],
+                )
+                .unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        let legacy_attempt = storage
+            .mail_send_attempt(&owner, mailbox, draft)
+            .unwrap()
+            .unwrap();
+        assert!(legacy_attempt.is_empty());
+        storage
+            .finish_mail_send_attempt(&owner, mailbox, draft, &legacy_attempt)
+            .unwrap();
+        assert!(storage.reserve_mail_send(&owner, mailbox, draft).unwrap());
+        let current = storage
+            .mail_send_attempt(&owner, mailbox, draft)
+            .unwrap()
+            .unwrap();
+        storage
+            .finish_mail_send_attempt(&owner, mailbox, draft, &legacy_attempt)
+            .unwrap();
+        assert_eq!(
+            storage.mail_send_attempt(&owner, mailbox, draft).unwrap(),
+            Some(current.clone())
+        );
+        storage
+            .finish_mail_send_attempt(&owner, mailbox, draft, &current)
+            .unwrap();
+        assert!(!storage.mail_send_pending(&owner, mailbox, draft).unwrap());
     }
 }

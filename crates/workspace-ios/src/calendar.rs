@@ -1,7 +1,7 @@
 //! Передаёт iOS расписание и карточку события через общий CalendarClient.
 //! Здесь типы Swift, область чтения и проверка ссылок на события.
 
-use std::{collections::HashSet, sync::Arc};
+use std::sync::Arc;
 
 use uuid::Uuid;
 use workspace_core::{
@@ -122,50 +122,27 @@ pub(super) async fn load_day(
     session: CalendarSession,
     range: CalendarRange,
 ) -> Result<Vec<MobileCalendarRow>, MobileCalendarError> {
-    let catalog = client
-        .calendar_catalog(&session.owner, session.generation)
-        .await?;
-    let calendars: HashSet<_> = catalog.iter().map(|calendar| calendar.id).collect();
-    let internal: HashSet<_> = catalog
-        .iter()
-        .filter(|calendar| calendar.external_account_id.is_none())
-        .map(|calendar| calendar.id)
-        .collect();
-    let writable: HashSet<_> = catalog
-        .iter()
-        .filter(|calendar| calendar.is_personal_writable())
-        .map(|calendar| calendar.id)
-        .collect();
-    let events = client
-        .events_in_range(&session.owner, session.generation, range)
-        .await?;
-
-    // Ответ из неизвестного календаря нельзя считать подтверждённым пустым расписанием.
-    let mut ids = HashSet::new();
-    if events
-        .iter()
-        .any(|event| !calendars.contains(&event.calendar_id) || !ids.insert(event.id))
-    {
-        return Err(MobileCalendarError::Unavailable);
-    }
-    Ok(events
+    Ok(client
+        .day_events(&session.owner, session.generation, range)
+        .await?
         .into_iter()
-        .filter(|event| internal.contains(&event.calendar_id))
-        .map(|event| MobileCalendarRow {
-            id: event.id.to_string(),
-            calendar_id: event.calendar_id.to_string(),
-            writable: writable.contains(&event.calendar_id),
-            title: event.title,
-            starts_at: event.starts_at,
-            ends_at: event.ends_at,
-            description: event.description,
-            location: event.location,
-            event: Arc::new(MobileCalendarEventRef {
-                session: session.clone(),
-                id: event.id,
-                calendar_id: event.calendar_id,
-            }),
-        })
+        .map(
+            |workspace_core::calendar::CalendarDayEvent { event, writable }| MobileCalendarRow {
+                id: event.id.to_string(),
+                calendar_id: event.calendar_id.to_string(),
+                writable,
+                title: event.title,
+                starts_at: event.starts_at,
+                ends_at: event.ends_at,
+                description: event.description,
+                location: event.location,
+                event: Arc::new(MobileCalendarEventRef {
+                    session: session.clone(),
+                    id: event.id,
+                    calendar_id: event.calendar_id,
+                }),
+            },
+        )
         .collect())
 }
 

@@ -150,20 +150,14 @@ pub(crate) async fn check_send(
     session: MailSession,
     mailbox: Uuid,
     id: Uuid,
+    storage: &workspace_core::storage::Storage,
 ) -> Result<(), MobileMailError> {
     match client
-        .get_message(&session.owner, session.generation, id)
+        .check_guarded_send(&session.owner, session.generation, storage, mailbox, id)
         .await
     {
-        Ok(message)
-            if message.summary.mailbox_id == Some(mailbox)
-                && matches!(
-                    message.summary.delivery_status,
-                    DeliveryStatus::Queued | DeliveryStatus::Sent
-                ) =>
-        {
-            Ok(())
-        }
+        Ok(DeliveryStatus::Queued | DeliveryStatus::Sent) => Ok(()),
+        Err(error @ MailError::Auth(_)) => Err(error.into()),
         _ => Err(MobileMailError::Uncertain),
     }
 }
@@ -513,19 +507,14 @@ pub(crate) async fn reply(
     if !scope.contains(&source.summary) {
         return Err(MobileMailError::NotFound);
     }
-    let boxes = client
-        .list_mailboxes(&scope.session.owner, scope.session.generation)
-        .await?;
-    let sender = boxes
-        .iter()
-        .find(|m| m.id == mailbox && m.can_send())
-        .ok_or(MobileMailError::Denied)?;
     let mode = match mode {
         MobileMailReplyMode::Reply => workspace_core::mail::ReplyMode::Reply,
         MobileMailReplyMode::ReplyAll => workspace_core::mail::ReplyMode::ReplyAll,
         MobileMailReplyMode::Forward => workspace_core::mail::ReplyMode::Forward,
     };
-    let f = workspace_core::mail::reply_fields(&source, sender.address.as_deref(), mode);
+    let f = client
+        .prepare_reply(&scope.session.owner, scope.session.generation, &source, mailbox, mode)
+        .await?;
     Ok(MobileMailComposeFields {
         text: MobileMailFields {
             to: f.to_addresses,

@@ -1,0 +1,89 @@
+package com.exordos.workspace.android.shell
+
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import com.exordos.workspace.android.calendar.CalendarEditorRoute
+import com.exordos.workspace.android.calendar.CalendarEditorState
+import com.exordos.workspace.android.mail.MailDraftEditorState
+import com.exordos.workspace.android.mail.MailEditorRoute
+import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import uniffi.workspace_android.CalendarDayEntry
+import uniffi.workspace_android.OwnerContext
+import uniffi.workspace_android.WorkspaceProfile
+
+/** Удерживает редакторы только в памяти текущего рабочего показа, независимо от Activity. */
+internal class WorkspaceEditingSession(
+    val profile: WorkspaceProfile,
+    val owner: OwnerContext,
+    val generation: ULong,
+) {
+    val presentationKey = presentations.incrementAndGet()
+    private val job = SupervisorJob()
+    val scope = CoroutineScope(job + Dispatchers.Main.immediate)
+    var mailRoute by mutableStateOf<MailEditorRoute?>(null)
+        private set
+    var mailDraft by mutableStateOf<MailDraftEditorState?>(null)
+        private set
+    var calendarRoute by mutableStateOf<CalendarEditorRoute?>(null)
+        private set
+    var calendarDraft by mutableStateOf<CalendarEditorState?>(null)
+        private set
+    var calendarResult by mutableStateOf<CalendarDayEntry?>(null)
+        private set
+
+    val editorVisible: Boolean get() = mailRoute != null || calendarRoute != null
+
+    fun openMail(route: MailEditorRoute) {
+        closeMail()
+        mailRoute = route
+    }
+
+    fun retainMail(route: MailEditorRoute, draft: MailDraftEditorState) {
+        if (job.isActive && mailRoute == route && mailDraft == null) mailDraft = draft
+        else draft.close()
+    }
+
+    fun closeMail() {
+        mailDraft?.close()
+        mailDraft = null
+        mailRoute = null
+    }
+
+    fun openCalendar(route: CalendarEditorRoute, draft: CalendarEditorState) {
+        closeCalendar()
+        calendarRoute = route
+        calendarDraft = draft
+    }
+
+    fun completeCalendar(draft: CalendarEditorState, result: CalendarDayEntry) {
+        if (calendarDraft !== draft) return
+        calendarResult = result
+        closeCalendar()
+    }
+
+    fun consumeCalendarResult(result: CalendarDayEntry) {
+        if (calendarResult == result) calendarResult = null
+    }
+
+    fun closeCalendar() {
+        calendarDraft?.close()
+        calendarDraft = null
+        calendarRoute = null
+    }
+
+    fun close() {
+        scope.cancel()
+        closeMail()
+        closeCalendar()
+        calendarResult = null
+    }
+
+    private companion object {
+        val presentations = AtomicLong()
+    }
+}

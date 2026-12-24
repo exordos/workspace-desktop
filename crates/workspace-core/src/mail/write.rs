@@ -12,7 +12,9 @@ use uuid::Uuid;
 
 use super::{
     DeliveryStatus, FOLDERS_PATH, Folder, FolderKind, MESSAGES_PATH, MailClient, MailError,
-    MessageDetails, MessageSummary, OwnerContext, Service, SessionGeneration, https_origin,
+    MessageDetails, MessageSummary, OwnerContext, Service, SessionGeneration,
+    drafts::MailSendGuard,
+    https_origin,
     wire::{FolderRow, MessageDetailsRow},
 };
 
@@ -481,7 +483,7 @@ impl MailClient {
             .await
     }
 
-    /// Снимает резерв только при явном отказе сервера на эту команду.
+    /// Сохраняет резерв перед отправкой и снимает при явном отказе сервера на этот запрос.
     pub(super) async fn write_response_with_reservation<T: DeserializeOwned, B: Serialize>(
         &self,
         owner: &OwnerContext,
@@ -490,7 +492,7 @@ impl MailClient {
         path: &str,
         expected: StatusCode,
         body: Option<&B>,
-        reservation: Option<(&crate::storage::Storage, Uuid, Uuid)>,
+        reservation: Option<MailSendGuard<'_>>,
     ) -> Result<Option<T>, MailError> {
         let op_id = Uuid::new_v4();
         log::debug!(
@@ -503,7 +505,6 @@ impl MailClient {
                 .auth
                 .access_token_for_generation(owner, Service::Mail, generation)
                 .await?;
-            self.auth.with_active_generation(owner, generation, || ())?;
             let mut url = https_origin(&owner.server).ok_or(MailError::InvalidResponse)?;
             url.set_path(path);
             let mut request = self
@@ -514,8 +515,17 @@ impl MailClient {
             if let Some(body) = body {
                 request = request.json(body);
             }
+            let request = request.build().map_err(|_| MailError::InvalidResponse)?;
+            // После подготовки запроса и до первого ожидания HTTP сохраняем резерв исходного входа.
+            self.auth.with_active_generation(owner, generation, || {
+                reservation.map_or(Ok(()), |guard| guard.reserve(owner))
+            })??;
             let outcome = async {
-                let response = request.send().await.map_err(|_| MailError::UnknownWrite)?;
+                let response = self
+                    .writer
+                    .execute(request)
+                    .await
+                    .map_err(|_| MailError::UnknownWrite)?;
                 let status = response.status();
                 if matches!(
                     status,
@@ -524,11 +534,10 @@ impl MailClient {
                         | StatusCode::BAD_REQUEST
                         | StatusCode::UNPROCESSABLE_ENTITY
                         | StatusCode::TOO_MANY_REQUESTS
-                ) && let Some((storage, mailbox, draft)) = reservation
+                ) && let Some(guard) = reservation
                 {
-                    storage
-                        .finish_mail_send(owner, mailbox, draft)
-                        .map_err(|_| MailError::UnknownWrite)?;
+                    // Явный отказ завершает именно этот POST, даже если вход уже сменился.
+                    guard.finish(owner)?;
                 }
                 match status {
                     StatusCode::NO_CONTENT if expected == StatusCode::NO_CONTENT => Ok(None),

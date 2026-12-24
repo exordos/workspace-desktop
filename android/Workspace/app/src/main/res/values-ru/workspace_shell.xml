@@ -1,0 +1,25 @@
+<resources>
+    <string name="workspace_section_services">Сервисы</string>
+    <string name="workspace_section_chat">Мессенджер</string>
+    <string name="workspace_section_calendar">Календарь</string>
+    <string name="workspace_section_mail">Почта</string>
+    <string name="workspace_section_profile">Мой профиль</string>
+    <string name="workspace_section_stale">Этот вход больше недоступен</string>
+    <string name="workspace_section_denied">У аккаунта нет доступа</string>
+    <string name="workspace_section_unavailable">Раздел сейчас недоступен</string>
+    <string name="workspace_section_invalid">Не удалось прочитать запрос</string>
+    <string name="workspace_section_not_found">Этот элемент больше недоступен</string>
+    <string name="workspace_section_retry">Повторить</string>
+    <string name="workspace_section_back">Назад</string>
+    <string name="workspace_write_invalid">Проверьте поля и повторите</string>
+    <string name="workspace_write_conflict">Запись изменилась. Откройте её заново</string>
+    <string name="workspace_write_unknown">Не удалось подтвердить результат. Проверьте его перед повтором</string>
+    <string name="workspace_leave_title">Несохранённые изменения</string>
+    <string name="workspace_leave_description">Последние изменения пока остались в редакторе.</string>
+    <string name="workspace_leave_unknown_title">Результат не подтверждён</string>
+    <string name="workspace_leave_unknown_description">Сервис мог применить изменение. Проверьте результат перед новой попыткой.</string>
+    <string name="workspace_leave_save">Сохранить черновик и закрыть</string>
+    <string name="workspace_leave_discard">Выйти без сохранения</string>
+    <string name="workspace_leave_close">Закрыть редактор</string>
+    <string name="workspace_leave_continue">Продолжить редактирование</string>
+</resources>

@@ -1,0 +1,31 @@
+<resources>
+    <string name="calendar_mode_day">Day</string>
+    <string name="calendar_mode_week">Week</string>
+    <string name="calendar_mode_month">Month</string>
+    <string name="calendar_previous">Previous date</string>
+    <string name="calendar_next">Next date</string>
+    <string name="calendar_create_event">Create event</string>
+    <string name="calendar_edit_event">Edit event</string>
+    <string name="calendar_delete_event">Delete event</string>
+    <string name="calendar_organizer">Organizer</string>
+    <string name="calendar_participants">Participants</string>
+    <string name="calendar_repetition">Repeats</string>
+    <string name="calendar_location">Location</string>
+    <string name="calendar_description">Description</string>
+    <string name="calendar_failed">Couldn’t load the calendar</string>
+    <string name="calendar_retry">Try again</string>
+    <string name="calendar_empty">No events</string>
+    <string name="calendar_back">Back</string>
+    <string name="calendar_editor_title">Event title</string>
+    <string name="calendar_editor_calendar">Choose a calendar</string>
+    <string name="calendar_editor_starts">Starts</string>
+    <string name="calendar_editor_ends">Ends</string>
+    <string name="calendar_editor_save">Save</string>
+    <string name="calendar_editor_saving">Saving…</string>
+    <string name="calendar_editor_time_zone">Time zone: %s</string>
+    <string name="calendar_editor_invalid_time">Select a valid start and a later end in this time zone.</string>
+    <plurals name="calendar_event_count">
+        <item quantity="one">%d event</item>
+        <item quantity="other">%d events</item>
+    </plurals>
+</resources>

@@ -3,7 +3,10 @@
 
 mod wire;
 
-use std::num::NonZeroU32;
+use std::{
+    collections::{HashMap, HashSet},
+    num::NonZeroU32,
+};
 
 use reqwest::{Method, StatusCode};
 use uuid::Uuid;
@@ -35,7 +38,110 @@ pub struct DraftPage {
     pub next: Option<DraftPageMarker>, // None, когда продолжения больше нет.
 }
 
+/// Доступный для чтения ящик, где сервер показал физическую папку черновиков.
+pub struct DraftMailbox {
+    pub mailbox_id: Uuid,        // Внешний ящик, по которому можно читать черновики.
+    pub drafts_folder_id: Uuid,  // Первая подтверждённая папка черновиков этого ящика.
+    pub title: String,           // Название папки, пригодное как запасная подпись.
+    pub address: Option<String>, // Подпись из настроек, если доступна.
+    pub can_send: bool,          // Ящик сейчас готов к отправке. Команда проверит это повторно.
+}
+
+/// Устойчивый адрес черновика, отправку которого ещё нужно сверить.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PendingMailSend {
+    pub mailbox_id: Uuid, // Ящик, которым была начата отправка.
+    pub draft_id: Uuid,   // UUID общего черновика и будущего исходящего письма.
+}
+
+/// Резерв конкретной попытки. Поздний результат может снять только эту запись.
+#[derive(Clone, Copy)]
+pub(super) struct MailSendGuard<'a> {
+    storage: &'a crate::storage::Storage, // База исходного профиля.
+    mailbox: Uuid,                        // Ящик черновика.
+    draft: Uuid,                          // UUID общего черновика и будущего исходящего письма.
+    attempt: &'a str, // UUID запроса или пустая строка из прежней версии SQLite.
+}
+
+impl MailSendGuard<'_> {
+    /// Записывает намерение отправить письмо, если в базе ещё нет другого резерва.
+    pub(super) fn reserve(self, owner: &OwnerContext) -> Result<(), MailError> {
+        if self
+            .storage
+            .reserve_mail_send_attempt(owner, self.mailbox, self.draft, self.attempt)
+            .map_err(|_| MailError::UnknownWrite)?
+        {
+            Ok(())
+        } else {
+            Err(MailError::UnknownWrite)
+        }
+    }
+
+    /// Снимает точную попытку, даже если позже у письма появился новый резерв.
+    pub(super) fn finish(self, owner: &OwnerContext) -> Result<(), MailError> {
+        self.storage
+            .finish_mail_send_attempt(owner, self.mailbox, self.draft, self.attempt)
+            .map_err(|_| MailError::UnknownWrite)
+    }
+}
+
 impl MailClient {
+    /// Находит ящики по доступным папкам черновиков, даже если настройки ящика недоступны.
+    pub async fn list_draft_mailboxes(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+    ) -> Result<Vec<DraftMailbox>, MailError> {
+        let folders = self.list_folders(owner, generation).await?;
+        let mut seen = HashSet::new();
+        let folders: Vec<_> = folders
+            .into_iter()
+            .filter_map(|folder| {
+                let id = folder.mailbox_id?;
+                (folder.kind == FolderKind::Drafts && seen.insert(id)).then_some((id, folder))
+            })
+            .collect();
+        if folders.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mailboxes: HashMap<_, _> = match self.list_mailboxes(owner, generation).await {
+            Ok(mailboxes) => mailboxes
+                .into_iter()
+                .map(|mailbox| (mailbox.id, mailbox))
+                .collect(),
+            Err(error @ MailError::Auth(_)) => return Err(error),
+            Err(_) => HashMap::new(),
+        };
+        Ok(folders
+            .into_iter()
+            .map(|(mailbox_id, folder)| {
+                let mailbox = mailboxes.get(&mailbox_id);
+                DraftMailbox {
+                    mailbox_id,
+                    drafts_folder_id: folder.id,
+                    title: folder.name,
+                    address: mailbox.and_then(|mailbox| mailbox.address.clone()),
+                    can_send: mailbox.is_some_and(Mailbox::can_send),
+                }
+            })
+            .collect())
+    }
+
+    /// Проверяет, готов ли ящик прочитанного черновика к отправке в текущем входе.
+    pub async fn can_send_from_draft(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        mailbox: Uuid,
+    ) -> Result<bool, MailError> {
+        validate_id(mailbox)?;
+        match self.mailbox_for_send(owner, generation, mailbox).await {
+            Ok(mailbox) => Ok(mailbox.can_send()),
+            Err(error @ MailError::Auth(_)) => Err(error),
+            Err(_) => Ok(false),
+        }
+    }
+
     /// Читает одну страницу серверных черновиков папки или ящика.
     pub async fn list_drafts(
         &self,
@@ -365,6 +471,91 @@ impl MailClient {
         .await
     }
 
+    /// Возвращает незавершённые отправки только для действующего владельца и поколения.
+    pub fn list_pending_sends(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        storage: &crate::storage::Storage,
+    ) -> Result<Vec<PendingMailSend>, MailError> {
+        let reservations = self
+            .auth
+            .with_active_generation(owner, generation, || {
+                storage.list_mail_send_reservations(owner)
+            })?
+            .map_err(|_| MailError::Temporary)?;
+        Ok(reservations
+            .into_iter()
+            .map(|(mailbox_id, draft_id)| PendingMailSend {
+                mailbox_id,
+                draft_id,
+            })
+            .collect())
+    }
+
+    /// Сверяет исходящее по прежнему UUID без отправки и снимает только подтверждённый резерв.
+    pub async fn check_guarded_send(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        storage: &crate::storage::Storage,
+        mailbox: Uuid,
+        id: Uuid,
+    ) -> Result<DeliveryStatus, MailError> {
+        validate_id(id)?;
+        validate_id(mailbox)?;
+        let _guard = self.pending_writes.message(owner, generation, id)?;
+        Ok(self
+            .reconcile_guarded_send(owner, generation, storage, mailbox, id)
+            .await?
+            .summary
+            .delivery_status)
+    }
+
+    /// Читает подтверждение под уже занятым слотом команды этого черновика.
+    async fn reconcile_guarded_send(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        storage: &crate::storage::Storage,
+        mailbox: Uuid,
+        id: Uuid,
+    ) -> Result<MessageDetails, MailError> {
+        let attempt = storage
+            .mail_send_attempt(owner, mailbox, id)
+            .map_err(|_| MailError::UnknownWrite)?;
+        match self.sent_draft(owner, generation, id, Some(mailbox)).await {
+            Ok(message) => {
+                if let Some(attempt) = attempt.as_deref() {
+                    self.release_confirmed_guard(
+                        owner,
+                        generation,
+                        MailSendGuard {
+                            storage,
+                            mailbox,
+                            draft: id,
+                            attempt,
+                        },
+                    )?;
+                }
+                Ok(message)
+            }
+            Err(error @ MailError::Auth(_)) => Err(error),
+            Err(_) => Err(MailError::UnknownWrite),
+        }
+    }
+
+    /// Убирает резерв под блокировкой поколения, которое получило подтверждение.
+    fn release_confirmed_guard(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        guard: MailSendGuard<'_>,
+    ) -> Result<(), MailError> {
+        self.auth
+            .with_active_generation(owner, generation, || guard.finish(owner))?
+    }
+
     /// Выполняет общую проверку отправки и при необходимости сохраняет резерв.
     async fn send_draft_with_guard(
         &self,
@@ -377,9 +568,23 @@ impl MailClient {
         validate_id(id)?;
         let expected_fields = expected_fields.normalized(id)?;
         let _guard = self.pending_writes.message(owner, generation, id)?;
+        if let Some((storage, mailbox)) = guard
+            && storage
+                .mail_send_pending(owner, mailbox, id)
+                .map_err(|_| MailError::UnknownWrite)?
+        {
+            // Сохранённый резерв переживает закрытие формы. Теперь разрешена только сверка по UUID.
+            return self
+                .reconcile_guarded_send(owner, generation, storage, mailbox, id)
+                .await;
+        }
         let draft = match self.get_draft(owner, generation, id).await {
             Ok(draft) => draft,
-            Err(MailError::NotFound) => return self.sent_draft(owner, generation, id, None).await,
+            Err(MailError::NotFound) => {
+                return self
+                    .sent_draft(owner, generation, id, guard.map(|(_, mailbox)| mailbox))
+                    .await;
+            }
             Err(error) => return Err(error),
         };
         // Send принимает только UUID. Сверяем последнюю редакцию до вызова команды.
@@ -394,17 +599,22 @@ impl MailClient {
         if !mailbox.can_send() || mailbox.address.as_deref() != Some(draft.from_address.as_str()) {
             return Err(MailError::Validation);
         }
-        if let Some((storage, expected_mailbox)) = guard {
-            if expected_mailbox != mailbox_id {
-                return Err(MailError::Validation);
-            }
-            if !storage
-                .reserve_mail_send(owner, mailbox_id, id)
-                .map_err(|_| MailError::UnknownWrite)?
-            {
-                return Err(MailError::UnknownWrite);
+        if let Some(reply) = expected_fields.reply_to_id {
+            let source = self.get_message(owner, generation, reply).await?;
+            if source.summary.mailbox_id != Some(mailbox_id) {
+                return Err(MailError::Forbidden);
             }
         }
+        if guard.is_some_and(|(_, expected_mailbox)| expected_mailbox != mailbox_id) {
+            return Err(MailError::Validation);
+        }
+        let attempt = Uuid::new_v4().to_string();
+        let reservation = guard.map(|(storage, _)| MailSendGuard {
+            storage,
+            mailbox: mailbox_id,
+            draft: id,
+            attempt: &attempt,
+        });
         let response = self
             .write_response_with_reservation::<MessageDetailsRow, ()>(
                 owner,
@@ -413,7 +623,7 @@ impl MailClient {
                 &format!("{DRAFTS_PATH}{id}/actions/send/invoke"),
                 StatusCode::OK,
                 None,
-                guard.map(|(storage, _)| (storage, mailbox_id, id)),
+                reservation,
             )
             .await;
         let uncertainty = match response {
@@ -425,10 +635,8 @@ impl MailClient {
                 if let Ok(Ok(message)) = decoded
                     && confirms_send(&message, Some(mailbox_id))
                 {
-                    if let Some((storage, _)) = guard {
-                        storage
-                            .finish_mail_send(owner, mailbox_id, id)
-                            .map_err(|_| MailError::UnknownWrite)?;
+                    if let Some(reservation) = reservation {
+                        self.release_confirmed_guard(owner, generation, reservation)?;
                     }
                     return Ok(message);
                 }
@@ -448,10 +656,8 @@ impl MailClient {
             .await
         {
             Ok(message) => {
-                if let Some((storage, _)) = guard {
-                    storage
-                        .finish_mail_send(owner, mailbox_id, id)
-                        .map_err(|_| MailError::UnknownWrite)?;
+                if let Some(reservation) = reservation {
+                    self.release_confirmed_guard(owner, generation, reservation)?;
                 }
                 Ok(message)
             }

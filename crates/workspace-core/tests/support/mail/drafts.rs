@@ -1,6 +1,7 @@
 //! Проверяет судьбу серверного черновика и один запрос отправки по локальному HTTPS.
 
 use super::*;
+use workspace_core::auth::IamError;
 use workspace_core::mail::{DraftBody, DraftFields, ReplyMode, reply_fields};
 
 const DRAFT: Uuid = Uuid::from_u128(80);
@@ -75,6 +76,15 @@ fn outgoing(status: &str) -> Value {
     row["draft"] = json!(false);
     row["delivery_status"] = json!(status);
     row
+}
+
+/// Подтверждает принадлежность исходного письма тому же ящику, что черновик ответа.
+fn reply_source_step() -> Step {
+    Step::get(
+        A,
+        format!("mail/messages/{FIRST}"),
+        message(FIRST, Some(ACCOUNT), json!([])),
+    )
 }
 
 /// Проверяет серверную пагинацию, сохранение, сверку и безопасное удаление.
@@ -183,11 +193,15 @@ async fn stores_paginates_and_deletes_server_drafts_by_fixed_uuid() {
     let mut stale = changed.clone();
     stale.body.html = Some("<p>Другая редакция</p>".into());
     assert_eq!(
-        client.delete_draft_guarded(&owner, generation, DRAFT, ACCOUNT, &stale).await,
+        client
+            .delete_draft_guarded(&owner, generation, DRAFT, ACCOUNT, &stale)
+            .await,
         Err(MailError::Conflict)
     );
     assert_eq!(
-        client.delete_draft_guarded(&owner, generation, DRAFT, OTHER_DRAFT, &changed).await,
+        client
+            .delete_draft_guarded(&owner, generation, DRAFT, OTHER_DRAFT, &changed)
+            .await,
         Err(MailError::Conflict)
     );
     client
@@ -214,6 +228,7 @@ async fn reconciles_send_without_another_post_and_exposes_delivery_status() {
         Step::get(A, &account, mailbox("syncing")),
         Step::get(A, &draft, saved.clone()),
         Step::get(A, &account, mailbox("active")),
+        reply_source_step(),
         Step::post(A, &send, None, Value::Null).status(503),
         Step::get(A, &mail, Value::Null).status(404),
         Step::get(A, &draft, saved),
@@ -331,6 +346,7 @@ async fn discards_queued_confirmation_after_relogin() {
     let server = Server::start(vec![
         Step::get(A, &draft, stored(DRAFT, &fields())),
         Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        reply_source_step(),
         post,
         Step::get(A, &draft, Value::Null).status(404),
         Step::get(A, format!("mail/messages/{DRAFT}"), outgoing("sent")),
@@ -433,6 +449,7 @@ async fn guarded_send_releases_only_on_explicit_rejection() {
         let mut steps = vec![
             Step::get(A, &draft, stored(DRAFT, &fields())),
             Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+            reply_source_step(),
             Step::post(A, format!("{draft}/actions/send/invoke"), None, Value::Null).status(status),
         ];
         if matches!(status, 404 | 409 | 503) {
@@ -446,10 +463,18 @@ async fn guarded_send_releases_only_on_explicit_rejection() {
                 format!("external_accounts/{ACCOUNT}"),
                 mailbox("active"),
             ));
+            steps.push(reply_source_step());
             steps.push(Step::post(
                 A,
                 format!("{draft}/actions/send/invoke"),
                 None,
+                outgoing("queued"),
+            ));
+        }
+        if status == 503 {
+            steps.push(Step::get(
+                A,
+                format!("mail/messages/{DRAFT}"),
                 outgoing("queued"),
             ));
         }
@@ -470,7 +495,7 @@ async fn guarded_send_releases_only_on_explicit_rejection() {
             storage.mail_send_pending(&owner, ACCOUNT, DRAFT).unwrap(),
             matches!(status, 404 | 409 | 503)
         );
-        if status == 429 {
+        if matches!(status, 429 | 503) {
             let sent = client
                 .send_draft_guarded(&owner, generation, DRAFT, &fields(), &storage, ACCOUNT)
                 .await
@@ -480,4 +505,283 @@ async fn guarded_send_releases_only_on_explicit_rejection() {
         }
         server.verify().await;
     }
+}
+
+/// Оставляет черновик доступным, когда IAM отказал после чтения полей и до первого POST.
+#[tokio::test]
+async fn expired_token_before_dispatch_does_not_reserve_draft() {
+    let fields = fields();
+    let draft = format!("mail/drafts/{DRAFT}");
+    let (arrived, checked) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let server = Server::start(vec![
+        Step::get(A, &draft, stored(DRAFT, &fields)),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        reply_source_step().pause(arrived, released),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| Err(IamError::ReauthenticationRequired));
+    let (owner, generation) = server.login(&fixture, A);
+    let client = server.client(&fixture);
+    let storage = workspace_core::storage::Storage::in_memory().unwrap();
+    let (result, ()) = tokio::join!(
+        timeout(
+            TIMEOUT,
+            client.send_draft_guarded(&owner, generation, DRAFT, &fields, &storage, ACCOUNT)
+        ),
+        async {
+            timeout(TIMEOUT, checked).await.unwrap().unwrap();
+            fixture.clock.advance(121);
+            resume.send(()).unwrap();
+        },
+    );
+    assert_eq!(
+        result.unwrap(),
+        Err(MailError::Auth(AuthError::ReauthenticationRequired))
+    );
+    assert!(!storage.mail_send_pending(&owner, ACCOUNT, DRAFT).unwrap());
+    server.verify().await;
+}
+
+/// Освобождает отвергнутый POST после смены входа и отдаёт черновик новому поколению.
+#[tokio::test]
+async fn explicit_rejection_clears_its_reservation_after_relogin() {
+    let draft = format!("mail/drafts/{DRAFT}");
+    let (arrived, posted) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let server = Server::start(vec![
+        Step::get(A, &draft, stored(DRAFT, &fields())),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        reply_source_step(),
+        Step::post(A, format!("{draft}/actions/send/invoke"), None, Value::Null)
+            .status(403)
+            .pause(arrived, released),
+        Step::get(A, &draft, stored(DRAFT, &fields())),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, A);
+    let client = server.client(&fixture);
+    let storage = workspace_core::storage::Storage::in_memory().unwrap();
+    let fields = fields();
+    let (result, (next_owner, next_generation)) = tokio::join!(
+        timeout(
+            TIMEOUT,
+            client.send_draft_guarded(&owner, generation, DRAFT, &fields, &storage, ACCOUNT)
+        ),
+        async {
+            timeout(TIMEOUT, posted).await.unwrap().unwrap();
+            assert!(storage.mail_send_pending(&owner, ACCOUNT, DRAFT).unwrap());
+            fixture.auth.logout_generation(&owner, generation).unwrap();
+            let next = server.login(&fixture, A);
+            resume.send(()).unwrap();
+            next
+        },
+    );
+    assert_eq!(
+        result.unwrap(),
+        Err(MailError::Auth(AuthError::SessionUnavailable))
+    );
+    assert!(
+        !storage
+            .mail_send_pending(&next_owner, ACCOUNT, DRAFT)
+            .unwrap()
+    );
+    assert_eq!(
+        client
+            .get_draft(&next_owner, next_generation, DRAFT)
+            .await
+            .unwrap()
+            .fields,
+        fields
+    );
+    server.verify().await;
+}
+
+/// Читает ящик и его черновик при отключённой отправке и при недоступных настройках.
+#[tokio::test]
+async fn lists_draft_mailboxes_without_send_capability() {
+    let server = Server::start(vec![
+        Step::get(A, "mail/folders/", json!([folder()])),
+        Step::get(A, "external_accounts/", json!([mailbox("syncing")])),
+        Step::get(
+            A,
+            format!("mail/drafts/?external_account_uuid={ACCOUNT}&page_limit=1"),
+            json!([stored(DRAFT, &fields())]),
+        ),
+        Step::get(
+            A,
+            format!("external_accounts/{ACCOUNT}"),
+            mailbox("syncing"),
+        ),
+        Step::get(A, "mail/folders/", json!([folder()])),
+        Step::get(A, "external_accounts/", Value::Null).status(403),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), Value::Null).status(403),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, A);
+    let client = server.client(&fixture);
+    let rows = client
+        .list_draft_mailboxes(&owner, generation)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].mailbox_id, ACCOUNT);
+    assert_eq!(rows[0].drafts_folder_id, DRAFTS);
+    assert_eq!(rows[0].address.as_deref(), Some(FROM));
+    assert!(!rows[0].can_send);
+    let drafts = client
+        .list_drafts(
+            &owner,
+            generation,
+            MessageScope::Mailbox(ACCOUNT),
+            NonZeroU32::new(1).unwrap(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(drafts.drafts[0].id, DRAFT);
+    assert!(
+        !client
+            .can_send_from_draft(&owner, generation, ACCOUNT)
+            .await
+            .unwrap()
+    );
+    let rows = client
+        .list_draft_mailboxes(&owner, generation)
+        .await
+        .unwrap();
+    assert_eq!(rows[0].mailbox_id, ACCOUNT);
+    assert_eq!(rows[0].title, "Черновики");
+    assert!(!rows[0].can_send);
+    assert!(rows[0].address.is_none());
+    assert!(
+        !client
+            .can_send_from_draft(&owner, generation, ACCOUNT)
+            .await
+            .unwrap()
+    );
+    server.verify().await;
+}
+
+/// Прерывает процесс после POST и подтверждает его исход через прежний UUID и новый вход.
+#[tokio::test]
+async fn restores_guarded_send_after_closing_client_and_reopening_storage() {
+    let draft = format!("mail/drafts/{DRAFT}");
+    let mail = format!("mail/messages/{DRAFT}");
+    let (arrived, posted) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let server = Server::start(vec![
+        Step::get(A, &draft, stored(DRAFT, &fields())),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        reply_source_step(),
+        Step::post(A, format!("{draft}/actions/send/invoke"), None, Value::Null)
+            .lost()
+            .pause(arrived, released),
+        Step::get(A, &mail, Value::Null).status(404),
+        Step::get(A, &mail, outgoing("failed")),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, A);
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mail.sqlite3");
+    let task = {
+        let client = server.client(&fixture);
+        let storage = workspace_core::storage::Storage::open(&path).unwrap();
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            client
+                .send_draft_guarded(&owner, generation, DRAFT, &fields(), &storage, ACCOUNT)
+                .await
+        })
+    };
+    timeout(TIMEOUT, posted).await.unwrap().unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    resume.send(()).unwrap();
+    fixture.auth.logout_generation(&owner, generation).unwrap();
+    let (owner, current) = server.login(&fixture, A);
+    let (other, other_generation) = server.login(&fixture, B);
+    let client = server.client(&fixture);
+    let storage = workspace_core::storage::Storage::open(&path).unwrap();
+    assert_eq!(
+        client.list_pending_sends(&owner, generation, &storage),
+        Err(MailError::Auth(AuthError::SessionUnavailable))
+    );
+    assert!(
+        client
+            .list_pending_sends(&other, other_generation, &storage)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        client
+            .list_pending_sends(&owner, current, &storage)
+            .unwrap(),
+        [workspace_core::mail::PendingMailSend {
+            mailbox_id: ACCOUNT,
+            draft_id: DRAFT
+        }]
+    );
+    assert_eq!(
+        client
+            .check_guarded_send(&owner, current, &storage, ACCOUNT, DRAFT)
+            .await,
+        Err(MailError::UnknownWrite)
+    );
+    assert!(storage.mail_send_pending(&owner, ACCOUNT, DRAFT).unwrap());
+    assert_eq!(
+        client
+            .check_guarded_send(&owner, current, &storage, ACCOUNT, DRAFT)
+            .await,
+        Ok(DeliveryStatus::Failed)
+    );
+    assert!(
+        client
+            .list_pending_sends(&owner, current, &storage)
+            .unwrap()
+            .is_empty()
+    );
+    server.verify().await;
+}
+
+/// Отклоняет подготовку и отправку ответа с другого ящика, сохраняя возможность переслать письмо.
+#[tokio::test]
+async fn replies_require_source_mailbox_but_forward_allows_another_sender() {
+    let source = message(FIRST, Some(DISABLED), json!([]));
+    let source_path = format!("mail/messages/{FIRST}");
+    let server = Server::start(vec![
+        Step::get(A, &source_path, source.clone()),
+        Step::get(A, "external_accounts/", json!([mailbox("active")])),
+        Step::get(A, format!("mail/drafts/{DRAFT}"), stored(DRAFT, &fields())),
+        Step::get(A, format!("external_accounts/{ACCOUNT}"), mailbox("active")),
+        Step::get(A, &source_path, source),
+    ])
+    .await;
+    let fixture = Fixture::new(|_, _| unreachable!());
+    let (owner, generation) = server.login(&fixture, A);
+    let client = server.client(&fixture);
+    let source = client.get_message(&owner, generation, FIRST).await.unwrap();
+    for mode in [ReplyMode::Reply, ReplyMode::ReplyAll] {
+        assert_eq!(
+            client
+                .prepare_reply(&owner, generation, &source, ACCOUNT, mode)
+                .await,
+            Err(MailError::Forbidden)
+        );
+    }
+    let forward = client
+        .prepare_reply(&owner, generation, &source, ACCOUNT, ReplyMode::Forward)
+        .await
+        .unwrap();
+    assert!(forward.reply_to_id.is_none());
+    assert_eq!(
+        client
+            .send_draft(&owner, generation, DRAFT, &fields())
+            .await,
+        Err(MailError::Forbidden)
+    );
+    server.verify().await;
 }

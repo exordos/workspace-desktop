@@ -683,7 +683,7 @@ impl MobileAuth {
                     .mail_send_pending(&session.owner, mailbox, id)
                     .map_err(|_| MobileMailError::Unavailable)?
                 {
-                    return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                    return crate::mail_compose::check_send(client, session, mailbox, id, &storage).await;
                 }
                 crate::mail_compose::send(client, session, mailbox, id, fields, &storage).await
             }
@@ -1749,14 +1749,14 @@ impl MobileAuth {
                     .mail_send_pending(&session.owner, mailbox, id)
                     .map_err(|_| MobileMailError::Unavailable)?
                 {
-                    return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                    return crate::mail_compose::check_send(client, session, mailbox, id, &storage).await;
                 }
                 let current = match crate::mail_compose::load_full(&client, &session, mailbox, id)
                     .await
                 {
                     Ok(current) => current,
                     Err(MobileMailError::NotFound) => {
-                        return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                        return crate::mail_compose::check_send(client, session, mailbox, id, &storage).await;
                     }
                     Err(error) => return Err(error),
                 };

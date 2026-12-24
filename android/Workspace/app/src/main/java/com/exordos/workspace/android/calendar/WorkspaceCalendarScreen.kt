@@ -1,0 +1,298 @@
+package com.exordos.workspace.android.calendar
+
+import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Button
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.exordos.workspace.android.R
+import com.exordos.workspace.android.shell.WorkspaceAccent
+import com.exordos.workspace.android.shell.WorkspaceBackground
+import com.exordos.workspace.android.shell.WorkspaceBody
+import com.exordos.workspace.android.shell.WorkspaceCaption
+import com.exordos.workspace.android.shell.WorkspaceDivider
+import com.exordos.workspace.android.shell.WorkspaceInput
+import com.exordos.workspace.android.shell.WorkspaceLabel
+import com.exordos.workspace.android.shell.WorkspaceSecondary
+import com.exordos.workspace.android.shell.WorkspaceSectionHeader
+import com.exordos.workspace.android.shell.WorkspaceSelected
+import com.exordos.workspace.android.shell.WorkspaceSurface
+import com.exordos.workspace.android.shell.WorkspaceText
+
+enum class CalendarDisplayMode(@param:StringRes val title: Int) {
+    Day(R.string.calendar_mode_day),
+    Week(R.string.calendar_mode_week),
+    Month(R.string.calendar_mode_month),
+}
+
+data class CalendarEventReference(val calendarId: String, val eventId: String)
+
+data class CalendarEventRow(
+    val reference: CalendarEventReference,
+    val title: String,
+    val timeLabel: String,
+    val color: Color? = null,
+)
+
+data class CalendarAgendaSlot(val id: String, val label: String, val events: List<CalendarEventRow>)
+
+sealed interface CalendarAgendaState {
+    data object Loading : CalendarAgendaState
+    data object Failed : CalendarAgendaState
+    data class Ready(val slots: List<CalendarAgendaSlot>) : CalendarAgendaState
+}
+
+/** Вид повестки. Выбор даты, часовой пояс и события приходят от владельца календаря. */
+@Composable
+fun WorkspaceCalendarAgenda(
+    dateLabel: String,
+    state: CalendarAgendaState,
+    onPrevious: () -> Unit,
+    onNext: () -> Unit,
+    onSelectDate: (() -> Unit)?,
+    onOpenEvent: (CalendarEventReference) -> Unit,
+    onCreate: (() -> Unit)?,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    mode: CalendarDisplayMode = CalendarDisplayMode.Day,
+    availableModes: Set<CalendarDisplayMode> = setOf(CalendarDisplayMode.Day),
+    onModeSelected: (CalendarDisplayMode) -> Unit = {},
+) {
+    Column(modifier.fillMaxSize().testTag("workspaceCalendar")) {
+        WorkspaceSectionHeader(
+            title = stringResource(R.string.workspace_section_calendar),
+            trailing = onCreate?.let { create ->
+                { CalendarIcon("+", stringResource(R.string.calendar_create_event), create, primary = true) }
+            },
+        )
+        CalendarModeBar(mode, availableModes, onModeSelected)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            CalendarIcon("‹", stringResource(R.string.calendar_previous), onPrevious, "calendarPrevious")
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                if (onSelectDate == null) {
+                    Text(dateLabel, Modifier.testTag("calendarDate"), color = WorkspaceText, style = WorkspaceLabel)
+                } else {
+                    TextButton(onClick = onSelectDate, modifier = Modifier.testTag("calendarDate")) {
+                        Text(dateLabel, color = WorkspaceText, style = WorkspaceLabel)
+                    }
+                }
+            }
+            CalendarIcon("›", stringResource(R.string.calendar_next), onNext, "calendarNext")
+        }
+        when (state) {
+            CalendarAgendaState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            CalendarAgendaState.Failed -> Column(
+                Modifier.fillMaxWidth().padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(stringResource(R.string.calendar_failed), color = WorkspaceText, style = WorkspaceBody)
+                TextButton(onClick = onRetry) { Text(stringResource(R.string.calendar_retry)) }
+            }
+            is CalendarAgendaState.Ready -> AgendaRows(state.slots, onOpenEvent)
+        }
+    }
+}
+
+data class CalendarEventDetails(
+    val title: String,
+    val dateTime: String,
+    val calendar: String?,
+    val location: String?,
+    val description: String?,
+    val organizer: String? = null,
+    val participants: List<String> = emptyList(),
+    val repetition: String? = null,
+)
+
+/** Карточка встречи передаёт редактирование владельцу календаря при наличии права. */
+@Composable
+fun WorkspaceCalendarEvent(
+    event: CalendarEventDetails,
+    onBack: () -> Unit,
+    onEdit: (() -> Unit)?,
+    modifier: Modifier = Modifier,
+    onDelete: (() -> Unit)? = null,
+) {
+    BackHandler(onBack = onBack)
+    Column(modifier.fillMaxSize().testTag("workspaceCalendarEvent")) {
+        WorkspaceSectionHeader(
+            title = stringResource(R.string.workspace_section_calendar),
+            leading = { CalendarIcon("‹", stringResource(R.string.calendar_back), onBack) },
+        )
+        LazyColumn(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(event.title, color = WorkspaceText, style = WorkspaceLabel.copy(fontSize = 20.sp))
+                    Text(event.dateTime, color = WorkspaceText, style = WorkspaceLabel.copy(fontSize = 20.sp))
+                    HorizontalDivider(color = WorkspaceDivider)
+                    event.organizer?.let { EventDetail(R.string.calendar_organizer, it) }
+                    if (event.participants.isNotEmpty()) {
+                        EventDetail(R.string.calendar_participants, event.participants.joinToString())
+                    }
+                    event.repetition?.let { EventDetail(R.string.calendar_repetition, it) }
+                    event.calendar?.let { EventDetail(R.string.workspace_section_calendar, it) }
+                    event.location?.let { EventDetail(R.string.calendar_location, it) }
+                    event.description?.let { EventDetail(R.string.calendar_description, it) }
+                }
+            }
+        }
+        if (onEdit != null || onDelete != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (onEdit != null) {
+                    Button(onClick = onEdit, modifier = Modifier.weight(1f).testTag("calendarEdit")) {
+                        Text(stringResource(R.string.calendar_edit_event))
+                    }
+                }
+                if (onDelete != null) {
+                    TextButton(onClick = onDelete, modifier = Modifier.weight(1f).testTag("calendarDelete")) {
+                        Text(stringResource(R.string.calendar_delete_event))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventDetail(@StringRes label: Int, content: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text(stringResource(label), color = WorkspaceSecondary, style = WorkspaceCaption)
+        Text(content, color = WorkspaceText, style = WorkspaceBody)
+    }
+}
+
+@Composable
+private fun CalendarModeBar(
+    mode: CalendarDisplayMode,
+    available: Set<CalendarDisplayMode>,
+    onSelect: (CalendarDisplayMode) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(8.dp))
+            .background(WorkspaceSurface).selectableGroup(),
+    ) {
+        for (option in CalendarDisplayMode.entries) {
+            val selected = option == mode
+            Box(
+                Modifier.weight(1f).heightIn(min = 48.dp)
+                    .background(if (selected) WorkspaceSelected else WorkspaceSurface)
+                    .selectable(selected, enabled = option in available, role = Role.Tab, onClick = { onSelect(option) })
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(stringResource(option.title), color = if (selected) WorkspaceText else WorkspaceSecondary, style = WorkspaceLabel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun AgendaRows(slots: List<CalendarAgendaSlot>, onOpenEvent: (CalendarEventReference) -> Unit) {
+    val count = slots.sumOf { it.events.size }
+    LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+        item {
+            Text(
+                if (count == 0) stringResource(R.string.calendar_empty)
+                else pluralStringResource(R.plurals.calendar_event_count, count, count),
+                modifier = Modifier.padding(vertical = 8.dp),
+                color = WorkspaceText,
+                style = WorkspaceBody,
+            )
+        }
+        items(slots, key = { it.id }) { slot ->
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(slot.label, Modifier.widthIn(min = 44.dp), color = WorkspaceSecondary, style = WorkspaceCaption)
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    HorizontalDivider(color = WorkspaceDivider)
+                    for (event in slot.events) {
+                        EventCard(event, onOpen = { onOpenEvent(event.reference) })
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EventCard(event: CalendarEventRow, onOpen: () -> Unit) {
+    val color = event.color ?: WorkspaceAccent
+    Column(
+        Modifier.fillMaxWidth().heightIn(min = 48.dp).clip(RoundedCornerShape(8.dp))
+            .background(color.copy(alpha = 0.21f))
+            .testTag("calendarEvent-${event.reference.eventId}")
+            .clickable(role = Role.Button, onClick = onOpen).padding(8.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Text(event.title, color = WorkspaceText, style = WorkspaceLabel)
+        Text(event.timeLabel, color = WorkspaceText, style = WorkspaceCaption)
+    }
+}
+
+@Composable
+private fun CalendarIcon(
+    glyph: String,
+    label: String,
+    onClick: () -> Unit,
+    tag: String = "",
+    primary: Boolean = false,
+) {
+    IconButton(onClick, modifier = Modifier.testTag(tag).semantics { contentDescription = label }) {
+        Box(
+            Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
+                .background(if (primary) WorkspaceAccent else WorkspaceInput),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                glyph,
+                modifier = Modifier.clearAndSetSemantics {},
+                color = if (primary) WorkspaceBackground else WorkspaceText,
+                style = WorkspaceLabel,
+            )
+        }
+    }
+}

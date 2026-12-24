@@ -6,7 +6,8 @@ use std::sync::{Arc, Weak};
 use uuid::Uuid;
 use workspace_core::{
     auth::{
-        Auth, AuthError, IamClient, IamError, IamProject, LoginAttemptId, SessionRecoveryControl,
+        Auth, AuthError, IamClient, IamError, IamProject, LoginAttemptId, LoginFormError,
+        SessionRecoveryControl,
     },
     context::OwnerContext,
     iam_http::WorkspaceIamHttp,
@@ -202,24 +203,19 @@ impl RuntimeClient {
                                 .begin_login(&server, &login, &password, otp.as_deref())
                         }
                     };
-                    let attempt = match result {
-                        Ok(attempt) => attempt,
-                        Err(AuthError::Iam(IamError::OtpRequired))
-                            if otp.as_ref().is_some_and(|code| !code.trim().is_empty()) =>
-                        {
-                            return Err(LoginError::InvalidOtp);
-                        }
-                        Err(error) => return Err(error.into()),
-                    };
+                    let attempt = services
+                        .auth
+                        .prepare_login_form(result, otp.as_deref())
+                        .map_err(|error| match error {
+                            LoginFormError::Auth(error) => error.into(),
+                            LoginFormError::InvalidOtp => LoginError::InvalidOtp,
+                            LoginFormError::NoProjects => LoginError::NoProjects,
+                        })?;
                     // Если окно прекратит ожидание, поздний ответ сбросит попытку при уничтожении.
-                    let view = LoginAttempt {
+                    Ok(LoginAttempt {
                         cancellation: CancelLogin::new(&services.auth, attempt.id),
                         projects: attempt.projects,
-                    };
-                    if view.projects.is_empty() {
-                        return Err(LoginError::NoProjects);
-                    }
-                    Ok(view)
+                    })
                 })
                 .await
                 .unwrap_or(Err(LoginError::Stopped))

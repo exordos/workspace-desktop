@@ -6,7 +6,7 @@ use std::fmt;
 #[cfg(test)]
 use workspace_core::auth::LoginAttemptId;
 use workspace_core::{
-    auth::{Auth, AuthError, IamError},
+    auth::{Auth, AuthError, IamError, LoginFormError},
     context::{AccountId, OwnerContext as CoreOwnerContext},
 };
 
@@ -117,19 +117,13 @@ pub(crate) fn begin_with_auth(
     password: &str,
     otp: Option<&str>,
 ) -> Result<LoginAttempt, LoginError> {
-    let attempt = match auth.begin_login(server, login, password, otp) {
-        Ok(attempt) => attempt,
-        Err(AuthError::Iam(IamError::OtpRequired))
-            if otp.is_some_and(|code| !code.trim().is_empty()) =>
-        {
-            return Err(LoginError::InvalidOtp);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    if attempt.projects.is_empty() {
-        auth.cancel_login(attempt.id);
-        return Err(LoginError::NoProjects);
-    }
+    let attempt = auth
+        .prepare_login_form(auth.begin_login(server, login, password, otp), otp)
+        .map_err(|error| match error {
+            LoginFormError::Auth(error) => error.into(),
+            LoginFormError::InvalidOtp => LoginError::InvalidOtp,
+            LoginFormError::NoProjects => LoginError::NoProjects,
+        })?;
     Ok(LoginAttempt {
         attempt_id: attempt.id.0,
         projects: attempt

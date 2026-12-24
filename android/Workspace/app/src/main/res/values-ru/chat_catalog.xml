@@ -1,0 +1,30 @@
+<resources>
+    <string name="chat_catalog_search">Найти чат</string>
+    <string name="chat_catalog_create">Начать чат</string>
+    <string name="chat_catalog_empty">Чатов пока нет</string>
+    <string name="chat_catalog_no_matches">Чаты не найдены</string>
+    <string name="chat_catalog_failed">Не удалось загрузить чаты</string>
+    <string name="chat_catalog_retry">Повторить</string>
+    <string name="chat_catalog_pinned">Закреплённый чат</string>
+    <string name="chat_catalog_mention">Непрочитанное упоминание</string>
+    <string name="chat_back">Назад</string>
+    <string name="chat_topics_search">Найти тему</string>
+    <string name="chat_topics_empty">Тем нет</string>
+    <string name="chat_topic_create">Новая тема</string>
+    <string name="chat_history_failed">Не удалось загрузить сообщения. Повторить</string>
+    <string name="chat_history_empty">Сообщений пока нет</string>
+    <string name="chat_history_earlier">Загрузить предыдущие сообщения</string>
+    <string name="chat_message_placeholder">Сообщение…</string>
+    <string name="chat_message_send">Отправить сообщение</string>
+    <string name="chat_message_sending">Отправляется</string>
+    <string name="chat_message_sent">Отправлено</string>
+    <string name="chat_message_not_sent">Не отправлено</string>
+    <string name="chat_message_uncertain">Ожидает подтверждения</string>
+    <string name="chat_message_unsupported">Это сообщение пока нельзя показать</string>
+    <plurals name="chat_catalog_unread">
+        <item quantity="one">%d непрочитанное сообщение</item>
+        <item quantity="few">%d непрочитанных сообщения</item>
+        <item quantity="many">%d непрочитанных сообщений</item>
+        <item quantity="other">%d непрочитанных сообщений</item>
+    </plurals>
+</resources>

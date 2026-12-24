@@ -1,0 +1,25 @@
+<resources>
+    <string name="workspace_section_services">Services</string>
+    <string name="workspace_section_chat">Messenger</string>
+    <string name="workspace_section_calendar">Calendar</string>
+    <string name="workspace_section_mail">Mail</string>
+    <string name="workspace_section_profile">My profile</string>
+    <string name="workspace_section_stale">This session is no longer available</string>
+    <string name="workspace_section_denied">Your account doesn’t have access</string>
+    <string name="workspace_section_unavailable">This section is unavailable right now</string>
+    <string name="workspace_section_invalid">The request couldn’t be read</string>
+    <string name="workspace_section_not_found">This item is no longer available</string>
+    <string name="workspace_section_retry">Try again</string>
+    <string name="workspace_section_back">Back</string>
+    <string name="workspace_write_invalid">Check the values and try again</string>
+    <string name="workspace_write_conflict">This item changed. Reload it to continue</string>
+    <string name="workspace_write_unknown">Couldn’t confirm the result. Check before repeating the action</string>
+    <string name="workspace_leave_title">Unsaved changes</string>
+    <string name="workspace_leave_description">Your latest changes are still in this editor.</string>
+    <string name="workspace_leave_unknown_title">Result hasn’t been confirmed</string>
+    <string name="workspace_leave_unknown_description">The service may have applied the change. Check the result before starting over.</string>
+    <string name="workspace_leave_save">Save draft and close</string>
+    <string name="workspace_leave_discard">Leave without saving</string>
+    <string name="workspace_leave_close">Close editor</string>
+    <string name="workspace_leave_continue">Keep editing</string>
+</resources>

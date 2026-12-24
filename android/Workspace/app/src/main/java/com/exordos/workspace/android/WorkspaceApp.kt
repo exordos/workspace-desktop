@@ -98,8 +98,12 @@ private val WorkspaceColors = darkColorScheme(
 
 /** Открывает форму выбора организации и делегирует проверку адреса общему ядру. */
 @Composable
-fun WorkspaceApp(checkOrganization: suspend (String) -> OrganizationCheck) {
-    var address by rememberSaveable { mutableStateOf("") }
+fun WorkspaceApp(
+    initialAddress: String = "",
+    onOrganizationConfirmed: ((OrganizationCheck.Confirmed) -> Unit)? = null,
+    checkOrganization: suspend (String) -> OrganizationCheck,
+) {
+    var address by rememberSaveable(initialAddress) { mutableStateOf(initialAddress) }
     var result by remember { mutableStateOf<OrganizationCheck?>(null) }
     var checking by remember { mutableStateOf(false) }
     var pendingCheck by remember { mutableStateOf<Job?>(null) }
@@ -134,6 +138,9 @@ fun WorkspaceApp(checkOrganization: suspend (String) -> OrganizationCheck) {
             ensureActive()
             result = response
             checking = false
+            if (response is OrganizationCheck.Confirmed) {
+                onOrganizationConfirmed?.invoke(response)
+            }
         }
     }
 

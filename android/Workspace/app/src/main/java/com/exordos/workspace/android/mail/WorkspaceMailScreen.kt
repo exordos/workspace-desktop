@@ -1,0 +1,382 @@
+package com.exordos.workspace.android.mail
+
+import androidx.activity.compose.BackHandler
+import androidx.annotation.StringRes
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.exordos.workspace.android.R
+import com.exordos.workspace.android.shell.WorkspaceAccent
+import com.exordos.workspace.android.shell.WorkspaceBackground
+import com.exordos.workspace.android.shell.WorkspaceBody
+import com.exordos.workspace.android.shell.WorkspaceCaption
+import com.exordos.workspace.android.shell.WorkspaceDivider
+import com.exordos.workspace.android.shell.WorkspaceLabel
+import com.exordos.workspace.android.shell.WorkspaceSearchField
+import com.exordos.workspace.android.shell.WorkspaceSecondary
+import com.exordos.workspace.android.shell.WorkspaceSectionHeader
+import com.exordos.workspace.android.shell.WorkspaceSelected
+import com.exordos.workspace.android.shell.WorkspaceSurface
+import com.exordos.workspace.android.shell.WorkspaceText
+
+data class MailFolder(val mailboxId: String?, val id: String, val title: String)
+
+enum class MailDeliveryBadge(@param:StringRes val label: Int) {
+    Draft(R.string.mail_delivery_draft),
+    Queued(R.string.mail_delivery_queued),
+    Sent(R.string.mail_delivery_sent),
+    Failed(R.string.mail_delivery_failed),
+    Unknown(R.string.mail_delivery_unknown),
+}
+
+data class MailMessageRow(
+    val id: String,
+    val sender: String,
+    val subject: String,
+    val preview: String?,
+    val time: String?,
+    val unread: Boolean,
+    val starred: Boolean = false,
+    val attachmentCount: Int = 0,
+    val avatar: ImageBitmap? = null,
+    val delivery: MailDeliveryBadge? = null,
+)
+
+data class MailMessageGroup(val id: String, val title: String, val messages: List<MailMessageRow>)
+
+sealed interface MailInboxState {
+    data object Loading : MailInboxState
+    data object Failed : MailInboxState
+    data class Ready(val groups: List<MailMessageGroup>) : MailInboxState
+}
+
+/** Команды передаются владельцу активного ящика, включая поиск по загруженным строкам. */
+@Composable
+fun WorkspaceMailInbox(
+    state: MailInboxState,
+    query: String,
+    unreadOnly: Boolean,
+    selectedMessageIds: Set<String>,
+    onQueryChanged: ((String) -> Unit)?,
+    onUnreadOnlyChanged: (Boolean) -> Unit,
+    onOpenFolders: () -> Unit,
+    onCompose: (() -> Unit)?,
+    onOpenMessage: (String) -> Unit,
+    onToggleSelected: ((String) -> Unit)?,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    nextPageLoading: Boolean = false,
+    nextPageFailed: Boolean = false,
+    onNextPage: (() -> Unit)? = null,
+) {
+    Column(modifier.fillMaxSize().testTag("workspaceMail")) {
+        WorkspaceSectionHeader(
+            title = stringResource(R.string.workspace_section_mail),
+            leading = { MailAction("☰", stringResource(R.string.mail_open_folders), onOpenFolders) },
+            trailing = onCompose?.let { compose ->
+                { MailAction("+", stringResource(R.string.mail_compose), compose, primary = true) }
+            },
+        )
+        MailInboxFilter(unreadOnly, onUnreadOnlyChanged)
+        if (onQueryChanged != null) {
+            WorkspaceSearchField(
+                query,
+                onQueryChanged,
+                stringResource(R.string.mail_search),
+                modifier = Modifier.padding(horizontal = 12.dp).testTag("mailSearch"),
+            )
+        }
+        when (state) {
+            MailInboxState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
+            }
+            MailInboxState.Failed -> Column(
+                Modifier.fillMaxWidth().padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Text(stringResource(R.string.mail_failed), style = WorkspaceBody)
+                TextButton(onClick = onRetry) { Text(stringResource(R.string.mail_retry)) }
+            }
+            is MailInboxState.Ready -> {
+                LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+                    if (state.groups.all { it.messages.isEmpty() }) {
+                        item {
+                            Box(Modifier.fillMaxWidth().padding(vertical = 32.dp), contentAlignment = Alignment.Center) {
+                                Text(stringResource(R.string.mail_empty), color = WorkspaceSecondary, style = WorkspaceBody)
+                            }
+                        }
+                    }
+                    for (group in state.groups.filter { it.messages.isNotEmpty() }) {
+                        item(key = "group:${group.id}") {
+                            Text(
+                                group.title,
+                                modifier = Modifier.padding(vertical = 8.dp),
+                                color = WorkspaceSecondary,
+                                style = WorkspaceCaption,
+                            )
+                        }
+                        items(group.messages, key = { "message:${it.id}" }) { message ->
+                            val canOpen = selectedMessageIds.isEmpty()
+                            MailRow(
+                                message = message,
+                                selected = message.id in selectedMessageIds,
+                                onClick = { if (canOpen) onOpenMessage(message.id) else onToggleSelected?.invoke(message.id) },
+                                onLongClick = onToggleSelected?.let { select -> { select(message.id) } },
+                            )
+                        }
+                    }
+                    if (onNextPage != null) {
+                        item {
+                            val label = when {
+                                nextPageLoading -> R.string.mail_page_loading
+                                nextPageFailed -> R.string.mail_retry
+                                else -> R.string.mail_load_more
+                            }
+                            TextButton(
+                                onClick = onNextPage,
+                                enabled = !nextPageLoading,
+                                modifier = Modifier.fillMaxWidth().testTag("mailMore"),
+                            ) {
+                                Text(stringResource(label))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** Список папок текущих ящиков. Выбор возвращает устойчивый идентификатор папки и ящика. */
+@Composable
+fun WorkspaceMailFolders(
+    folders: List<MailFolder>,
+    onFolder: (MailFolder) -> Unit,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onDrafts: (() -> Unit)? = null,
+    onPending: (() -> Unit)? = null,
+) {
+    BackHandler(onBack = onBack)
+    Column(modifier.fillMaxSize().testTag("workspaceMailFolders")) {
+        WorkspaceSectionHeader(
+            stringResource(R.string.mail_open_folders),
+            leading = { MailAction("‹", stringResource(R.string.mail_back), onBack) },
+        )
+        LazyColumn {
+            if (onDrafts != null) {
+                item {
+                    TextButton(onClick = onDrafts, modifier = Modifier.fillMaxWidth().testTag("mailDrafts")) {
+                        Text(stringResource(R.string.mail_saved_drafts), style = WorkspaceLabel)
+                    }
+                }
+            }
+            if (onPending != null) {
+                item {
+                    TextButton(onClick = onPending, modifier = Modifier.fillMaxWidth().testTag("mailPendingSends")) {
+                        Text(stringResource(R.string.mail_pending_sends), style = WorkspaceLabel)
+                    }
+                }
+            }
+            items(folders, key = { it.mailboxId to it.id }) { folder ->
+                TextButton(
+                    onClick = { onFolder(folder) },
+                    modifier = Modifier.fillMaxWidth().testTag("mailFolder-${folder.id}"),
+                ) { Text(folder.title, color = WorkspaceText, style = WorkspaceBody) }
+            }
+        }
+    }
+}
+
+data class MailMessageContent(
+    val subject: String,
+    val sender: String,
+    val sentAt: String?,
+    val plainText: String,
+    val senderAddress: String? = null,
+    val recipient: String? = null,
+    val avatar: ImageBitmap? = null,
+    val delivery: MailDeliveryBadge? = null,
+    val attachmentCount: ULong = 0uL,
+)
+
+/** Читает безопасное текстовое представление письма, полученное от владельца Mail. */
+@Composable
+fun WorkspaceMailMessage(
+    content: MailMessageContent,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onReply: (() -> Unit)? = null,
+    onReplyAll: (() -> Unit)? = null,
+    onForward: (() -> Unit)? = null,
+    @StringRes headerTitle: Int = R.string.mail_message,
+) {
+    BackHandler(onBack = onBack)
+    Column(modifier.fillMaxSize().testTag("workspaceMailMessage")) {
+        WorkspaceSectionHeader(
+            stringResource(headerTitle),
+            leading = { MailAction("‹", stringResource(R.string.mail_back), onBack) },
+        )
+        LazyColumn(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            item {
+                Text(
+                    content.subject,
+                    Modifier.padding(bottom = 20.dp),
+                    color = WorkspaceText,
+                    style = WorkspaceLabel.copy(fontSize = 16.sp),
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    content.avatar?.let {
+                        Image(it, contentDescription = null, modifier = Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+                    }
+                    Column(Modifier.weight(1f)) {
+                        Text(content.sender, color = WorkspaceText, style = WorkspaceLabel)
+                        content.senderAddress?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
+                        content.recipient?.let {
+                            Text(stringResource(R.string.mail_to, it), color = WorkspaceSecondary, style = WorkspaceCaption)
+                        }
+                    }
+                    content.sentAt?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
+                }
+                HorizontalDivider(Modifier.padding(vertical = 12.dp), color = WorkspaceDivider)
+                content.delivery?.let { Text(stringResource(it.label), color = WorkspaceSecondary, style = WorkspaceCaption) }
+                Text(content.plainText, color = WorkspaceText, style = WorkspaceBody)
+                if (content.attachmentCount > 0uL) {
+                    Text(
+                        stringResource(R.string.mail_draft_attachment_summary, content.attachmentCount.toString()),
+                        color = WorkspaceSecondary,
+                        style = WorkspaceCaption,
+                    )
+                }
+                Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.End) {
+                    onReply?.let { MailAction("↶", stringResource(R.string.mail_reply), it) }
+                    onReplyAll?.let { MailAction("⇇", stringResource(R.string.mail_reply_all), it) }
+                    onForward?.let { MailAction("↷", stringResource(R.string.mail_forward), it) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MailInboxFilter(unreadOnly: Boolean, onSelect: (Boolean) -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(8.dp))
+            .background(WorkspaceSurface).selectableGroup(),
+    ) {
+        for (unread in listOf(false, true)) {
+            val selected = unreadOnly == unread
+            Box(
+                Modifier.weight(1f).heightIn(min = 48.dp)
+                    .background(if (selected) WorkspaceSelected else WorkspaceSurface)
+                    .testTag(if (unread) "mailUnread" else "mailAll")
+                    .selectable(selected, role = Role.Tab, onClick = { onSelect(unread) })
+                    .padding(horizontal = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    stringResource(if (unread) R.string.mail_unread else R.string.mail_all),
+                    color = if (selected) WorkspaceText else WorkspaceSecondary,
+                    style = WorkspaceLabel,
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun MailRow(message: MailMessageRow, selected: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)?) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(8.dp)).testTag("mailRow-${message.id}")
+            .background(if (selected) WorkspaceSurface else WorkspaceBackground)
+            .combinedClickable(role = Role.Button, onClick = onClick, onLongClick = onLongClick)
+            .padding(vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                Modifier.size(6.dp).clip(CircleShape)
+                    .background(if (message.unread) WorkspaceAccent else WorkspaceBackground),
+            )
+            message.avatar?.let {
+                Image(it, contentDescription = null, modifier = Modifier.size(32.dp).clip(CircleShape), contentScale = ContentScale.Crop)
+            }
+            Text(message.sender, Modifier.weight(1f), color = WorkspaceText, style = if (message.unread) WorkspaceLabel else WorkspaceBody)
+            if (message.starred) {
+                val label = stringResource(R.string.mail_starred)
+                Text("☆", Modifier.semantics { contentDescription = label }, color = WorkspaceSecondary, style = WorkspaceBody)
+            }
+            if (message.attachmentCount > 0) Text(message.attachmentCount.toString(), color = WorkspaceSecondary, style = WorkspaceCaption)
+        }
+        Column(Modifier.padding(start = 14.dp)) {
+            Text(message.subject, color = WorkspaceText, style = WorkspaceBody, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            message.delivery?.let { Text(stringResource(it.label), color = WorkspaceSecondary, style = WorkspaceCaption) }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    message.preview.orEmpty(),
+                    Modifier.weight(1f),
+                    color = WorkspaceSecondary,
+                    style = WorkspaceCaption,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                message.time?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
+            }
+        }
+    }
+    HorizontalDivider(Modifier.padding(start = 14.dp), color = WorkspaceDivider)
+}
+
+@Composable
+private fun MailAction(glyph: String, label: String, onClick: () -> Unit, primary: Boolean = false) {
+    IconButton(onClick, modifier = Modifier.semantics { contentDescription = label }) {
+        Box(
+            Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
+                .background(if (primary) WorkspaceAccent else WorkspaceBackground),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                glyph,
+                modifier = Modifier.clearAndSetSemantics {},
+                color = if (primary) WorkspaceBackground else WorkspaceSecondary,
+                style = WorkspaceLabel.copy(fontSize = 20.sp),
+            )
+        }
+    }
+}

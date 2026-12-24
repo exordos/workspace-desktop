@@ -3,6 +3,7 @@
 
 mod account_store;
 mod contracts;
+mod form;
 mod refresh;
 
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ use crate::context::{AccountId, OwnerContext, SessionGeneration};
 
 pub use account_store::JsonAccountStore;
 pub use contracts::*;
+pub use form::LoginFormError;
 use refresh::{RefreshFlight, TimedToken};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);

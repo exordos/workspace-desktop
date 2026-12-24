@@ -15,9 +15,11 @@ use crate::{
     workspace_direct::{WorkspaceRoute, https_origin},
 };
 
+mod agenda;
 mod create;
 mod update;
 
+pub use agenda::CalendarDayEvent;
 pub use create::{CalendarCreateError, CalendarEventDraft};
 pub use update::CalendarEventUpdate;
 
