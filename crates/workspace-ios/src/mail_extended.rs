@@ -16,6 +16,7 @@ use workspace_core::mail::{
 pub struct MobileMailCatalog {
     pub mailboxes: Vec<MobileMailbox>,  // Подключения владельца.
     pub folders: Vec<MobileMailFolder>, // Физические папки.
+    pub initial_folder: Option<String>, // Предпочтительная входящая папка для открытия.
 }
 /// Подключение почты для списка.
 #[derive(uniffi::Record)]
@@ -154,6 +155,7 @@ pub struct MobileMailAttachment {
     pub name: String,         // Имя файла.
     pub size_bytes: u64,      // Размер в байтах.
     pub content_type: String, // MIME-тип.
+    pub available: bool,      // False, если метаданные файла недоступны.
 }
 impl From<MailAttachment> for MobileMailAttachment {
     /// Переводит проверенные метаданные.
@@ -163,6 +165,7 @@ impl From<MailAttachment> for MobileMailAttachment {
             name: a.name,
             size_bytes: a.size_bytes,
             content_type: a.content_type,
+            available: true,
         }
     }
 }
@@ -172,10 +175,22 @@ pub(super) async fn attachment(
     session: &MailSession,
     urn: String,
 ) -> Result<MobileMailAttachment, MobileMailError> {
-    Ok(client
+    match client
         .attachment_metadata(&session.owner, session.generation, &urn)
-        .await?
-        .into())
+        .await
+    {
+        Ok(attachment) => Ok(attachment.into()),
+        // Ошибка входа относится ко всему письму и не должна скрываться.
+        Err(error @ workspace_core::mail::MailError::Auth(_)) => Err(error.into()),
+        // Отдельный файл мог исчезнуть или стать недоступным после чтения письма.
+        Err(_) => Ok(MobileMailAttachment {
+            urn,
+            name: String::new(),
+            size_bytes: 0,
+            content_type: String::new(),
+            available: false,
+        }),
+    }
 }
 /// Проверяет принадлежность письма и выполняет команду через Core.
 pub(super) async fn change(

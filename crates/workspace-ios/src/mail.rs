@@ -185,7 +185,7 @@ impl InboxScope {
 }
 
 /// Выбирает входящую того же приоритета, что Desktop, среди папок Inbox.
-fn select_inbox<'a>(mailboxes: &[Mailbox], folders: &'a [Folder]) -> Option<&'a Folder> {
+pub(super) fn select_inbox<'a>(mailboxes: &[Mailbox], folders: &'a [Folder]) -> Option<&'a Folder> {
     let inbox = |mailbox| {
         folders
             .iter()

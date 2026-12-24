@@ -1365,17 +1365,18 @@ impl MobileAuth {
             move |client| async move {
                 let mailboxes = client
                     .list_mailboxes(&session.owner, session.generation)
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
+                    .await?;
                 let folders = client
                     .list_folders(&session.owner, session.generation)
-                    .await?
-                    .into_iter()
-                    .map(Into::into)
-                    .collect();
-                Ok(crate::MobileMailCatalog { mailboxes, folders })
+                    .await?;
+                let initial_folder = mail::select_inbox(&mailboxes, &folders)
+                    .or_else(|| folders.first())
+                    .map(|folder| folder.id.to_string());
+                Ok(crate::MobileMailCatalog {
+                    mailboxes: mailboxes.into_iter().map(Into::into).collect(),
+                    folders: folders.into_iter().map(Into::into).collect(),
+                    initial_folder,
+                })
             }
         })
         .await
