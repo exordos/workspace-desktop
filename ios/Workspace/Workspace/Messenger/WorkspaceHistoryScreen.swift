@@ -948,11 +948,13 @@ private struct WorkspaceHistoryTimeline: View {
             ScrollViewReader { scroll in
             ScrollView {
                 // Строки идут от старых к новым, а короткая история остаётся у нижнего края.
-                LazyVStack(spacing: WorkspaceMetrics.Chat.rowPadding) {
+                LazyVStack(spacing: 0) {
                     ForEach(Array(rows.enumerated()), id: \.element.id) { index, row in
                         let nextRow = rows.dropFirst(index + 1).first
                         let showsTail = nextRow.map { !Self.sharesMessageGroup(row, $0) } ?? true
                         let incoming = row.direction == .incoming
+                        let rowActions = actions(row)
+                        let showsReactions = rowActions.map { !$0.reactions.isEmpty } ?? false
                         HStack(alignment: .center, spacing: 0) {
                             if let selectedMessages {
                                 selectionControl(row, selected: selectedMessages.contains(row.id))
@@ -963,7 +965,7 @@ private struct WorkspaceHistoryTimeline: View {
                             authorName: row.authorID.flatMap(authorName),
                             showsTail: showsTail,
                             maxWidth: geometry.size.width * 0.8,
-                            actions: actions(row),
+                            actions: rowActions,
                             pollVoters: { question, option, marker in try await pollVoters(row.id, question, option, marker) },
                             votePoll: { question, option, selected in try await votePoll(row.id, question, option, selected) },
                             reactionNames: { emoji, publish in await reactionNames(row.id, emoji, publish) },
@@ -1018,6 +1020,8 @@ private struct WorkspaceHistoryTimeline: View {
                                     )
                                 }
                             }
+                            // У реакций нижний отступ уже входит в область нажатия.
+                            .padding(.bottom, nextRow != nil && !showsReactions ? WorkspaceMetrics.Chat.rowPadding : 0)
                             .accessibilitySortPriority(Double(rows.count - index))
                     }
                 }
@@ -1299,7 +1303,7 @@ private struct WorkspaceHistoryBubble: View {
     private var outgoing: Bool { row.direction == .outgoing }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: outgoing ? .trailing : .leading, spacing: 0) {
             if let actions, reply != nil || forward != nil || actions.allowsReactions || actions.editRequest != nil || actions.deleteRequest != nil || actions.canCopyLink {
                 interactiveBubble
                     .contentShape(.contextMenuPreview, WorkspaceHistoryBubbleContextShape(outgoing: outgoing, showsTail: showsTail))
@@ -1313,7 +1317,6 @@ private struct WorkspaceHistoryBubble: View {
             }
             if let actions, !actions.reactions.isEmpty {
                 WorkspaceMessageReactionChips(actions: actions, pending: pendingActions, perform: perform, loadNames: reactionNames)
-                    .padding(.top, 4)
             }
         }
         .frame(maxWidth: maxWidth, alignment: outgoing ? .trailing : .leading)
@@ -1428,8 +1431,8 @@ private struct WorkspaceHistoryBubble: View {
                     .allowsHitTesting(false)
             }
         }
-        .padding(.leading, showsTail && !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
-        .padding(.trailing, showsTail && outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.leading, !outgoing ? WorkspaceHistoryBubbleTail.width : 0)
+        .padding(.trailing, outgoing ? WorkspaceHistoryBubbleTail.width : 0)
         .overlay(alignment: .bottomLeading) {
             if !preview, !outgoing, showsTail {
                 WorkspaceCatalogAvatar(title: authorName ?? "", userID: row.authorID, initialsSize: 11)
@@ -1946,15 +1949,16 @@ private struct WorkspaceHistoryBubbleContextShape: Shape {
 
     /// Собирает путь фона и хвоста в единый контур для системного превью.
     func path(in rect: CGRect) -> Path {
-        guard showsTail else {
-            return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: rect)
-        }
+        // Полоса для хвоста остаётся и у сообщений без хвоста, чтобы края совпадали.
         let bodyRect = CGRect(
             x: outgoing ? 0 : WorkspaceHistoryBubbleTail.width,
             y: 0,
             width: rect.width - WorkspaceHistoryBubbleTail.width,
             height: rect.height
         )
+        guard showsTail else {
+            return RoundedRectangle(cornerRadius: WorkspaceMetrics.Chat.cornerRadius).path(in: bodyRect)
+        }
         var path = UnevenRoundedRectangle(
             topLeadingRadius: WorkspaceMetrics.Chat.cornerRadius,
             bottomLeadingRadius: outgoing ? WorkspaceMetrics.Chat.cornerRadius : 0,

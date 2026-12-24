@@ -8,6 +8,9 @@ struct WorkspaceMessageReactionChips: View {
     let loadNames: (String, @MainActor (String, String) -> Void) async -> Void
     @State private var names: [String: String] = [:]
     @State private var selectedReaction: String?
+    private static let tapTarget: CGFloat = 44
+    private static let topInset: CGFloat = 4
+    private static let bottomInset = WorkspaceMetrics.Chat.rowPadding
 
     /// Возвращает участников только для полного списка с подтверждёнными именами.
     private func participants(_ reaction: WorkspaceMessageReaction) -> [String]? {
@@ -22,46 +25,43 @@ struct WorkspaceMessageReactionChips: View {
     }
 
     var body: some View {
-        if !actions.reactions.isEmpty {
-            ViewThatFits(in: .horizontal) {
-                chips.fixedSize(horizontal: true, vertical: false)
-                ScrollView(.horizontal) { chips }
-                    .scrollBounceBehavior(.basedOnSize)
-                    .scrollIndicators(.hidden)
+        ViewThatFits(in: .horizontal) {
+            chips.fixedSize(horizontal: true, vertical: false)
+            ScrollView(.horizontal) { chips }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.hidden)
+        }
+        .onChange(of: selectedParticipants) { _, users in
+            if users == nil { selectedReaction = nil }
+        }
+        .sheet(isPresented: Binding(
+            get: { selectedParticipants != nil && selectedReaction != nil },
+            set: { if !$0 { selectedReaction = nil } }
+        )) {
+            NavigationStack {
+                List(selectedParticipants ?? [], id: \.self) { id in
+                    HStack {
+                        WorkspaceCatalogAvatar(title: names[id] ?? workspaceLocalized("Unknown member"), userID: id, initialsSize: 14)
+                            .frame(width: 36, height: 36)
+                        Text(verbatim: names[id] ?? workspaceLocalized("Unknown member"))
+                    }
+                }
+                .workspaceNavigationTitle("Reaction participants")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { selectedReaction = nil }
+                    }
+                }
+            }
+            .task(id: selectedParticipants) {
+                names = [:]
+                guard let selectedReaction else { return }
+                await loadNames(selectedReaction) { id, name in
+                    guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
+                    names[id] = name
+                }
             }
         }
-        Color.clear.frame(width: 0, height: 0)
-            .onChange(of: selectedParticipants) { _, users in
-                if users == nil { selectedReaction = nil }
-            }
-            .sheet(isPresented: Binding(
-                get: { selectedParticipants != nil && selectedReaction != nil },
-                set: { if !$0 { selectedReaction = nil } }
-            )) {
-                NavigationStack {
-                    List(selectedParticipants ?? [], id: \.self) { id in
-                        HStack {
-                            WorkspaceCatalogAvatar(title: names[id] ?? workspaceLocalized("Unknown member"), userID: id, initialsSize: 14)
-                                .frame(width: 36, height: 36)
-                            Text(verbatim: names[id] ?? workspaceLocalized("Unknown member"))
-                        }
-                    }
-                    .workspaceNavigationTitle("Reaction participants")
-                    .toolbar {
-                        ToolbarItem(placement: .confirmationAction) {
-                            Button("Done") { selectedReaction = nil }
-                        }
-                    }
-                }
-                .task(id: selectedParticipants) {
-                    names = [:]
-                    guard let selectedReaction else { return }
-                    await loadNames(selectedReaction) { id, name in
-                        guard !Task.isCancelled, self.selectedReaction == selectedReaction else { return }
-                        names[id] = name
-                    }
-                }
-            }
     }
 
     /// Укладывает компактные чипы в ряд, который при необходимости можно прокрутить.
@@ -94,13 +94,16 @@ struct WorkspaceMessageReactionChips: View {
         .font(.caption)
         .padding(.horizontal, 6)
         .padding(.vertical, 4)
+        .frame(minHeight: Self.tapTarget - Self.topInset - Self.bottomInset)
         .foregroundStyle(WorkspaceColors.primaryText)
         .background(
             reaction.isOwn ? WorkspaceColors.Chat.accent : WorkspaceColors.Chat.reactionFill,
             in: Capsule()
         )
-        // Сохраняет зону нажатия 44 pt, а капсулу ставит у верхнего края для зазора из макета.
-        .frame(minWidth: 44, minHeight: 44, alignment: .top)
+        // Прозрачные отступы входят в область нажатия между сообщениями.
+        .padding(.top, Self.topInset)
+        .padding(.bottom, Self.bottomInset)
+        .frame(minWidth: Self.tapTarget)
         .contentShape(Rectangle())
 
         if let request = actions.toggle(reaction.emoji) {
