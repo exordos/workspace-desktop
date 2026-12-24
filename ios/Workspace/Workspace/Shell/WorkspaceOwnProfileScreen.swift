@@ -376,6 +376,7 @@ struct WorkspaceOwnProfileScreen: View {
 /// Редактирует локальный черновик статуса до явного сохранения.
 private struct WorkspaceStatusSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     let model: WorkspaceProfileModel
     private let initialText: String
     private let initialEmoji: String
@@ -455,7 +456,7 @@ private struct WorkspaceStatusSheet: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.fraction(0.42), .large])
         .interactiveDismissDisabled(submission != nil)
         .sheet(isPresented: $showEmoji) {
             NavigationStack {
