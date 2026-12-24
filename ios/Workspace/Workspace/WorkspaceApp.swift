@@ -1,7 +1,60 @@
+import OSLog
 import SwiftUI
+import UIKit
+import UserNotifications
+
+/// Принимает события APNs независимо от текущего экрана мессенджера.
+@MainActor
+final class WorkspaceAppDelegate: NSObject, UIApplicationDelegate {
+    let push = WorkspacePushRegistration(
+        applicationID: Bundle.main.bundleIdentifier ?? "",
+        environment: Bundle.main.object(forInfoDictionaryKey: "WorkspaceAPNSEnvironment") as? String
+    )
+
+    func application(_ application: UIApplication,
+                     didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+        push.receivedToken(deviceToken)
+    }
+
+    func application(_ application: UIApplication,
+                     didFailToRegisterForRemoteNotificationsWithError error: Error) {
+        push.registrationFailed()
+        Logger().error("APNs registration failed. Will retry on foreground.")
+    }
+}
+
+extension WorkspacePushRegistration {
+    /// Показывает системный диалог один раз после входа. На симуляторе не отправляем адрес.
+    func refreshFromSystem() async {
+        #if !targetEnvironment(simulator)
+        do {
+            try await refresh(permission: {
+                let center = UNUserNotificationCenter.current()
+                let settings = await center.notificationSettings()
+                try Task.checkCancellation()
+                switch settings.authorizationStatus {
+                case .notDetermined:
+                    return try await center.requestAuthorization(options: [.alert, .sound, .badge])
+                case .denied: return false
+                case .authorized, .provisional, .ephemeral: return true
+                @unknown default: throw MobilePushRegistrationError.InvalidInput
+                }
+            }, register: {
+                UIApplication.shared.registerForRemoteNotifications()
+            })
+        } catch is CancellationError {
+            return
+        } catch {
+            Logger().error("Unable to check notification authorization")
+        }
+        #endif
+    }
+}
 
 @main
 struct WorkspaceApp: App {
+    @UIApplicationDelegateAdaptor(WorkspaceAppDelegate.self) private var delegate
+
     var body: some Scene {
         WindowGroup {
             Group {
@@ -28,10 +81,10 @@ struct WorkspaceApp: App {
                     preconfigured: .init(title: "Example Workspace", origin: "workspace.example")
                 ))
             } else {
-                WorkspaceSessionRoot()
+                WorkspaceSessionRoot(push: delegate.push)
             }
             #else
-            WorkspaceSessionRoot()
+            WorkspaceSessionRoot(push: delegate.push)
             #endif
             }
             .modifier(WorkspaceCallPresentation())
