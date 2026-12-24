@@ -21,6 +21,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
     @Published private(set) var loading = false
     @Published private(set) var error: String?
     @Published private(set) var uncertain = false
+    @Published private(set) var conflict = false
     @Published private(set) var saved: WorkspaceMailComposeFields?
     @Published private(set) var uploading = false
     @Published private(set) var uploadFailed = false
@@ -117,7 +118,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
 
     /// Проверяет доступность отправки до обращения к ядру.
     var canSend: Bool {
-        initialized && !busy && !uploading && !uploadFailed && !saving && !uncertain && !mailbox.isEmpty &&
+        initialized && !busy && !uploading && !uploadFailed && !saving && !uncertain && !conflict && !mailbox.isEmpty &&
         (!fields.form.body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) &&
         (!fields.form.to.isEmpty || !fields.form.cc.isEmpty || !fields.form.bcc.isEmpty ||
          inputs.values.contains { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
@@ -125,7 +126,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
 
     /// Откладывает запись до паузы во вводе.
     private func scheduleSave() {
-        guard initialized, !busy, !uncertain else { return }
+        guard initialized, !busy, !uncertain, !conflict else { return }
         saveTask?.cancel()
         saveTask = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 800_000_000) } catch { return }
@@ -141,7 +142,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
         while saving {
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
         }
-        guard initialized, !uncertain, !mailbox.isEmpty else { return false }
+        guard initialized, !uncertain, !conflict, !mailbox.isEmpty else { return false }
         let current = snapshot()
         let hasFields = !current.form.to.isEmpty || !current.form.cc.isEmpty || !current.form.bcc.isEmpty ||
             !current.form.subject.isEmpty || !current.form.body.isEmpty || !current.attachmentUrns.isEmpty
@@ -163,6 +164,8 @@ final class WorkspaceMailComposerModel: ObservableObject {
             if let mailError = error as? MobileMailError, case .Uncertain = mailError {
                 uncertain = true
                 self.error = "mail.compose.saveUncertain"
+            } else if markConflict(error) {
+                return false
             } else {
                 self.error = "mail.compose.saveError"
             }
@@ -207,7 +210,7 @@ final class WorkspaceMailComposerModel: ObservableObject {
             if let mailError = error as? MobileMailError, case .Uncertain = mailError {
                 uncertain = true
                 self.error = "mail.compose.uncertain"
-            } else {
+            } else if !markConflict(error) {
                 self.error = "mail.compose.sendError"
             }
             return false
@@ -244,16 +247,42 @@ final class WorkspaceMailComposerModel: ObservableObject {
         while saving {
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
         }
-        if uncertain { return true }
+        if uncertain || conflict { return true }
         if !discard { return await save() }
         guard let saved else { return true }
         do {
             try await source.delete(mailbox, id, saved)
             return true
         } catch {
-            self.error = "mail.compose.saveError"
+            if !markConflict(error) { self.error = "mail.compose.saveError" }
             return false
         }
+    }
+
+    /// Отмечает изменение или удаление черновика другим клиентом.
+    private func markConflict(_ error: any Error) -> Bool {
+        guard let mailError = error as? MobileMailError else { return false }
+        switch mailError {
+        case .Conflict, .NotFound:
+            conflict = true
+            self.error = "mail.compose.conflict"
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Сохраняет локальную редакцию под новым UUID, не трогая исходный черновик.
+    func saveAsNew() async -> Bool {
+        guard conflict, !busy, !saving, !uploading else { return false }
+        busy = true
+        defer { busy = false }
+        id = UUID().uuidString
+        saved = nil
+        fields.revision = nil
+        conflict = false
+        error = nil
+        return await save()
     }
 
     /// Показывает ошибку чтения выбранных файлов.
@@ -351,8 +380,18 @@ struct WorkspaceMailComposer: View {
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .disabled(model.uncertain)
-                formatBar
+                .disabled(model.uncertain || model.conflict)
+                if model.conflict {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(loc("mail.compose.conflict")).font(.footnote).foregroundStyle(.red)
+                        Button(loc("mail.compose.saveAsNew")) {
+                            Task { if await model.saveAsNew() { model.stop(); onClose() } }
+                        }
+                        Button(loc("mail.compose.closeWithoutDeleting")) { model.stop(); onClose() }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(12)
+                } else {
+                    formatBar
+                }
             }
         }
         .disabled(model.busy || model.uploading || processingFiles)
@@ -394,7 +433,7 @@ struct WorkspaceMailComposer: View {
     private var header: some View {
         HStack {
             Button(loc("mail.compose.cancel")) {
-                if model.uncertain { model.stop(); onClose(); return }
+                if model.uncertain || model.conflict { model.stop(); onClose(); return }
                 if model.hasContent || model.saved != nil { closing = true }
                 else { Task { if await model.finish(discard: true) { model.stop(); onClose() } } }
             }

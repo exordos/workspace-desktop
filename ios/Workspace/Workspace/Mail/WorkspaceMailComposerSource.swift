@@ -84,8 +84,8 @@ struct WorkspaceMailComposerSource: Sendable {
             },
             reply: { _, _, mode in
                 var fields = WorkspaceMailComposeFields()
-                fields.form.subject = mode == .Forward ? "Fwd: Design review" : "Re: Design review"
-                if mode != .Forward { fields.form.to = ["alex@example.invalid"] }
+                fields.form.subject = mode == .forward ? "Fwd: Design review" : "Re: Design review"
+                if mode != .forward { fields.form.to = ["alex@example.invalid"] }
                 fields.form.body = "\n\nHi! Here is the agenda for the design review."
                 return fields
             },

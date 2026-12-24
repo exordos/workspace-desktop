@@ -115,6 +115,25 @@ final class WorkspaceMailComposerTests: XCTestCase {
         model.stop()
     }
 
+
+    /// Конфликт оставляет исходный черновик и сохраняет правки под новым UUID.
+    func testConflictCanSaveAsNewWithoutDeletingOriginal() async {
+        let recorder = ComposerRecorder(conflictOnce: true)
+        let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
+        await model.initialize()
+        let original = model.id
+        model.fields.form.body = "Local edit"
+        let first = await model.save()
+        XCTAssertFalse(first)
+        XCTAssertTrue(model.conflict)
+        let saved = await model.saveAsNew()
+        XCTAssertTrue(saved)
+        XCTAssertNotEqual(model.id, original)
+        let events = await recorder.events
+        XCTAssertEqual(events, ["save", "save"])
+        model.stop()
+    }
+
 }
 
 /// Запоминает порядок операций без сети.
@@ -123,11 +142,13 @@ private actor ComposerRecorder {
     var events: [String] = []
     let failSave: Bool
     let delay: Bool
+    let conflictOnce: Bool
     var started = false
 
-    init(failSave: Bool = false, delay: Bool = false) {
+    init(failSave: Bool = false, delay: Bool = false, conflictOnce: Bool = false) {
         self.failSave = failSave
         self.delay = delay
+        self.conflictOnce = conflictOnce
     }
 
     nonisolated var source: WorkspaceMailComposerSource {
@@ -144,6 +165,7 @@ private actor ComposerRecorder {
     func save(_ box: String, _ id: String, _ fields: WorkspaceMailComposeFields) async throws -> WorkspaceMailComposeDraft {
         events.append("save")
         started = true
+        if conflictOnce && events.count == 1 { throw MobileMailError.Conflict }
         if delay { try await Task.sleep(nanoseconds: 150_000_000) }
         if failSave { throw WorkspaceMailSourceError.unavailable }
         saves.append(fields)

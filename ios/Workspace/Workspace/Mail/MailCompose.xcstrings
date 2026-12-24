@@ -528,6 +528,54 @@
           }
         }
       }
+    },
+    "mail.compose.conflict": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Черновик изменён или удалён в другом клиенте. Можно сохранить локальные правки отдельно."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The draft was changed or deleted in another client. You can save local edits separately."
+          }
+        }
+      }
+    },
+    "mail.compose.saveAsNew": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сохранить как новый черновик"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Save as a new draft"
+          }
+        }
+      }
+    },
+    "mail.compose.closeWithoutDeleting": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Закрыть без удаления черновика"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Close without deleting the draft"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
