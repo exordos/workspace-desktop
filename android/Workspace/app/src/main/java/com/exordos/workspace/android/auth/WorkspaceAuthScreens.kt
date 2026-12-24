@@ -10,10 +10,13 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
@@ -40,6 +43,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
@@ -97,10 +101,16 @@ internal fun WorkspaceCredentialsScreen(
         }
     }
 
-    AuthFrame {
+    val primaryAction: @Composable () -> Unit = {
+        Button(onClick = ::submit, enabled = enabled, shape = AuthShape, modifier = Modifier.fillMaxWidth().testTag("authSubmit")) {
+            Text(stringResource(R.string.organization_sign_in_action))
+        }
+    }
+    AuthFrame(imePrimaryAction = primaryAction) { actionPinned ->
         Spacer(Modifier.height(28.dp))
         OrganizationBadge(organizationName, origin)
-        Text(organizationName, style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
+        Text(organizationName, color = MaterialTheme.colorScheme.onBackground,
+            style = MaterialTheme.typography.titleLarge, textAlign = TextAlign.Center)
         Text(origin, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(24.dp))
         AuthField(
@@ -127,9 +137,7 @@ internal fun WorkspaceCredentialsScreen(
             },
         )
         AuthStatus(busy, error)
-        Button(onClick = ::submit, enabled = enabled, shape = AuthShape, modifier = Modifier.fillMaxWidth().testTag("authSubmit")) {
-            Text(stringResource(R.string.organization_sign_in_action))
-        }
+        if (!actionPinned) primaryAction()
         AuthBack(onBack, R.string.auth_back_to_organization)
     }
 }
@@ -271,24 +279,42 @@ private fun OtpField(value: String, onValueChange: (String) -> Unit, onDone: () 
 }
 
 @Composable
-private fun AuthFrame(content: @Composable ColumnScope.() -> Unit) {
+private fun AuthFrame(
+    imePrimaryAction: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.(actionPinned: Boolean) -> Unit,
+) {
     MaterialTheme(colorScheme = AuthColors) {
+        val actionPinned = imePrimaryAction != null && WindowInsets.ime.getBottom(LocalDensity.current) > 0
         Box(
             modifier = Modifier.fillMaxSize().background(AuthColors.background).safeDrawingPadding(),
             contentAlignment = Alignment.TopCenter,
         ) {
             Column(
                 modifier = Modifier.widthIn(max = 480.dp).fillMaxWidth()
-                    .verticalScroll(rememberScrollState()).padding(start = 20.dp, top = 40.dp, end = 20.dp, bottom = 20.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .then(if (actionPinned) Modifier.fillMaxHeight() else Modifier),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Text(
-                    text = stringResource(R.string.organization_sign_in_title),
-                    modifier = Modifier.semantics { heading() },
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                content()
+                Column(
+                    modifier = Modifier.fillMaxWidth().then(if (actionPinned) Modifier.weight(1f) else Modifier)
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = 20.dp, top = 40.dp, end = 20.dp, bottom = 20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        text = stringResource(R.string.organization_sign_in_title),
+                        modifier = Modifier.semantics { heading() },
+                        color = MaterialTheme.colorScheme.onBackground,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    content(actionPinned)
+                }
+                if (actionPinned) {
+                    // Держим основное действие над клавиатурой, пока поля можно прокручивать.
+                    Box(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp)) {
+                        imePrimaryAction?.invoke()
+                    }
+                }
             }
         }
     }

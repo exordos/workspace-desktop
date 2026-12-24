@@ -1,33 +1,52 @@
 package com.exordos.workspace.android.auth
 
+import android.os.ParcelFileDescriptor
+import android.view.WindowManager
+import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.core.view.WindowCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.exordos.workspace.android.R
 import org.junit.Assert.assertEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.util.concurrent.atomic.AtomicBoolean
 import uniffi.workspace_android.OwnProfileDetails
 import uniffi.workspace_android.OwnProfilePresence
 
 @RunWith(AndroidJUnit4::class)
 class WorkspaceAuthScreensTest {
     @get:Rule
-    val compose = createComposeRule()
+    val compose = createAndroidComposeRule<ComponentActivity>()
 
     @Test
-    fun credentialsRequireBothFields() {
+    fun credentialsRequireBothFields() = withSoftKeyboard {
+        configureEdgeToEdgeWindow()
         var receivedLogin: String? = null
         var passwordLength = 0
+        val imeVisible = AtomicBoolean()
         compose.setContent {
+            val keyboardInset = WindowInsets.ime.getBottom(LocalDensity.current)
+            SideEffect { imeVisible.set(keyboardInset > 0) }
             WorkspaceCredentialsScreen(
                 organizationName = "Demo Workspace",
                 origin = "https://demo.example",
@@ -44,11 +63,37 @@ class WorkspaceAuthScreensTest {
 
         compose.onNodeWithTag("authSubmit").assertIsNotEnabled()
         compose.onNodeWithTag("authLogin").performTextInput("user@example.test")
+        compose.onNodeWithTag("authSubmit").assertIsNotEnabled()
+        compose.onNodeWithTag("authPassword").performScrollTo().assertIsDisplayed().performTouchInput { click() }
         compose.onNodeWithTag("authPassword").performTextInput("fixture-password")
-        compose.onNodeWithTag("authSubmit").performClick()
+        compose.waitUntil(5_000) { imeVisible.get() }
+        compose.onNodeWithTag("authSubmit").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
         compose.runOnIdle {
             assertEquals("user@example.test", receivedLogin)
             assertEquals(16, passwordLength)
+        }
+    }
+
+    @Suppress("DEPRECATION") // Как в манифесте MainActivity: Compose получает отступы IME в edge-to-edge.
+    private fun configureEdgeToEdgeWindow() = compose.runOnIdle {
+        WindowCompat.setDecorFitsSystemWindows(compose.activity.window, false)
+        compose.activity.window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+    }
+
+    private fun withSoftKeyboard(test: () -> Unit) {
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun shell(command: String): String =
+            ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command))
+                .bufferedReader().use { it.readText().trim() }
+
+        val setting = "show_ime_with_hard_keyboard"
+        val previous = shell("settings get secure $setting")
+        try {
+            shell("settings put secure $setting 1")
+            test()
+        } finally {
+            if (previous == "0" || previous == "1") shell("settings put secure $setting $previous")
+            else shell("settings delete secure $setting")
         }
     }
 
