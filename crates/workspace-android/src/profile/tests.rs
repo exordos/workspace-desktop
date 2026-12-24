@@ -68,6 +68,8 @@ const FILE_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e7304336
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
+mod rich_mail;
+
 /// Подменяет системное хранилище для проверки Android-адаптера без Keystore на Windows.
 #[derive(Default)]
 struct TestSecrets(Mutex<HashMap<String, String>>); // Записи одного тестового профиля.
@@ -291,12 +293,14 @@ type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
 /// Управляет состоянием двух записей локального сервера между подтверждениями.
 #[derive(Default)]
 struct FixtureReviewState {
-    topic_done: AtomicBool,     // Фактический признак завершённости тестовой темы.
+    rich: rich_mail::Fixture, // Редакция HTML и тип оригинала.
+
+    topic_done: AtomicBool, // Фактический признак завершённости тестовой темы.
     avatar_removed: AtomicBool, // Профиль больше не возвращает старую ссылку.
     avatar_unavailable: AtomicBool, // Справочник временно отвечает 503.
     avatar_updated: AtomicBool, // Сервер принял загрузку нового аватара.
-    protected: bool,            // Локальный сервер показывает подтверждённый защищённый режим чата.
-    key_rotated: AtomicBool,    // Для новых сообщений теперь нужен другой ключ.
+    protected: bool,        // Локальный сервер показывает подтверждённый защищённый режим чата.
+    key_rotated: AtomicBool, // Для новых сообщений теперь нужен другой ключ.
     protected_ciphertext: Mutex<Option<String>>, // Готовый конверт из очереди Core для подтверждённой строки.
 }
 
@@ -449,23 +453,34 @@ async fn serve_sections_with_state(
                 if matches!(method, "POST" | "PUT" | "DELETE") {
                     capture.lock().unwrap().push((method.into(), user.clone()));
                 }
+                let inline = user == A && path == file(&rich_mail::RASTER);
+                if inline {
+                    capture
+                        .lock()
+                        .unwrap()
+                        .push(("inline".into(), user.clone()));
+                }
                 let download = user == A
                     && [MEDIA_FILE, UPLOADED_MAIL_FILE]
                         .iter()
                         .any(|id| path == file(id));
-                let (status, data) = if download {
+                let (status, data) = if download || inline {
                     ("200 OK", Value::Null)
                 } else {
                     fixture_response(method, path, query, &user, payload, &media_draft, &review)
                 };
-                let body = if download {
+                let body = if inline {
+                    review.rich.raster_bytes().to_owned()
+                } else if download {
                     "hello".to_owned()
                 } else if status.starts_with("204") {
                     String::new()
                 } else {
                     data.to_string()
                 };
-                let content_type = if download {
+                let content_type = if inline {
+                    "application/octet-stream"
+                } else if download {
                     "application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin"
                 } else {
                     "application/json"
@@ -682,6 +697,8 @@ fn fixture_response(
             ])
         }
         "/api/workspace/v1/mail/messages/" => json!([message()]),
+        path if path.ends_with(rich_mail::MESSAGE) && user == A => review.rich.message(),
+        path if path.ends_with(rich_mail::RASTER) && user == A => review.rich.raster_metadata(),
         path if path.ends_with(MESSAGE) => message(),
         path if path.ends_with(&format!("/{MESSAGE}/actions/read/invoke")) && method == "POST" => {
             let mut row = message();

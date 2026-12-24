@@ -301,7 +301,7 @@ data class MailMessageContent(
     val attachmentCount: ULong = 0uL,
 )
 
-/** Читает безопасное текстовое представление письма, полученное от владельца Mail. */
+/** Показывает письмо и его подтверждённое представление из текущего показа. */
 @Composable
 fun WorkspaceMailMessage(
     content: MailMessageContent,
@@ -314,6 +314,7 @@ fun WorkspaceMailMessage(
     attachments: (@Composable () -> Unit)? = null,
     messageActions: (@Composable () -> Unit)? = null,
     @StringRes actionError: Int? = null,
+    body: (@Composable () -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailMessage")) {
@@ -346,7 +347,7 @@ fun WorkspaceMailMessage(
                 }
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = WorkspaceDivider)
                 content.delivery?.let { Text(stringResource(it.label), color = WorkspaceSecondary, style = WorkspaceCaption) }
-                Text(content.plainText, color = WorkspaceText, style = WorkspaceBody)
+                if (body == null) WorkspaceMailRichBody(content.plainText, null) else body()
                 if (attachments != null) {
                     attachments()
                 } else if (content.attachmentCount > 0uL) {

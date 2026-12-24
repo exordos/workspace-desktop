@@ -48,7 +48,7 @@ pub use mail::{
     MailDelivery, MailFolderEntry, MailFolderPage, MailMessageContent, MailMessageEntry,
     MailPageCursor,
 };
-pub use mail_attachment_route::MailAttachmentRoute;
+pub use mail_attachment_route::{MailAttachmentRoute, MailInlineRaster, MailRichDocument};
 pub use mail_compose::{MailComposeFields, MailDraftReference, MailReplyMode, MailSenderEntry};
 pub use mail_recovery::{
     MailDraftMailboxEntry, PendingMailSend, SavedMailDraft, SavedMailDraftCursor,

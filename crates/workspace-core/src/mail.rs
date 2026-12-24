@@ -5,6 +5,7 @@ mod attachments;
 mod body;
 mod drafts;
 mod events;
+mod inline;
 mod mailboxes;
 mod reply;
 mod wire;
@@ -18,6 +19,7 @@ pub use drafts::{
 };
 pub(crate) use events::decode_change;
 pub use events::{MailChange, MailChangeKind, MailResource};
+pub use inline::{MailInlineError, MailInlineRaster, MailInlineSource, MailMessageLocation};
 pub use mailboxes::{ConnectMailbox, MailboxConnection, MailboxEndpoint, MailboxTls};
 pub use reply::{MailSender, ReplyMode, reply_fields};
 pub use write::{CreateFolder, MessageAction, can_move_message};

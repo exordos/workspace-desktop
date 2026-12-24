@@ -179,6 +179,71 @@ fn selected(result: Result<MobileMailInbox, MobileMailError>) -> MobileMailPage 
     }
 }
 
+/// CID почты в области исходящего ящика привязывается к физической папке первого чтения.
+#[tokio::test]
+async fn inline_raster_in_outbox_binds_the_first_confirmed_folder() {
+    let (api, mobile, owner, generation, _, _) = Api::start().await;
+    let (page, ()) = tokio::join!(mobile.load_mail_inbox(owner.clone(), generation), async {
+        api.first_page(&format!("[{}]", message(FIRST, FOLDER, MAILBOX)), None)
+            .await
+    });
+    let page = selected(page);
+    let reference = Arc::new(MobileMailMessageRef {
+        scope: InboxScope {
+            folder: Uuid::nil(),
+            ..page.rows[0].message.scope.clone()
+        },
+        id: FIRST.parse().unwrap(),
+    });
+    let urn = format!("urn:file:{SECOND}");
+    let raster_message = |folder| {
+        let mut row: serde_json::Value =
+            serde_json::from_str(&message(FIRST, folder, MAILBOX)).unwrap();
+        row["delivery_status"] = serde_json::json!("queued");
+        row["attachment_urns"] = serde_json::json!([&urn]);
+        row["payload"] = serde_json::json!({
+            "kind":"multipart",
+            "parts":[{"kind":"html","content":"<img src=\"cid:logo\">"}],
+            "inline_images":{"logo":&urn}
+        });
+        row.to_string()
+    };
+    for folder_after_download in [FOLDER, OTHER] {
+        let (raster, ()) = tokio::join!(
+            mobile.load_mail_inline_image(
+                owner.clone(),
+                generation,
+                reference.clone(),
+                urn.clone()
+            ),
+            async {
+                for _ in 0..2 {
+                    let row = api.request(&format!("mail/messages/{FIRST}"), &[]).await;
+                    Api::respond(row, "200 OK", &raster_message(FOLDER), None).await;
+                }
+                let metadata = api.request(&format!("messenger/files/{SECOND}"), &[]).await;
+                let file = serde_json::json!({
+                    "uuid":SECOND, "project_id":"project", "user_uuid":"alice", "name":"logo.gif",
+                    "content_type":"image/gif", "size_bytes":13,
+                    "hash":"766d7285e7f674d243a2d443ca34c252b356c0e412c5eb2a3ca8487eba17eff8"
+                });
+                Api::respond(metadata, "200 OK", &file.to_string(), None).await;
+                let bytes = api
+                    .request(&format!("messenger/files/{SECOND}/actions/download"), &[])
+                    .await;
+                Api::respond(bytes, "200 OK", "GIF89aFixture", None).await;
+                let row = api.request(&format!("mail/messages/{FIRST}"), &[]).await;
+                Api::respond(row, "200 OK", &raster_message(folder_after_download), None).await;
+            }
+        );
+        if folder_after_download == FOLDER {
+            assert_eq!(raster.unwrap(), b"GIF89aFixture");
+        } else {
+            assert_eq!(raster, Err(MobileMailError::Denied));
+        }
+    }
+}
+
 /// Проверяет, что продолжение использует исходный маркер, а тело остаётся обычным текстом.
 #[tokio::test]
 async fn reads_pages_and_plain_detail_using_get() {

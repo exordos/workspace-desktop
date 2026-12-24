@@ -416,6 +416,15 @@ private fun ConnectedMailMessage(
                 ),
                 onBack = onBack,
                 actionError = actionError,
+                body = {
+                    key(profile, owner, generation, folderId, row.id, attempt) {
+                        ConnectedMailRichBody(
+                            plainText = result.value.body,
+                            createRoute = { profile.mailMessageAttachmentRoute(owner, generation, folderId, row.id) },
+                            isCurrent = isCurrent,
+                        )
+                    }
+                },
                 messageActions = if (!canMutate) null else {
                     {
                         WorkspaceMailActions(row, folder.kind, actionBusy,

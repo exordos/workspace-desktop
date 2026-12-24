@@ -8,8 +8,9 @@ use workspace_core::{
     auth::{AuthError, IamError},
     context::{OwnerContext, SessionGeneration},
     mail::{
-        Folder, FolderKind, MailClient, MailError, MailImageRef, Mailbox, MessagePageMarker,
-        MessageQuery, MessageScope, MessageSummary,
+        Folder, FolderKind, MailClient, MailError, MailImageRef, MailInlineError, MailInlineSource,
+        MailMessageLocation, Mailbox, MessagePageMarker, MessageQuery, MessageScope,
+        MessageSummary,
     },
 };
 
@@ -351,41 +352,34 @@ pub(super) async fn load_inline_image(
     urn: String,
 ) -> Result<Vec<u8>, MobileMailError> {
     let scope = &message.scope;
-    let details = client
-        .get_message(&scope.session.owner, scope.session.generation, message.id)
-        .await?;
-    if !scope.contains(&details.summary)
-        || !details
-            .image_refs
-            .iter()
-            .any(|image| matches!(image, MailImageRef::Inline(value) if value == &urn))
-    {
-        return Err(MobileMailError::Denied);
-    }
-    let attachment = client
-        .attachment_metadata(&scope.session.owner, scope.session.generation, &urn)
-        .await?;
-    if attachment.size_bytes > 5 * 1024 * 1024
-        || !matches!(
-            attachment.content_type.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        )
-    {
-        return Err(MobileMailError::Unsupported);
-    }
-    let download = client
-        .download_attachment(&scope.session.owner, scope.session.generation, &attachment)
-        .await?;
-    let bytes = download.bytes();
-    let valid = match attachment.content_type.as_str() {
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        _ => false,
+    let folder = if scope.folder.is_nil() {
+        let current = client
+            .get_message(&scope.session.owner, scope.session.generation, message.id)
+            .await?;
+        if !scope.contains(&current.summary) || current.summary.folder_id.is_nil() {
+            return Err(MobileMailError::Denied);
+        }
+        current.summary.folder_id
+    } else {
+        scope.folder
     };
-    if !valid {
-        return Err(MobileMailError::Unsupported);
-    }
-    Ok(bytes.to_vec())
+    let raster = client
+        .load_inline_raster(
+            &scope.session.owner,
+            scope.session.generation,
+            MailMessageLocation {
+                id: message.id,
+                folder,
+                mailbox: scope.mailbox,
+            },
+            MailInlineSource::Urn(&urn),
+        )
+        .await
+        .map_err(|error| match error {
+            MailInlineError::Mail(error) => MobileMailError::from(error),
+            MailInlineError::Unsupported => MobileMailError::Unsupported,
+        })?;
+    Ok(raster
+        .file
+        .with_valid_access(|| raster.file.bytes().to_vec())?)
 }

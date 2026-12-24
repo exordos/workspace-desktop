@@ -1,5 +1,9 @@
 //! Ограничивает скачивание почты маршрутом, актуальной редакцией доступа и бюджетом памяти.
 
+mod rich;
+
+pub use rich::{MailInlineRaster, MailRichDocument};
+
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use tokio::sync::{broadcast, watch};
