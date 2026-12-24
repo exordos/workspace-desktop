@@ -134,6 +134,25 @@ final class WorkspaceMailComposerTests: XCTestCase {
         model.stop()
     }
 
+
+    /// Закрытие с сохранением ждёт автосохранение и оставляет форму при конфликте.
+    func testSaveAndCloseWaitsForConflict() async {
+        let recorder = ComposerRecorder(delay: true, conflictOnce: true)
+        let model = WorkspaceMailComposerModel(source: recorder.source, mailbox: "box", entry: .new)
+        await model.initialize()
+        model.fields.form.body = "Local edit"
+        let saving = Task { await model.save() }
+        while !(await recorder.started) { await Task.yield() }
+        let closed = await model.finish(discard: false)
+        _ = await saving.value
+        XCTAssertFalse(closed)
+        XCTAssertTrue(model.conflict)
+        XCTAssertEqual(model.fields.form.body, "Local edit")
+        let events = await recorder.events
+        XCTAssertEqual(events, ["save"])
+        model.stop()
+    }
+
 }
 
 /// Запоминает порядок операций без сети.
@@ -165,8 +184,8 @@ private actor ComposerRecorder {
     func save(_ box: String, _ id: String, _ fields: WorkspaceMailComposeFields) async throws -> WorkspaceMailComposeDraft {
         events.append("save")
         started = true
-        if conflictOnce && events.count == 1 { throw MobileMailError.Conflict }
         if delay { try await Task.sleep(nanoseconds: 150_000_000) }
+        if conflictOnce && events.count == 1 { throw MobileMailError.Conflict }
         if failSave { throw WorkspaceMailSourceError.unavailable }
         saves.append(fields)
         return .init(id: id, mailbox: box, fields: fields)

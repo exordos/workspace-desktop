@@ -248,7 +248,8 @@ final class WorkspaceMailComposerModel: ObservableObject {
         while saving {
             do { try await Task.sleep(nanoseconds: 50_000_000) } catch { return false }
         }
-        if uncertain || conflict { return true }
+        // При неизвестном результате сохранения оставляем форму открытой для выбора выхода.
+        if uncertain || conflict { return discard }
         if !discard { return await save() }
         guard let saved else { return true }
         do {
