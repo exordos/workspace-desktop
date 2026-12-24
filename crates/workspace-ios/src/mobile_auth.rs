@@ -52,8 +52,16 @@ pub struct MobileAuth {
     #[cfg(test)]
     calendar_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-календаря.
     mail_profile: Arc<()>,               // Различает ссылки разных экземпляров профиля.
+    mail_client: Arc<Mutex<MailClientCache>>, // Общие блокировки почтовых команд профиля.
     #[cfg(test)]
     mail_ca: Option<Vec<u8>>, // Корневой сертификат локального HTTPS-сервера.
+}
+
+/// Хранит общий клиент до закрытия профиля.
+#[derive(Default)]
+struct MailClientCache {
+    client: Option<MailClient>, // Клиент с общими блокировками команд.
+    closed: bool,               // После закрытия новые клиенты не создаются.
 }
 
 /// Общий Auth и открытые подписки одной оболочки.
@@ -65,6 +73,7 @@ struct OpenAuth {
     runtime: Option<ProfileRuntime>, // Фоновая работа профиля. Тесты Auth могут открыть профиль без неё.
     folder_subscriptions: Vec<Weak<MobileFolderSubscription>>, // Подписки на папки рабочего профиля.
     chat_subscriptions: Vec<Weak<MobileChatListSubscription>>, // Подписки на чаты рабочего профиля.
+    mail_subscriptions: Vec<Weak<crate::MobileMailSubscription>>, // Подписки на почту.
 }
 
 impl MobileAuth {
@@ -87,6 +96,7 @@ impl MobileAuth {
             #[cfg(test)]
             calendar_ca: None,
             mail_profile: Arc::new(()),
+            mail_client: Arc::new(Mutex::new(MailClientCache::default())),
             #[cfg(test)]
             mail_ca: None,
             state: Arc::new(Mutex::new(Some(OpenAuth {
@@ -97,6 +107,7 @@ impl MobileAuth {
                 history_subscriptions: Vec::new(),
                 chat_subscriptions: Vec::new(),
                 folder_subscriptions: Vec::new(),
+                mail_subscriptions: Vec::new(),
             }))),
         }
     }
@@ -728,6 +739,7 @@ impl MobileAuth {
         F: Future<Output = Result<T, MobileMailError>>,
     {
         let auth = self.with_mail_session(session, Auth::clone)?;
+        let shared_client = self.mail_client.clone();
         #[cfg(test)]
         let private_ca = self.mail_ca.clone();
         let result = on_worker(move || {
@@ -736,13 +748,26 @@ impl MobileAuth {
                 .build()
                 .map_err(|_| MobileMailError::Unavailable)?;
             runtime.block_on(async move {
-                #[cfg(test)]
-                let client = match private_ca {
-                    Some(certificate) => MailClient::with_private_ca(auth, &certificate),
-                    None => MailClient::new(auth),
-                }?;
-                #[cfg(not(test))]
-                let client = MailClient::new(auth)?;
+                // Все вызовы используют одни блокировки команд, включая одновременные экраны.
+                let client = {
+                    let mut shared = shared_client.lock().unwrap();
+                    if shared.closed {
+                        return Err(MobileMailError::StaleSession);
+                    }
+                    if let Some(client) = shared.client.as_ref() {
+                        client.clone()
+                    } else {
+                        #[cfg(test)]
+                        let client = match private_ca {
+                            Some(certificate) => MailClient::with_private_ca(auth, &certificate),
+                            None => MailClient::new(auth),
+                        }?;
+                        #[cfg(not(test))]
+                        let client = MailClient::new(auth)?;
+                        shared.client = Some(client.clone());
+                        client
+                    }
+                };
                 operation(client).await
             })
         })
@@ -1144,7 +1169,19 @@ impl MobileAuth {
     /// Закрывает подписки и отклоняет новые команды. Уже начатые операции завершаются в Auth.
     pub fn close(&self) {
         let state = self.state.lock().unwrap().take();
+        {
+            let mut cache = self.mail_client.lock().unwrap();
+            cache.closed = true;
+            cache.client.take();
+        }
         if let Some(state) = state {
+            for subscription in state
+                .mail_subscriptions
+                .into_iter()
+                .filter_map(|entry| entry.upgrade())
+            {
+                subscription.close();
+            }
             if let Some(history) = &state.history {
                 history.encryption.select_session(None);
             }
@@ -1560,8 +1597,16 @@ impl MobileAuth {
                 {
                     return crate::mail_compose::check_send(client, session, mailbox, id).await;
                 }
-                let current =
-                    crate::mail_compose::load_full(&client, &session, mailbox, id).await?;
+                let current = match crate::mail_compose::load_full(&client, &session, mailbox, id)
+                    .await
+                {
+                    Ok(current) => current,
+                    Err(MobileMailError::NotFound) => {
+                        return crate::mail_compose::check_send(client, session, mailbox, id).await;
+                    }
+                    Err(error) => return Err(error),
+                };
+                crate::mail_compose::verify_revision(&fields, &current)?;
                 let fields =
                     crate::mail_compose::restore_body(fields.full_fields()?, &current.fields);
                 client
@@ -1596,13 +1641,15 @@ impl MobileAuth {
             move |client| async move {
                 let current =
                     crate::mail_compose::load_full(&client, &session, mailbox, id).await?;
-                if current.fields
-                    != crate::mail_compose::restore_body(expected.full_fields()?, &current.fields)
-                {
-                    return Err(MobileMailError::Conflict);
-                }
+                crate::mail_compose::verify_revision(&expected, &current)?;
                 client
-                    .delete_draft(&session.owner, session.generation, id)
+                    .delete_draft_guarded(
+                        &session.owner,
+                        session.generation,
+                        id,
+                        mailbox,
+                        &current.fields,
+                    )
                     .await?;
                 Ok(())
             }
@@ -1676,5 +1723,36 @@ impl MobileAuth {
             move |client| crate::mail_compose::full_drafts(client, session, mailbox, cursor)
         })
         .await
+    }
+}
+
+#[uniffi::export]
+impl MobileAuth {
+    /// Подключает экран к существующему журналу почты этого профиля.
+    pub fn subscribe_mail(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
+    ) -> Result<Arc<crate::MobileMailSubscription>, MobileMailError> {
+        let session = self.mail_session(owner, generation);
+        let mut state = self.state.lock().unwrap();
+        let state = state.as_mut().ok_or(MobileMailError::StaleSession)?;
+        state
+            .auth
+            .with_confirmed_generation(&session.owner, session.generation, || ())
+            .map_err(MobileMailError::from)?;
+        let services = state.history.as_ref().ok_or(MobileMailError::Unavailable)?;
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let subscription = Arc::new(crate::MobileMailSubscription::new(
+            state.auth.clone(),
+            session,
+            services.sync.subscribe(),
+            stop,
+        ));
+        state
+            .mail_subscriptions
+            .retain(|entry| entry.strong_count() > 0);
+        state.mail_subscriptions.push(Arc::downgrade(&subscription));
+        Ok(subscription)
     }
 }

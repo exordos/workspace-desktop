@@ -270,3 +270,189 @@ pub(super) async fn download(
         .bytes()
         .to_vec())
 }
+
+/// Ресурс, изменившийся в журнале почты.
+#[derive(uniffi::Enum)]
+pub enum MobileMailResource {
+    Mailbox, // Подключение.
+    Folder,  // Физическая папка.
+    Message, // Письмо.
+    Draft,   // Черновик.
+    Reset,   // Подписчик пропустил события, нужно перечитать выборку.
+}
+/// Вид изменения почтового ресурса.
+#[derive(uniffi::Enum)]
+pub enum MobileMailChangeKind {
+    Created, // Ресурс появился.
+    Updated, // Ресурс изменился.
+    Deleted, // Ресурс удалён.
+}
+/// Сигнал перечитать данные почты из общего журнала.
+#[derive(uniffi::Record)]
+pub struct MobileMailChange {
+    pub resource: MobileMailResource, // Вид ресурса или сброс после пропуска событий.
+    pub kind: MobileMailChangeKind,   // Вид изменения.
+    pub id: String,                   // UUID ресурса, пустой при сбросе.
+    pub folder: Option<String>,       // Текущая папка, если известна.
+    pub mailbox: Option<String>,      // Ящик, если известен.
+}
+impl From<workspace_core::mail::MailChange> for MobileMailChange {
+    /// Переводит проверенное событие Core без содержимого письма.
+    fn from(change: workspace_core::mail::MailChange) -> Self {
+        use workspace_core::mail::{MailChangeKind as Kind, MailResource as Resource};
+        Self {
+            resource: match change.resource {
+                Resource::Mailbox => MobileMailResource::Mailbox,
+                Resource::Folder => MobileMailResource::Folder,
+                Resource::Message => MobileMailResource::Message,
+                Resource::Draft => MobileMailResource::Draft,
+            },
+            kind: match change.kind {
+                Kind::Created => MobileMailChangeKind::Created,
+                Kind::Updated => MobileMailChangeKind::Updated,
+                Kind::Deleted => MobileMailChangeKind::Deleted,
+            },
+            id: change.id.to_string(),
+            folder: change.folder_id.map(|x| x.to_string()),
+            mailbox: change.mailbox_id.map(|x| x.to_string()),
+        }
+    }
+}
+
+/// Подписка экрана на существующий поток синхронизации профиля.
+#[derive(uniffi::Object)]
+pub struct MobileMailSubscription {
+    auth: workspace_core::auth::Auth, // Проверяет исходный вход перед выдачей события.
+    session: MailSession,             // Владелец и поколение экрана.
+    receiver:
+        tokio::sync::Mutex<tokio::sync::broadcast::Receiver<workspace_core::sync::SyncUpdate>>, // Общий журнал.
+    stop: tokio::sync::watch::Sender<bool>, // Закрывает ожидание при уходе с экрана.
+}
+
+impl MobileMailSubscription {
+    /// Создаёт подписку на уже работающий поток синхронизации.
+    pub(crate) fn new(
+        auth: workspace_core::auth::Auth,
+        session: MailSession,
+        receiver: tokio::sync::broadcast::Receiver<workspace_core::sync::SyncUpdate>,
+        stop: tokio::sync::watch::Sender<bool>,
+    ) -> Self {
+        Self {
+            auth,
+            session,
+            receiver: tokio::sync::Mutex::new(receiver),
+            stop,
+        }
+    }
+    /// Проверяет, что выбранный вход всё ещё подтверждён.
+    fn active(&self) -> bool {
+        self.auth
+            .with_confirmed_generation(&self.session.owner, self.session.generation, || ())
+            .is_ok()
+    }
+}
+
+#[uniffi::export]
+impl MobileMailSubscription {
+    /// Ждёт следующее событие этого входа. None означает завершение подписки.
+    pub async fn next(&self) -> Result<Option<MobileMailChange>, MobileMailError> {
+        use futures::StreamExt;
+        use tokio::sync::broadcast::error::RecvError;
+        use workspace_core::sync::SyncChange;
+        let mut stop = self.stop.subscribe();
+        let mut sessions = std::pin::pin!(self.auth.subscribe());
+        let mut receiver = self.receiver.lock().await;
+        loop {
+            if *stop.borrow() || !self.active() {
+                return Ok(None);
+            }
+            tokio::select! {
+                biased;
+                _ = stop.changed() => return Ok(None),
+                event = sessions.next() => {
+                    if event.is_none() || !self.active() { return Ok(None); }
+                }
+                event = receiver.recv() => {
+                    if !self.active() { return Ok(None); }
+                    match event {
+                        Ok(update) if update.context == self.session.owner && update.generation == self.session.generation => {
+                            if let SyncChange::MailChanged(change) = update.change { return Ok(Some(change.into())); }
+                        }
+                        Err(RecvError::Lagged(_)) => return Ok(Some(MobileMailChange {
+                            resource: MobileMailResource::Reset, kind: MobileMailChangeKind::Updated,
+                            id: String::new(), folder: None, mailbox: None,
+                        })),
+                        Err(RecvError::Closed) => return Ok(None),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    /// Прерывает ожидание события при закрытии экрана.
+    pub fn close(&self) {
+        self.stop.send_replace(true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Проверяет границы подписки на общий журнал почты.
+    use super::*;
+    use crate::session::tests::{auth_for_server, sign_in};
+    use workspace_core::{
+        context::SessionGeneration,
+        mail::{MailChange, MailChangeKind, MailResource},
+        sync::{SyncChange, SyncUpdate},
+    };
+
+    /// Чужие события пропускаются, закрытие завершает ожидание.
+    #[tokio::test]
+    async fn subscription_filters_owner_and_closes() {
+        let auth = auth_for_server(None);
+        let owner = sign_in(&auth, "alice");
+        let other = sign_in(&auth, "boris");
+        let generation = auth
+            .snapshot()
+            .iter()
+            .find(|row| row.context == owner)
+            .unwrap()
+            .generation;
+        let session = MailSession {
+            owner: owner.clone(),
+            generation,
+            profile: Arc::new(()),
+        };
+        let (sender, receiver) = tokio::sync::broadcast::channel(8);
+        let (stop, _) = tokio::sync::watch::channel(false);
+        let subscription = MobileMailSubscription::new(auth, session, receiver, stop);
+        let id = Uuid::new_v4();
+        let change = MailChange {
+            resource: MailResource::Message,
+            id,
+            kind: MailChangeKind::Updated,
+            folder_id: None,
+            mailbox_id: None,
+        };
+        sender
+            .send(SyncUpdate {
+                context: other,
+                generation: SessionGeneration(generation.0),
+                change: SyncChange::MailChanged(change),
+            })
+            .unwrap();
+        sender
+            .send(SyncUpdate {
+                context: owner,
+                generation,
+                change: SyncChange::MailChanged(change),
+            })
+            .unwrap();
+        assert_eq!(
+            subscription.next().await.unwrap().unwrap().id,
+            id.to_string()
+        );
+        subscription.close();
+        assert!(subscription.next().await.unwrap().is_none());
+    }
+}

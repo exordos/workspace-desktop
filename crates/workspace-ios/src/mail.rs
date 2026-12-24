@@ -37,6 +37,8 @@ pub struct MobileMailRow {
     pub created_at: String,                 // Время создания записи в RFC 3339.
     pub sent_at: Option<String>,            // Время отправки в RFC 3339, если известно.
     pub read: bool,                         // Признак прочтения по данным сервера.
+    pub folder_id: String,                  // UUID физической папки строки.
+    pub mailbox_id: Option<String>,         // UUID внешнего ящика, если есть.
     pub starred: bool,                      // Признак избранного письма.
     pub message: Arc<MobileMailMessageRef>, // Ссылка для чтения письма из этой строки.
 }
@@ -168,6 +170,8 @@ impl InboxScope {
             created_at: summary.created_at,
             sent_at: summary.sent_at,
             read: summary.read,
+            folder_id: summary.folder_id.to_string(),
+            mailbox_id: summary.mailbox_id.map(|x| x.to_string()),
             starred: summary.starred,
             message: Arc::new(MobileMailMessageRef {
                 scope: InboxScope {

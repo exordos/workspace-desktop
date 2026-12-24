@@ -252,10 +252,42 @@ impl MailClient {
         generation: SessionGeneration,
         id: Uuid,
     ) -> Result<(), MailError> {
+        self.delete_draft_checked(owner, generation, id, None).await
+    }
+
+    /// Удаляет только ожидаемую редакцию выбранного ящика под блокировкой команды.
+    pub async fn delete_draft_guarded(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        mailbox: Uuid,
+        expected: &DraftFields,
+    ) -> Result<(), MailError> {
+        self.delete_draft_checked(owner, generation, id, Some((mailbox, expected)))
+            .await
+    }
+
+    /// Проверяет редакцию перед удалением и сверяет неизвестный результат.
+    async fn delete_draft_checked(
+        &self,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        id: Uuid,
+        expected: Option<(Uuid, &DraftFields)>,
+    ) -> Result<(), MailError> {
         validate_id(id)?;
         let _guard = self.pending_writes.message(owner, generation, id)?;
         match self.get_draft(owner, generation, id).await {
-            Ok(_) => {}
+            Ok(draft) => {
+                if let Some((mailbox, fields)) = expected {
+                    if draft.mailbox_id != Some(mailbox)
+                        || draft.fields.normalized(id)? != fields.normalized(id)?
+                    {
+                        return Err(MailError::Conflict);
+                    }
+                }
+            }
             Err(MailError::NotFound) => {
                 return self.confirm_deleted_draft(owner, generation, id).await;
             }

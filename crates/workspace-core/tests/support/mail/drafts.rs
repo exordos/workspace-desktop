@@ -118,6 +118,8 @@ async fn stores_paginates_and_deletes_server_drafts_by_fixed_uuid() {
         }
         .lost(),
         Step::get(A, &detail, after.clone()),
+        Step::get(A, &detail, after.clone()),
+        Step::get(A, &detail, after.clone()),
         Step::get(A, &detail, after),
         Step {
             method: "DELETE",
@@ -178,8 +180,18 @@ async fn stores_paginates_and_deletes_server_drafts_by_fixed_uuid() {
         .await
         .unwrap();
     assert_eq!(updated.fields, changed);
+    let mut stale = changed.clone();
+    stale.body.html = Some("<p>Другая редакция</p>".into());
+    assert_eq!(
+        client.delete_draft_guarded(&owner, generation, DRAFT, ACCOUNT, &stale).await,
+        Err(MailError::Conflict)
+    );
+    assert_eq!(
+        client.delete_draft_guarded(&owner, generation, DRAFT, OTHER_DRAFT, &changed).await,
+        Err(MailError::Conflict)
+    );
     client
-        .delete_draft(&owner, generation, DRAFT)
+        .delete_draft_guarded(&owner, generation, DRAFT, ACCOUNT, &changed)
         .await
         .unwrap();
     assert_eq!(

@@ -384,6 +384,7 @@ pub struct MobileMailComposeFields {
     pub text: MobileMailFields,       // Адресаты и текст формы.
     pub attachment_urns: Vec<String>, // Подтверждённые ссылки на файлы.
     pub reply_to_id: Option<String>,  // UUID исходного письма для ответа.
+    pub revision: Option<String>,     // Отпечаток полной серверной редакции, None у новой формы.
 }
 impl MobileMailComposeFields {
     /// Переводит полную форму без потери вложений и связи ответа.
@@ -405,6 +406,7 @@ pub struct MobileMailComposeDraft {
 impl From<MailDraft> for MobileMailComposeDraft {
     /// Переносит поля черновика без потери вложений и ответа.
     fn from(d: MailDraft) -> Self {
+        let revision = draft_revision(&d);
         Self {
             id: d.id.to_string(),
             mailbox: d.mailbox_id.map(|x| x.to_string()).unwrap_or_default(),
@@ -418,6 +420,7 @@ impl From<MailDraft> for MobileMailComposeDraft {
                 },
                 attachment_urns: d.fields.attachment_urns,
                 reply_to_id: d.fields.reply_to_id.map(|x| x.to_string()),
+                revision: Some(revision),
             },
         }
     }
@@ -462,7 +465,8 @@ pub(crate) async fn save_full(
     let mut fields = fields.full_fields()?;
     let result = if let Some(expected) = expected {
         let current = load_full(&client, &session, mailbox, draft).await?;
-        let expected = restore_body(expected.full_fields()?, &current.fields);
+        verify_revision(&expected, &current)?;
+        let expected = current.fields.clone();
         fields = restore_body(fields, &current.fields);
         client
             .update_draft(
@@ -532,6 +536,7 @@ pub(crate) async fn reply(
         },
         attachment_urns: f.attachment_urns,
         reply_to_id: f.reply_to_id.map(|x| x.to_string()),
+        revision: None,
     })
 }
 
@@ -625,12 +630,77 @@ mod compose_tests {
             },
             attachment_urns: vec!["urn:example".into()],
             reply_to_id: Some("00000000-0000-0000-0000-000000000001".into()),
+            revision: None,
         };
         let result = fields.full_fields().unwrap();
         assert_eq!(result.attachment_urns, fields.attachment_urns);
         assert_eq!(
             result.reply_to_id.unwrap().to_string(),
             fields.reply_to_id.unwrap()
+        );
+    }
+}
+
+/// Отпечаток включает HTML и остальные поля, которые Swift не редактирует напрямую.
+fn draft_revision(draft: &MailDraft) -> String {
+    use sha2::{Digest, Sha256};
+    let fields = &draft.fields;
+    let snapshot = serde_json::json!([
+        draft.id.to_string(),
+        draft.mailbox_id.map(|x| x.to_string()),
+        draft.folder_id.to_string(),
+        draft.updated_at,
+        fields.to_addresses,
+        fields.cc_addresses,
+        fields.bcc_addresses,
+        fields.subject,
+        fields.body.text,
+        fields.body.html,
+        fields.attachment_urns,
+        fields.reply_to_id.map(|x| x.to_string())
+    ]);
+    format!("{:x}", Sha256::digest(snapshot.to_string().as_bytes()))
+}
+
+/// Проверяет, что клиент редактировал именно эту полную редакцию.
+pub(crate) fn verify_revision(
+    fields: &MobileMailComposeFields,
+    draft: &MailDraft,
+) -> Result<(), MobileMailError> {
+    if fields.revision.as_deref() != Some(draft_revision(draft).as_str()) {
+        return Err(MobileMailError::Conflict);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod revision_tests {
+    //! Проверяет конфликт при изменении скрытой HTML-части черновика.
+    use super::*;
+
+    /// Даже при одинаковом видимом тексте разные ссылки дают разные редакции.
+    #[test]
+    fn detects_html_only_change() {
+        let mut draft = MailDraft {
+            id: Uuid::new_v4(),
+            folder_id: Uuid::new_v4(),
+            mailbox_id: Some(Uuid::new_v4()),
+            from_address: "sender@example.org".into(),
+            fields: DraftFields {
+                body: DraftBody {
+                    text: "Hello".into(),
+                    html: Some("<a href=\"https://a.example\">Hello</a>".into()),
+                },
+                ..Default::default()
+            },
+            updated_at: "same".into(),
+        };
+        let snapshot = MobileMailComposeDraft::from(draft.clone());
+        assert!(verify_revision(&snapshot.fields, &draft).is_ok());
+        draft.fields.body.html = Some("<a href=\"https://b.example\">Hello</a>".into());
+        assert_eq!(
+            verify_revision(&snapshot.fields, &draft),
+            Err(MobileMailError::Conflict)
         );
     }
 }
