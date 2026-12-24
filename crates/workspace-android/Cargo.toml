@@ -9,8 +9,16 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 thiserror = "2"
-uniffi = { version = "=0.31.2", default-features = false }
+uniffi = { version = "=0.31.2", default-features = false, features = ["tokio"] }
 workspace-core = { path = "../workspace-core" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22.4"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-platform-verifier = "0.7"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
 
 [features]
 bindgen = ["uniffi/cli"]

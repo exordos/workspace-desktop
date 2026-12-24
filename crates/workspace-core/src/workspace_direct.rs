@@ -14,6 +14,69 @@ use tokio_tungstenite::{
 #[cfg(target_os = "macos")]
 use std::{ffi::CString, io, net::SocketAddr, num::NonZeroU32};
 
+#[cfg(target_os = "android")]
+static ANDROID_TLS: std::sync::OnceLock<rustls::ClientConfig> = std::sync::OnceLock::new();
+
+/// Принимает настройки системной проверки Android до запуска сетевых клиентов.
+#[cfg(target_os = "android")]
+pub fn install_android_tls(config: rustls::ClientConfig) {
+    ANDROID_TLS.get_or_init(|| config);
+}
+
+#[cfg(all(target_os = "android", debug_assertions))]
+static ANDROID_TLS_DIAGNOSTICS: std::sync::OnceLock<fn(CertificateFailure)> =
+    std::sync::OnceLock::new();
+
+/// Категория отказа проверки TLS без сведений об адресе или сертификате.
+#[cfg(all(target_os = "android", debug_assertions))]
+pub enum CertificateFailure {
+    UnknownIssuer,      // Цепочка не ведёт к доверенному центру.
+    HostnameMismatch,   // Имя сервера не соответствует сертификату.
+    InvalidCertificate, // Проверка сертификата отклонена по другой причине.
+}
+
+/// Подключает вывод безопасной категории отказа в системный журнал отладочной сборки.
+#[cfg(all(target_os = "android", debug_assertions))]
+pub fn install_android_tls_diagnostics(report: fn(CertificateFailure)) {
+    ANDROID_TLS_DIAGNOSTICS.get_or_init(|| report);
+}
+
+/// Передаёт только категорию отказа, когда TLS отклонил сертификат.
+#[cfg(all(target_os = "android", debug_assertions))]
+pub(crate) fn report_android_certificate_failure(mut error: &(dyn std::error::Error + 'static)) {
+    use rustls::CertificateError;
+
+    let Some(report) = ANDROID_TLS_DIAGNOSTICS.get() else {
+        return;
+    };
+    loop {
+        if let Some(rustls::Error::InvalidCertificate(reason)) = error.downcast_ref() {
+            let failure = match reason {
+                CertificateError::UnknownIssuer => CertificateFailure::UnknownIssuer,
+                CertificateError::NotValidForName
+                | CertificateError::NotValidForNameContext { .. } => {
+                    CertificateFailure::HostnameMismatch
+                }
+                _ => CertificateFailure::InvalidCertificate,
+            };
+            report(failure);
+            return;
+        }
+        let next = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map(|inner| inner as &dyn std::error::Error)
+            .or_else(|| error.source());
+        let Some(next) = next else { return };
+        error = next;
+    }
+}
+
+/// Системная проверка сертификатов ещё не подключена в Android-процессе.
+#[derive(Debug, thiserror::Error)]
+#[error("Workspace system TLS is unavailable")]
+pub(crate) struct TlsSetupError;
+
 /// Выбирает системный маршрут или явно заданный интерфейс для соединений Workspace.
 #[derive(Clone, Default)]
 pub enum WorkspaceRoute {
@@ -37,7 +100,10 @@ impl WorkspaceRoute {
     }
 
     /// Настраивает общие правила HTTPS для запросов к сервисам Workspace.
-    pub(crate) fn https(&self, certificate: Option<Certificate>) -> ClientBuilder {
+    pub(crate) fn https(
+        &self,
+        certificate: Option<Certificate>,
+    ) -> Result<ClientBuilder, TlsSetupError> {
         let mut builder = Client::builder()
             .https_only(true)
             .redirect(Policy::none())
@@ -52,26 +118,32 @@ impl WorkspaceRoute {
             {
                 builder = builder.use_preconfigured_tls(ios_http1_tls());
             }
+            #[cfg(target_os = "android")]
+            {
+                builder = builder.use_preconfigured_tls(android_tls()?.clone());
+            }
         }
         #[cfg(target_os = "macos")]
         if let Self::Direct(interface) = self {
-            return builder.no_proxy().interface(&interface.0);
+            return Ok(builder.no_proxy().interface(&interface.0));
         }
-        builder
+        Ok(builder)
     }
 
     /// Привязывает блокирующий HTTPS-клиент авторизации к тому же интерфейсу.
     pub(crate) fn iam_https(
         &self,
         builder: reqwest::blocking::ClientBuilder,
-    ) -> reqwest::blocking::ClientBuilder {
+    ) -> Result<reqwest::blocking::ClientBuilder, TlsSetupError> {
         #[cfg(target_os = "macos")]
         if let Self::Direct(interface) = self {
-            return builder.no_proxy().interface(&interface.0);
+            return Ok(builder.no_proxy().interface(&interface.0));
         }
         #[cfg(target_os = "ios")]
         let builder = builder.use_preconfigured_tls(ios_http1_tls());
-        builder
+        #[cfg(target_os = "android")]
+        let builder = builder.use_preconfigured_tls(android_tls()?.clone());
+        Ok(builder)
     }
 
     /// Открывает WSS выбранным маршрутом, сохраняя исходный адрес для проверки TLS.
@@ -94,8 +166,22 @@ impl WorkspaceRoute {
         }
         #[cfg(target_os = "ios")]
         let connector = connector.or_else(|| Some(Connector::Rustls(ios_http1_tls().into())));
+        #[cfg(target_os = "android")]
+        let connector = match connector {
+            Some(connector) => Some(connector),
+            None => {
+                let tls = android_tls().map_err(std::io::Error::other)?;
+                Some(Connector::Rustls(tls.clone().into()))
+            }
+        };
         connect_async_tls_with_config(request, Some(config), false, connector).await
     }
+}
+
+/// Возвращает системную проверку Android или останавливает запрос до выхода в сеть.
+#[cfg(target_os = "android")]
+fn android_tls() -> Result<&'static rustls::ClientConfig, TlsSetupError> {
+    ANDROID_TLS.get().ok_or(TlsSetupError)
 }
 
 /// Настраивает TLS для HTTP/1.1 и WSS с проверкой сертификатов через системное хранилище iOS.

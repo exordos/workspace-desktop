@@ -354,7 +354,7 @@ impl RestClient {
             .map(Certificate::from_der)
             .transpose()
             .map_err(|_| SourceError::InvalidResponse)?;
-        let mut builder = route.https(certificate);
+        let mut builder = route.https(certificate).map_err(|_| SourceError::Temporary)?;
         if no_retry {
             builder = builder.retry(reqwest::retry::never());
         }
@@ -1262,6 +1262,8 @@ fn check_status(status: StatusCode) -> Result<(), SourceError> {
 
 /// Различает неверный запрос или ответ и временный сбой транспорта.
 fn request_error(error: reqwest::Error) -> SourceError {
+    #[cfg(all(target_os = "android", debug_assertions))]
+    crate::workspace_direct::report_android_certificate_failure(&error);
     if error.is_decode() || error.is_builder() {
         SourceError::InvalidResponse
     } else {

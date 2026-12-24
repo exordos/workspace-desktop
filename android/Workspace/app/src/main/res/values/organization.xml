@@ -10,4 +10,7 @@
     <string name="organization_public_intro">You can connect to our public server:</string>
     <string name="organization_public_name" translatable="false">Exordos public</string>
     <string name="organization_invalid_address">Enter a valid HTTPS address for your organization.</string>
+    <string name="organization_checking">Checking organization…</string>
+    <string name="organization_invalid_configuration">This address does not provide valid Workspace organization settings.</string>
+    <string name="organization_unavailable">The organization is unavailable. Try again.</string>
 </resources>

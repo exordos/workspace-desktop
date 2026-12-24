@@ -3,9 +3,7 @@
 use std::fmt;
 
 use tokio::runtime::Builder;
-use workspace_core::{
-    auth::IamClient, iam_http::WorkspaceIamHttp, messenger::MessengerSource, runtime::SourceError,
-};
+use workspace_core::messenger::organization as core;
 
 /// Подтверждённый адрес и название организации для экрана входа.
 #[derive(uniffi::Record, Debug, Eq, PartialEq)]
@@ -31,29 +29,28 @@ impl fmt::Display for OrganizationCheckError {
 
 impl std::error::Error for OrganizationCheckError {}
 
+impl From<core::OrganizationCheckError> for OrganizationCheckError {
+    /// Сохраняет категории ошибок, доступные Swift.
+    fn from(error: core::OrganizationCheckError) -> Self {
+        match error {
+            core::OrganizationCheckError::InvalidAddress => Self::InvalidAddress,
+            core::OrganizationCheckError::Unavailable => Self::Unavailable,
+            core::OrganizationCheckError::InvalidConfiguration => Self::InvalidConfiguration,
+        }
+    }
+}
+
 /// Проверяет публичные настройки организации через HTTPS. Вызывайте вне главного потока.
 #[uniffi::export]
 pub fn check_organization(address: String) -> Result<OrganizationSettings, OrganizationCheckError> {
-    let origin = WorkspaceIamHttp::new()
-        .normalize_server(&address)
-        .map_err(|_| OrganizationCheckError::InvalidAddress)?;
-    let source = MessengerSource::new().map_err(|_| OrganizationCheckError::Unavailable)?;
     let runtime = Builder::new_current_thread()
         .enable_io()
         .enable_time()
         .build()
         .map_err(|_| OrganizationCheckError::Unavailable)?;
-    let settings = runtime
-        .block_on(source.organization_settings(&origin))
-        .map_err(|error| match error {
-            SourceError::Temporary => OrganizationCheckError::Unavailable,
-            SourceError::Unauthorized
-            | SourceError::Forbidden
-            | SourceError::InvalidResponse
-            | SourceError::CursorPruned => OrganizationCheckError::InvalidConfiguration,
-        })?;
+    let settings = runtime.block_on(core::check_organization(&address))?;
     Ok(OrganizationSettings {
-        origin,
+        origin: settings.origin,
         name: settings.name,
     })
 }

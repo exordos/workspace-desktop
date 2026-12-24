@@ -51,7 +51,9 @@ Set-Location android/Workspace
 
 ### AND-002
 
-Подключить проверку публичных настроек организации после явного действия. Переиспользовать `MessengerSource::organization_settings`, типизированные категории ошибок и нормализованный HTTPS-origin. Выполнять вызов вне главного потока и прекращать показ устаревшего результата после повторной отправки или ухода с экрана. Проверить на управляемых ответах успех, неизвестную организацию, недоступность, плохой ответ и отмену. На стенде сверить подтверждённое имя. Для Android проверить доверенную TLS-цепочку и отклонение недоверенного сертификата или чужого имени хоста. В Core TLS на iOS использует отдельную платформенную ветку, поэтому проверка первой `.so` не подтверждает сетевое поведение Android. [Публичные настройки Core](../../../crates/workspace-core/src/messenger/mod.rs) · [Референс мобильного вызова](../../../crates/workspace-ios/src/organization.rs) · [Выбор маршрута и TLS](../../../crates/workspace-core/src/workspace_direct.rs)
+Подключить проверку публичных настроек после явного действия. `checkOrganization(address)` вызывает общую операцию Core и возвращает `origin` и `name`. Категории результата — неверный адрес, недоступность и неподходящая публичная конфигурация. Compose отменяет ожидание и отзывает переход при редактировании адреса, повторной отправке или уходе с экрана. Управляемые ответы покрывают успех, ошибку и отмену. На стенде сверяем подтверждённое имя. [Публичная операция Core](../../../crates/workspace-core/src/messenger/organization.rs) · [Адаптер Android](../../../crates/workspace-android/src/organization.rs) · [Адаптер iOS](../../../crates/workspace-ios/src/organization.rs)
+
+Перед сетью приложение передаёт контекст Android системному verifier через JNI. Модуль `WorkspaceRoute` использует его для HTTPS, IAM и WSS. Ошибка инициализации останавливает запрос. На Android отдельно проверяем доверенную TLS-цепочку, отклонение недоверенного сертификата и несовпадение имени сервера. [Маршрут и TLS Core](../../../crates/workspace-core/src/workspace_direct.rs) · [Android JNI](../../../crates/workspace-android/src/tls.rs) · [Настройка системного verifier](https://docs.rs/rustls-platform-verifier/0.7.1/rustls_platform_verifier/#android)
 
 ### AND-003
 
@@ -76,3 +78,14 @@ Set-Location android/Workspace
 | AND-001, ручная проверка Debug APK | `adb install -r` и холодный запуск прошли. `demo.example` показал `https://demo.example`, `http://demo.example` показал локализованную ошибку. Скриншоты `organization-initial.png`, `organization-normalized.png`, `organization-invalid.png` и JUnit XML `connected-android-test.xml` сохранены в `D:/workspace-android-foundation-artifacts`. |
 
 Проверено на x86_64-эмуляторе. Для arm64-v8a подтверждены сборка и состав APK. Сетевая проверка организации относится к AND-002.
+
+### AND-002 на Android
+
+На `Workspace_Android_17`, `emulator-5560`, API 37, x86_64, прошли шесть инструментальных тестов. Compose покрывает подтверждение имени, категории ошибок, повтор, отмену при уходе и отбрасывание позднего результата после повторной отправки. Проверка неверного адреса и типа ошибки через UniFFI сохранена отдельными тестами.
+
+Публичный сценарий `https://workspace.exordos.com` через реальную сборку Kotlin → UniFFI → Core показал `Exordos Workspace`. Выделенный тестовый стенд не настроен в этой среде, учётные данные не использовались.
+
+- Для недоверенной цепочки локальный HTTPS-сервер с self-signed сертификатом и SAN `127.0.0.1` был доступен через `adb reverse`. Сервер получил TLS ClientHello и после передачи сертификата зафиксировал `fatal:unknown CA` (alert 48).
+- Для имени прозрачный TCP relay через `adb reverse` передавал TLS с `127.0.0.1:18444` на `www.cloudflare.com:443`. OpenSSL на той же связке подтвердил цепочку и имя `www.cloudflare.com`. Android запрос к IP зафиксировал в `WorkspaceTls` событие `certificate_rejected` с причиной `hostname_mismatch`. Системное хранилище доверия не менялось.
+
+Скриншоты, JUnit XML `and002-connected.xml` и технический результат TLS сохранены в `D:/workspace-android-foundation-artifacts`.

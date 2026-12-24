@@ -66,6 +66,7 @@ impl WorkspaceIamHttp {
         let client = self
             .route
             .iam_https(builder)
+            .map_err(|_| IamError::Temporary)?
             .build()
             .map_err(|_| IamError::Temporary)?;
         Ok(self.client.get_or_init(|| client))

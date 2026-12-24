@@ -134,12 +134,23 @@ androidComponents {
     }
 }
 
+// Kotlin-обвязка использует версию Android-библиотеки из Rust lockfile.
+val rustlsAndroidVersion = providers.fileContents(rootProject.layout.projectDirectory.file("../../Cargo.lock")).asText.map { lockfile ->
+    checkNotNull(Regex("""(?m)^name = "rustls-platform-verifier-android"\r?\nversion = "([^"]+)"$""")
+        .find(lockfile)?.groupValues?.get(1)) {
+        "Cargo.lock does not contain rustls-platform-verifier-android"
+    }
+}
+
 dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.07.00")
     implementation(composeBom)
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.compose.material3:material3:1.4.0")
     implementation("net.java.dev.jna:jna:5.18.1@aar")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
+    implementation("org.rustls:rustls-platform-verifier:${rustlsAndroidVersion.get()}")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.compose.ui:ui-test-junit4")

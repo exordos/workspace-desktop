@@ -17,6 +17,7 @@ pub mod history;
 pub(crate) mod media;
 pub mod message_actions;
 mod outbox;
+pub mod organization;
 pub mod own_profile;
 pub mod quick_reactions;
 pub mod quote;

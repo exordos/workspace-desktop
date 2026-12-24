@@ -8,4 +8,7 @@
     <string name="organization_or">или</string>
     <string name="organization_public_intro">Вы можете подключиться к нашему публичному серверу:</string>
     <string name="organization_invalid_address">Введите действительный HTTPS-адрес организации.</string>
+    <string name="organization_checking">Проверяем организацию…</string>
+    <string name="organization_invalid_configuration">По этому адресу нет действительных настроек организации Workspace.</string>
+    <string name="organization_unavailable">Организация недоступна. Попробуйте ещё раз.</string>
 </resources>

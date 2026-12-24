@@ -48,10 +48,11 @@ struct ConfirmedDevice {
 }
 
 impl PushHttp {
-    /// Применяет общий маршрут Workspace и системное доверие для iOS.
+    /// Применяет общий маршрут Workspace и системную проверку сертификатов.
     pub(super) fn new(certificate: Option<Certificate>) -> Result<Self, PushRegistrationError> {
         WorkspaceRoute::System
             .https(certificate)
+            .map_err(|_| PushRegistrationError::Retryable)?
             .build()
             .map(Self)
             .map_err(|_| PushRegistrationError::Retryable)

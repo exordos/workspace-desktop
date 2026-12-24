@@ -161,6 +161,7 @@ impl CalendarClient {
     ) -> Result<Self, CalendarError> {
         let client = route
             .https(certificate)
+            .map_err(|_| CalendarError::TransportSetup)?
             .build()
             .map_err(|_| CalendarError::TransportSetup)?;
         Ok(Self { auth, client })

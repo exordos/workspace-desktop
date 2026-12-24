@@ -29,6 +29,8 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -58,6 +60,9 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 
 private const val PUBLIC_ORGANIZATION = "https://workspace.exordos.com"
 
@@ -93,30 +98,42 @@ private val WorkspaceColors = darkColorScheme(
 
 /** Открывает форму выбора организации и делегирует проверку адреса общему ядру. */
 @Composable
-fun WorkspaceApp(normalizeServer: (String) -> String) {
+fun WorkspaceApp(checkOrganization: suspend (String) -> OrganizationCheck) {
     var address by rememberSaveable { mutableStateOf("") }
-    var normalizedAddress by rememberSaveable { mutableStateOf<String?>(null) }
-    var invalidAddress by rememberSaveable { mutableStateOf(false) }
+    var result by remember { mutableStateOf<OrganizationCheck?>(null) }
+    var checking by remember { mutableStateOf(false) }
+    var pendingCheck by remember { mutableStateOf<Job?>(null) }
+    val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
-    val errorMessage = stringResource(R.string.organization_invalid_address).takeIf { invalidAddress }
+    val errorMessage = when (result) {
+        OrganizationCheck.Failure.InvalidAddress -> stringResource(R.string.organization_invalid_address)
+        OrganizationCheck.Failure.InvalidConfiguration -> stringResource(R.string.organization_invalid_configuration)
+        OrganizationCheck.Failure.Unavailable -> stringResource(R.string.organization_unavailable)
+        else -> null
+    }
     val canSubmit = address.isNotBlank()
 
     fun updateAddress(newAddress: String) {
+        pendingCheck?.cancel()
         address = newAddress
-        normalizedAddress = null
-        invalidAddress = false
+        result = null
+        checking = false
     }
 
     fun submit() {
         if (!canSubmit) return
 
         focusManager.clearFocus()
-        try {
-            normalizedAddress = normalizeServer(address)
-            invalidAddress = false
-        } catch (_: IllegalArgumentException) {
-            normalizedAddress = null
-            invalidAddress = true
+        pendingCheck?.cancel()
+        val submittedAddress = address
+        result = null
+        checking = true
+        pendingCheck = scope.launch {
+            val response = checkOrganization(submittedAddress)
+            // Поздний ответ отменённой попытки не меняет состояние формы.
+            ensureActive()
+            result = response
+            checking = false
         }
     }
 
@@ -162,16 +179,23 @@ fun WorkspaceApp(normalizeServer: (String) -> String) {
                 OrganizationAddress(address, ::updateAddress, errorMessage, ::submit)
                 Spacer(Modifier.height(12.dp))
                 OrganizationSubmit(canSubmit, ::submit)
-                normalizedAddress?.let { origin ->
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = origin,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("organizationResult")
-                            .semantics { liveRegion = LiveRegionMode.Polite },
+                if (checking) {
+                    OrganizationFeedback(
+                        text = stringResource(R.string.organization_checking),
+                        tag = "organizationChecking",
+                        color = MutedText,
+                    )
+                }
+                (result as? OrganizationCheck.Confirmed)?.let { organization ->
+                    OrganizationFeedback(
+                        text = organization.name,
+                        tag = "organizationResult",
                         color = Color.White,
-                        style = BodyStyle,
+                    )
+                    OrganizationFeedback(
+                        text = organization.origin,
+                        tag = "organizationOrigin",
+                        color = MutedText,
                     )
                 }
                 Spacer(Modifier.height(12.dp))
@@ -182,6 +206,21 @@ fun WorkspaceApp(normalizeServer: (String) -> String) {
             }
         }
     }
+}
+
+/** Показывает новое состояние проверки и даёт TalkBack прочитать его. */
+@Composable
+private fun OrganizationFeedback(text: String, tag: String, color: Color) {
+    Spacer(Modifier.height(4.dp))
+    Text(
+        text = text,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag(tag)
+            .semantics { liveRegion = LiveRegionMode.Polite },
+        color = color,
+        style = BodyStyle,
+    )
 }
 
 /** Связывает подпись поля, ввод с URL-клавиатуры и ошибку проверки. */

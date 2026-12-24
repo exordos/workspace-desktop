@@ -1,6 +1,12 @@
-//! Связывает Android с общим ядром Workspace. Здесь находится локальная проверка адреса организации.
+//! Связывает Android с общим ядром Workspace. Здесь доступна локальная проверка адреса организации.
+
+mod organization;
+#[cfg(target_os = "android")]
+mod tls;
 
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
+
+pub use organization::{OrganizationCheckError, OrganizationSettings, check_organization};
 
 uniffi::setup_scaffolding!();
 

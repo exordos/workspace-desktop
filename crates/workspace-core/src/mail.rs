@@ -250,10 +250,12 @@ impl MailClient {
     ) -> Result<Self, MailError> {
         let client = route
             .https(certificate.clone())
+            .map_err(|_| MailError::TransportSetup)?
             .build()
             .map_err(|_| MailError::TransportSetup)?;
         let writer = route
             .https(certificate)
+            .map_err(|_| MailError::TransportSetup)?
             .retry(reqwest::retry::never())
             .build()
             .map_err(|_| MailError::TransportSetup)?;
