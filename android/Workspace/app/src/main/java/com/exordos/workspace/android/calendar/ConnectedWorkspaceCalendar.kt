@@ -157,10 +157,8 @@ private fun ConnectedCalendarAgenda(
     val context = LocalContext.current
     var picker by remember { mutableStateOf<DatePickerDialog?>(null) }
     DisposableEffect(Unit) { onDispose { picker?.dismiss() } }
-    val dateLabel = if (mode == CalendarDisplayMode.Month) DateTimeFormatter.ofPattern("LLLL yyyy", locale)
-        else DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(locale)
     WorkspaceCalendarAgenda(
-        dateLabel = dateLabel.format(day),
+        dateLabel = calendarHeaderDate(day, mode, locale),
         state = state,
         onPrevious = { onDate(calendarShift(day, mode, forward = false)) },
         onNext = { onDate(calendarShift(day, mode, forward = true)) },
@@ -182,6 +180,13 @@ private fun ConnectedCalendarAgenda(
         periodDays = dates,
         onDaySelected = onDate,
     )
+}
+
+/** Форматирует дату периода на языке экрана, вне зависимости от её хранения. */
+internal fun calendarHeaderDate(day: LocalDate, mode: CalendarDisplayMode, locale: Locale): String {
+    val formatter = if (mode == CalendarDisplayMode.Month) DateTimeFormatter.ofPattern("LLLL yyyy", locale)
+        else DateTimeFormatter.ofLocalizedDate(FormatStyle.LONG).withLocale(locale)
+    return formatter.format(day)
 }
 
 @Composable

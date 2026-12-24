@@ -1,5 +1,7 @@
 //! Проверяет команды Android-профиля с двумя входами и общими клиентами на локальном HTTPS.
 
+mod media_cache;
+
 use super::*;
 use crate::{
     chat_catalog::ChatCatalogStatus, chat_conversation::ChatMessageDelivery,

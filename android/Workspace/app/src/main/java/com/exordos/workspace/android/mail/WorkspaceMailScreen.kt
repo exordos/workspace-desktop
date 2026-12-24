@@ -23,16 +23,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -47,6 +55,7 @@ import com.exordos.workspace.android.shell.WorkspaceBackground
 import com.exordos.workspace.android.shell.WorkspaceBody
 import com.exordos.workspace.android.shell.WorkspaceCaption
 import com.exordos.workspace.android.shell.WorkspaceDivider
+import com.exordos.workspace.android.shell.WorkspaceInput
 import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSearchField
 import com.exordos.workspace.android.shell.WorkspaceSecondary
@@ -54,6 +63,7 @@ import com.exordos.workspace.android.shell.WorkspaceSectionHeader
 import com.exordos.workspace.android.shell.WorkspaceSelected
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
+import com.exordos.workspace.android.shell.WorkspaceToolbarButton
 
 data class MailFolder(val mailboxId: String?, val id: String, val title: String)
 
@@ -114,7 +124,15 @@ fun WorkspaceMailInbox(
     headerContent: (@Composable () -> Unit)? = null,
 ) {
     val selecting = selectedMessageIds.isNotEmpty() && onClearSelection != null
+    var searchExpanded by rememberSaveable { mutableStateOf(false) }
+    val searchVisible = !showUnreadFilter || searchExpanded || query.isNotEmpty()
+    val searchFocus = remember { FocusRequester() }
+    fun closeSearch() {
+        searchExpanded = false
+        onQueryChanged?.invoke("")
+    }
     BackHandler(enabled = selecting) { onClearSelection?.invoke() }
+    BackHandler(enabled = !selecting && showUnreadFilter && searchVisible && onQueryChanged != null) { closeSearch() }
     Column(modifier.fillMaxSize().testTag("workspaceMail")) {
         WorkspaceSectionHeader(
             title = stringResource(if (selecting) R.string.mail_selected else title),
@@ -129,14 +147,36 @@ fun WorkspaceMailInbox(
         )
         headerContent?.invoke()
         actionError?.let { MailActionError(it) }
-        if (showUnreadFilter && !selecting) MailInboxFilter(unreadOnly, onUnreadOnlyChanged)
-        if (onQueryChanged != null && !selecting) {
+        if (showUnreadFilter && !selecting) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MailInboxFilter(unreadOnly, onUnreadOnlyChanged, Modifier.weight(1f))
+                if (onQueryChanged != null) {
+                    val searchLabel = stringResource(if (searchVisible) R.string.mail_close_search else R.string.mail_search)
+                    WorkspaceToolbarButton(
+                        label = searchLabel,
+                        background = WorkspaceInput,
+                        onClick = { if (searchVisible) closeSearch() else searchExpanded = true },
+                        modifier = Modifier.testTag("mailSearchToggle"),
+                        surfaceSize = 36.dp,
+                    ) {
+                        if (searchVisible) Text("×", Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary)
+                        else Image(painterResource(R.drawable.workspace_search), null, Modifier.size(24.dp))
+                    }
+                }
+            }
+        }
+        if (onQueryChanged != null && !selecting && searchVisible) {
             WorkspaceSearchField(
                 query,
                 onQueryChanged,
                 stringResource(R.string.mail_search),
-                modifier = Modifier.padding(horizontal = 12.dp).testTag("mailSearch"),
+                modifier = Modifier.padding(horizontal = 12.dp).testTag("mailSearch").focusRequester(searchFocus),
             )
+            LaunchedEffect(searchExpanded) { if (searchExpanded) searchFocus.requestFocus() }
         }
         when (state) {
             MailInboxState.Loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -334,26 +374,32 @@ internal fun MailActionError(@StringRes message: Int) {
 }
 
 @Composable
-private fun MailInboxFilter(unreadOnly: Boolean, onSelect: (Boolean) -> Unit) {
+private fun MailInboxFilter(unreadOnly: Boolean, onSelect: (Boolean) -> Unit, modifier: Modifier) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(8.dp))
-            .background(WorkspaceSurface).selectableGroup(),
+        modifier.selectableGroup(),
     ) {
         for (unread in listOf(false, true)) {
             val selected = unreadOnly == unread
             Box(
                 Modifier.weight(1f).heightIn(min = 48.dp)
-                    .background(if (selected) WorkspaceSelected else WorkspaceSurface)
                     .testTag(if (unread) "mailUnread" else "mailAll")
-                    .selectable(selected, role = Role.Tab, onClick = { onSelect(unread) })
-                    .padding(horizontal = 6.dp),
+                    .selectable(selected, role = Role.Tab, onClick = { onSelect(unread) }),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(
-                    stringResource(if (unread) R.string.mail_unread else R.string.mail_all),
-                    color = if (selected) WorkspaceText else WorkspaceSecondary,
-                    style = WorkspaceLabel,
-                )
+                val shape = if (unread) RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp)
+                    else RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                        .background(if (selected) WorkspaceSelected else WorkspaceSurface, shape)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        stringResource(if (unread) R.string.mail_unread else R.string.mail_all),
+                        color = if (selected) WorkspaceText else WorkspaceSecondary,
+                        style = WorkspaceCaption,
+                    )
+                }
             }
         }
     }
@@ -405,18 +451,12 @@ private fun MailRow(message: MailMessageRow, selected: Boolean, onClick: (() -> 
 
 @Composable
 private fun MailAction(glyph: String, label: String, onClick: () -> Unit, primary: Boolean = false) {
-    IconButton(onClick, modifier = Modifier.semantics { contentDescription = label }) {
-        Box(
-            Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
-                .background(if (primary) WorkspaceAccent else WorkspaceBackground),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text(
-                glyph,
-                modifier = Modifier.clearAndSetSemantics {},
-                color = if (primary) WorkspaceBackground else WorkspaceSecondary,
-                style = WorkspaceLabel.copy(fontSize = 20.sp),
-            )
-        }
+    WorkspaceToolbarButton(label, if (primary) WorkspaceAccent else WorkspaceBackground, onClick) {
+        Text(
+            glyph,
+            modifier = Modifier.clearAndSetSemantics {},
+            color = if (primary) WorkspaceBackground else WorkspaceSecondary,
+            style = WorkspaceLabel.copy(fontSize = 20.sp),
+        )
     }
 }

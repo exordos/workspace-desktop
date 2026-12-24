@@ -23,7 +23,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,8 +37,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.exordos.workspace.android.R
@@ -55,6 +52,7 @@ import com.exordos.workspace.android.shell.WorkspaceSectionHeader
 import com.exordos.workspace.android.shell.WorkspaceSelected
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
+import com.exordos.workspace.android.shell.WorkspaceToolbarButton
 
 enum class CalendarDisplayMode(@param:StringRes val title: Int) {
     Day(R.string.calendar_mode_day),
@@ -228,20 +226,33 @@ private fun CalendarModeBar(
     onSelect: (CalendarDisplayMode) -> Unit,
 ) {
     Row(
-        Modifier.fillMaxWidth().padding(horizontal = 12.dp).clip(RoundedCornerShape(8.dp))
-            .background(WorkspaceSurface).selectableGroup(),
+        Modifier.fillMaxWidth().padding(horizontal = 12.dp).selectableGroup(),
     ) {
         for (option in CalendarDisplayMode.entries) {
             val selected = option == mode
             Box(
                 Modifier.weight(1f).heightIn(min = 48.dp)
-                    .background(if (selected) WorkspaceSelected else WorkspaceSurface)
                     .testTag("calendarMode-${option.name}")
-                    .selectable(selected, enabled = option in available, role = Role.Tab, onClick = { onSelect(option) })
-                    .padding(horizontal = 4.dp),
+                    .selectable(selected, enabled = option in available, role = Role.Tab, onClick = { onSelect(option) }),
                 contentAlignment = Alignment.Center,
             ) {
-                Text(stringResource(option.title), color = if (selected) WorkspaceText else WorkspaceSecondary, style = WorkspaceLabel)
+                val shape = when (option) {
+                    CalendarDisplayMode.Day -> RoundedCornerShape(topStart = 8.dp, bottomStart = 8.dp)
+                    CalendarDisplayMode.Week -> RoundedCornerShape(0.dp)
+                    CalendarDisplayMode.Month -> RoundedCornerShape(topEnd = 8.dp, bottomEnd = 8.dp)
+                }
+                Box(
+                    Modifier.fillMaxWidth().heightIn(min = 36.dp)
+                        .background(if (selected) WorkspaceSelected else WorkspaceSurface, shape)
+                        .padding(horizontal = 4.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        stringResource(option.title),
+                        color = if (selected) WorkspaceText else WorkspaceSecondary,
+                        style = WorkspaceCaption,
+                    )
+                }
             }
         }
     }
@@ -300,20 +311,19 @@ private fun CalendarIcon(
     tag: String = "",
     primary: Boolean = false,
 ) {
-    IconButton(onClick, modifier = Modifier.testTag(tag).semantics { contentDescription = label }) {
-        Box(
-            Modifier.size(40.dp).clip(RoundedCornerShape(8.dp))
-                .background(if (primary) WorkspaceAccent else WorkspaceInput),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (glyph.isEmpty()) {
-                Icon(painterResource(R.drawable.workspace_nav_calendar), null, Modifier.size(20.dp), tint = WorkspaceText)
-            } else Text(
-                glyph,
-                modifier = Modifier.clearAndSetSemantics {},
-                color = if (primary) WorkspaceBackground else WorkspaceText,
-                style = WorkspaceLabel,
-            )
-        }
+    WorkspaceToolbarButton(
+        label,
+        background = if (primary) WorkspaceAccent else WorkspaceInput,
+        onClick = onClick,
+        modifier = if (tag.isEmpty()) Modifier else Modifier.testTag(tag),
+    ) {
+        if (glyph.isEmpty()) {
+            Icon(painterResource(R.drawable.workspace_nav_calendar), null, Modifier.size(20.dp), tint = WorkspaceText)
+        } else Text(
+            glyph,
+            modifier = Modifier.clearAndSetSemantics {},
+            color = if (primary) WorkspaceBackground else WorkspaceText,
+            style = WorkspaceLabel,
+        )
     }
 }

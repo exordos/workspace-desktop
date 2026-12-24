@@ -41,6 +41,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import uniffi.workspace_android.LoginAttempt
 import uniffi.workspace_android.LoginException
 import uniffi.workspace_android.SectionReadException
+import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.SessionException
 import uniffi.workspace_android.SessionSnapshot
 import uniffi.workspace_android.SessionStatus
@@ -255,6 +256,22 @@ internal fun WorkspaceRoot(
                             WorkspaceOwnAvatarEditor(session, identity?.first?.hasAvatar == true)
                         }
                         WorkspaceProfileEditor(profile, selected, identity?.second) { profileRefresh++ }
+                    }
+                }
+            } else null,
+            maintenanceContent = if (session?.active == true) {
+                {
+                    key(session.presentationKey) {
+                        WorkspaceMediaCacheSettings(
+                            estimate = {
+                                if (!session.active) throw SectionReadException.StaleSession()
+                                session.profile.estimateProfileMediaCache(session.owner, session.generation)
+                            },
+                            clear = {
+                                if (!session.active) throw SectionWriteException.StaleSession()
+                                session.profile.clearProfileMediaCache(session.owner, session.generation)
+                            },
+                        )
                     }
                 }
             } else null,

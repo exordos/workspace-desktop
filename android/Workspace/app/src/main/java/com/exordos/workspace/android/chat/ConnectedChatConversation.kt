@@ -22,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -76,6 +77,7 @@ internal fun ConnectedChatConversation(
     editors: WorkspaceEditingSession,
     title: String,
     subtitle: String?,
+    topicColor: Color?,
     peerAvatar: ImageBitmap?,
     forwardTargets: List<ChatForwardTarget>,
     onBack: () -> Unit,
@@ -83,7 +85,8 @@ internal fun ConnectedChatConversation(
     key(editors, streamId, topicId) {
         val draft = remember { editors.chatDraft(streamId, topicId) }
         ChatConversationContent(
-            profile, owner, generation, streamId, topicId, editors, draft, title, subtitle, peerAvatar, forwardTargets,
+            profile, owner, generation, streamId, topicId, editors, draft, title, subtitle,
+            topicColor, peerAvatar, forwardTargets,
         ) {
             editors.releaseChatDraft(streamId, topicId, draft)
             onBack()
@@ -102,6 +105,7 @@ private fun ChatConversationContent(
     draft: ChatDraftSession,
     title: String,
     subtitle: String?,
+    topicColor: Color?,
     peerAvatar: ImageBitmap?,
     forwardTargets: List<ChatForwardTarget>,
     onBack: () -> Unit,
@@ -490,6 +494,7 @@ private fun ChatConversationContent(
                     (if (context == null) !draft.uncertain && files.ready else
                         !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
                 composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
+                topicColor = topicColor,
             ),
             onBack = { leave() },
             onDraftChanged = {

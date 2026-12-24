@@ -2,6 +2,7 @@ package com.exordos.workspace.android.shell
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -18,10 +19,12 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -34,8 +37,32 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.sp
 import com.exordos.workspace.android.R
+
+/** Удерживает поверхность 36–40 dp внутри отдельной области касания 48 dp. */
+@Composable
+internal fun WorkspaceToolbarButton(
+    label: String,
+    background: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    surfaceSize: Dp = 40.dp,
+    content: @Composable () -> Unit,
+) {
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier.size(48.dp).clip(shape).clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = label },
+        contentAlignment = Alignment.Center,
+    ) {
+        Box(
+            Modifier.size(surfaceSize).background(background, shape),
+            contentAlignment = Alignment.Center,
+        ) { content() }
+    }
+}
 
 internal val WorkspaceBackground = Color(0xFF1B1B1D)
 internal val WorkspaceSurface = Color(0xFF333333)

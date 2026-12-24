@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.test.platform.app.InstrumentationRegistry
 import com.exordos.workspace.android.shell.WorkspacePresentation
 import com.exordos.workspace.android.shell.WorkspaceSection
@@ -25,6 +26,7 @@ import java.time.Duration
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.util.Locale
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -53,6 +55,9 @@ class WorkspaceCalendarTest {
         val (midnight, _) = calendarDayBounds(day, zone)
         assertFalse(calendarOverlapsDay(midnight.minusSeconds(1800), midnight, day, zone))
         assertTrue(calendarOverlapsDay(midnight.minusSeconds(1800), midnight.plusSeconds(1), day, zone))
+        val persisted = LocalDate.of(2026, 10, 14)
+        assertTrue(calendarHeaderDate(persisted, CalendarDisplayMode.Day, Locale.forLanguageTag("ru-RU"))
+            .contains("14 октября 2026"))
     }
 
     @Test
@@ -75,7 +80,8 @@ class WorkspaceCalendarTest {
                         else -> emptyList()
                     })
             }
-            WorkspaceCalendarAgenda(date.toString(),
+            val dateLabel = calendarHeaderDate(date, mode, LocalConfiguration.current.locales[0])
+            WorkspaceCalendarAgenda(dateLabel,
                 if (mode == CalendarDisplayMode.Day) CalendarAgendaState.Ready((8..17).map { hour ->
                     CalendarAgendaSlot(hour.toString(), "$hour:00", if (hour == 12) listOf(todayFixture) else emptyList())
                 }) else CalendarAgendaState.PeriodReady(days), onPrevious = { date = calendarShift(date, mode, false) },
@@ -85,13 +91,13 @@ class WorkspaceCalendarTest {
                 onModeSelected = { mode = it }, onDaySelected = { date = it })
             }
         }
-        capture("and-cal-day", "workspaceShell")
+        capture("and-next-visual-cal-day", "workspaceShell")
         compose.onNodeWithTag("calendarMode-Week").performClick().assertIsSelected()
         compose.onNodeWithTag("calendarDay-2026-10-12").assertIsDisplayed()
-        capture("and-cal-week", "workspaceShell")
+        capture("and-next-visual-cal-week", "workspaceShell")
         compose.onNodeWithTag("calendarMode-Month").performClick().assertIsSelected()
         compose.onNodeWithTag("calendarDay-$eventDate").performClick().assertIsSelected()
-        capture("and-cal-month", "workspaceShell")
+        capture("and-next-visual-cal-month", "workspaceShell")
         compose.onNodeWithTag("calendarEvent-event").performClick()
         compose.runOnIdle { assertEquals(target, opened) }
     }

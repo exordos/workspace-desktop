@@ -13,6 +13,7 @@
     <string name="mail_open_folders">Mail folders</string>
     <string name="mail_compose">Compose email</string>
     <string name="mail_search">Find emails</string>
+    <string name="mail_close_search">Close mail search</string>
     <string name="mail_all">All</string>
     <string name="mail_unread">Unread</string>
     <string name="mail_empty">No emails</string>

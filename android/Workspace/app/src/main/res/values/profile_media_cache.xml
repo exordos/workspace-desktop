@@ -1,0 +1,12 @@
+<resources>
+    <string name="profile_media_cache_clear">Clear cache</string>
+    <string name="profile_media_cache_description">Downloaded chat attachments</string>
+    <string name="profile_media_cache_cached">Cached %1$s</string>
+    <string name="profile_media_cache_redownload">You can download the attachments again when needed.</string>
+    <string name="profile_media_cache_pending">Pending cleanup %1$s</string>
+    <string name="profile_media_cache_freed">Freed %1$s</string>
+    <string name="profile_media_cache_unavailable">Couldn’t read this account’s cache.</string>
+    <string name="profile_media_cache_close">Close</string>
+    <string name="profile_media_cache_cancel">Cancel</string>
+    <string name="profile_media_cache_retry">Try again</string>
+</resources>

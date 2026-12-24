@@ -68,6 +68,7 @@ internal fun WorkspaceAccountSettings(
     onLogout: (String, ULong) -> Unit,
     identity: WorkspaceProfileDisplay? = null,
     editingContent: (@Composable () -> Unit)? = null,
+    maintenanceContent: (@Composable () -> Unit)? = null,
 ) {
     val selected = accounts.firstOrNull(WorkspaceAccountRow::selected)
     CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onSurface) {
@@ -99,6 +100,7 @@ internal fun WorkspaceAccountSettings(
             error?.let {
                 Text(stringResource(it), color = MaterialTheme.colorScheme.error)
             }
+            maintenanceContent?.invoke()
             selected?.let { account ->
                 OutlinedButton(
                     onClick = { onLogout(account.id, account.generation) },

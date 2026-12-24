@@ -1,0 +1,12 @@
+<resources>
+    <string name="profile_media_cache_clear">Очистить кэш</string>
+    <string name="profile_media_cache_description">Скачанные вложения чата</string>
+    <string name="profile_media_cache_cached">В кэше %1$s</string>
+    <string name="profile_media_cache_redownload">При необходимости вложения можно скачать снова.</string>
+    <string name="profile_media_cache_pending">Ожидает очистки %1$s</string>
+    <string name="profile_media_cache_freed">Освобождено %1$s</string>
+    <string name="profile_media_cache_unavailable">Не удалось прочитать кэш этого аккаунта.</string>
+    <string name="profile_media_cache_close">Закрыть</string>
+    <string name="profile_media_cache_cancel">Отмена</string>
+    <string name="profile_media_cache_retry">Повторить</string>
+</resources>

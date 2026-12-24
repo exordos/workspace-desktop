@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -45,9 +46,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.exordos.workspace.android.R
 import com.exordos.workspace.android.shell.WorkspaceAccent
@@ -57,7 +60,6 @@ import com.exordos.workspace.android.shell.WorkspaceCaption
 import com.exordos.workspace.android.shell.WorkspaceError
 import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSecondary
-import com.exordos.workspace.android.shell.WorkspaceSectionHeader
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
 
@@ -113,6 +115,7 @@ data class ChatConversationState(
     val draft: String,
     val canSend: Boolean,
     val composerVisible: Boolean = true,
+    val topicColor: Color? = null,
 )
 
 /** История и черновик из текущего показа. Сеть и правила чтения принадлежат Core. */
@@ -143,32 +146,7 @@ fun ChatConversationScreen(
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
-        Column(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
-                .background(WorkspaceSurface),
-        ) {
-            WorkspaceSectionHeader(
-                state.title,
-                leading = { ChatBackButton(onBack) },
-                trailing = onPeerDetails?.let { open ->
-                    {
-                        val label = stringResource(R.string.chat_details_peer)
-                        IconButton(
-                            onClick = open,
-                            modifier = Modifier.testTag("chatOpenPeerDetails").semantics { contentDescription = label },
-                        ) { Text("⋮", color = WorkspaceSecondary) }
-                    }
-                },
-            )
-            state.subtitle?.let {
-                Text(
-                    it,
-                    Modifier.align(Alignment.CenterHorizontally).padding(bottom = 8.dp),
-                    color = WorkspaceSecondary,
-                    style = WorkspaceCaption,
-                )
-            }
-        }
+        ChatConversationHeading(state, onBack, onPeerDetails)
         if (state.status == ChatCatalogStatus.Failed) {
             TextButton(onClick = onRetry, modifier = Modifier.fillMaxWidth().testTag("chatHistoryRetry")) {
                 Text(stringResource(R.string.chat_history_failed))
@@ -235,6 +213,56 @@ fun ChatConversationScreen(
         if (state.composerVisible) {
             if (preparedFiles.isNotEmpty()) ChatAttachmentTray(preparedFiles, onRemoveAttachment)
             ConversationComposer(state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles.isNotEmpty())
+        }
+    }
+}
+
+/** Удерживает название и тему рядом с кнопкой возврата при любой длине текста. */
+@Composable
+private fun ChatConversationHeading(
+    state: ChatConversationState,
+    onBack: () -> Unit,
+    onPeerDetails: (() -> Unit)?,
+) {
+    Row(
+        Modifier.fillMaxWidth().heightIn(min = 56.dp)
+            .clip(RoundedCornerShape(bottomStart = 12.dp, bottomEnd = 12.dp))
+            .background(WorkspaceSurface).testTag("chatConversationHeading"),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        ChatBackButton(onBack)
+        Column(Modifier.weight(1f).padding(top = 8.dp, bottom = 8.dp, end = 12.dp)) {
+            Text(
+                state.title,
+                modifier = Modifier.testTag("chatConversationTitle").semantics { heading() },
+                color = WorkspaceText,
+                style = WorkspaceLabel,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            state.subtitle?.let { subtitle ->
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(Modifier.size(2.dp, 12.dp).clip(CircleShape).background(state.topicColor ?: WorkspaceAccent))
+                    Text(
+                        "# $subtitle",
+                        modifier = Modifier.testTag("chatConversationTopic"),
+                        color = WorkspaceSecondary,
+                        style = WorkspaceCaption,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+        }
+        if (onPeerDetails != null) {
+            val label = stringResource(R.string.chat_details_peer)
+            IconButton(
+                onClick = onPeerDetails,
+                modifier = Modifier.testTag("chatOpenPeerDetails").semantics { contentDescription = label },
+            ) { Text("⋮", color = WorkspaceSecondary) }
         }
     }
 }

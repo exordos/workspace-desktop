@@ -13,6 +13,7 @@
     <string name="mail_open_folders">Папки почты</string>
     <string name="mail_compose">Написать письмо</string>
     <string name="mail_search">Найти письма</string>
+    <string name="mail_close_search">Закрыть поиск писем</string>
     <string name="mail_all">Все</string>
     <string name="mail_unread">Непрочитанные</string>
     <string name="mail_empty">Писем нет</string>

@@ -91,6 +91,7 @@ internal fun ConnectedWorkspaceChat(
     val historyId = historyChannel
     val topicId = historyTopic
     val historyEntry = rows.firstOrNull { it.id == historyId }
+    val selectedTopic = historyEntry?.topics?.firstOrNull { it.id == topicId }
     val historyTitle = historyEntry?.title ?: directTitle
     val detailsEntry = channel?.takeIf { it.id == detailsStreamId }
     val forwardTargets = remember(rows) {
@@ -210,7 +211,8 @@ internal fun ConnectedWorkspaceChat(
             topicId = topicId,
             editors = editors,
             title = historyTitle,
-            subtitle = historyEntry?.topics?.firstOrNull { it.id == topicId }?.title,
+            subtitle = selectedTopic?.title,
+            topicColor = selectedTopic?.color?.let { Color((it or 0xFF000000u).toInt()) },
             peerAvatar = historyEntry?.takeIf { it.direct }?.let {
                 chatCatalogAvatar(avatarSubscription, it.toUiRow())
             },

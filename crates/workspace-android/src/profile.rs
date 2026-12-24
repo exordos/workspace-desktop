@@ -1,5 +1,7 @@
 //! Открывает общий профиль Android и передаёт Kotlin команды входа и выбора аккаунта.
 
+mod media_cache;
+
 use std::{
     path::Path,
     sync::{Arc, Mutex},
