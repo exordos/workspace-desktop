@@ -1,4 +1,5 @@
 import SwiftUI
+import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 
@@ -317,6 +318,8 @@ struct WorkspaceMailComposer: View {
     let senders: [WorkspaceMailSender]
     let onClose: () -> Void
     @State private var importing = false
+    @State private var selectingPhoto = false
+    @State private var photoItem: PhotosPickerItem?
     @State private var processingFiles = false
     @State private var closing = false
     @State private var deleting = false
@@ -406,6 +409,25 @@ struct WorkspaceMailComposer: View {
         .confirmationDialog(loc("mail.compose.discardTitle"), isPresented: $deleting, titleVisibility: .visible) {
             Button(loc("mail.compose.discard"), role: .destructive) { Task { await discard() } }
             Button(loc("mail.compose.cancel"), role: .cancel) {}
+        }
+        .photosPicker(isPresented: $selectingPhoto, selection: $photoItem, matching: .images)
+        .onChange(of: photoItem) { _, item in
+            guard let item else { return }
+            processingFiles = true
+            Task {
+                defer { processingFiles = false; photoItem = nil }
+                do {
+                    guard let photo = try await item.loadTransferable(type: MailPickedImage.self) else {
+                        model.reportUploadError()
+                        return
+                    }
+                    defer { try? FileManager.default.removeItem(at: photo.url) }
+                    let data = try await Task.detached { try Data(contentsOf: photo.url) }.value
+                    await model.addFile(name: photo.name, bytes: data)
+                } catch {
+                    model.reportUploadError()
+                }
+            }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             guard case let .success(urls) = result else { return }
@@ -502,7 +524,7 @@ struct WorkspaceMailComposer: View {
                 .accessibilityLabel(loc("mail.compose.attach"))
             Button { model.showCopies.toggle() } label: { Image(systemName: "at") }
                 .accessibilityLabel(loc("mail.compose.copies"))
-            Button { importing = true } label: { Image(systemName: "photo") }
+            Button { selectingPhoto = true } label: { Image(systemName: "photo") }
                 .accessibilityLabel(loc("mail.compose.attach"))
         }
         .font(.system(size: 20)).foregroundStyle(.secondary)
@@ -539,8 +561,12 @@ struct WorkspaceMailComposer: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 18) {
                 ForEach(MailTextFormat.allCases) { format in
-                    Image(systemName: format.icon).font(.system(size: 15))
-                        .accessibilityLabel(loc(format.title))
+                    Button {} label: {
+                        Image(systemName: format.icon).font(.system(size: 15))
+                            .accessibilityLabel(loc(format.title))
+                    }
+                    .disabled(true)
+                    .accessibilityHint(loc("mail.compose.formatUnavailable"))
                 }
             }
             .padding(.horizontal, 12).frame(height: 40)
@@ -548,7 +574,6 @@ struct WorkspaceMailComposer: View {
         .foregroundStyle(.secondary)
         .background(Color.secondary.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
         .padding(.horizontal, 12).padding(.vertical, 8)
-        .accessibilityHidden(true)
     }
 
     /// Сохраняет последние изменения перед выходом.
@@ -685,5 +710,26 @@ private struct MailRecipientFlow: Layout {
             rowHeight = max(rowHeight, size.height)
         }
         return (CGSize(width: usedWidth, height: y + rowHeight), points)
+    }
+}
+
+/// Копия выбранной фотографии с ограничением размера перед чтением в память.
+private struct MailPickedImage: Transferable {
+    let url: URL
+    let name: String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .image) { received in
+            let values = try received.file.resourceValues(forKeys: [.fileSizeKey])
+            guard let size = values.fileSize, size <= 49 * 1024 * 1024 else {
+                throw CocoaError(.fileReadTooLarge)
+            }
+            let name = received.file.lastPathComponent
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(received.file.pathExtension)
+            try FileManager.default.copyItem(at: received.file, to: destination)
+            return MailPickedImage(url: destination, name: name)
+        }
     }
 }

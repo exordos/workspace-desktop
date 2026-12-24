@@ -134,13 +134,13 @@
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Имя или никнейм участника"
+            "value": "Адрес электронной почты"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Name or username"
+            "value": "Email address"
           }
         }
       }
@@ -573,6 +573,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Close without deleting the draft"
+          }
+        }
+      }
+    },
+    "mail.compose.formatUnavailable": {
+      "localizations": {
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Форматирование недоступно"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Formatting is unavailable"
           }
         }
       }
