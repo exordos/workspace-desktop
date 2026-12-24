@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="organization_sign_in_title">Вход</string>
+    <string name="organization_welcome">Добро пожаловать</string>
+    <string name="organization_intro">Введите адрес вашей организации, чтобы продолжить</string>
+    <string name="organization_address_label">Адрес организации</string>
+    <string name="organization_sign_in_action">Войти</string>
+    <string name="organization_or">или</string>
+    <string name="organization_public_intro">Вы можете подключиться к нашему публичному серверу:</string>
+    <string name="organization_invalid_address">Введите действительный HTTPS-адрес организации.</string>
+</resources>

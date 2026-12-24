@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="organization_sign_in_title">Sign in</string>
+    <string name="organization_welcome">Welcome</string>
+    <string name="organization_intro">Enter your organization’s address to continue.</string>
+    <string name="organization_address_label">Organization address</string>
+    <string name="organization_address_example" translatable="false">https://example.com</string>
+    <string name="organization_sign_in_action">Sign in</string>
+    <string name="organization_or">or</string>
+    <string name="organization_public_intro">You can connect to our public server:</string>
+    <string name="organization_public_name" translatable="false">Exordos public</string>
+    <string name="organization_invalid_address">Enter a valid HTTPS address for your organization.</string>
+</resources>

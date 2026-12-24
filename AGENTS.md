@@ -1,20 +1,24 @@
-# Workspace Desktop
+# Workspace
 
 - `crates/workspace-core` содержит контекст Workspace, авторизацию и тесты жизненного цикла сессии.
 - `crates/workspace-desktop` подключает системные адаптеры и содержит окно и компоненты GPUI.
 - `ios/Workspace` содержит приложение на SwiftUI, а `crates/workspace-ios` связывает Swift с общим `workspace-core` через UniFFI и подключает интеграцию iOS.
+- Новый Android-клиент на Kotlin и Jetpack Compose размещается в `android/Workspace`, а `crates/workspace-android` подключает его к `workspace-core` через UniFFI. [План Android](docs/plans/android/README.md)
 - [Архитектура](docs/plans/workspace-desktop-architecture.md) и [контракт авторизации](docs/plans/modules/auth.md) описывают границы модулей.
 - [Дорожная карта](docs/plans/workspace-desktop-roadmap.md) ведёт от текущего блока к сценариям, контрактам и карточкам задач.
 
 ## Разработка фич
 
-Для Desktop, iOS и будущего Android действует [одно Rust-ядро](docs/plans/workspace-desktop-architecture.md#общее-ядро-клиентов). Даже если фича пока нужна только Desktop, общие правила и последовательность действий реализуй один раз в модуле-владельце `workspace-core`. В оболочке оставляй UI и интеграцию с ОС. Платформенное исключение в ядре обоснуй в контракте модуля и проверь на ревью.
+Для Desktop, iOS и Android действует [одно Rust-ядро](docs/plans/workspace-desktop-architecture.md#общее-ядро-клиентов). Даже если фича пока нужна только Desktop, общие правила и последовательность действий реализуй один раз в модуле-владельце `workspace-core`. В оболочке оставляй UI и интеграцию с ОС. Платформенное исключение в ядре обоснуй в контракте модуля и проверь на ревью.
 
 - Для фич Desktop используй [Workspace Desktop Feature](skills/workspace-desktop-feature/SKILL.md), даже если задача затрагивает только `workspace-core` или только `workspace-desktop`.
 - Для фич iOS используй [Workspace iOS Feature](skills/workspace-ios-feature/SKILL.md), в том числе при изменениях общего ядра для сценария iOS.
+- Для фич Android используй [Workspace Android Feature](skills/workspace-android-feature/SKILL.md), в том числе при изменениях общего ядра для сценария Android.
 - До правок найди владельца поведения и проверь, что можно переиспользовать. Если меняется общая операция, проверь затронутые клиенты.
 
 Для поэтапного переноса фичи из Electron используй [шаблон промпта и маршрут переноса](docs/agents/workspace-desktop-feature-port.md). Веди карточку фичи в плане блока и обновляй её по итогам итерации.
+
+Для поэтапной реализации Android используй [промпт оркестратора](docs/agents/workspace-android-orchestrator.md), если задача поручена в режиме оркестрации. Сверяй объём с [дорожной картой Android](docs/plans/android/roadmap.md) и обновляй карточку этапа по фактическим результатам. Репозиторий `../workspace_android` служит справкой по поведению и платформенным интеграциям. Новый клиент собирается из собственного проекта.
 
 ## Выпуск Workspace Desktop
 
@@ -22,7 +26,7 @@
 
 ## Ревью
 
-При ревью изменений или отдельного этапа Desktop используй [Workspace Desktop Review](skills/workspace-desktop-review/SKILL.md), для iOS — [Workspace iOS Review](skills/workspace-ios-review/SKILL.md). Если делегируешь ревью, передай субагенту путь к соответствующему скиллу, задачу, критерии этапа и точный diff.
+При ревью изменений или отдельного этапа Desktop используй [Workspace Desktop Review](skills/workspace-desktop-review/SKILL.md), для iOS — [Workspace iOS Review](skills/workspace-ios-review/SKILL.md), для Android — [Workspace Android Review](skills/workspace-android-review/SKILL.md). Если делегируешь ревью, передай субагенту путь к соответствующему скиллу, задачу, критерии этапа и точный diff.
 
 Запускай `cargo check-architecture` из корня проверяемого checkout при изменениях в манифестах, Rust-коде на границе модулей или самом инструменте. Эту же команду используй в CI. [Правила проверки](docs/plans/roadmap/architecture-lint.md)
 
@@ -45,7 +49,10 @@
 
 ## Работа с UI
 
-Для экранов iOS применяй [Workspace iOS Feature](skills/workspace-ios-feature/SKILL.md). Правила этого раздела относятся к Desktop.
+- Для экранов iOS применяй [Workspace iOS Feature](skills/workspace-ios-feature/SKILL.md).
+- Для Android используй Kotlin и Jetpack Compose. Для нового экрана или существенного изменения текущего сначала открой целевой фрейм через Figma Bridge и следуй [контракту дизайна Android](docs/plans/android/design.md). Проверяй результат на Android с учётом системной навигации и доступности.
+
+Следующие правила относятся к Desktop.
 
 - Новые экраны и компоненты реализуй на **GPUI**. Выбирай срез по [плану UI-паритета](docs/plans/roadmap/gpui-ui-parity.md). Границы рабочего клиента описаны в [архитектуре](docs/plans/workspace-desktop-architecture.md).
 - Подписи, подсказки и ошибки интерфейса переводи через `rust-i18n`. Храни строки по ключам в [JSON-каталогах](crates/workspace-desktop/locales/README.md) и явно передавай язык аккаунта, к которому относится текст.
@@ -58,7 +65,9 @@
 
 При изменении поведения Desktop, исправлении бага или работе с его автотестами используй [Workspace Desktop Testing](skills/workspace-desktop-testing/SKILL.md). Для iOS следуй [плану проверок iOS](docs/plans/ios/implementation.md#как-запускать-проверки-при-разработке).
 
-Для ручной проверки UI используй запущенный `cargo dev`, если он работает из нужного worktree, пересобрал последние правки и подходит по профилю и параметрам запуска. Для другого worktree или приёмки пакета используй сборку из нужного checkout. Переиспользуй `target` этого worktree для повторных прогонов. Созданный для задачи временный `target` убери после проверки и сохранения нужных журналов, если продолжение проверки его не требует. Подробности в [правилах запуска и сборки](skills/workspace-desktop-testing/SKILL.md#запуск-и-каталоги-сборки).
+Для Android используй [Workspace Android Testing](skills/workspace-android-testing/SKILL.md) и [план проверок Android](docs/plans/android/implementation.md).
+
+Для ручной проверки Desktop UI используй запущенный `cargo dev`, если он работает из нужного worktree, пересобрал последние правки и подходит по профилю и параметрам запуска. Для другого worktree или приёмки пакета используй сборку из нужного checkout. Переиспользуй `target` этого worktree для повторных прогонов. Созданный для задачи временный `target` убери после проверки и сохранения нужных журналов, если продолжение проверки его не требует. Подробности в [правилах запуска и сборки](skills/workspace-desktop-testing/SKILL.md#запуск-и-каталоги-сборки).
 
 При разработке и отладке сценариев сверяйся с [правилами диагностических журналов](docs/plans/workspace-desktop-architecture.md#диагностические-журналы). По записям должно быть можно проследить действие пользователя до результата.
 
