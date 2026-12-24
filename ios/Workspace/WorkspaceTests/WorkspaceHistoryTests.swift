@@ -1,10 +1,47 @@
 import Foundation
+import Observation
 import os
 import XCTest
 @testable import Workspace
 
 @MainActor
 final class WorkspaceHistoryTests: XCTestCase {
+    func testVisibilityPublishesOnlyChangedCallRows() {
+        let visibility = WorkspaceHistoryVisibility()
+        var call = row("call")
+        call.callID = UUID().uuidString
+        let history = WorkspaceHistoryRows([row("first"), row("second"), call])
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = visibility.callIDs
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+
+        visibility.update(["first"], history: history)
+        visibility.update(["second"], history: history)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        XCTAssertTrue(visibility.contains("second"))
+
+        visibility.update(["second", "call"], history: history)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(visibility.callIDs, ["call"])
+        visibility.clear()
+        XCTAssertTrue(visibility.ids.isEmpty)
+        XCTAssertTrue(visibility.callIDs.isEmpty)
+    }
+
+    func testVisibilityRefreshRemovesUnavailableCall() {
+        let visibility = WorkspaceHistoryVisibility()
+        var call = row("call")
+        call.callID = UUID().uuidString
+        visibility.update(["call"], history: WorkspaceHistoryRows([call]))
+        call.protection = .locked
+        visibility.refreshCalls(history: WorkspaceHistoryRows([call]))
+        XCTAssertTrue(visibility.callIDs.isEmpty)
+        XCTAssertTrue(visibility.contains("call"))
+    }
+
     func testMediaEligibilityKeepsPartialRowsAndPreparesNearbyPhotos() {
         let size = CGSize(width: 100, height: 100)
         let partial = CGRect(x: 0, y: 99, width: 100, height: 200)

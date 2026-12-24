@@ -1,3 +1,4 @@
+import Observation
 import SwiftUI
 import UIKit
 
@@ -94,7 +95,7 @@ private struct WorkspaceHistoryContent: View {
     @State private var appeared = false
     @State private var clipboardActive = false
     @State private var clipboardEpoch = UUID()
-    @State private var visibleIDs: Set<String> = []
+    @State private var visibility = WorkspaceHistoryVisibility()
     @State private var inlineMediaCache = WorkspaceInlineMediaCache()
     @State private var forwardRequest: WorkspaceForwardRequest?
     @State private var deleteConfirmation: WorkspaceMessageActions.Request?
@@ -164,7 +165,7 @@ private struct WorkspaceHistoryContent: View {
             inlineMediaCache.clear()
             clipboardActive = false
             clipboardEpoch = UUID()
-            visibleIDs = []
+            visibility.clear()
             model.reportVisibleRows(nil)
             model.reportReactionVisibility(nil)
         }
@@ -201,21 +202,20 @@ private struct WorkspaceHistoryContent: View {
             }
         }
         .onChange(of: model.displayRevision, initial: true) { _, _ in publishRowsIfPossible() }
-        .onChange(of: deleteConfirmationAvailable) { _, available in
-            if !available { deleteConfirmation = nil }
-        }
         .onChange(of: model.firstUnreadPosition) { _, position in
             if position != nil { publishRowsIfPossible() }
             positionFirstUnread(position)
         }
-        .onChange(of: reactionVisibleRows, initial: true) { _, ids in
-            model.reportReactionVisibility(ids, authorRows: avatarAuthorRows)
-        }
-        .onChange(of: avatarAuthorRows) { _, ids in
-            model.reportReactionVisibility(reactionVisibleRows, authorRows: ids)
-        }
-        .onChange(of: readableRows, initial: true) { _, ids in
-            model.reportVisibleRows(ids)
+        .background {
+            WorkspaceHistoryVisibilityObserver(
+                visibility: visibility, model: model, history: timelineHistory,
+                active: !positioning && !requestingMention && (mentionID == nil || openedMention)
+                    && appeared && activeTab && scenePhase == .active && model.status == .ready
+                    && model.receivedAttachmentPreview?.presentation == nil && model.openedQuote == nil,
+                deleteRequest: deleteConfirmation,
+                canConfirmDelete: canConfirmDelete,
+                closeDelete: { deleteConfirmation = nil }
+            )
         }
         .task(id: attempt) { await model.observe(attempt: attempt) }
         .task(id: model.status) {
@@ -557,7 +557,8 @@ private struct WorkspaceHistoryContent: View {
                     },
                     openQuote: openQuote,
                     keyAction: performKeyAction,
-                    callVisibleIDs: appeared && activeTab && scenePhase == .active ? visibleIDs : [],
+                    visibility: visibility,
+                    callsActive: appeared && activeTab && scenePhase == .active,
                     checkCall: { try await model.workspaceCallEnded($0, topic: $1) },
                     endedCallsOnJoin: model.endedCallsOnJoin,
                     joinCall: { row in
@@ -588,7 +589,7 @@ private struct WorkspaceHistoryContent: View {
                     selectedMessages: selectedMessages,
                     toggleSelection: toggleSelection,
                     reportVisibility: { ids in
-                        if visibleIDs != ids { visibleIDs = ids }
+                        visibility.update(ids, history: timelineHistory)
                     },
                     reportScroll: { offset in
                         if !compactTopicHeader && offset > 48 { compactTopicHeader = true }
@@ -660,7 +661,7 @@ private struct WorkspaceHistoryContent: View {
     private func positionFirstUnread(_ position: WorkspaceFirstUnreadPosition?) {
         guard let position else { return }
         positioning = true
-        visibleIDs = []
+        visibility.clear()
         model.reportVisibleRows(nil)
         viewportRevision = UUID()
         positionTask?.cancel()
@@ -671,20 +672,20 @@ private struct WorkspaceHistoryContent: View {
                 try? await Task.sleep(for: .milliseconds(100))
                 if Task.isCancelled || !appeared || !activeTab || scenePhase != .active || showingFiles
                     || model.openedQuote != nil || model.receivedAttachmentPreview?.presentation != nil { break }
-                if visibleIDs.contains(position.messageID) {
+                if visibility.contains(position.messageID) {
                     stableFrames += 1
                     if stableFrames >= 2 { break }
                 } else { stableFrames = 0 }
             }
             let confirm = stableFrames >= 2 && appeared && activeTab && scenePhase == .active
-                && visibleIDs.contains(position.messageID) && !showingFiles && model.openedQuote == nil
+                && visibility.contains(position.messageID) && !showingFiles && model.openedQuote == nil
                 && model.receivedAttachmentPreview?.presentation == nil
             if await model.finishFirstUnread(position, cancel: !confirm) {
                 if confirm {
                     positioning = false
-                    model.reportVisibleRows(readableRows)
+                    model.reportVisibleRows(Set(visibility.ids.filter { timelineHistory[$0]?.unread == true }))
                 } else {
-                    visibleIDs = []
+                    visibility.clear()
                     viewportRevision = UUID()
                     positioning = false
                 }
@@ -698,42 +699,9 @@ private struct WorkspaceHistoryContent: View {
         Task { await model.openQuoteSource(id, quotedID: quotedID) }
     }
 
-    /// Берёт видимые строки активного экрана без открытого превью.
-    private var reactionVisibleRows: Set<String>? {
-        guard !positioning, !requestingMention, (mentionID == nil || openedMention), appeared, activeTab, scenePhase == .active, model.status == .ready,
-              model.receivedAttachmentPreview?.presentation == nil, model.openedQuote == nil else { return nil }
-        return visibleIDs
-    }
-
-    /// Выбирает последние видимые входящие строки групп канала для загрузки имени.
-    private var avatarAuthorRows: Set<String> {
-        guard case .topic = model.routeForFiles.conversation, let visible = reactionVisibleRows else { return [] }
-        let history = timelineHistory
-        return Set(visible.compactMap { id -> String? in
-            guard let index = history.indices[id] else { return nil }
-            let row = history.rows[index]
-            guard row.direction == .incoming, row.authorID != nil else { return nil }
-            if index + 1 < history.rows.count,
-               WorkspaceHistoryTimeline.sharesMessageGroup(row, history.rows[index + 1]) { return nil }
-            return row.id
-        })
-    }
-
-    /// Отмечает прочитанными только видимые непрочитанные строки.
-    private var readableRows: Set<String>? {
-        guard let visible = reactionVisibleRows else { return nil }
-        let history = timelineHistory
-        return Set(visible.filter { history[$0]?.unread == true })
-    }
-
-    /// Закрывает системное подтверждение, если сообщение или экран уже недоступны.
-    private var deleteConfirmationAvailable: Bool {
-        deleteConfirmation.map(canConfirmDelete) ?? false
-    }
-
     /// Проверяет активный экран и тот же адрес строки при открытии и подтверждении.
     private func canConfirmDelete(_ request: WorkspaceMessageActions.Request) -> Bool {
-        appeared && activeTab && scenePhase == .active && visibleIDs.contains(request.target.messageID)
+        appeared && activeTab && scenePhase == .active && visibility.contains(request.target.messageID)
             && model.rows.first(where: { $0.id == request.target.messageID })
                 .flatMap(model.actions(for:))?.deleteRequest == request
     }
@@ -817,11 +785,11 @@ private struct WorkspaceHistoryContent: View {
     /// Открывает подтверждение удаления или передаёт обычное действие модели.
     private func perform(_ request: WorkspaceMessageActions.Request) {
         if request.action == .copyLink {
-            guard appeared, activeTab, scenePhase == .active, visibleIDs.contains(request.target.messageID) else { return }
+            guard appeared, activeTab, scenePhase == .active, visibility.contains(request.target.messageID) else { return }
             let epoch = clipboardEpoch
             Task {
                 guard let link = await model.copyLink(request), clipboardActive, clipboardEpoch == epoch,
-                      visibleIDs.contains(request.target.messageID) else { return }
+                      visibility.contains(request.target.messageID) else { return }
                 UIPasteboard.general.string = link
             }
         } else if request.action == .delete {
@@ -892,6 +860,94 @@ private struct WorkspaceTopicHistoryHeader: View {
     }
 }
 
+/// Хранит видимость отдельно от экрана, чтобы прокрутка не обновляла весь экран.
+@MainActor
+@Observable
+final class WorkspaceHistoryVisibility {
+    private(set) var ids: Set<String> = []
+    private(set) var callIDs: Set<String> = []
+
+    /// Обновляет только изменившиеся наборы. Звонки отслеживаются отдельно от остальных строк.
+    func update(_ ids: Set<String>, history: WorkspaceHistoryRows) {
+        if self.ids != ids { self.ids = ids }
+        refreshCalls(history: history)
+    }
+
+    /// Учитывает изменение карточки звонка при прежнем наборе видимых строк.
+    func refreshCalls(history: WorkspaceHistoryRows) {
+        let calls = Set(ids.filter { history[$0]?.nativeCallID != nil })
+        if callIDs != calls { callIDs = calls }
+    }
+
+    /// Проверяет актуальную видимость в обработчике действия.
+    func contains(_ id: String) -> Bool { ids.contains(id) }
+
+    /// Сбрасывает видимость при уходе с экрана или новом позиционировании.
+    func clear() {
+        if !callIDs.isEmpty { callIDs = [] }
+        if !ids.isEmpty { ids = [] }
+    }
+}
+
+/// Передаёт изменения видимости модели без подписки родительского экрана на каждый кадр.
+private struct WorkspaceHistoryVisibilityObserver: View {
+    let visibility: WorkspaceHistoryVisibility
+    let model: WorkspaceHistoryModel
+    let history: WorkspaceHistoryRows
+    let active: Bool
+    let deleteRequest: WorkspaceMessageActions.Request?
+    let canConfirmDelete: (WorkspaceMessageActions.Request) -> Bool
+    let closeDelete: () -> Void
+
+    private struct Participants: Equatable {
+        let visible: Set<String>?
+        let authors: Set<String>
+    }
+
+    /// Возвращает строки для чтения и загрузки участников только на активном экране.
+    private var visible: Set<String>? { active ? visibility.ids : nil }
+
+    /// Выбирает последние входящие строки групп для загрузки имени автора.
+    private var participants: Participants {
+        guard case .topic = model.routeForFiles.conversation, let visible else {
+            return .init(visible: visible, authors: [])
+        }
+        let authors = Set(visible.compactMap { id -> String? in
+            guard let index = history.indices[id] else { return nil }
+            let row = history.rows[index]
+            guard row.direction == .incoming, row.authorID != nil else { return nil }
+            if index + 1 < history.rows.count,
+               WorkspaceHistoryTimeline.sharesMessageGroup(row, history.rows[index + 1]) { return nil }
+            return row.id
+        })
+        return .init(visible: visible, authors: authors)
+    }
+
+    /// Выбирает непрочитанные строки видимой области.
+    private var readable: Set<String>? {
+        visible.map { Set($0.filter { history[$0]?.unread == true }) }
+    }
+
+    /// Обновляет подписки и закрывает подтверждение при потере доступа к строке.
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: model.displayRevision) { _, _ in
+                visibility.refreshCalls(history: model.displayHistory)
+            }
+            .onChange(of: participants, initial: true) { _, value in
+                model.reportReactionVisibility(value.visible, authorRows: value.authors)
+            }
+            .onChange(of: readable, initial: true) { _, value in
+                model.reportVisibleRows(value)
+            }
+            .onChange(of: deleteRequest.map(canConfirmDelete) ?? false) { _, available in
+                if !available, deleteRequest != nil { closeDelete() }
+            }
+    }
+}
+
 /// Нативная прокрутка отсчитывает смещение от новых сообщений.
 private struct WorkspaceHistoryTimeline: View {
     let stickerSource: WorkspaceStickerSource?
@@ -913,7 +969,8 @@ private struct WorkspaceHistoryTimeline: View {
     let openMessageMenu: (WorkspaceHistoryRow, WorkspaceMessageActions, CGRect, Bool, AnyView, (() -> Void)?, (() -> Void)?) -> Void
     let openQuote: (String, String?) -> Void
     let keyAction: (WorkspaceHistoryRow) -> Void
-    let callVisibleIDs: Set<String>
+    let visibility: WorkspaceHistoryVisibility
+    let callsActive: Bool
     let checkCall: (String, String) async throws -> Bool
     let endedCallsOnJoin: Set<String>
     let joinCall: (WorkspaceHistoryRow) -> Void
@@ -982,7 +1039,7 @@ private struct WorkspaceHistoryTimeline: View {
                             forward: canForward(row) ? { forward(row) } : nil,
                             openQuote: openQuote,
                             keyAction: { keyAction(row) },
-                            callVisible: callVisibleIDs.contains(row.id),
+                            callVisible: callsActive && visibility.callIDs.contains(row.id),
                             checkCall: checkCall,
                             endedOnJoin: row.nativeCallID.map(endedCallsOnJoin.contains) ?? false,
                             joinCall: { joinCall(row) },
