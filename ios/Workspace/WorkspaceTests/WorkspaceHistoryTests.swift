@@ -1,10 +1,47 @@
 import Foundation
+import Observation
 import os
 import XCTest
 @testable import Workspace
 
 @MainActor
 final class WorkspaceHistoryTests: XCTestCase {
+    func testVisibilityPublishesOnlyChangedCallRows() {
+        let visibility = WorkspaceHistoryVisibility()
+        var call = row("call")
+        call.callID = UUID().uuidString
+        let history = WorkspaceHistoryRows([row("first"), row("second"), call])
+        let changes = OSAllocatedUnfairLock(initialState: 0)
+        withObservationTracking {
+            _ = visibility.callIDs
+        } onChange: {
+            changes.withLock { $0 += 1 }
+        }
+
+        visibility.update(["first"], history: history)
+        visibility.update(["second"], history: history)
+        XCTAssertEqual(changes.withLock { $0 }, 0)
+        XCTAssertTrue(visibility.contains("second"))
+
+        visibility.update(["second", "call"], history: history)
+        XCTAssertEqual(changes.withLock { $0 }, 1)
+        XCTAssertEqual(visibility.callIDs, ["call"])
+        visibility.clear()
+        XCTAssertTrue(visibility.ids.isEmpty)
+        XCTAssertTrue(visibility.callIDs.isEmpty)
+    }
+
+    func testVisibilityRefreshRemovesUnavailableCall() {
+        let visibility = WorkspaceHistoryVisibility()
+        var call = row("call")
+        call.callID = UUID().uuidString
+        visibility.update(["call"], history: WorkspaceHistoryRows([call]))
+        call.protection = .locked
+        visibility.refreshCalls(history: WorkspaceHistoryRows([call]))
+        XCTAssertTrue(visibility.callIDs.isEmpty)
+        XCTAssertTrue(visibility.contains("call"))
+    }
+
     func testMediaEligibilityKeepsPartialRowsAndPreparesNearbyPhotos() {
         let size = CGSize(width: 100, height: 100)
         let partial = CGRect(x: 0, y: 99, width: 100, height: 200)
@@ -13,6 +50,32 @@ final class WorkspaceHistoryTests: XCTestCase {
         XCTAssertFalse(WorkspaceHistoryFrames.visible(["row": partial], in: size).contains("row"))
         XCTAssertTrue(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: true))
         XCTAssertFalse(WorkspaceHistoryFrames.mediaEligible(nearby, size: size, photo: false))
+    }
+
+    func testHistoryIndexTracksPrependAndAccessLoss() async throws {
+        let feed = HistoryTestFeed()
+        let model = WorkspaceHistoryModel(route: route(), source: feed.source)
+        let task = observe(model)
+        defer { task.cancel() }
+        try await feed.waitUntilWaiting()
+        let recent = row("recent")
+        feed.send(.init(route: route(), status: .ready, older: .available, composer: .ready, rows: [recent]))
+        try await feed.waitUntilWaiting()
+        let revision = model.displayRevision
+        XCTAssertEqual(model.displayHistory.indices["recent"], 0)
+
+        feed.send(.init(route: route(), status: .ready, older: .available, composer: .ready, rows: [recent]))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayRevision, revision)
+
+        feed.send(.init(route: route(), status: .ready, older: .end, composer: .ready, rows: [row("older"), recent]))
+        try await feed.waitUntilWaiting()
+        XCTAssertEqual(model.displayHistory.indices["recent"], 1)
+        XCTAssertEqual(model.displayHistory["older"]?.id, "older")
+
+        feed.send(.init(route: route(), status: .accessLost, older: .end, composer: .unavailable, rows: []))
+        await task.value
+        XCTAssertTrue(model.displayHistory.rows.isEmpty)
     }
 
     func testNativeCallCardIdentity() {
@@ -764,5 +827,60 @@ extension WorkspaceHistoryTests {
         await model.run(.loadOlder)
         let count = await feed.commands.loadCount
         XCTAssertEqual(count, 3)
+    }
+}
+
+/// Проверяет разметку и сброс данных отдельного пузыря истории.
+@MainActor
+final class WorkspaceHistoryRenderCacheTests: XCTestCase {
+    func testMarkdownAndLinksKeepOriginalAttributes() {
+        let cache = WorkspaceHistoryRenderCache()
+        let text = "**Hello** https://example.com/path and [link](https://example.org)"
+        cache.prepare(WorkspaceHistoryRow(id: "message", body: text, sentAt: nil, direction: .incoming, delivery: .confirmed))
+        XCTAssertTrue(cache.cachingEnabled)
+        let first = cache.messageText(text)
+        XCTAssertEqual(first, workspaceMessageText(text))
+        XCTAssertEqual(cache.messageText(text), first)
+        XCTAssertEqual(cache.textKey, text)
+        XCTAssertTrue(first.runs.contains { $0.link?.host == "example.com" })
+        XCTAssertTrue(first.runs.contains { $0.link?.host == "example.org" })
+    }
+
+    func testEditedAndProtectedMessagesReplaceCachedContent() {
+        let cache = WorkspaceHistoryRenderCache()
+        var row = WorkspaceHistoryRow(id: "message", body: "old", sentAt: nil, direction: .incoming, delivery: .confirmed)
+        cache.prepare(row)
+        XCTAssertEqual(cache.messageText(row.body), AttributedString("old"))
+        row = WorkspaceHistoryRow(id: "message", body: "new", sentAt: nil, direction: .incoming, delivery: .confirmed)
+        cache.prepare(row)
+        XCTAssertEqual(cache.messageText(row.body), AttributedString("new"))
+        row.protection = .locked
+        cache.prepare(row)
+        XCTAssertNil(cache.textKey)
+        XCTAssertNil(cache.pollKey)
+        row.protection = .decrypted
+        cache.prepare(row)
+        XCTAssertFalse(cache.cachingEnabled)
+        XCTAssertEqual(cache.messageText("decrypted"), AttributedString("decrypted"))
+        XCTAssertNil(cache.poll(json: "decrypted"))
+        XCTAssertNil(cache.textKey)
+        XCTAssertNil(cache.pollKey)
+    }
+
+    func testPollAndNonPollAreRefreshedAfterEdit() {
+        let cache = WorkspaceHistoryRenderCache()
+        let poll = #"{"kind":"poll","questions":[{"uuid":"q","text":"Question","options":[{"uuid":"a","text":"Answer"}]}],"multiple_answers":false,"_poll_state":{"is_closed":false}}"#
+        func prepare(_ body: String) {
+            cache.prepare(WorkspaceHistoryRow(id: "message", body: body, sentAt: nil, direction: .incoming, delivery: .confirmed))
+        }
+        prepare("plain text")
+        XCTAssertNil(cache.poll(json: "plain text"))
+        XCTAssertEqual(cache.pollKey, "plain text")
+        prepare(poll)
+        XCTAssertNil(cache.pollKey)
+        XCTAssertEqual(cache.poll(json: poll)?.questions.first?.uuid, "q")
+        XCTAssertEqual(cache.poll(json: poll)?.canVote, true)
+        prepare("edited")
+        XCTAssertNil(cache.poll(json: "edited"))
     }
 }
