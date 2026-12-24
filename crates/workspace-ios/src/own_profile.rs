@@ -110,13 +110,41 @@ impl MobileAuth {
         generation: u64,
         text: String,
         emoji: String,
+    ) -> Result<MobileOwnProfile, MobileDirectChatError> {
+        self.run_direct_chat(
+            owner,
+            generation,
+            move |services, owner, generation| async move {
+                let profile = services
+                    .source
+                    .edit_own_status_text(&services.sync, &owner, generation, text, emoji)
+                    .await?;
+                Ok(MobileOwnProfile::from_core(profile, &owner))
+            },
+        )
+        .await
+    }
+
+    /// Меняет только присутствие, сохраняя статус на сервере.
+    pub async fn set_own_away(
+        &self,
+        owner: OwnerContext,
+        generation: u64,
         away: bool,
     ) -> Result<MobileOwnProfile, MobileDirectChatError> {
         self.run_direct_chat(
             owner,
             generation,
             move |services, owner, generation| async move {
-                let edit = StatusEdit { text, emoji, away };
+                let edit = StatusEdit {
+                    text: None,
+                    emoji: None,
+                    presence: if away {
+                        ProfilePresence::Idle
+                    } else {
+                        ProfilePresence::Active
+                    },
+                };
                 let profile = services
                     .source
                     .edit_own_status(&services.sync, &owner, generation, edit)

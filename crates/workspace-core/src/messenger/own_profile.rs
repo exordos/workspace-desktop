@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     auth::Service,
     context::{OwnerContext, SessionGeneration},
-    directory::UserProfile,
+    directory::{ProfilePresence, UserProfile},
     runtime::SourceError,
     sync::Sync,
 };
@@ -130,11 +130,11 @@ impl PersonalEdit {
     }
 }
 
-/// Выбор статуса и ручного отсутствия в окне.
+/// Изменение присутствия и, при необходимости, пользовательского статуса.
 pub struct StatusEdit {
-    pub text: String,  // Текст пользовательского статуса.
-    pub emoji: String, // Один знак или пустая строка для удаления.
-    pub away: bool,    // Пользователь сам включил отсутствие.
+    pub text: Option<String>, // None сохраняет текст на сервере; пустая строка очищает его.
+    pub emoji: Option<String>, // None сохраняет эмодзи на сервере; пустая строка очищает его.
+    pub presence: ProfilePresence, // Присутствие, которое требует сервер.
 }
 
 impl MessengerSource {
@@ -229,6 +229,31 @@ impl MessengerSource {
         sync.auth()
             .with_active_generation(owner, generation, || ())?;
         Ok(result?)
+    }
+
+    /// Перед записью текста читает актуальное присутствие, чтобы не вернуть старое значение.
+    pub async fn edit_own_status_text(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        text: String,
+        emoji: String,
+    ) -> Result<UserProfile, DetailsError> {
+        let profile = self.own_profile(sync, owner, generation).await?;
+        let presence = profile.presence.ok_or(DetailsError::ProfileUnavailable)?;
+        // Сервер требует присутствие в запросе. Между чтением и записью оно всё ещё может измениться.
+        self.edit_own_status(
+            sync,
+            owner,
+            generation,
+            StatusEdit {
+                text: Some(text),
+                emoji: Some(emoji),
+                presence,
+            },
+        )
+        .await
     }
 
     /// Обновляет текущий пользовательский статус через действие присутствия.

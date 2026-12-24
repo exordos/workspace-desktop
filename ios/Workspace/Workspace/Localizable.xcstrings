@@ -584,6 +584,9 @@
     "Status": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Статус" } } }
     },
+    "Set status": {
+      "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Установить статус" } } }
+    },
     "Status…": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Статус…" } } }
     },

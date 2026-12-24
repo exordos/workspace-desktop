@@ -7,7 +7,8 @@ struct WorkspaceOwnProfileSource {
     let profile: () async throws -> MobileOwnProfile
     let avatar: () async throws -> Data?
     let identity: () async throws -> MobileOwnIdentity
-    let saveStatus: (String, String, Bool) async throws -> MobileOwnProfile
+    let saveStatus: (String, String) async throws -> MobileOwnProfile
+    let saveAway: (Bool) async throws -> MobileOwnProfile
     let saveIdentity: (MobileOwnIdentity, MobileOwnIdentity) async throws -> MobileOwnIdentity
     let saveAvatar: (Data?) async throws -> MobileOwnProfile
 
@@ -16,8 +17,11 @@ struct WorkspaceOwnProfileSource {
             profile: { try await auth.loadOwnProfile(owner: owner, generation: generation) },
             avatar: { try await auth.loadOwnAvatar(owner: owner, generation: generation) },
             identity: { try await auth.loadOwnIdentity(owner: owner, generation: generation) },
-            saveStatus: { text, emoji, away in
-                try await auth.setOwnStatus(owner: owner, generation: generation, text: text, emoji: emoji, away: away)
+            saveStatus: { text, emoji in
+                try await auth.setOwnStatus(owner: owner, generation: generation, text: text, emoji: emoji)
+            },
+            saveAway: { away in
+                try await auth.setOwnAway(owner: owner, generation: generation, away: away)
             },
             saveIdentity: { baseline, fields in
                 try await auth.setOwnIdentity(owner: owner, generation: generation, baseline: baseline, fields: fields)
@@ -39,6 +43,8 @@ final class WorkspaceProfileModel {
     private var avatarRevision = 0
     private var savingAvatar = false
     private var identityRevision = 0
+    private(set) var pendingAway: Bool?
+    private(set) var awayFailed = false
 
     init(source: WorkspaceOwnProfileSource?) {
         self.source = source
@@ -68,10 +74,35 @@ final class WorkspaceProfileModel {
         } catch {}
     }
 
-    func saveStatus(text: String, emoji: String, away: Bool) async throws {
+    func saveStatus(text: String, emoji: String) async throws {
         guard let source else { return }
-        let profile = try await source.saveStatus(text, emoji, away)
+        let profile = try await source.saveStatus(text, emoji)
         try Task.checkCancellation()
+        applyStatus(profile)
+    }
+
+    /// Переключает присутствие без записи текста и сохраняет запрос при уходе с экрана.
+    func setAway(_ away: Bool) {
+        guard let source, pendingAway == nil else { return }
+        pendingAway = away
+        Task {
+            do {
+                let profile = try await source.saveAway(away)
+                applyStatus(profile)
+            } catch {
+                awayFailed = true
+            }
+            pendingAway = nil
+        }
+    }
+
+    /// Закрывает сообщение об ошибке переключения присутствия.
+    func dismissAwayError() {
+        awayFailed = false
+    }
+
+    /// Обновляет только поля подтверждённого статуса.
+    private func applyStatus(_ profile: MobileOwnProfile) {
         if details == nil { details = profile }
         details?.statusText = profile.statusText
         details?.statusEmoji = profile.statusEmoji
@@ -144,26 +175,14 @@ struct WorkspaceOwnProfileScreen: View {
     var onSignOut: (() -> Void)?
     var onShowAccounts: (() -> Void)?
 
-    @State private var statusText = ""
-    @State private var emoji = ""
-    @State private var away = false
-    @State private var statusRequest: StatusRequest?
-    @State private var showEmoji = false
+    @State private var editingStatus = false
     @State private var confirmClearCache = false
     @State private var confirmSignOut = false
-    @State private var statusFailed = false
-
-    private struct StatusRequest: Identifiable {
-        let id = UUID()
-        let text: String
-        let emoji: String
-        let away: Bool
-    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                WorkspaceProfileHeader(model: model, fallback: scope.projectName)
+                WorkspaceProfileHeader(model: model, fallback: scope.projectName, showStatus: false)
                 if model.source != nil {
                     Divider()
                     statusEditor
@@ -251,117 +270,62 @@ struct WorkspaceOwnProfileScreen: View {
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .workspaceNavigationTitle("My profile")
         .navigationBarTitleDisplayMode(.inline)
-        .onChange(of: model.details != nil, initial: true) { _, available in
-            if available { syncStatus() }
-        }
-        .task(id: statusRequest?.id) {
-            guard let request = statusRequest else { return }
-            do {
-                try await model.saveStatus(text: request.text, emoji: request.emoji, away: request.away)
-                syncStatus()
-            } catch {
-                if !Task.isCancelled {
-                    syncStatus()
-                    statusFailed = true
-                }
+        .sheet(isPresented: $editingStatus) {
+            if let details = model.details {
+                WorkspaceStatusSheet(model: model, details: details)
             }
-            if statusRequest?.id == request.id { statusRequest = nil }
         }
-        .alert("Couldn’t save your status", isPresented: $statusFailed) {
+        .alert("Couldn’t save your status", isPresented: Binding(
+            get: { model.awayFailed },
+            set: { if !$0 { model.dismissAwayError() } }
+        )) {
             Button("OK", role: .cancel) {}
         }
     }
 
+    /// Показывает подтверждённый статус и отдельное переключение присутствия.
     private var statusEditor: some View {
         section("Status") {
-            if model.details != nil {
-                HStack(spacing: 5) {
-                    ForEach(["🌴", "🏠", "🍽️", "💊", "😁"], id: \.self) { face in
-                        Button { emoji = face } label: {
-                            Text(face)
-                                .frame(maxWidth: .infinity, minHeight: 36)
-                                .background(WorkspaceColors.Auth.fieldFill, in: RoundedRectangle(cornerRadius: 8))
-                                .overlay {
-                                    if emoji == face {
-                                        RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor)
-                                    }
-                                }
+            if let details = model.details {
+                Button { editingStatus = true } label: {
+                    HStack(spacing: 12) {
+                        if let emoji = details.statusEmoji, !emoji.isEmpty {
+                            Text(verbatim: emoji)
+                        } else {
+                            Image(systemName: "face.smiling")
+                                .foregroundStyle(WorkspaceColors.secondaryText)
                         }
-                        .buttonStyle(.plain)
-                        .accessibilityAddTraits(emoji == face ? .isSelected : [])
+                        if let text = details.statusText, !text.isEmpty {
+                            Text(verbatim: text).foregroundStyle(WorkspaceColors.primaryText)
+                        } else if let emoji = details.statusEmoji, !emoji.isEmpty {
+                            Text("Status").foregroundStyle(WorkspaceColors.secondaryText)
+                        } else {
+                            Text("Set status").foregroundStyle(WorkspaceColors.secondaryText)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption)
+                            .foregroundStyle(WorkspaceColors.secondaryText)
+                            .accessibilityHidden(true)
                     }
-                    Button("Choose emoji") { showEmoji = true }
-                        .font(WorkspaceType.caption)
-                        .frame(maxWidth: .infinity)
-                        .padding(.horizontal, 4)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(WorkspaceColors.Auth.fieldFill, in: RoundedRectangle(cornerRadius: 10))
+                    .contentShape(Rectangle())
                 }
-                HStack(spacing: 6) {
-                    TextField("Status…", text: $statusText)
-                        .font(WorkspaceType.body)
-                        .padding(9)
-                        .background(WorkspaceColors.Auth.fieldFill, in: RoundedRectangle(cornerRadius: 8))
-                        .submitLabel(.done)
-                        .onSubmit(saveStatus)
-                    Button {
-                        statusText = ""
-                        emoji = ""
-                        saveStatus()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .frame(width: 44, height: 44)
-                    }
-                    .accessibilityLabel("Clear status")
-                    Button(action: saveStatus) {
-                        Image(systemName: "checkmark")
-                            .frame(width: 32, height: 32)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityLabel("Save status")
-                }
-                Toggle("Mark me as away", isOn: $away)
-                    .font(WorkspaceType.body)
-                    .onChange(of: away) { _, changed in
-                        if changed != (model.details?.presence == .idle) { saveStatus() }
-                    }
+                .buttonStyle(.plain)
+                Toggle("Mark me as away", isOn: Binding(
+                    get: { model.pendingAway ?? (details.presence == .idle) },
+                    set: { model.setAway($0) }
+                ))
+                .font(WorkspaceType.body)
             } else if model.loadingFailed {
                 Button("Try again") { Task { await model.load() } }
             } else {
                 ProgressView()
             }
         }
-        .disabled(statusRequest != nil)
-        .sheet(isPresented: $showEmoji) {
-            NavigationStack {
-                ScrollView {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))]) {
-                        ForEach(mobileReactionCatalog().filter { !$0.glyph.isEmpty }, id: \.id) { item in
-                            Button {
-                                emoji = item.glyph
-                                showEmoji = false
-                            } label: {
-                                Text(item.glyph).font(.title2).frame(width: 44, height: 44)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding()
-                }
-                .workspaceNavigationTitle("Choose emoji")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("Cancel") { showEmoji = false } }
-            }
-        }
-    }
-
-    private func syncStatus() {
-        statusText = model.details?.statusText ?? ""
-        emoji = model.details?.statusEmoji ?? ""
-        away = model.details?.presence == .idle
-    }
-
-    private func saveStatus() {
-        guard statusRequest == nil else { return }
-        statusRequest = StatusRequest(text: statusText, emoji: emoji, away: away)
+        .disabled(model.pendingAway != nil)
     }
 
     private func section<Content: View>(_ title: LocalizedStringKey, @ViewBuilder content: () -> Content) -> some View {
@@ -409,10 +373,134 @@ struct WorkspaceOwnProfileScreen: View {
     }
 }
 
+/// Редактирует локальный черновик статуса до явного сохранения.
+private struct WorkspaceStatusSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    let model: WorkspaceProfileModel
+    private let initialText: String
+    private let initialEmoji: String
+    @State private var text: String
+    @State private var emoji: String
+    @State private var showEmoji = false
+    @State private var submission: UUID?
+    @State private var failed = false
+
+    /// Начинает редактирование с подтверждённых полей профиля.
+    init(model: WorkspaceProfileModel, details: MobileOwnProfile) {
+        self.model = model
+        let text = details.statusText ?? ""
+        let emoji = details.statusEmoji ?? ""
+        initialText = text
+        initialEmoji = emoji
+        _text = State(initialValue: text)
+        _emoji = State(initialValue: emoji)
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 10) {
+                        Button { showEmoji = true } label: {
+                            HStack(spacing: 4) {
+                                Text(verbatim: emoji.isEmpty ? "🙂" : emoji).font(.title2)
+                                Image(systemName: "chevron.down").font(.caption2)
+                            }
+                            .frame(minWidth: 56, minHeight: 44)
+                        }
+                        .accessibilityLabel("Choose emoji")
+                        Divider().frame(height: 28)
+                        TextField("Status…", text: $text)
+                    }
+                    .padding(8)
+                    .background(WorkspaceColors.Auth.fieldFill, in: RoundedRectangle(cornerRadius: 12))
+                    HStack(spacing: 8) {
+                        ForEach(["🌴", "🏠", "🍽️", "💊", "😁"], id: \.self) { face in
+                            Button { emoji = face } label: {
+                                Text(face)
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                                    .background(WorkspaceColors.Auth.fieldFill, in: RoundedRectangle(cornerRadius: 8))
+                                    .overlay {
+                                        if emoji == face { RoundedRectangle(cornerRadius: 8).strokeBorder(Color.accentColor) }
+                                    }
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityAddTraits(emoji == face ? .isSelected : [])
+                        }
+                    }
+                    Divider()
+                    Button {
+                        text = ""
+                        emoji = ""
+                    } label: {
+                        Text("Clear status").frame(maxWidth: .infinity, minHeight: 44)
+                    }
+                    .foregroundStyle(WorkspaceColors.secondaryText)
+                    if failed {
+                        Text("Couldn’t save your status").foregroundStyle(WorkspaceColors.error)
+                    }
+                }
+                .padding(20)
+            }
+            .disabled(submission != nil)
+            .workspaceNavigationTitle("Status")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }.disabled(submission != nil)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") { submission = UUID() }
+                        .disabled(submission != nil || (text == initialText && emoji == initialEmoji))
+                }
+            }
+        }
+        .presentationDetents(dynamicTypeSize.isAccessibilitySize ? [.large] : [.fraction(0.42), .large])
+        .interactiveDismissDisabled(submission != nil)
+        .sheet(isPresented: $showEmoji) {
+            NavigationStack {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 44))]) {
+                        ForEach(mobileReactionCatalog().filter { !$0.glyph.isEmpty }, id: \.id) { item in
+                            Button {
+                                emoji = item.glyph
+                                showEmoji = false
+                            } label: {
+                                Text(item.glyph).font(.title2).frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding()
+                }
+                .workspaceNavigationTitle("Choose emoji")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("Cancel") { showEmoji = false } }
+            }
+        }
+        .task(id: submission) {
+            guard submission != nil else { return }
+            failed = false
+            do {
+                try await model.saveStatus(text: text, emoji: emoji)
+                try Task.checkCancellation()
+                dismiss()
+            } catch {
+                if !Task.isCancelled {
+                    failed = true
+                    submission = nil
+                }
+            }
+        }
+    }
+}
+
 /// Показывает имя и подтверждённое присутствие в профиле и личной информации.
 private struct WorkspaceProfileHeader: View {
     let model: WorkspaceProfileModel
     let fallback: String
+    var showStatus = true
 
     var body: some View {
         HStack(spacing: 16) {
@@ -421,7 +509,7 @@ private struct WorkspaceProfileHeader: View {
                 Text(model.details?.displayName ?? fallback).font(WorkspaceType.organization)
                 if let details = model.details {
                     let status = [details.statusEmoji, details.statusText].compactMap { $0 }.joined(separator: " ")
-                    if !status.isEmpty {
+                    if showStatus, !status.isEmpty {
                         Text(status).font(WorkspaceType.caption).foregroundStyle(WorkspaceColors.secondaryText)
                     }
                     if let presence = details.presence {

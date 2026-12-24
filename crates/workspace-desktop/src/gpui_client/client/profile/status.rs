@@ -238,9 +238,13 @@ impl Status {
             return;
         }
         let edit = StatusEdit {
-            text: self.text.read(cx).text().to_owned(),
-            emoji: self.emoji.clone(),
-            away: self.away,
+            text: Some(self.text.read(cx).text().to_owned()),
+            emoji: Some(self.emoji.clone()),
+            presence: if self.away {
+                workspace_core::directory::ProfilePresence::Idle
+            } else {
+                workspace_core::directory::ProfilePresence::Active
+            },
         };
         let away = self.away;
         let runtime = self.runtime.clone();
