@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 
 use workspace_core::{
     context::{OwnerContext as CoreOwner, SessionGeneration},
-    mail::{DraftBody, DraftFields, MailDraft, MailError, MessageAction, ReplyMode},
+    mail::{DraftBody, DraftFields, MailDraft, MailError, MailResource, MessageAction, ReplyMode},
 };
 
 use crate::{
@@ -48,7 +48,7 @@ pub struct MailDraftReference {
     profile: Weak<ProfileServices>, // Ссылка от другого экземпляра профиля недействительна.
     owner: CoreOwner,               // Владелец и проект исходной записи.
     generation: SessionGeneration,  // Поколение, которое сохранило эту версию.
-    draft: MailDraft,               // Поля, подтверждённые сервером после сохранения.
+    pub(crate) draft: MailDraft,    // Поля, подтверждённые сервером после сохранения.
 }
 
 impl MailDraftReference {
@@ -68,7 +68,7 @@ impl MailDraftReference {
     }
 
     /// Подтверждает принадлежность исходного черновика тому же профилю и входу.
-    fn validate(
+    pub(crate) fn validate(
         &self,
         profile: &Arc<ProfileServices>,
         owner: &CoreOwner,
@@ -180,7 +180,10 @@ impl WorkspaceProfile {
         let generation = SessionGeneration(generation);
         reference.validate(&services, &owner, generation)?;
         ensure_draft_not_pending(&services, &owner, generation, reference.draft.id)?;
-        let fields = fields.into_fields()?;
+        let mut fields = fields.into_fields()?;
+        fields
+            .attachment_urns
+            .clone_from(&reference.draft.fields.attachment_urns);
         let draft = services
             .mail
             .update_draft(
@@ -218,7 +221,19 @@ impl WorkspaceProfile {
                 &services.storage,
                 mailbox,
             )
-            .await?;
+            .await;
+        if matches!(
+            &details,
+            Ok(_) | Err(MailError::UnknownWrite | MailError::Conflict | MailError::NotFound)
+        ) {
+            services.mail_attachment_routes.changed(
+                &owner,
+                generation,
+                MailResource::Draft,
+                draft.id,
+            );
+        }
+        let details = details?;
         self.services()?;
         Ok(details.into())
     }
@@ -256,7 +271,7 @@ impl WorkspaceProfile {
 
 /// Разрешает открытие черновика без риска потерять HTML или вложения при сохранении.
 pub(crate) fn is_editable(draft: &MailDraft) -> bool {
-    draft.fields.body.html.is_none() && draft.fields.attachment_urns.is_empty()
+    draft.fields.body.html.is_none()
 }
 
 impl From<DraftFields> for MailComposeFields {

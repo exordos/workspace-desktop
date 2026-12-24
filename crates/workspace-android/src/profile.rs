@@ -5,6 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
+use tokio::sync::{Semaphore, watch};
 use workspace_core::{
     auth::{Auth, JsonAccountStore, LoginAttemptId, SessionRecoveryControl},
     bootstrap::{ChatCatalog, chat_catalog},
@@ -14,12 +15,13 @@ use workspace_core::{
     mail::MailClient,
     messenger::MessengerSource,
     runtime::Runtime,
-    storage::Storage,
+    storage::{Storage, media::MediaCachePolicy},
     sync::Sync as WorkspaceSync,
 };
 
 use crate::{
     login::{LoginAttempt, LoginError, PendingLogin},
+    mail_attachment_route::MailAttachmentRoutes,
     profile_runtime::ProfileRuntime,
     secret_store::{AndroidSecretStore, AndroidSecrets},
     session::{OwnerContext, SessionError, SessionSnapshot, SessionSubscription},
@@ -34,7 +36,11 @@ pub(crate) struct ProfileServices {
     pub(crate) source: Arc<MessengerSource>, // Запросы истории и отправки к общему Messenger.
     pub(crate) sync: Arc<WorkspaceSync>, // Окна истории, отправка и уведомления об изменениях.
     pub(crate) storage: Arc<Storage>, // Хранилище профиля, включая устойчивые резервы отправки писем.
-    runtime: ProfileRuntime,          // Восстановление и фоновое чтение событий.
+    pub(crate) attachment_staging: Arc<Semaphore>, // Ограничивает число одновременных подготовок файлов.
+    pub(crate) mail_downloads: Arc<Semaphore>, // Ограничивает загрузки и удерживаемые оригиналы почты.
+    pub(crate) mail_attachment_routes: MailAttachmentRoutes, // Отзывает открытые почтовые копии при изменениях.
+    pub(crate) media_closed: watch::Sender<bool>,            // Отзывает файлы при закрытии профиля.
+    runtime: ProfileRuntime, // Восстановление и фоновое чтение событий.
 }
 
 /// Рабочий профиль приложения, который используется всеми Kotlin-экранами.
@@ -53,6 +59,7 @@ impl ProfileServices {
 impl WorkspaceProfile {
     /// Подключает клиенты разделов к одному Auth и одной базе профиля.
     fn new(
+        path: &Path,
         auth: Auth,
         storage: Arc<Storage>,
         source: Arc<MessengerSource>,
@@ -60,7 +67,15 @@ impl WorkspaceProfile {
         calendar: CalendarClient,
     ) -> Result<Arc<Self>, SessionError> {
         let (catalog, startup) = chat_catalog(source.catalog(storage.clone()));
-        let sync = Arc::new(WorkspaceSync::new(auth.clone(), storage.clone()));
+        let sync = Arc::new(
+            WorkspaceSync::with_media_cache(
+                auth.clone(),
+                storage.clone(),
+                path.join("media"),
+                MediaCachePolicy::default(),
+            )
+            .map_err(|_| SessionError::Storage)?,
+        );
         let runtime = Runtime::new(sync.clone(), vec![source.clone()])
             .map_err(|_| SessionError::WorkerUnavailable)?;
         let runtime = ProfileRuntime::new(runtime, startup)?;
@@ -73,6 +88,10 @@ impl WorkspaceProfile {
                 source,
                 sync,
                 storage,
+                attachment_staging: Arc::new(Semaphore::new(2)),
+                mail_downloads: Arc::new(Semaphore::new(2)),
+                mail_attachment_routes: MailAttachmentRoutes::default(),
+                media_closed: watch::channel(false).0,
                 runtime,
             }))),
         }))
@@ -112,7 +131,7 @@ pub async fn open_profile(
         let mail = MailClient::new(auth.clone()).map_err(|_| SessionError::WorkerUnavailable)?;
         let calendar =
             CalendarClient::new(auth.clone()).map_err(|_| SessionError::WorkerUnavailable)?;
-        WorkspaceProfile::new(auth, storage, source, mail, calendar)
+        WorkspaceProfile::new(path, auth, storage, source, mail, calendar)
     })
     .await?
 }
@@ -224,10 +243,14 @@ impl WorkspaceProfile {
     /// Закрывает только выбранное поколение и завершает удаление секретов.
     pub async fn logout(&self, owner: OwnerContext, generation: u64) -> Result<(), SessionError> {
         let services = self.services()?;
+        let owner = owner.into();
+        let generation = SessionGeneration(generation);
         on_blocking(move || {
+            let result = services.auth.logout_generation(&owner, generation);
             services
-                .auth
-                .logout_generation(&owner.into(), SessionGeneration(generation))
+                .mail_attachment_routes
+                .close_session(&owner, generation);
+            result
         })
         .await??;
         Ok(())
@@ -300,8 +323,15 @@ impl WorkspaceProfile {
 
     /// Закрывает профиль и ждёт завершения фоновой синхронизации.
     pub async fn shutdown(&self) -> Result<(), SessionError> {
-        let services = self.services.lock().unwrap().take();
+        let services = {
+            let mut profile = self.services.lock().unwrap();
+            if let Some(services) = profile.as_ref() {
+                services.media_closed.send_replace(true);
+            }
+            profile.take()
+        };
         if let Some(services) = services {
+            services.mail_attachment_routes.close_all();
             on_blocking(move || services.runtime.stop()).await??;
         }
         Ok(())

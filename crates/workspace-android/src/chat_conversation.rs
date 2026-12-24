@@ -1,9 +1,11 @@
 //! Передаёт Kotlin историю лички или темы и очередь обычных сообщений Core.
 
+mod media;
 mod message_actions;
 mod operations;
 mod quotes;
 
+pub use media::ChatUploadedAttachment;
 pub use message_actions::{
     ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
 };
@@ -20,8 +22,8 @@ use tokio::sync::{Mutex, broadcast, watch};
 use workspace_core::{
     context::{OwnerContext as CoreOwner, SessionGeneration},
     messenger::{
-        history::OpenHistoryError,
-        message_actions::{history_delete_target, is_plain_edit_candidate},
+        history::{MediaAccess, OpenHistoryError},
+        message_actions::{history_delete_target, is_text_only_edit_candidate},
         send::{CurrentPlainSendTarget, DirectSendError},
     },
     runtime::SourceError,
@@ -30,6 +32,7 @@ use workspace_core::{
 };
 
 use crate::{
+    attachments::WorkspaceAttachmentInfo,
     profile::{ProfileServices, WorkspaceProfile},
     sections::{SectionReadError, SectionWriteError, parse_resource},
     session::OwnerContext,
@@ -48,10 +51,11 @@ pub enum ChatMessageDelivery {
 /// Строка разговора, которую может показать первый Android-клиент.
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct ChatMessageEntry {
-    pub id: String,                    // Публичный UUID размещения.
-    pub body: Option<String>,          // Открытый Markdown. None для защищённого или иного формата.
-    pub display_body: Option<String>,  // Текст для показа без самостоятельных ссылок на цитаты.
+    pub id: String,                                // Публичный UUID размещения.
+    pub body: Option<String>, // Открытый Markdown. None для защищённого или иного формата.
+    pub display_body: Option<String>, // Текст для показа без самостоятельных ссылок на цитаты.
     pub quotes: Vec<ChatQuoteEntry>, // Цитаты в порядке сообщения, без доступа к посторонней истории.
+    pub attachments: Vec<WorkspaceAttachmentInfo>, // Прямые карточки обычных вложений из тела.
     pub author_id: Option<String>,   // UUID автора, если сервер его указал.
     pub own: bool,                   // Автор совпадает с текущим пользователем.
     pub sent_at: Option<String>,     // Серверное время, если сообщение уже подтверждено.
@@ -72,6 +76,7 @@ pub struct ChatConversationSnapshot {
     pub rows: Vec<ChatMessageEntry>, // Видимые строки по порядку, без дублей очереди и истории.
     pub has_older: bool,             // Сервер подтвердил доступность предыдущей страницы.
     pub composer_available: bool,    // Согласовано отправлять обычный текст в текущем назначении.
+    pub attachments_available: bool, // История и назначение подтвердили возможность прикрепить обычный файл.
 }
 
 /// Параметры открытой истории и проверенное назначение редактора.
@@ -93,6 +98,7 @@ pub struct ChatConversation {
     owner: CoreOwner,               // Аккаунт и проект, подтвердившие разговор.
     generation: SessionGeneration,  // Номер исходного входа.
     scope: HistoryScope,            // UUID стрима и при наличии конкретной темы.
+    media_access: Option<MediaAccess>, // Подтверждённый допуск к вложениям текущей истории.
     state: Mutex<ConversationState>, // Сериализует догрузку и обновление окна.
     reader: Mutex<ConversationReader>, // Сериализует чтение событий из Kotlin.
     changed: watch::Sender<u64>,    // Будит читателя после локальной замены окна.
@@ -121,6 +127,7 @@ impl WorkspaceProfile {
             .source
             .open_latest_history(&services.sync, &owner, generation, scope)
             .await?;
+        let media_access = opening.media_access();
         let window = match opening.refresh().await {
             Ok(window) => window,
             Err(error) => {
@@ -145,6 +152,7 @@ impl WorkspaceProfile {
             owner,
             generation,
             scope,
+            media_access,
             state: Mutex::new(ConversationState {
                 window_id: window.id,
                 send_target,
@@ -287,7 +295,10 @@ impl ChatConversation {
         if *self.closed.borrow() {
             return Err(SectionReadError::StaleSession);
         }
-        self.profile.upgrade().ok_or(SectionReadError::StaleSession)
+        self.profile
+            .upgrade()
+            .filter(|services| !*services.media_closed.borrow())
+            .ok_or(SectionReadError::StaleSession)
     }
 
     /// Публикует изменения окна, даже если локальная догрузка не дала нового события Runtime.
@@ -340,11 +351,16 @@ impl ChatConversation {
                 let markdown = message.body.markdown();
                 let (display_body, quotes) =
                     quotes::project_quotes(markdown, message.topic_id, sources);
+                let (display_body, attachments) = media::project_attachments(
+                    display_body,
+                    actions_available && self.media_access.is_some(),
+                );
                 ChatMessageEntry {
                     id: message.id.to_string(),
                     body: markdown.map(str::to_owned),
                     display_body,
                     quotes,
+                    attachments,
                     own: author_id.as_deref() == Some(self.owner.user_id.as_str()),
                     author_id,
                     sent_at: Some(message.metadata.created_at.as_str().into()),
@@ -366,7 +382,8 @@ impl ChatConversation {
                                 && target.history_scope().topic_id == Some(message.topic_id)
                         }),
                     can_react: actions_available,
-                    can_edit: actions_available && is_plain_edit_candidate(&self.owner, message),
+                    can_edit: actions_available
+                        && is_text_only_edit_candidate(&self.owner, message),
                     can_delete: actions_available
                         && history_delete_target(&self.owner, self.scope, message).is_some(),
                     deletion_pending,
@@ -381,11 +398,14 @@ impl ChatConversation {
                     let markdown = entry.snapshot.body.markdown();
                     let (display_body, quotes) =
                         quotes::project_quotes(markdown, entry.snapshot.topic_id, sources);
+                    let (display_body, attachments) =
+                        media::project_attachments(display_body, true);
                     ChatMessageEntry {
                         id: entry.snapshot.public_id.to_string(),
                         body: markdown.map(str::to_owned),
                         display_body,
                         quotes,
+                        attachments,
                         author_id: Some(self.owner.user_id.clone()),
                         own: true,
                         sent_at: None,
@@ -413,6 +433,7 @@ impl ChatConversation {
             rows,
             has_older: matches!(window.older, HistoryEdge::More(_)),
             composer_available: state.send_target.is_some(),
+            attachments_available: state.send_target.is_some() && self.media_access.is_some(),
         })
     }
 }

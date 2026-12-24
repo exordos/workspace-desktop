@@ -29,6 +29,7 @@ use super::{
     MessengerSource,
     encryption::fragments::{fragment_display_spans, has_protected_draft},
     history::OpenHistoryError,
+    references::media_references,
     send::{DirectSendError, MarkdownOrigin, SendError},
 };
 
@@ -194,12 +195,41 @@ pub fn is_plain_edit_candidate(owner: &OwnerContext, message: &HistoryMessage) -
         && message.body.markdown().is_some_and(unprotected_markdown)
 }
 
+/// Разрешает редактору обычного текста открывать свои сообщения без структурных файлов.
+pub fn is_text_only_edit_candidate(owner: &OwnerContext, message: &HistoryMessage) -> bool {
+    is_plain_edit_candidate(owner, message)
+        && message
+            .body
+            .markdown()
+            .is_some_and(|text| media_references(text).is_empty())
+}
+
 /// Оставляет работу с маркерами и ссылками на конверты специализированному редактору.
 fn unprotected_markdown(markdown: &str) -> bool {
     !has_protected_draft(markdown) && fragment_display_spans(markdown).is_empty()
 }
 
 impl MessengerSource {
+    /// Сохраняет правку текстового редактора после проверки отсутствия вложений с обеих сторон.
+    pub async fn edit_text_only_message(
+        &self,
+        sync: &Sync,
+        owner: &OwnerContext,
+        generation: SessionGeneration,
+        target: MessageTarget,
+        expected: &HistoryMessage,
+        markdown: &str,
+    ) -> Result<(), PlainEditError> {
+        if !is_text_only_edit_candidate(owner, expected) {
+            return Err(PlainEditError::Unavailable);
+        }
+        if !media_references(markdown).is_empty() {
+            return Err(PlainEditError::InvalidText);
+        }
+        self.edit_plain_message(sync, owner, generation, target, expected, markdown)
+            .await
+    }
+
     /// Сверяет версию редактора, отправляет один PUT и обновляет историю в том же входе.
     pub async fn edit_plain_message(
         &self,

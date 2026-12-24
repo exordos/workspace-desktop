@@ -102,6 +102,7 @@ internal fun ConnectedWorkspaceMail(
                 )
                 activeFolder != null && messageId != null -> ConnectedMailMessage(
                     profile, owner, generation, activeFolder, messageId,
+                    isCurrent = { editors.active && editors.mailRoute == null && folderId == activeFolder && openedMessage == messageId },
                     onBack = { openedMessage = null },
                     onReply = { mailbox, mode -> editors.openMail(MailEditorRoute.Reply(activeFolder, messageId, mailbox, mode)) },
                 )
@@ -112,7 +113,7 @@ internal fun ConnectedWorkspaceMail(
                         onOpen = { row ->
                             val mailbox = row.mailboxId
                             if (row.delivery == MailDelivery.DRAFT) {
-                                editors.openMail(MailEditorRoute.Saved(mailbox, row.folderId, row.id, row.sender, readOnly = mailbox == null || row.attachmentCount > 0uL))
+                                editors.openMail(MailEditorRoute.Saved(mailbox, row.folderId, row.id, row.sender, readOnly = mailbox == null))
                             } else {
                                 openedMessage = row.id
                             }
@@ -256,6 +257,7 @@ private fun ConnectedMailMessage(
     generation: ULong,
     folderId: String,
     messageId: String,
+    isCurrent: () -> Boolean,
     onBack: () -> Unit,
     onReply: (String?, MailReplyMode) -> Unit = { _, _ -> },
 ) {
@@ -300,6 +302,17 @@ private fun ConnectedMailMessage(
                 onReply = row.mailboxId?.takeIf { canMutate }?.let { mailbox -> { onReply(mailbox, MailReplyMode.REPLY) } },
                 onReplyAll = row.mailboxId?.takeIf { canMutate }?.let { mailbox -> { onReply(mailbox, MailReplyMode.REPLY_ALL) } },
                 onForward = if (canMutate) ({ onReply(row.mailboxId, MailReplyMode.FORWARD) }) else null,
+                attachments = if (row.attachmentCount == 0uL) null else {
+                    {
+                        key(profile, owner, generation, folderId, row.id) {
+                            ConnectedMailAttachments(
+                                load = { profile.listMailMessageAttachments(owner, generation, folderId, row.id) },
+                                createRoute = { profile.mailMessageAttachmentRoute(owner, generation, folderId, row.id) },
+                                isCurrent = isCurrent,
+                            )
+                        }
+                    }
+                },
             )
         }
     }

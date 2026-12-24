@@ -170,7 +170,7 @@ impl ChatConversation {
         }
         services
             .source
-            .edit_plain_message(
+            .edit_text_only_message(
                 &services.sync,
                 &self.owner,
                 self.generation,
@@ -203,7 +203,7 @@ impl ChatConversation {
 
 impl ChatConversation {
     /// Находит обычную строку в актуальном окне текущего входа.
-    async fn message_action_target(
+    pub(super) async fn message_action_target(
         &self,
         id: &str,
     ) -> Result<(MessageTarget, HistoryMessage), SectionWriteError> {

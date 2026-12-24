@@ -1,0 +1,17 @@
+<resources>
+    <string name="chat_attachment_picker_unavailable">Выбор файлов недоступен.</string>
+    <string name="chat_attachment_add">Прикрепить файл</string>
+    <string name="chat_attachment_preparing">Подготовка файла…</string>
+    <string name="chat_attachment_remove">Убрать файл</string>
+    <string name="chat_attachment_save">Сохранить</string>
+    <string name="chat_attachment_cancel">Отменить сохранение</string>
+    <string name="chat_attachment_save_failed">Не удалось сохранить файл</string>
+    <string name="chat_attachment_upload_failed">Не удалось загрузить файл. Уберите его, чтобы выбрать другой.</string>
+    <string name="chat_attachment_upload_unknown">Загрузка не подтверждена. Уберите файл, чтобы продолжить.</string>
+    <string name="chat_attachment_too_large">Размер файла превышает допустимый предел.</string>
+    <string name="chat_attachment_send_failed">Не удалось поставить сообщение в очередь. Черновик сохранён.</string>
+    <string name="chat_attachment_send_unknown">Отправка не подтверждена. Проверьте переписку перед повтором.</string>
+    <string name="chat_attachment_discard_title">Выйти без вложений?</string>
+    <string name="chat_attachment_discard_body">Файлы будут убраны. Текст черновика сохранится.</string>
+    <string name="chat_attachment_discard_exit">Убрать и выйти</string>
+</resources>

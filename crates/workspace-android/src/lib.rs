@@ -1,5 +1,6 @@
 //! Связывает Android с общим ядром Workspace. Здесь подключены организация, профиль и рабочие разделы.
 
+mod attachments;
 mod calendar;
 mod calendar_write;
 mod chat_catalog;
@@ -8,6 +9,8 @@ mod chat_creation;
 mod incoming_links;
 mod login;
 mod mail;
+mod mail_attachment_route;
+mod mail_attachments;
 mod mail_compose;
 mod mail_recovery;
 mod organization;
@@ -22,6 +25,10 @@ mod tls;
 
 use workspace_core::{auth::IamClient, iam_http::WorkspaceIamHttp};
 
+pub use attachments::{
+    AttachmentError, AttachmentStaging, AttachmentStagingKind, WorkspaceAttachmentInfo,
+    WorkspaceAttachmentReader,
+};
 pub use calendar::CalendarDayEntry;
 pub use calendar_write::WritableCalendarEntry;
 pub use chat_catalog::{
@@ -31,7 +38,7 @@ pub use chat_catalog::{
 pub use chat_conversation::{
     ChatConversation, ChatConversationSnapshot, ChatMessageDelivery, ChatMessageEntry,
     ChatQuoteEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, ChatTextDraft,
-    chat_quick_reactions,
+    ChatUploadedAttachment, chat_quick_reactions,
 };
 pub use chat_creation::{DirectChatPeer, chat_catalog_matches};
 pub use incoming_links::WorkspaceTopicLink;
@@ -40,6 +47,7 @@ pub use mail::{
     MailDelivery, MailFolderEntry, MailFolderPage, MailMessageContent, MailMessageEntry,
     MailPageCursor,
 };
+pub use mail_attachment_route::MailAttachmentRoute;
 pub use mail_compose::{MailComposeFields, MailDraftReference, MailReplyMode, MailSenderEntry};
 pub use mail_recovery::{
     MailDraftMailboxEntry, PendingMailSend, SavedMailDraft, SavedMailDraftCursor,

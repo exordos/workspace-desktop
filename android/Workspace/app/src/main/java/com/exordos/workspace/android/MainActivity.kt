@@ -10,6 +10,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
 import com.exordos.workspace.android.auth.WorkspaceProfileViewModel
 import com.exordos.workspace.android.auth.WorkspaceRoot
+import com.exordos.workspace.android.shell.WorkspaceDocumentExportHost
+import com.exordos.workspace.android.shell.WorkspaceDocumentExports
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import uniffi.workspace_android.OrganizationCheckException
@@ -17,6 +19,7 @@ import uniffi.workspace_android.checkOrganization
 
 class MainActivity : ComponentActivity() {
     private val profileModel by viewModels<WorkspaceProfileViewModel>()
+    private val documentExports by viewModels<WorkspaceDocumentExportHost>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -26,7 +29,9 @@ class MainActivity : ComponentActivity() {
         )
         if (savedInstanceState == null) profileModel.acceptIntent(intent)
         setContent {
-            WorkspaceRoot(profileModel, ::checkOrganizationSettings)
+            WorkspaceDocumentExports(documentExports) {
+                WorkspaceRoot(profileModel, ::checkOrganizationSettings)
+            }
         }
     }
 

@@ -111,7 +111,7 @@ impl ChatConversation {
 
 impl ChatTextDraft {
     /// Принимает только UUID и положительную версию, пригодную для SQLite.
-    fn revision(&self) -> Result<DraftVersion, SectionWriteError> {
+    pub(super) fn revision(&self) -> Result<DraftVersion, SectionWriteError> {
         if self.version == 0 || i64::try_from(self.version).is_err() {
             return Err(SectionWriteError::InvalidInput);
         }

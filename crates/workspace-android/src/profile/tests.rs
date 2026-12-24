@@ -15,6 +15,7 @@ use std::{collections::HashMap, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
+    sync::oneshot,
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
@@ -48,6 +49,12 @@ const ALT_CHAT: &str = "00000000-0000-0000-0000-000000000017";
 const ALT_TOPIC: &str = "00000000-0000-0000-0000-000000000018";
 const AVATAR_A: &str = "00000000-0000-0000-0000-000000000019";
 const AVATAR_B: &str = "00000000-0000-0000-0000-000000000020";
+const MEDIA_MESSAGE: &str = "00000000-0000-0000-0000-000000000024";
+const MEDIA_FILE: &str = "00000000-0000-0000-0000-000000000025";
+const UPLOADED_CHAT_FILE: &str = "00000000-0000-0000-0000-000000000021";
+const MEDIA_DRAFT: &str = "00000000-0000-0000-0000-000000000022";
+const UPLOADED_MAIL_FILE: &str = "00000000-0000-0000-0000-000000000023";
+const FILE_HASH: &str = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824";
 const FROM: &str = "2026-10-14T00:00:00Z";
 const TO: &str = "2026-10-15T00:00:00Z";
 
@@ -231,6 +238,7 @@ fn open_fixture(directory: &Path, secrets: Arc<TestSecrets>) -> Arc<WorkspacePro
     );
     let ca = CertificateDer::from_pem_slice(CA).unwrap();
     WorkspaceProfile::new(
+        directory,
         auth.clone(),
         Arc::new(Storage::open(directory.join("messenger.sqlite3")).unwrap()),
         Arc::new(MessengerSource::with_private_ca(ca.as_ref()).unwrap()),
@@ -243,8 +251,40 @@ fn open_fixture(directory: &Path, secrets: Arc<TestSecrets>) -> Arc<WorkspacePro
 /// Методы записи и локальные тестовые пользователи, принятые HTTPS-фикстурой.
 type FixtureWrites = Arc<Mutex<Vec<(String, String)>>>;
 
+/// Останавливает один точный запрос после приёма сервером и до отправки ответа.
+struct FixtureDelay {
+    path: String,                   // Путь, который нужно задержать.
+    arrived: oneshot::Sender<()>,   // Запрос полностью принят.
+    release: oneshot::Receiver<()>, // Продолжение разрешено сценарием теста.
+}
+
+/// Держит необязательную задержку следующего подходящего запроса.
+type FixtureDelays = Arc<Mutex<Option<FixtureDelay>>>;
+
+/// Подготавливает сигналы для одного будущего запроса.
+fn delay_fixture_request(
+    delays: &FixtureDelays,
+    path: String,
+) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    let (arrived, waiting) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    *delays.lock().unwrap() = Some(FixtureDelay {
+        path,
+        arrived,
+        release,
+    });
+    (waiting, resume)
+}
+
 /// Запускает локальное HTTPS и отдаёт разные записи по подтверждённому токену.
 async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites) {
+    serve_sections_with_delays(FixtureDelays::default()).await
+}
+
+/// Поднимает тот же тестовый сервер с возможностью остановить один ответ.
+async fn serve_sections_with_delays(
+    delays: FixtureDelays,
+) -> (String, tokio::task::JoinHandle<()>, FixtureWrites) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("https://{}", listener.local_addr().unwrap());
     let config = ServerConfig::builder_with_provider(ring::default_provider().into())
@@ -259,10 +299,13 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
     let tls = TlsAcceptor::from(Arc::new(config));
     let writes = FixtureWrites::default();
     let capture = writes.clone();
+    let media_draft = Arc::new(Mutex::new(None));
     let worker = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let tls = tls.clone();
             let capture = capture.clone();
+            let delays = delays.clone();
+            let media_draft = media_draft.clone();
             tokio::spawn(async move {
                 let Ok(socket) = tls.accept(socket).await else {
                     return;
@@ -272,6 +315,7 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
                 stream.read_line(&mut request).await.unwrap();
                 let mut user = String::new();
                 let mut length = 0;
+                let mut multipart = false;
                 loop {
                     let mut header = String::new();
                     if stream.read_line(&mut header).await.unwrap() == 0 || header == "\r\n" {
@@ -286,6 +330,8 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
                                 .into();
                         } else if name.eq_ignore_ascii_case("content-length") {
                             length = value.trim().parse().unwrap();
+                        } else if name.eq_ignore_ascii_case("content-type") {
+                            multipart = value.trim().starts_with("multipart/form-data");
                         }
                     }
                 }
@@ -297,10 +343,25 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
                 stream.read_exact(&mut bytes).await.unwrap();
                 let payload = if bytes.is_empty() {
                     Value::Null
+                } else if multipart {
+                    Value::String(String::from_utf8(bytes).unwrap())
                 } else {
                     serde_json::from_slice(&bytes).unwrap()
                 };
-                if method == "GET" && path.starts_with("/api/workspace/v1/messenger/files/") {
+                let delay = {
+                    let mut delays = delays.lock().unwrap();
+                    if delays.as_ref().is_some_and(|delay| delay.path == path) {
+                        delays.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(delay) = delay {
+                    let _ = delay.arrived.send(());
+                    let _ = delay.release.await;
+                }
+                let file = |id| format!("/api/workspace/v1/messenger/files/{id}/actions/download");
+                if method == "GET" && [AVATAR_A, AVATAR_B].iter().any(|id| path == file(id)) {
                     capture
                         .lock()
                         .unwrap()
@@ -335,21 +396,32 @@ async fn serve_sections() -> (String, tokio::task::JoinHandle<()>, FixtureWrites
                 if matches!(method, "POST" | "PUT" | "DELETE") {
                     capture.lock().unwrap().push((method.into(), user.clone()));
                 }
-                let (status, data) = fixture_response(method, path, query, &user, payload);
-                let body = if status.starts_with("204") {
+                let download = user == A
+                    && [MEDIA_FILE, UPLOADED_MAIL_FILE]
+                        .iter()
+                        .any(|id| path == file(id));
+                let (status, data) = if download {
+                    ("200 OK", Value::Null)
+                } else {
+                    fixture_response(method, path, query, &user, payload, &media_draft)
+                };
+                let body = if download {
+                    "hello".to_owned()
+                } else if status.starts_with("204") {
                     String::new()
                 } else {
                     data.to_string()
                 };
+                let content_type = if download {
+                    "application/octet-stream\r\nContent-Disposition: attachment; filename=fixture.bin"
+                } else {
+                    "application/json"
+                };
                 let response = format!(
-                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
                     body.len()
                 );
-                stream
-                    .get_mut()
-                    .write_all(response.as_bytes())
-                    .await
-                    .unwrap();
+                let _ = stream.get_mut().write_all(response.as_bytes()).await;
             });
         }
     });
@@ -363,6 +435,7 @@ fn fixture_response(
     query: &str,
     user: &str,
     payload: Value,
+    media_draft: &Mutex<Option<Value>>,
 ) -> (&'static str, Value) {
     let label = match user {
         A => "Alice",
@@ -370,12 +443,31 @@ fn fixture_response(
         _ => return ("401 Unauthorized", Value::Null),
     };
     let event = || json!({"uuid":EVENT,"calendar_uuid":CALENDAR,"project_id":PROJECT,"payload":{"kind":"event","title":label,"starts_at":"2026-10-14T12:00:00Z","ends_at":"2026-10-14T13:00:00Z"}});
-    let message = || json!({"uuid":MESSAGE,"folder_uuid":FOLDER,"external_account_uuid":MAILBOX,"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","from_address":"sender@example.test","to_addresses":[],"cc_addresses":[],"bcc_addresses":[],"subject":label,"read":false,"starred":false,"draft":false,"delivery_status":"received","attachment_urns":[],"payload":{"kind":"multipart","parts":[{"kind":"text","content":label}]}});
+    let message = || json!({"uuid":MESSAGE,"folder_uuid":FOLDER,"external_account_uuid":MAILBOX,"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","from_address":"sender@example.test","to_addresses":[],"cc_addresses":[],"bcc_addresses":[],"subject":label,"read":false,"starred":false,"draft":false,"delivery_status":"received","attachment_urns":(user == A).then(||format!("urn:file:{MEDIA_FILE}")).into_iter().collect::<Vec<_>>(),"payload":{"kind":"multipart","parts":[{"kind":"text","content":label}]}});
     let chat_message = |id, author, text: &str, time| json!({"uuid":id,"stream_uuid":CHAT,"topic_uuid":TOPIC,"project_id":PROJECT,"user_uuid":user,"author_uuid":author,"created_at":time,"payload":{"kind":"markdown","content":text}});
     let own_message = || chat_message(CHAT_MESSAGE, user, label, "2026-10-14T12:00:00Z");
     let foreign_message =
         || chat_message(FOREIGN_CHAT_MESSAGE, A, "Shared", "2026-10-14T12:00:01Z");
+    let attachment_message = || {
+        chat_message(
+            MEDIA_MESSAGE,
+            A,
+            &format!("Файл\n\n[fixture.bin](urn:file:{MEDIA_FILE})"),
+            "2026-10-14T12:00:02Z",
+        )
+    };
+    let file = |id, name, stream: Option<&str>| json!({"uuid":id,"project_id":PROJECT,"user_uuid":user,"stream_uuid":stream,"name":name,"content_type":"application/octet-stream","size_bytes":5,"hash":FILE_HASH});
     let body = match path {
+        path if path == format!("/api/workspace/v1/mail/drafts/{MEDIA_DRAFT}") && user == A => {
+            let mut stored = media_draft.lock().unwrap();
+            let row = stored.get_or_insert_with(|| json!({"uuid":MEDIA_DRAFT,"folder_uuid":DRAFTS,"external_account_uuid":MAILBOX,"project_id":PROJECT,"created_at":"2026-10-14T12:00:00Z","updated_at":"2026-10-14T12:15:00Z","from_address":"member@example.test","to_addresses":["recipient@example.test"],"cc_addresses":[],"bcc_addresses":[],"subject":"Черновик","read":false,"starred":false,"draft":true,"delivery_status":"draft","attachment_urns":[],"payload":{"kind":"multipart","parts":[{"kind":"text","content":"Текст"}]}}));
+            if method == "PUT" {
+                row.as_object_mut()
+                    .unwrap()
+                    .extend(payload.as_object().unwrap().clone());
+            }
+            row.clone()
+        }
         path if path == format!("/api/workspace/v1/mail/drafts/{HTML_DRAFT}")
             || path == format!("/api/workspace/v1/mail/drafts/{LOCAL_DRAFT}") =>
         {
@@ -407,7 +499,11 @@ fn fixture_response(
             json!([])
         }
         "/api/workspace/v1/messenger/messages/" => {
-            json!([own_message(), foreign_message()])
+            if user == A {
+                json!([own_message(), foreign_message(), attachment_message()])
+            } else {
+                json!([own_message(), foreign_message()])
+            }
         }
         path if path.ends_with(CHAT_MESSAGE) => match method {
             "GET" => own_message(),
@@ -422,6 +518,24 @@ fn fixture_response(
             _ => return ("403 Forbidden", Value::Null),
         },
         path if path.ends_with(FOREIGN_CHAT_MESSAGE) => foreign_message(),
+        path if path.ends_with(MEDIA_MESSAGE) && user == A => attachment_message(),
+        "/api/workspace/v1/messenger/files/" if method == "POST" && user == A => {
+            let payload = payload.as_str().unwrap();
+            assert!(payload.contains("hello"));
+            let is_chat = payload.contains("name=\"stream_uuid\"");
+            return (
+                "201 Created",
+                if is_chat {
+                    file(UPLOADED_CHAT_FILE, "chat.bin", Some(CHAT))
+                } else {
+                    file(UPLOADED_MAIL_FILE, "mail.bin", None)
+                },
+            );
+        }
+        path if path.ends_with(MEDIA_FILE) && user == A => file(MEDIA_FILE, "fixture.bin", None),
+        path if path.ends_with(UPLOADED_MAIL_FILE) && user == A => {
+            file(UPLOADED_MAIL_FILE, "mail.bin", None)
+        }
         "/api/workspace/v1/messenger/message_reactions/" => match method {
             "GET" => json!([]),
             "POST" if user == A => {
@@ -439,6 +553,9 @@ fn fixture_response(
         }
         "/api/workspace/v1/external_accounts/" => {
             json!([{"uuid":MAILBOX,"project_id":PROJECT,"provider":"imap_smtp","settings":{"email":"member@example.test"},"capabilities":["mail"],"disabled":false,"status":"active"}])
+        }
+        path if path.ends_with(MAILBOX) => {
+            json!({"uuid":MAILBOX,"project_id":PROJECT,"provider":"imap_smtp","settings":{"email":"member@example.test"},"capabilities":["mail"],"disabled":false,"status":"active"})
         }
         "/api/workspace/v1/mail/folders/" => {
             json!([
@@ -989,5 +1106,517 @@ async fn chat_actions_respect_the_owner_and_its_generation() {
     );
     a.stop();
     profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Читает, загружает и сохраняет вложения через настоящий Core на локальном HTTPS.
+#[tokio::test]
+async fn media_attachments_bind_bytes_and_drafts_to_the_open_owner() {
+    use crate::{AttachmentError, AttachmentStagingKind};
+
+    let (origin, server, writes) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let alice = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let bob = sign_in(&profile, &origin, "bob", None).await;
+    let owner = alice.owner.clone();
+    let generation = alice.generation;
+    let chat = profile
+        .open_chat_conversation(owner.clone(), generation, CHAT.into(), Some(TOPIC.into()))
+        .await
+        .unwrap();
+    let snapshot = chat.next().await.unwrap().unwrap();
+    let row = snapshot
+        .rows
+        .iter()
+        .find(|row| row.id == MEDIA_MESSAGE)
+        .unwrap();
+    assert_eq!(row.attachments[0].id, MEDIA_FILE);
+    assert_eq!(row.display_body.as_deref(), Some("Файл"));
+    assert!(row.own && !row.can_edit);
+    assert_eq!(
+        chat.edit_text_message(
+            row.id.clone(),
+            row.body.clone().unwrap(),
+            row.updated_at.clone(),
+            "Только текст".into()
+        )
+        .await,
+        Err(crate::sections::SectionWriteError::Denied)
+    );
+    assert!(writes.lock().unwrap().is_empty());
+    assert!(matches!(
+        chat.open_attachment(CHAT_MESSAGE.into(), MEDIA_FILE.into())
+            .await,
+        Err(AttachmentError::NotFound)
+    ));
+    let chat_reader = chat
+        .open_attachment(MEDIA_MESSAGE.into(), MEDIA_FILE.into())
+        .await
+        .unwrap();
+    assert_eq!(chat_reader.info().unwrap().name, "fixture.bin");
+    assert_eq!(chat_reader.read_chunk(2).unwrap(), b"he");
+    assert_eq!(chat_reader.read_chunk(8).unwrap(), b"llo");
+    assert!(chat_reader.read_chunk(1).unwrap().is_empty());
+
+    let urn = format!("urn:file:{MEDIA_FILE}");
+    let files = profile
+        .list_mail_message_attachments(owner.clone(), generation, FOLDER.into(), MESSAGE.into())
+        .await
+        .unwrap();
+    assert_eq!(files[0].id, urn);
+    assert!(matches!(
+        profile
+            .mail_message_attachment_route(
+                bob.owner.clone(),
+                bob.generation,
+                FOLDER.into(),
+                MESSAGE.into(),
+            )
+            .unwrap()
+            .open_attachment(urn.clone())
+            .await,
+        Err(AttachmentError::NotFound)
+    ));
+    let mail_route = profile
+        .mail_message_attachment_route(owner.clone(), generation, FOLDER.into(), MESSAGE.into())
+        .unwrap();
+    let mail_reader = mail_route.open_attachment(urn.clone()).await.unwrap();
+    assert_eq!(mail_reader.read_chunk(1).unwrap(), b"h");
+
+    let foreign = profile
+        .create_attachment_staging(
+            bob.owner,
+            bob.generation,
+            "chat.bin".into(),
+            None,
+            AttachmentStagingKind::Chat,
+        )
+        .unwrap();
+    foreign.append_chunk(b"hello".to_vec()).unwrap();
+    assert!(matches!(
+        chat.upload_attachment(foreign.clone()).await,
+        Err(AttachmentError::StaleSession)
+    ));
+    foreign.stop();
+    let staged = profile
+        .create_attachment_staging(
+            owner.clone(),
+            generation,
+            "../chat.bin".into(),
+            None,
+            AttachmentStagingKind::Chat,
+        )
+        .unwrap();
+    assert_eq!(
+        staged.append_chunk(vec![0; 65537]),
+        Err(AttachmentError::InvalidInput)
+    );
+    staged.append_chunk(b"hello".to_vec()).unwrap();
+    let canceled = profile
+        .create_attachment_staging(
+            owner.clone(),
+            generation,
+            "chat.bin".into(),
+            None,
+            AttachmentStagingKind::Chat,
+        )
+        .unwrap();
+    canceled.stop();
+    assert!(matches!(
+        chat.upload_attachment(canceled).await,
+        Err(AttachmentError::Canceled)
+    ));
+    let file = chat.upload_attachment(staged).await.unwrap();
+    assert_eq!(file.attachment_id(), UPLOADED_CHAT_FILE);
+    let draft = chat.save_text_draft("Файл".into(), None).await.unwrap();
+    let queued = chat
+        .send_text_with_attachments("Файл".into(), vec![file.clone()], Some(draft))
+        .await
+        .unwrap();
+    assert!(
+        chat.load_text_draft()
+            .await
+            .unwrap()
+            .is_none_or(|draft| draft.text.is_empty())
+    );
+    let snapshot = chat.next().await.unwrap().unwrap();
+    let row = snapshot.rows.iter().find(|row| row.id == queued).unwrap();
+    assert_eq!(row.attachments[0].id, UPLOADED_CHAT_FILE);
+    assert_eq!(row.display_body.as_deref(), Some("Файл"));
+    assert_eq!(
+        chat.send_text_with_attachments("Повтор".into(), vec![file.clone()], None)
+            .await,
+        Err(AttachmentError::Conflict)
+    );
+    file.discard().await.unwrap();
+
+    let reopen = |profile: Arc<WorkspaceProfile>, owner: OwnerContext| async move {
+        profile
+            .reopen_mail_draft(owner, generation, Some(MAILBOX.into()), MEDIA_DRAFT.into())
+            .await
+            .unwrap()
+    };
+    let first = reopen(profile.clone(), owner.clone()).await;
+    let stage = profile
+        .create_attachment_staging(
+            owner.clone(),
+            generation,
+            "mail.bin".into(),
+            None,
+            AttachmentStagingKind::Mail,
+        )
+        .unwrap();
+    stage.append_chunk(b"hello".to_vec()).unwrap();
+    let revision = profile
+        .add_mail_draft_attachment(owner.clone(), generation, first.reference.unwrap(), stage)
+        .await
+        .unwrap();
+    let attached = reopen(profile.clone(), owner.clone()).await;
+    assert!(attached.can_send && attached.reference.is_some());
+    assert_eq!(attached.attachment_count, 1);
+    let mut fields = attached.fields;
+    fields.subject = "Другая тема".into();
+    let updated = profile
+        .update_mail_draft(owner.clone(), generation, revision.clone(), fields)
+        .await
+        .unwrap();
+    let files = profile
+        .list_mail_draft_attachments(
+            owner.clone(),
+            generation,
+            Some(MAILBOX.into()),
+            DRAFTS.into(),
+            MEDIA_DRAFT.into(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].name, "mail.bin");
+    assert!(matches!(
+        profile
+            .mail_draft_attachment_route(
+                owner.clone(),
+                generation,
+                Some(MAILBOX.into()),
+                FOLDER.into(),
+                MEDIA_DRAFT.into(),
+            )
+            .unwrap()
+            .open_attachment(files[0].id.clone())
+            .await,
+        Err(AttachmentError::NotFound)
+    ));
+    let draft_route = profile
+        .mail_draft_attachment_route(
+            owner.clone(),
+            generation,
+            Some(MAILBOX.into()),
+            DRAFTS.into(),
+            MEDIA_DRAFT.into(),
+        )
+        .unwrap();
+    let draft_reader = draft_route
+        .open_attachment(files[0].id.clone())
+        .await
+        .unwrap();
+    assert_eq!(draft_reader.read_chunk(2).unwrap(), b"he");
+    assert!(matches!(
+        mail_route.open_attachment(urn.clone()).await,
+        Err(AttachmentError::Busy)
+    ));
+    assert!(matches!(
+        profile
+            .remove_mail_draft_attachment(owner.clone(), generation, revision, files[0].id.clone())
+            .await,
+        Err(AttachmentError::Conflict)
+    ));
+    profile
+        .remove_mail_draft_attachment(owner.clone(), generation, updated, files[0].id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        draft_reader.read_chunk(3),
+        Err(AttachmentError::StaleSession)
+    );
+    assert!(matches!(
+        draft_route.open_attachment(files[0].id.clone()).await,
+        Err(AttachmentError::NotFound)
+    ));
+    assert_eq!(
+        reopen(profile.clone(), owner.clone())
+            .await
+            .attachment_count,
+        0
+    );
+
+    let second_reader = mail_route.open_attachment(urn).await.unwrap();
+    mail_route.stop();
+    assert_eq!(
+        second_reader.read_chunk(1),
+        Err(AttachmentError::StaleSession)
+    );
+    profile.logout(owner, generation).await.unwrap();
+    assert_eq!(
+        mail_reader.read_chunk(4),
+        Err(AttachmentError::StaleSession)
+    );
+    assert_eq!(chat_reader.info(), Err(AttachmentError::StaleSession));
+    {
+        let writes = writes.lock().unwrap();
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|(method, user)| method == "POST" && user == A)
+                .count(),
+            2
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .filter(|(method, user)| method == "PUT" && user == A)
+                .count(),
+            3
+        );
+        assert!(!writes.iter().any(|(method, _)| method == "DELETE"));
+    }
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Прерывает подготовку сверх размера и не даёт отправить уже накопленную часть файла.
+#[tokio::test]
+async fn oversize_staging_releases_slot_without_reusing_a_truncated_file() {
+    use crate::{AttachmentError, AttachmentStagingKind};
+    use workspace_core::messenger::files::MAX_ATTACHMENT_UPLOAD_BYTES;
+
+    let (origin, server, _) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let owner = sign_in(&profile, &origin, "bob", None).await;
+    let start = || {
+        profile.create_attachment_staging(
+            owner.owner.clone(),
+            owner.generation,
+            "chat.bin".into(),
+            None,
+            AttachmentStagingKind::Chat,
+        )
+    };
+    let first = start().unwrap();
+    let second = start().unwrap();
+    assert!(matches!(start(), Err(AttachmentError::Busy)));
+    let chunk = vec![1; 64 * 1024];
+    for _ in 0..(MAX_ATTACHMENT_UPLOAD_BYTES / chunk.len()) {
+        first.append_chunk(chunk.clone()).unwrap();
+    }
+    assert_eq!(first.append_chunk(vec![1]), Err(AttachmentError::TooLarge));
+    assert_eq!(first.append_chunk(vec![1]), Err(AttachmentError::Canceled));
+    assert!(start().is_ok());
+    second.stop();
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Отменяет фактически начатую загрузку при закрытии карточки того же входа.
+#[tokio::test]
+async fn closing_mail_route_cancels_the_download_and_releases_budget() {
+    use crate::AttachmentError;
+
+    let delays = FixtureDelays::default();
+    let (origin, server, _) = serve_sections_with_delays(delays.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let route = || {
+        profile
+            .mail_message_attachment_route(
+                session.owner.clone(),
+                session.generation,
+                FOLDER.into(),
+                MESSAGE.into(),
+            )
+            .unwrap()
+    };
+    let urn = format!("urn:file:{MEDIA_FILE}");
+    let other = route();
+    let retained = other.open_attachment(urn.clone()).await.unwrap();
+    let current = route();
+    let (waiting, resume) = delay_fixture_request(
+        &delays,
+        format!("/api/workspace/v1/messenger/files/{MEDIA_FILE}/actions/download"),
+    );
+    let pending = tokio::spawn({
+        let current = current.clone();
+        let urn = urn.clone();
+        async move { current.open_attachment(urn).await }
+    });
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        route().open_attachment(urn.clone()).await,
+        Err(AttachmentError::Busy)
+    ));
+    current.stop();
+    assert!(matches!(
+        timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(AttachmentError::StaleSession)
+    ));
+    assert!(matches!(
+        current.open_attachment(urn.clone()).await,
+        Err(AttachmentError::StaleSession)
+    ));
+    // Бюджет вернулся, пока сервер ещё не прислал ответ отменённому запросу.
+    let replacement = route();
+    let reader = replacement.open_attachment(urn).await.unwrap();
+    assert_eq!(reader.read_chunk(8).unwrap(), b"hello");
+    assert_eq!(retained.read_chunk(8).unwrap(), b"hello");
+    resume.send(()).unwrap();
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Отзывает уже выданный оригинал после удаления подтверждённого внешнего ящика.
+#[tokio::test]
+async fn deleted_mailbox_revokes_open_message_reader_and_releases_budget() {
+    use crate::AttachmentError;
+    use workspace_core::mail::{MailChange, MailChangeKind, MailResource};
+
+    let (origin, server, _) = serve_sections().await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let owner = session.owner.clone();
+    let generation = session.generation;
+    let services = profile.services().unwrap();
+    let budget = services.mail_downloads.available_permits() as u32;
+    let route = profile
+        .mail_message_attachment_route(owner.clone(), generation, FOLDER.into(), MESSAGE.into())
+        .unwrap();
+    let urn = format!("urn:file:{MEDIA_FILE}");
+    let reader = route.open_attachment(urn.clone()).await.unwrap();
+    assert_eq!(reader.read_chunk(1).unwrap(), b"h");
+    assert_eq!(
+        services.mail_downloads.available_permits() as u32,
+        budget - 1
+    );
+
+    let mailbox = MAILBOX.parse().unwrap();
+    services
+        .sync
+        .apply(
+            &owner.into(),
+            SessionGeneration(generation),
+            SOURCE_ID,
+            Event::MailChanged {
+                cursor: Cursor {
+                    epoch_generation: "fixture".into(),
+                    epoch_version: 1,
+                },
+                change: MailChange {
+                    resource: MailResource::Mailbox,
+                    id: mailbox,
+                    kind: MailChangeKind::Deleted,
+                    folder_id: None,
+                    mailbox_id: Some(mailbox),
+                },
+            },
+        )
+        .unwrap();
+    let permits = timeout(
+        Duration::from_secs(5),
+        services.mail_downloads.acquire_many(budget),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(reader.read_chunk(1), Err(AttachmentError::StaleSession));
+    assert!(matches!(
+        route.open_attachment(urn).await,
+        Err(AttachmentError::StaleSession)
+    ));
+    drop(permits);
+    drop(services);
+    profile.shutdown().await.unwrap();
+    server.abort();
+}
+
+/// Закрытый профиль не принимает сообщение из уже начавшейся сверки темы.
+#[tokio::test]
+async fn profile_shutdown_during_attachment_destination_check_prevents_enqueue() {
+    use crate::{AttachmentError, AttachmentStagingKind};
+    use workspace_core::storage::HistoryScope;
+
+    let delays = FixtureDelays::default();
+    let (origin, server, _) = serve_sections_with_delays(delays.clone()).await;
+    let directory = tempfile::tempdir().unwrap();
+    let profile = open_fixture(directory.path(), Arc::new(TestSecrets::default()));
+    profile.restore().await.unwrap();
+    let session = sign_in(&profile, &origin, "alice", Some("123456".into())).await;
+    let owner = session.owner.clone();
+    let generation = session.generation;
+    let chat = profile
+        .open_chat_conversation(owner.clone(), generation, CHAT.into(), Some(TOPIC.into()))
+        .await
+        .unwrap();
+    let staged = profile
+        .create_attachment_staging(
+            owner.clone(),
+            generation,
+            "chat.bin".into(),
+            None,
+            AttachmentStagingKind::Chat,
+        )
+        .unwrap();
+    staged.append_chunk(b"hello".to_vec()).unwrap();
+    let file = chat.upload_attachment(staged).await.unwrap();
+    let services = profile.services().unwrap();
+    let (waiting, resume) = delay_fixture_request(
+        &delays,
+        format!("/api/workspace/v1/messenger/streams/{CHAT}"),
+    );
+    let pending = tokio::spawn(async move {
+        chat.send_text_with_attachments("Закрытый экран".into(), vec![file], None)
+            .await
+    });
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), profile.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(5), pending)
+            .await
+            .unwrap()
+            .unwrap(),
+        Err(AttachmentError::StaleSession)
+    );
+    assert!(
+        services
+            .sync
+            .outbox(
+                &owner.into(),
+                SessionGeneration(generation),
+                HistoryScope {
+                    stream_id: CHAT.parse().unwrap(),
+                    topic_id: Some(TOPIC.parse().unwrap())
+                }
+            )
+            .unwrap()
+            .is_empty()
+    );
     server.abort();
 }

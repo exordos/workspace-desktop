@@ -92,6 +92,7 @@ sealed interface ChatHistoryRow {
         val delivery: ChatMessageDelivery? = null,
         val reactions: List<ChatReactionUi> = emptyList(),
         val quotes: List<ChatQuoteUi> = emptyList(),
+        val attachments: List<uniffi.workspace_android.WorkspaceAttachmentInfo> = emptyList(),
     ) : ChatHistoryRow {
         override val key: String = "message:$id"
     }
@@ -125,6 +126,11 @@ fun ChatConversationScreen(
     composerContext: ChatComposeContext? = null,
     onCancelComposerContext: (() -> Unit)? = null,
     onReaction: ((String, String) -> Unit)? = null,
+    preparedFiles: List<ChatAttachmentPreview> = emptyList(),
+    onAttach: (() -> Unit)? = null,
+    onRemoveAttachment: ((String) -> Unit)? = null,
+    onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)? = null,
+    onCancelAttachmentSave: (() -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("chatConversation")) {
@@ -160,7 +166,7 @@ fun ChatConversationScreen(
             } else {
                 ConversationHistory(
                     state.newestFirst, onLoadEarlier, onRetryMessage, onVisibleMessages,
-                    actions, onMessageAction, onReaction,
+                    actions, onMessageAction, onReaction, onSaveAttachment,
                 )
             }
         }
@@ -194,7 +200,15 @@ fun ChatConversationScreen(
                 }
             }
         }
-        if (state.composerVisible) ConversationComposer(state.draft, state.canSend, onDraftChanged, onSend)
+        if (onCancelAttachmentSave != null) {
+            TextButton(onClick = onCancelAttachmentSave, modifier = Modifier.testTag("chatCancelFileSave")) {
+                Text(stringResource(R.string.chat_attachment_cancel))
+            }
+        }
+        if (state.composerVisible) {
+            if (preparedFiles.isNotEmpty()) ChatAttachmentTray(preparedFiles, onRemoveAttachment)
+            ConversationComposer(state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles.isNotEmpty())
+        }
     }
 }
 
@@ -207,6 +221,7 @@ private fun ConversationHistory(
     actions: Map<String, Set<ChatMessageAction>>,
     onMessageAction: ((String, ChatMessageAction) -> Unit)?,
     onReaction: ((String, String) -> Unit)?,
+    onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
 ) {
     val listState = rememberLazyListState()
     val currentCallback by rememberUpdatedState(onVisibleMessages)
@@ -238,7 +253,7 @@ private fun ConversationHistory(
                     )
                 }
                 is ChatHistoryRow.Message -> MessageBubble(
-                    row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction,
+                    row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction, onSaveAttachment,
                 )
             }
         }
@@ -267,6 +282,7 @@ private fun MessageBubble(
     actions: Set<ChatMessageAction>,
     onMessageAction: ((String, ChatMessageAction) -> Unit)?,
     onReaction: ((String, String) -> Unit)?,
+    onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
 ) {
     var menu by remember(message.id) { mutableStateOf(false) }
     var confirmDelete by remember(message.id) { mutableStateOf(false) }
@@ -300,6 +316,13 @@ private fun MessageBubble(
                     Text(caption, color = WorkspaceAccent, style = WorkspaceLabel, maxLines = 1)
                     quote.excerpt?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption, maxLines = 2) }
                 }
+            }
+            val saveAttachment = when (message.delivery) {
+                null, ChatMessageDelivery.Confirmed -> onSaveAttachment
+                else -> null
+            }
+            for (file in message.attachments) {
+                ChatMessageAttachment(file, saveAttachment?.let { save -> { save(message.id, file) } })
             }
             if (message.body.isNotEmpty()) Text(message.body, color = WorkspaceText, style = WorkspaceBody)
             Row(
@@ -381,12 +404,19 @@ private fun ConversationComposer(
     canSend: Boolean,
     onDraftChanged: (String) -> Unit,
     onSend: () -> Unit,
+    onAttach: (() -> Unit)?,
+    hasFiles: Boolean,
 ) {
     val label = stringResource(R.string.chat_message_placeholder)
     Row(
         Modifier.fillMaxWidth().background(WorkspaceSurface).padding(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (onAttach != null) {
+            val attach = stringResource(R.string.chat_attachment_add)
+            IconButton(onClick = onAttach, modifier = Modifier.testTag("chatAttach")
+                .semantics { contentDescription = attach }) { Text("📎︎", color = WorkspaceSecondary) }
+        }
         BasicTextField(
             value = draft,
             onValueChange = onDraftChanged,
@@ -410,10 +440,10 @@ private fun ConversationComposer(
         val send = stringResource(R.string.chat_message_send)
         IconButton(
             onClick = onSend,
-            enabled = canSend && draft.isNotBlank(),
+            enabled = canSend && (draft.isNotBlank() || hasFiles),
             modifier = Modifier.testTag("chatSend").semantics { contentDescription = send },
         ) {
-            Text("➤", Modifier.clearAndSetSemantics {}, color = if (canSend && draft.isNotBlank()) WorkspaceAccent else WorkspaceSecondary)
+            Text("➤", Modifier.clearAndSetSemantics {}, color = if (canSend && (draft.isNotBlank() || hasFiles)) WorkspaceAccent else WorkspaceSecondary)
         }
     }
 }

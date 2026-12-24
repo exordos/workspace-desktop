@@ -1,0 +1,17 @@
+<resources>
+    <string name="chat_attachment_add">Attach a file</string>
+    <string name="chat_attachment_picker_unavailable">File picker is unavailable.</string>
+    <string name="chat_attachment_preparing">Preparing file…</string>
+    <string name="chat_attachment_remove">Remove file</string>
+    <string name="chat_attachment_save">Save</string>
+    <string name="chat_attachment_cancel">Cancel saving</string>
+    <string name="chat_attachment_save_failed">Couldn’t save the file</string>
+    <string name="chat_attachment_upload_failed">Couldn’t upload the file. Remove it to try another file.</string>
+    <string name="chat_attachment_upload_unknown">Upload wasn’t confirmed. Remove this file to continue.</string>
+    <string name="chat_attachment_too_large">The file is larger than the allowed limit.</string>
+    <string name="chat_attachment_send_failed">Couldn’t queue the message. Your draft is still here.</string>
+    <string name="chat_attachment_send_unknown">Sending couldn’t be confirmed. Check the conversation before trying again.</string>
+    <string name="chat_attachment_discard_title">Leave without attachments?</string>
+    <string name="chat_attachment_discard_body">Files will be removed. The text draft will be kept.</string>
+    <string name="chat_attachment_discard_exit">Remove and leave</string>
+</resources>

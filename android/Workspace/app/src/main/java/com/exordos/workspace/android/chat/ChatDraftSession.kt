@@ -47,9 +47,15 @@ internal class ChatDraftSession {
         value: String,
         write: suspend (String, ChatTextDraft?) -> ChatTextDraft,
         submit: suspend (String, ChatTextDraft) -> String,
+    ) = sendAttachments(value, write) { text, saved -> submit(text, checkNotNull(saved)) }
+
+    /** Очередь может принять только файлы, когда сохранённого текста ещё нет. */
+    suspend fun sendAttachments(
+        value: String,
+        write: suspend (String, ChatTextDraft?) -> ChatTextDraft,
+        submit: suspend (String, ChatTextDraft?) -> String,
     ) = lock.withLock {
-        val saved = checkNotNull(persist(value, write))
-        submit(value, saved)
+        submit(value, persist(value, write))
         revision = null
         if (text == value) text = ""
         dirty = text.isNotEmpty()

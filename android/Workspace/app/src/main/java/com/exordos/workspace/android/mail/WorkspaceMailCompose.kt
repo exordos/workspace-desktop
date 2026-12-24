@@ -62,6 +62,7 @@ fun WorkspaceMailCompose(
     checkingSend: Boolean = false,
     confirmLeave: Boolean = false,
     uncertainExit: Boolean = false,
+    attachments: (@Composable () -> Unit)? = null,
 ) {
     var leaving by remember { mutableStateOf(false) }
     fun requestBack() {
@@ -89,6 +90,7 @@ fun WorkspaceMailCompose(
             ComposeInput(R.string.mail_compose_cc, value.cc, busy || locked, "mailComposeCc") { onValueChange(value.copy(cc = it)) }
             ComposeInput(R.string.mail_compose_bcc, value.bcc, busy || locked, "mailComposeBcc") { onValueChange(value.copy(bcc = it)) }
             ComposeInput(R.string.mail_compose_subject, value.subject, busy || locked, "mailComposeSubject") { onValueChange(value.copy(subject = it)) }
+            attachments?.invoke()
             OutlinedTextField(
                 value.body,
                 { onValueChange(value.copy(body = it)) },

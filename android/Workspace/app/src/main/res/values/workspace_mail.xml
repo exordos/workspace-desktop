@@ -1,4 +1,15 @@
 <resources>
+    <string name="mail_attachment_picker_unavailable">File picker is unavailable.</string>
+    <string name="mail_attachment_add">Attach a file</string>
+    <string name="mail_attachment_cancel">Cancel transfer</string>
+    <string name="mail_attachment_save">Save file</string>
+    <string name="mail_attachment_remove">Remove</string>
+    <string name="mail_attachment_save_failed">Couldn’t save the file</string>
+    <string name="mail_attachment_change_failed">Couldn’t change the attachments</string>
+    <string name="mail_attachments_load_failed">Couldn’t load the attachments</string>
+    <string name="mail_attachments_retry">Try again</string>
+    <string name="mail_attachment_reopen">Reopen the draft to check which attachments were saved.</string>
+    <string name="mail_attachment_too_large">The file is larger than the allowed limit.</string>
     <string name="mail_open_folders">Mail folders</string>
     <string name="mail_compose">Compose email</string>
     <string name="mail_search">Find emails</string>

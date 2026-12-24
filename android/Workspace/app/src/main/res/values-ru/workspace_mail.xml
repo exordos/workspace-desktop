@@ -1,4 +1,15 @@
 <resources>
+    <string name="mail_attachment_picker_unavailable">Выбор файлов недоступен.</string>
+    <string name="mail_attachment_add">Прикрепить файл</string>
+    <string name="mail_attachment_cancel">Отменить передачу</string>
+    <string name="mail_attachment_save">Сохранить файл</string>
+    <string name="mail_attachment_remove">Убрать</string>
+    <string name="mail_attachment_save_failed">Не удалось сохранить файл</string>
+    <string name="mail_attachment_change_failed">Не удалось изменить вложения</string>
+    <string name="mail_attachments_load_failed">Не удалось загрузить вложения</string>
+    <string name="mail_attachments_retry">Попробовать снова</string>
+    <string name="mail_attachment_reopen">Откройте черновик заново, чтобы проверить, какие вложения сохранились.</string>
+    <string name="mail_attachment_too_large">Размер файла превышает допустимый предел.</string>
     <string name="mail_open_folders">Папки почты</string>
     <string name="mail_compose">Написать письмо</string>
     <string name="mail_search">Найти письма</string>

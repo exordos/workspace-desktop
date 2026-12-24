@@ -246,6 +246,7 @@ fun WorkspaceMailMessage(
     onReplyAll: (() -> Unit)? = null,
     onForward: (() -> Unit)? = null,
     @StringRes headerTitle: Int = R.string.mail_message,
+    attachments: (@Composable () -> Unit)? = null,
 ) {
     BackHandler(onBack = onBack)
     Column(modifier.fillMaxSize().testTag("workspaceMailMessage")) {
@@ -277,7 +278,9 @@ fun WorkspaceMailMessage(
                 HorizontalDivider(Modifier.padding(vertical = 12.dp), color = WorkspaceDivider)
                 content.delivery?.let { Text(stringResource(it.label), color = WorkspaceSecondary, style = WorkspaceCaption) }
                 Text(content.plainText, color = WorkspaceText, style = WorkspaceBody)
-                if (content.attachmentCount > 0uL) {
+                if (attachments != null) {
+                    attachments()
+                } else if (content.attachmentCount > 0uL) {
                     Text(
                         stringResource(R.string.mail_draft_attachment_summary, content.attachmentCount.toString()),
                         color = WorkspaceSecondary,

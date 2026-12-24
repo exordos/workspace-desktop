@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -32,8 +33,12 @@ import com.exordos.workspace.android.shell.WorkspaceSectionProblem
 import com.exordos.workspace.android.shell.WorkspaceLeaveEditorDialog
 import com.exordos.workspace.android.shell.messageResource
 import com.exordos.workspace.android.shell.readWorkspaceSection
+import com.exordos.workspace.android.shell.rememberWorkspaceDocumentExport
+import com.exordos.workspace.android.shell.rememberWorkspaceDocumentPicker
+import com.exordos.workspace.android.shell.saveWorkspaceAttachment
 import com.exordos.workspace.android.shell.toProblem
 import java.time.Instant
+import java.io.IOException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
@@ -46,6 +51,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import uniffi.workspace_android.ChatConversation
+import uniffi.workspace_android.AttachmentException
+import uniffi.workspace_android.WorkspaceAttachmentInfo
 import uniffi.workspace_android.ChatConversationSnapshot
 import uniffi.workspace_android.ChatMessageEntry
 import uniffi.workspace_android.ChatMessageDelivery as CoreDelivery
@@ -96,6 +103,7 @@ private fun ChatConversationContent(
     var problem by remember { mutableStateOf<SectionProblem?>(null) }
     var leaving by remember { mutableStateOf(false) }
     var confirmLeave by remember { mutableStateOf(false) }
+    var confirmAttachmentLeave by remember { mutableStateOf(false) }
     var visibleMessages by remember { mutableStateOf(emptySet<String>()) }
     var pagingBusy by remember { mutableStateOf(false) }
     var commandProblem by remember { mutableStateOf<Int?>(null) }
@@ -105,6 +113,48 @@ private fun ChatConversationContent(
     var actionUncertain by remember { mutableStateOf(false) }
     var reactionPicker by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val resolver = LocalContext.current.contentResolver
+    val files = remember(handle) { ChatComposerFiles(scope) }
+    DisposableEffect(files) { onDispose { files.clear() } }
+    var choosing by remember(handle) { mutableStateOf(false) }
+    val chooseFile = rememberWorkspaceDocumentPicker { uri ->
+        val requested = choosing
+        choosing = false
+        val current = handle
+        if (requested && uri != null && current != null && editors.active && !draft.sending) {
+            files.add(editors, current, resolver, uri)
+        }
+    }
+    var pendingFile by remember(handle) { mutableStateOf<Pair<String, WorkspaceAttachmentInfo>?>(null) }
+    var exportJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var exporting by remember { mutableStateOf(false) }
+    val saveFile = rememberWorkspaceDocumentExport { destination ->
+        val requested = pendingFile
+        val source = handle
+        pendingFile = null
+        if (destination == null || requested == null || source == null || !editors.active) false else {
+            exporting = true
+            exportJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    saveWorkspaceAttachment(resolver, destination, { editors.active && handle === source }) {
+                        source.openAttachment(requested.first, requested.second.id)
+                    }
+                } catch (_: AttachmentException) {
+                    ensureActive()
+                    commandProblem = R.string.chat_attachment_save_failed
+                } catch (_: IOException) {
+                    ensureActive()
+                    commandProblem = R.string.chat_attachment_save_failed
+                } catch (_: SecurityException) {
+                    ensureActive()
+                    commandProblem = R.string.chat_attachment_save_failed
+                } finally {
+                    exporting = false
+                }
+            }
+            true
+        }
+    }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var resumed by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
     DisposableEffect(lifecycle) {
@@ -174,8 +224,9 @@ private fun ChatConversationContent(
     }
 
     fun send(current: ChatConversation) {
-        if (draft.sending || draft.uncertain || draft.text.isBlank()) return
+        if (draft.sending || draft.uncertain || !files.ready || (draft.text.isBlank() && !files.any)) return
         val text = draft.text
+        val attachments = files.takeForSend()
         draft.sending = true
         draft.sendProblem = null
         commandProblem = null
@@ -183,11 +234,25 @@ private fun ChatConversationContent(
             try {
                 // Сохраняем итог постановки в очередь вместе с редакцией, в том числе при повороте.
                 withContext(NonCancellable) {
+                    var queued = false
                     try {
-                        draft.send(text, current::saveTextDraft, current::sendTextWithDraft)
+                        if (attachments.isEmpty()) draft.send(text, current::saveTextDraft, current::sendTextWithDraft)
+                        else {
+                            draft.sendAttachments(text, current::saveTextDraft) { value, saved ->
+                                current.sendTextWithAttachments(value, attachments, saved)
+                            }
+                            queued = true
+                            files.accepted(attachments)
+                        }
                     } catch (error: SectionWriteException) {
                         draft.uncertain = error is SectionWriteException.UnknownOutcome
                         draft.sendProblem = error.messageResource()
+                    } catch (error: AttachmentException) {
+                        draft.uncertain = error is AttachmentException.UnknownOutcome
+                        draft.sendProblem = if (draft.uncertain) R.string.chat_attachment_send_unknown
+                            else R.string.chat_attachment_send_failed
+                    } finally {
+                        if (!queued && attachments.isNotEmpty()) files.rejected(attachments)
                     }
                 }
             } finally {
@@ -262,7 +327,7 @@ private fun ChatConversationContent(
         }
     }
 
-    fun leave() {
+    fun leave(discardAttachments: Boolean = false) {
         if (leaving || draft.sending || acting) return
         if (composingAction != null) {
             composingAction = null
@@ -270,6 +335,11 @@ private fun ChatConversationContent(
             actionUncertain = false
             return
         }
+        if (files.any && !discardAttachments) {
+            confirmAttachmentLeave = true
+            return
+        }
+        if (discardAttachments) files.clear()
         if (!draft.needsFlush) {
             onBack()
         } else if (current == null || data?.composerAvailable != true) {
@@ -294,7 +364,7 @@ private fun ChatConversationContent(
     if (failure != null && (data == null || failure != SectionProblem.Unavailable)) {
         WorkspaceSectionProblem(
             R.string.workspace_section_chat, failure,
-            onRetry = { attempt++ }, onBack = ::leave,
+            onRetry = { attempt++ }, onBack = { leave() },
         )
         return
     }
@@ -306,7 +376,8 @@ private fun ChatConversationContent(
         ChatHistoryRow.Message(
             id = row.id,
             sender = null,
-            body = row.displayBody ?: unsupported,
+            body = row.displayBody ?: if (row.attachments.isEmpty()) unsupported else "",
+            attachments = row.attachments,
             quotes = row.quotes.map { ChatQuoteUi(it.author, it.excerpt) },
             timeLabel = row.sentAt?.let {
                 try {
@@ -330,7 +401,7 @@ private fun ChatConversationContent(
         row.id to buildSet {
             if (row.canReply) add(ChatMessageAction.Reply)
             if (row.canReact) add(ChatMessageAction.React)
-            if (row.canEdit) add(ChatMessageAction.Edit)
+            if (row.canEdit && row.attachments.isEmpty()) add(ChatMessageAction.Edit)
             if (row.canDelete && !row.deletionPending) add(ChatMessageAction.Delete)
         }
     }
@@ -386,11 +457,11 @@ private fun ChatConversationContent(
             newestFirst = messages,
             draft = if (context == null) draft.text else actionText,
             canSend = current != null && !draft.sending && !acting && !leaving &&
-                (if (context == null) !draft.uncertain else
+                (if (context == null) !draft.uncertain && files.ready else
                     !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
             composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
         ),
-        onBack = ::leave,
+        onBack = { leave() },
         onDraftChanged = {
             if (!leaving && context == null) {
                 draft.change(it)
@@ -423,7 +494,46 @@ private fun ChatConversationContent(
                 runAction { current.toggleReaction(messageId, emoji) }
             }
         },
+        preparedFiles = if (context == null) files.previews else emptyList(),
+        onAttach = if (context == null && current != null && data?.attachmentsAvailable == true &&
+            !draft.sending && !draft.uncertain && !choosing && !leaving) {
+            {
+                if (!choosing && !draft.sending && !leaving) {
+                    choosing = true
+                    if (!chooseFile()) {
+                        choosing = false
+                        commandProblem = R.string.chat_attachment_picker_unavailable
+                    }
+                }
+            }
+        } else null,
+        onRemoveAttachment = (files::remove).takeUnless { draft.sending },
+        onSaveAttachment = if (current != null && !exporting && pendingFile == null) {
+            { messageId, file ->
+                if (!exporting && pendingFile == null) {
+                    pendingFile = messageId to file
+                    commandProblem = null
+                    saveFile(file)
+                }
+            }
+        } else null,
+        onCancelAttachmentSave = if (exporting) ({ exportJob?.cancel() }) else null,
     )
+    if (confirmAttachmentLeave) {
+        AlertDialog(
+            onDismissRequest = { confirmAttachmentLeave = false },
+            title = { Text(stringResource(R.string.chat_attachment_discard_title)) },
+            text = { Text(stringResource(R.string.chat_attachment_discard_body)) },
+            confirmButton = {
+                TextButton(onClick = { confirmAttachmentLeave = false; leave(discardAttachments = true) }) {
+                    Text(stringResource(R.string.chat_attachment_discard_exit))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAttachmentLeave = false }) { Text(stringResource(R.string.chat_message_cancel)) }
+            },
+        )
+    }
     if (confirmLeave) {
         WorkspaceLeaveEditorDialog(
             uncertain = draft.uncertain,
