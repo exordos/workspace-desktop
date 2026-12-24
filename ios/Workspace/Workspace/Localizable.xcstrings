@@ -1,6 +1,13 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "workspace_push_new_message": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": { "stringUnit": { "state": "translated", "value": "New message" } },
+        "ru": { "stringUnit": { "state": "translated", "value": "Новое сообщение" } }
+      }
+    },
     "Reply": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
     },

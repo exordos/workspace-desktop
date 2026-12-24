@@ -4,7 +4,9 @@
 
 ## 1. Регистрация в Core и UniFFI
 
-Этот PR закладывает регистрацию через `PUT /api/workspace/v1/push_devices/{uuid}` и снятие через `DELETE`. Сервер определяет пользователя и проект из авторизованного запроса. Для `ios` регистрация передаёт `apns_sandbox` или `apns`, APNs-токен в нижнем регистре hex и публичный ключ превью.
+Core регистрирует устройство через `PUT /api/workspace/v1/push_devices/{uuid}` и снимает регистрацию через `DELETE`. Сервер определяет пользователя и проект из авторизованного запроса. Для `ios` регистрация передаёт `app_id` с Bundle ID, транспорт `apns_sandbox` или `apns`, APNs-токен в нижнем регистре hex и публичный ключ превью.
+
+Перед передачей токена Core проверяет в `messenger/server_settings` общий флаг `apns_push_notifications_enabled` и наличие своего Bundle ID в `apns_app_ids`. При отсутствии поддержки Core пропускает PUT. В ответе на PUT должны совпасть UUID регистрации, пользователь, проект и `app_id`. Прежний клиент без `app_id` сохраняет маршрут `com.exordos.workspace`.
 
 Core владеет жизненным циклом регистрации и её привязкой к входу. При повторе и смене токена используется тот же UUID регистрации. При смене выбранной организации активные входы сохраняют свои регистрации. UniFFI передаёт событие iOS и результат Core с проверкой владельца и поколения входа.
 
@@ -18,10 +20,18 @@ Core владеет жизненным циклом регистрации и е
 
 ## 2. Cassi · первый системный баннер на iPhone
 
-1. Уточнить Apple Team, включить Push Notifications для App ID `com.exordos.workspace.ios` и подписать development-сборку с [APNs entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment). У текущей [сборки](../../../ios/Workspace/Workspace.xcodeproj/project.pbxproj) отдельный Bundle ID `com.exordos.workspace.ios.dev`.
-2. На принимающем Notification-сервере подтвердить sandbox-учётные данные, включить APNs topic `com.exordos.workspace.ios` и сверить маршрут доставки. На тестовом Workspace discovery ранее возвращал `apns_push_notifications_enabled = true`. Наличие sandbox-учётных данных и настройки topic ещё предстоит проверить. Ключ APNs хранится на принимающем сервере.
-3. Подключить запрос разрешения и `registerForRemoteNotifications` в Swift. Передать из AppDelegate полученный токен в UniFFI, обработать ошибку регистрации и использовать `apns_sandbox` для development-профиля.
-4. На физическом iPhone подтвердить регистрацию и доставку нейтрального системного баннера. Один тестовый аккаунт отправляет сообщение второму, пока приложение получателя в фоне. Отдельно проверить доставку при завершённом процессе и работу мессенджера при отказе в разрешении. Зафиксировать результат отдельно от тестов регистрации.
+Для новых клиентов iOS и macOS выбран общий Bundle ID `com.exordos.workspace.desktop`. В [проекте Xcode](../../../ios/Workspace/Workspace.xcodeproj/project.pbxproj) он применяется к iOS в Debug и Release. Приложение можно установить рядом с прежним клиентом `com.exordos.workspace`. Apple Team и профиль подписи выбираются при сборке.
+
+После входа [адаптер iOS](../../../ios/Workspace/Workspace/Platform/WorkspacePushRegistration.swift) проверяет разрешение и запрашивает его при первом запуске с активным входом. AppDelegate передаёт ответ `registerForRemoteNotifications` через UniFFI для каждого активного входа. При отказе Core снимает регистрацию. После временной ошибки приложение повторяет проверку при возвращении на экран. Симулятор пропускает регистрацию в APNs.
+
+**Локально проверено.** Тесты Rust с подменённым API проверяют выбор маршрута и подтверждение регистрации. Тесты адаптера Swift с типами UniFFI проверяют смену токена, несколько входов, поздний ответ после сброса, отказ и ошибку APNs. Для видимого уведомления с ключом `workspace_push_new_message` в каталоге есть «Новое сообщение» и «New message».
+
+**Приёмка на устройстве остаётся открытой.**
+
+1. Подтвердить Apple Team, явный App ID `com.exordos.workspace.desktop`, Push Notifications и development-профиль для iPhone. Сверить [aps-environment](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment) в подписи (`codesign -d --entitlements :- "$APP"`) с `WorkspaceAPNSEnvironment` в Info.plist пакета. Для Debug ожидается `development` → `apns_sandbox`, для дистрибуции — `production` → `apns`. Если профиль отличается от стандартного для конфигурации, при сборке задать `WORKSPACE_APNS_ENVIRONMENT` по профилю.
+2. На приёмнике Notification сверить доступ ключа к sandbox и topic `com.exordos.workspace.desktop`. Для mesh проверить отдельный маршрут нового приложения. Ключ остаётся на приёмнике. Убедиться, что Workspace объявляет `com.exordos.workspace.desktop` в `apns_app_ids`.
+3. Прогнать `./ios/simulator.sh test` на Mac. На физическом iPhone войти, разрешить уведомления и проверить подтверждённый PUT с `app_id=com.exordos.workspace.desktop` и `transport=apns_sandbox`. Не записывать токен в журнал.
+4. Отправить с другого аккаунта новое личное сообщение, пока приложение получателя в фоне. Отдельно зафиксировать ответ APNs и появление нейтрального баннера на iPhone. Повторить при завершённом процессе. Проверить работу мессенджера после отказа в разрешении, затем вернуть разрешение и проверить повторную регистрацию.
 
 ## 3. Превью и открытие чата
 
@@ -31,4 +41,4 @@ Core владеет жизненным циклом регистрации и е
 
 ## Другие платформы
 
-Android переиспользует жизненный цикл Core с FCM. macOS требует собственного App ID, topic и серверного маршрута APNs. Для Windows нужен серверный провайдер WNS. Способ доставки Linux выбирается на этапе интеграции. Системный приём и активация остаются у клиента.
+На этом этапе пуши получает только iOS. Для macOS запланирован тот же APNs topic со своей регистрацией для каждой установки. [Переход macOS](../features/foundation/update-policy.md#переход-на-общий-bundle-id-apple) требует проверки подписанных обновлений. Android переиспользует жизненный цикл Core с FCM. Для Windows нужен серверный провайдер WNS. Способ доставки Linux выбирается на этапе интеграции. Системный приём и активация остаются у клиента.
