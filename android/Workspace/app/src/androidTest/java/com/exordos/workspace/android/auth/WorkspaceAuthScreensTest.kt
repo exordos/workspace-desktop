@@ -1,5 +1,6 @@
 package com.exordos.workspace.android.auth
 
+import android.graphics.Bitmap
 import android.os.ParcelFileDescriptor
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -12,14 +13,20 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextInput
@@ -33,6 +40,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
 import uniffi.workspace_android.OwnProfileDetails
 import uniffi.workspace_android.OwnProfilePresence
@@ -55,7 +63,7 @@ class WorkspaceAuthScreensTest {
             val target = WindowInsets.imeAnimationTarget.getBottom(density)
             SideEffect { ime.set(ImeFrame(current, target)) }
             WorkspaceCredentialsScreen(
-                organizationName = "Demo Workspace",
+                organizationName = "Частная организация",
                 origin = "https://demo.example",
                 initialLogin = "",
                 busy = false,
@@ -69,6 +77,8 @@ class WorkspaceAuthScreensTest {
         }
 
         compose.onNodeWithTag("authSubmit").assertIsNotEnabled()
+        assertPaintedWhite(compose.onNodeWithText("Ч", useUnmergedTree = true))
+        captureAuthScreen("auth-credentials-private")
         val login = compose.onNodeWithTag("authLogin")
         login.assertIsDisplayed().performTouchInput { click() }
         login.assertIsFocused()
@@ -134,20 +144,30 @@ class WorkspaceAuthScreensTest {
     }
 
     @Test
-    fun otpAndProjectEmitTheirOwnValues() {
+    @OptIn(ExperimentalLayoutApi::class)
+    fun otpAndProjectEmitTheirOwnValues() = withSoftKeyboard {
+        configureEdgeToEdgeWindow()
         var code by mutableStateOf<String?>(null)
+        var otpError by mutableStateOf<Int?>(null)
         var project: String? = null
+        val ime = AtomicReference(ImeFrame(0, 0))
         compose.setContent {
+            val density = LocalDensity.current
+            val current = WindowInsets.ime.getBottom(density)
+            val target = WindowInsets.imeAnimationTarget.getBottom(density)
+            SideEffect { ime.set(ImeFrame(current, target)) }
             if (code == null) {
                 WorkspaceOtpScreen(
                     busy = false,
-                    error = null,
-                    onSubmit = { code = it },
+                    error = otpError,
+                    onSubmit = {
+                        if (it == "123456") code = it else otpError = R.string.auth_invalid_otp
+                    },
                     onBack = {},
                 )
             } else {
                 WorkspaceProjectsScreen(
-                    projects = listOf(AuthProject("p1", "Research"), AuthProject("p2", "Support")),
+                    projects = listOf(AuthProject("research-86955495", "Исследования"), AuthProject("support-86955496", "👩‍🔬 Поддержка")),
                     busy = false,
                     error = null,
                     onSelect = { project = it },
@@ -156,12 +176,77 @@ class WorkspaceAuthScreensTest {
             }
         }
 
-        compose.onNodeWithTag("authOtpSubmit").assertIsNotEnabled()
-        compose.onNodeWithTag("authOtp").performTextInput("123456")
-        compose.onNodeWithTag("authOtpSubmit").performClick()
+        val input = compose.onNodeWithTag("authOtp")
+        val submit = compose.onNodeWithTag("authOtpSubmit").assertIsNotEnabled()
+        captureAuthScreen("auth-otp-empty")
+        input.assertIsDisplayed().performTouchInput { click() }
+        input.assertIsFocused()
+        awaitSettledIme(ime)
+        input.performTextInput("1")
+        submit.assertIsNotEnabled()
+        assertOtpInk(activeCell = 1)
+        captureAuthScreen("auth-otp-partial-ime")
+
+        input.performTextInput("28a456-")
+        assertAboveKeyboard("authOtpSubmit", awaitSettledIme(ime))
+        assertOtpInk(activeCell = null)
+        captureAuthScreen("auth-otp-complete-ime")
+        submit.assertIsEnabled().performTouchInput { click() }
+        compose.onNodeWithTag("authStatus").assertIsDisplayed()
+        captureAuthScreen("auth-otp-invalid")
+
+        input.performTouchInput { click(Offset(width * 5f / 12f, height / 2f)) }
+        input.assertIsFocused()
+        awaitSettledIme(ime)
+        assertOtpInk(activeCell = 2)
+        captureAuthScreen("auth-otp-edit-middle-ime")
+        input.performTextInput("3")
+        submit.performScrollTo().assertIsEnabled().performClick()
         compose.runOnIdle { assertEquals("123456", code) }
-        compose.onNodeWithTag("authProject-p2").performClick()
-        compose.runOnIdle { assertEquals("p2", project) }
+
+        assertPaintedWhite(compose.onNodeWithText("Исследования", useUnmergedTree = true))
+        assertPaintedWhite(compose.onNodeWithText("👩‍🔬 Поддержка", useUnmergedTree = true))
+        captureAuthScreen("auth-projects")
+        compose.onNodeWithTag("authProject-support-86955496").performClick()
+        compose.runOnIdle { assertEquals("support-86955496", project) }
+    }
+
+    /** Проверяет цвет введённых цифр и рамку именно в активной ячейке. */
+    private fun assertOtpInk(activeCell: Int?) {
+        val input = compose.onNodeWithTag("authOtp")
+        val pixels = input.captureToImage().toPixelMap()
+        assertPaintedWhite(input)
+        val accent = Color(0xFFFF8438)
+        repeat(6) { cell ->
+            val centerX = (2 * cell + 1) * pixels.width / 12
+            val hasOutline = (0 until 8).any { row -> pixels[centerX, row] == accent }
+            assertEquals("Accent outline of OTP cell ${cell + 1}", cell == activeCell, hasOutline)
+        }
+    }
+
+    /** Проверяет пиксели текста, поскольку узел Compose доступен даже при чёрном цвете. */
+    private fun assertPaintedWhite(node: SemanticsNodeInteraction) {
+        val pixels = node.captureToImage().toPixelMap()
+        val whiteCount = (0 until pixels.height).sumOf { y ->
+            (0 until pixels.width).count { x -> pixels[x, y] == Color.White }
+        }
+        assertTrue("The text must render with a white foreground", whiteCount > 10)
+    }
+
+    /** Сохраняет весь экран, включая нативный IME, только в инструментальном прогоне со съёмкой. */
+    private fun captureAuthScreen(name: String) {
+        if (InstrumentationRegistry.getArguments().getString("captureWorkspaceAuth") != "true") return
+        compose.waitForIdle()
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val directory = requireNotNull(instrumentation.targetContext.getExternalFilesDir(null))
+        val bitmap = requireNotNull(instrumentation.uiAutomation.takeScreenshot())
+        try {
+            File(directory, "$name.png").outputStream().use { output ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, output))
+            }
+        } finally {
+            bitmap.recycle()
+        }
     }
 
     @Test

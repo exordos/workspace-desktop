@@ -9,6 +9,7 @@
     <string name="auth_otp_submit">Confirm</string>
     <string name="auth_project_title">Choose a project</string>
     <string name="auth_project_hint">Messages and settings are kept separate for each project.</string>
+    <string name="auth_projects_group">Your projects</string>
     <string name="auth_project_identifier">ID …%1$s</string>
     <string name="auth_back_to_organization">Change organization</string>
     <string name="auth_back_to_credentials">Return to sign in</string>

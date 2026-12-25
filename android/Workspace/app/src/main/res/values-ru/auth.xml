@@ -9,6 +9,7 @@
     <string name="auth_otp_submit">Подтвердить</string>
     <string name="auth_project_title">Выберите проект</string>
     <string name="auth_project_hint">Сообщения и настройки каждого проекта изолированы.</string>
+    <string name="auth_projects_group">Ваши проекты</string>
     <string name="auth_project_identifier">ID …%1$s</string>
     <string name="auth_back_to_organization">Сменить организацию</string>
     <string name="auth_back_to_credentials">Вернуться к входу</string>
