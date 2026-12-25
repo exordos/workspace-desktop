@@ -43,7 +43,8 @@ pub use chat_conversation::{
     ChatPollVotersPage, ChatPreparedPoll, ChatQuoteEntry, ChatReaction, ChatReactionOption,
     ChatReactionToggle, ChatStickerCategory, ChatStickerEntry, ChatStickerImage, ChatStickerPage,
     ChatStickerQuery, ChatTextDraft, ChatUnreadAnchor, ChatUploadedAttachment, WorkspaceCallEntry,
-    WorkspaceCallError, WorkspaceCallSession, WorkspaceCallStatus, chat_quick_reactions,
+    WorkspaceCallError, WorkspaceCallSession, WorkspaceCallStatus, chat_default_quick_reactions,
+    chat_quick_reactions,
 };
 pub use chat_creation::{DirectChatPeer, chat_catalog_matches};
 pub use chat_formatting::{

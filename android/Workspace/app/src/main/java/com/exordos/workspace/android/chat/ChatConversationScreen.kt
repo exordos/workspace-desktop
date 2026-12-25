@@ -3,9 +3,7 @@ package com.exordos.workspace.android.chat
 import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,42 +15,35 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.exordos.workspace.android.R
@@ -65,7 +56,7 @@ import com.exordos.workspace.android.shell.WorkspaceLabel
 import com.exordos.workspace.android.shell.WorkspaceSecondary
 import com.exordos.workspace.android.shell.WorkspaceSurface
 import com.exordos.workspace.android.shell.WorkspaceText
-import com.exordos.workspace.android.shell.canPreviewWorkspaceAttachment
+import uniffi.workspace_android.ChatReactionOption
 
 enum class ChatMessageDelivery { Sending, Confirmed, Failed, Uncertain }
 
@@ -85,7 +76,7 @@ data class ChatQuoteUi(val author: String?, val excerpt: String?)
 
 data class ChatForwardUi(val author: String?, val source: String?, val body: String?)
 
-data class ChatComposeContext(val action: ChatMessageAction, val preview: String)
+data class ChatComposeContext(val action: ChatMessageAction, val preview: String, val author: String? = null)
 
 sealed interface ChatHistoryRow {
     val key: String
@@ -110,6 +101,8 @@ sealed interface ChatHistoryRow {
         val stickerId: String? = null,
         val poll: uniffi.workspace_android.ChatPoll? = null,
         val renderFormatting: Boolean = false,
+        val authorId: String? = null,
+        val avatar: ImageBitmap? = null,
     ) : ChatHistoryRow {
         override val key: String = "message:$id"
     }
@@ -126,6 +119,7 @@ data class ChatConversationState(
     val topicColor: Color? = null,
     val protectedMode: Boolean = false,
     val formattingAvailable: Boolean = false,
+    val topicResolved: Boolean = false,
 )
 
 /** История и черновик из текущего показа. Сеть и правила чтения принадлежат Core. */
@@ -147,6 +141,7 @@ fun ChatConversationScreen(
     composerContext: ChatComposeContext? = null,
     onCancelComposerContext: (() -> Unit)? = null,
     onReaction: ((String, String) -> Unit)? = null,
+    quickReactions: List<ChatReactionOption> = emptyList(),
     preparedFiles: List<ChatAttachmentPreview> = emptyList(),
     onAttach: (() -> Unit)? = null,
     onRemoveAttachment: ((String) -> Unit)? = null,
@@ -191,7 +186,7 @@ fun ChatConversationScreen(
             } else {
                 ConversationHistory(
                     state.newestFirst, onLoadEarlier, onRetryMessage, onVisibleMessages,
-                    actions, onMessageAction, onReaction, onSaveAttachment, onCall, callStatuses, onCallRetry,
+                    actions, onMessageAction, onReaction, quickReactions, onSaveAttachment, onCall, callStatuses, onCallRetry,
                     onPreviewAttachment,
                     onLoadLater, historyActionBusy, unreadBoundary, jumpToUnread, onUnreadPositioned,
                     loadSticker, onPollVote, onPollVoters,
@@ -212,38 +207,25 @@ fun ChatConversationScreen(
                 color = WorkspaceError,
             )
         }
-        if (composerContext != null) {
-            Row(
-                Modifier.fillMaxWidth().background(WorkspaceSurface).padding(start = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
-                    Text(stringResource(composerContext.action.label), color = WorkspaceAccent, style = WorkspaceLabel)
-                    Text(
-                        composerContext.preview,
-                        color = WorkspaceSecondary,
-                        style = WorkspaceCaption,
-                        maxLines = 2,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    )
-                }
-                if (onCancelComposerContext != null) {
-                    TextButton(onClick = onCancelComposerContext, modifier = Modifier.testTag("chatCancelComposerAction")) {
-                        Text(stringResource(R.string.chat_message_cancel))
-                    }
-                }
-            }
-        }
         if (onCancelAttachmentSave != null) {
             TextButton(onClick = onCancelAttachmentSave, modifier = Modifier.testTag("chatCancelFileSave")) {
                 Text(stringResource(R.string.chat_attachment_cancel))
             }
         }
         if (state.composerVisible) {
-            if (preparedFiles.isNotEmpty()) ChatAttachmentTray(preparedFiles, onRemoveAttachment)
             ConversationComposer(
-                state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles.isNotEmpty(),
-                state.formattingAvailable, onAddSticker, onAddPoll,
+                state.draft, state.canSend, onDraftChanged, onSend, onAttach, preparedFiles,
+                onRemoveAttachment, composerContext, onCancelComposerContext, state.formattingAvailable,
+                onAddSticker, onAddPoll,
+            )
+        } else if (state.topicResolved) {
+            HorizontalDivider(color = WorkspaceSurface)
+            Text(
+                stringResource(R.string.chat_conversation_resolved),
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).testTag("chatResolvedTopic"),
+                color = WorkspaceSecondary,
+                style = WorkspaceBody,
+                textAlign = TextAlign.Center,
             )
         }
     }
@@ -296,6 +278,7 @@ private fun ChatConversationHeading(
                             modifier = Modifier.testTag("chatConversationTopic"),
                             color = WorkspaceSecondary,
                             style = WorkspaceCaption,
+                            textDecoration = TextDecoration.LineThrough.takeIf { state.topicResolved },
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -331,6 +314,7 @@ private fun ConversationHistory(
     actions: Map<String, Set<ChatMessageAction>>,
     onMessageAction: ((String, ChatMessageAction) -> Unit)?,
     onReaction: ((String, String) -> Unit)?,
+    quickReactions: List<ChatReactionOption>,
     onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
     onCall: ((String) -> Unit)?,
     callStatuses: Map<String, WorkspaceCallStatusUi>,
@@ -365,7 +349,7 @@ private fun ConversationHistory(
         state = listState,
         reverseLayout = true,
         contentPadding = androidx.compose.foundation.layout.PaddingValues(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp, Alignment.Bottom),
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Bottom),
     ) {
         if (onLoadLater != null) {
             item(key = "load-later") {
@@ -375,38 +359,46 @@ private fun ConversationHistory(
                 }
             }
         }
-        items(messages, key = { it.key }) { row ->
+        itemsIndexed(messages, key = { _, row -> row.key }) { index, row ->
             when (row) {
                 is ChatHistoryRow.DateDivider -> Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
                     Text(
                         row.label,
-                        Modifier.clip(CircleShape).background(WorkspaceSurface).padding(horizontal = 8.dp, vertical = 2.dp),
+                        Modifier.clip(CircleShape).background(Color(0xFF373737))
+                            .border(1.dp, WorkspaceText.copy(alpha = 0.10f), CircleShape)
+                            .padding(horizontal = 12.dp, vertical = 3.dp).testTag("chatDate-${row.id}"),
                         color = WorkspaceSecondary,
                         style = WorkspaceCaption,
                     )
                 }
-                is ChatHistoryRow.Message -> Column {
-                    if (row.id == unreadBoundary) {
-                        Text(
-                            stringResource(R.string.chat_unread_divider),
-                            Modifier.align(Alignment.CenterHorizontally).testTag("chatUnreadBoundary"),
-                            color = WorkspaceAccent,
-                            style = WorkspaceCaption,
-                        )
-                    }
-                    val callId = row.callId
-                    if (callId == null) {
-                        MessageBubble(
-                            row, onRetryMessage, actions[row.id].orEmpty(), onMessageAction, onReaction,
-                            onSaveAttachment, onPreviewAttachment, loadSticker, onPollVote, onPollVoters,
-                        )
-                    } else {
-                        WorkspaceCallCard(
-                            row.timeLabel,
-                            callStatuses[callId] ?: WorkspaceCallStatusUi.Checking.takeIf { onCall != null },
-                            onCall?.let { open -> { open(callId) } },
-                            onCallRetry?.let { retry -> { retry(callId) } },
-                        )
+                is ChatHistoryRow.Message -> {
+                    val followsAuthor = row.id != unreadBoundary && row.sharesBubbleGroup(messages.getOrNull(index + 1))
+                    val nextMessage = messages.getOrNull(index - 1) as? ChatHistoryRow.Message
+                    val endsGroup = nextMessage == null || nextMessage.id == unreadBoundary || !row.sharesBubbleGroup(nextMessage)
+                    Column(Modifier.padding(top = if (followsAuthor) 0.dp else 8.dp)) {
+                        if (row.id == unreadBoundary) {
+                            Text(
+                                stringResource(R.string.chat_unread_divider),
+                                Modifier.align(Alignment.CenterHorizontally).testTag("chatUnreadBoundary"),
+                                color = WorkspaceAccent,
+                                style = WorkspaceCaption,
+                            )
+                        }
+                        val callId = row.callId
+                        if (callId == null) {
+                            MessageBubble(
+                                row, followsAuthor, endsGroup, onRetryMessage, actions[row.id].orEmpty(), onMessageAction,
+                                onReaction, quickReactions,
+                                onSaveAttachment, onPreviewAttachment, loadSticker, onPollVote, onPollVoters,
+                            )
+                        } else {
+                            WorkspaceCallCard(
+                                row.timeLabel,
+                                callStatuses[callId] ?: WorkspaceCallStatusUi.Checking.takeIf { onCall != null },
+                                onCall?.let { open -> { open(callId) } },
+                                onCallRetry?.let { retry -> { retry(callId) } },
+                            )
+                        }
                     }
                 }
             }
@@ -438,254 +430,12 @@ internal fun isChatMessageVisible(offset: Int, size: Int, viewportStart: Int, vi
     return intersection >= (required + 1) / 2
 }
 
-@Composable
-private fun MessageBubble(
-    message: ChatHistoryRow.Message,
-    onRetryMessage: ((String) -> Unit)?,
-    actions: Set<ChatMessageAction>,
-    onMessageAction: ((String, ChatMessageAction) -> Unit)?,
-    onReaction: ((String, String) -> Unit)?,
-    onSaveAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
-    onPreviewAttachment: ((String, uniffi.workspace_android.WorkspaceAttachmentInfo) -> Unit)?,
-    loadSticker: (suspend (String) -> uniffi.workspace_android.ChatStickerImage)?,
-    onPollVote: ((ChatPollOptionTarget) -> Unit)?,
-    onPollVoters: ((ChatPollOptionTarget) -> Unit)?,
-) {
-    var menu by remember(message.id) { mutableStateOf(false) }
-    var confirmDelete by remember(message.id) { mutableStateOf(false) }
-    val showActions = actions.isNotEmpty() && onMessageAction != null
-    val starredLabel = stringResource(R.string.chat_message_starred)
-    Box(
-        Modifier.fillMaxWidth(),
-        contentAlignment = if (message.own) Alignment.CenterEnd else Alignment.CenterStart,
-    ) {
-        Column(
-            Modifier.widthIn(max = 308.dp).testTag("chatMessage-${message.id}")
-                .clip(RoundedCornerShape(8.dp))
-                .background(if (message.own) Color(0xFF493A2B) else WorkspaceSurface)
-                .then(if (showActions) Modifier.combinedClickable(
-                    onClick = { menu = true },
-                    onClickLabel = stringResource(R.string.chat_message_actions),
-                    onLongClick = { menu = true },
-                    onLongClickLabel = stringResource(R.string.chat_message_actions),
-                ) else Modifier)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-        ) {
-            message.sender?.let { Text(it, color = WorkspaceAccent, style = WorkspaceLabel) }
-            for (quote in message.quotes) {
-                Column(
-                    Modifier.padding(bottom = 4.dp).testTag("chatQuote-${message.id}")
-                        .background(WorkspaceBackground, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    val caption = quote.author ?: stringResource(
-                        if (quote.excerpt == null) R.string.chat_quote_unavailable else R.string.chat_message_reply,
-                    )
-                    Text(caption, color = WorkspaceAccent, style = WorkspaceLabel, maxLines = 1)
-                    quote.excerpt?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption, maxLines = 2) }
-                }
-            }
-            for (forward in message.forwards) {
-                Column(
-                    Modifier.padding(bottom = 4.dp).testTag("chatForward-${message.id}")
-                        .background(WorkspaceBackground, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    Text(stringResource(R.string.chat_forward_card), color = WorkspaceAccent, style = WorkspaceLabel)
-                    forward.author?.let { Text(it, color = WorkspaceText, style = WorkspaceLabel) }
-                    forward.source?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
-                    Text(
-                        forward.body ?: stringResource(R.string.chat_forward_unavailable),
-                        color = WorkspaceText,
-                        style = WorkspaceBody,
-                    )
-                }
-            }
-            val saveAttachment = when (message.delivery) {
-                null, ChatMessageDelivery.Confirmed -> onSaveAttachment
-                else -> null
-            }
-            val previewAttachment = when (message.delivery) {
-                null, ChatMessageDelivery.Confirmed -> onPreviewAttachment
-                else -> null
-            }
-            for (file in message.attachments) {
-                ChatMessageAttachment(
-                    file, saveAttachment?.let { save -> { save(message.id, file) } },
-                    onPreview = previewAttachment?.takeIf { canPreviewWorkspaceAttachment(file) }
-                        ?.let { preview -> { preview(message.id, file) } },
-                )
-            }
-            when {
-                message.stickerId != null && loadSticker != null -> ChatStickerArt(
-                    message.stickerId, stringResource(R.string.chat_sticker), loadSticker, Modifier.size(112.dp),
-                )
-                message.poll != null -> ChatPollCard(message.id, message.poll, onPollVote, onPollVoters)
-                message.body.isNotEmpty() && message.renderFormatting -> {
-                    val styled = remember(message.body) { styledChatMessage(message.body) }
-                    Text(styled, color = WorkspaceText, style = WorkspaceBody)
-                }
-                message.body.isNotEmpty() -> Text(message.body, color = WorkspaceText, style = WorkspaceBody)
-            }
-            Row(
-                modifier = Modifier.align(Alignment.End),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (message.starred) Text(
-                    "★",
-                    modifier = Modifier.semantics { contentDescription = starredLabel },
-                    color = WorkspaceAccent,
-                )
-                message.timeLabel?.let { Text(it, color = WorkspaceSecondary, style = WorkspaceCaption) }
-                val delivery = when (message.delivery) {
-                    ChatMessageDelivery.Sending -> R.string.chat_message_sending
-                    ChatMessageDelivery.Confirmed -> R.string.chat_message_sent
-                    ChatMessageDelivery.Failed -> R.string.chat_message_not_sent
-                    ChatMessageDelivery.Uncertain -> R.string.chat_message_uncertain
-                    null -> null
-                }
-                delivery?.let { Text(stringResource(it), color = WorkspaceSecondary, style = WorkspaceCaption) }
-            }
-            if (message.delivery == ChatMessageDelivery.Failed && onRetryMessage != null) {
-                TextButton(onClick = { onRetryMessage(message.id) }, modifier = Modifier.align(Alignment.End)) {
-                    Text(stringResource(R.string.chat_catalog_retry))
-                }
-            }
-            if (message.reactions.isNotEmpty()) {
-                Row(
-                    Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    for (reaction in message.reactions) {
-                        val label = "${reaction.glyph} ${reaction.count}"
-                        if (onReaction != null && ChatMessageAction.React in actions) {
-                            TextButton(
-                                onClick = { onReaction(message.id, reaction.emoji) },
-                                modifier = Modifier.testTag("chatReaction-${message.id}-${reaction.emoji}"),
-                            ) { Text(label, color = if (reaction.own) WorkspaceAccent else WorkspaceText) }
-                        } else {
-                            Text(label, color = WorkspaceSecondary, style = WorkspaceCaption)
-                        }
-                    }
-                }
-            }
-        }
-        DropdownMenu(expanded = menu && showActions, onDismissRequest = { menu = false }) {
-            for (action in ChatMessageAction.entries.filter { it in actions }) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(action.label)) },
-                    modifier = Modifier.testTag("chatAction-${action.name}"),
-                    onClick = {
-                        menu = false
-                        if (action == ChatMessageAction.Delete) confirmDelete = true
-                        else onMessageAction?.invoke(message.id, action)
-                    },
-                )
-            }
-        }
-    }
-    if (confirmDelete && ChatMessageAction.Delete in actions && onMessageAction != null) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text(stringResource(R.string.chat_message_delete_confirmation)) },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmDelete = false
-                        onMessageAction(message.id, ChatMessageAction.Delete)
-                    },
-                    modifier = Modifier.testTag("chatConfirmDelete"),
-                ) { Text(stringResource(R.string.chat_message_delete), color = WorkspaceError) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text(stringResource(R.string.chat_message_cancel)) }
-            },
-        )
-    }
-}
-
-@Composable
-private fun ConversationComposer(
-    draft: String,
-    canSend: Boolean,
-    onDraftChanged: (String) -> Unit,
-    onSend: () -> Unit,
-    onAttach: (() -> Unit)?,
-    hasFiles: Boolean,
-    formattingAvailable: Boolean,
-    onAddSticker: (() -> Unit)?,
-    onAddPoll: (() -> Unit)?,
-) {
-    val label = stringResource(R.string.chat_message_placeholder)
-    var field by remember {
-        mutableStateOf(TextFieldValue(draft, TextRange(draft.length)))
-    }
-    var formatError by remember { mutableStateOf(false) }
-    val current = if (field.text == draft) field else TextFieldValue(draft, TextRange(draft.length))
-    SideEffect { if (field.text != draft) field = current }
-    if (formattingAvailable && !current.selection.collapsed) {
-        ChatFormattingBar { style ->
-            try {
-                val formatted = formatChatInput(current, style)
-                field = formatted
-                onDraftChanged(formatted.text)
-                formatError = false
-            } catch (_: uniffi.workspace_android.SectionWriteException) {
-                formatError = true
-            }
-        }
-    }
-    if (formatError) {
-        Text(
-            stringResource(R.string.chat_format_failed),
-            Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-            color = WorkspaceError,
-        )
-    }
-    Row(
-        Modifier.fillMaxWidth().background(WorkspaceSurface).padding(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (onAttach != null) {
-            val attach = stringResource(R.string.chat_attachment_add)
-            IconButton(onClick = onAttach, modifier = Modifier.testTag("chatAttach")
-                .semantics { contentDescription = attach }) { Text("📎︎", color = WorkspaceSecondary) }
-        }
-        if (onAddSticker != null || onAddPoll != null) ChatComposerActions(onAddSticker, onAddPoll)
-        BasicTextField(
-            value = current,
-            onValueChange = { edited ->
-                field = edited
-                if (edited.text != draft) onDraftChanged(edited.text)
-                formatError = false
-            },
-            modifier = Modifier.weight(1f).testTag("chatComposer").semantics { contentDescription = label },
-            textStyle = WorkspaceBody.copy(color = WorkspaceText),
-            cursorBrush = SolidColor(WorkspaceAccent),
-            maxLines = 5,
-            decorationBox = { input ->
-                Box(
-                    Modifier.fillMaxWidth().heightIn(min = 40.dp).clip(RoundedCornerShape(8.dp))
-                        .background(WorkspaceBackground).padding(horizontal = 12.dp, vertical = 8.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (draft.isEmpty()) {
-                        Text(label, Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary, style = WorkspaceBody)
-                    }
-                    input()
-                }
-            },
-        )
-        val send = stringResource(R.string.chat_message_send)
-        IconButton(
-            onClick = onSend,
-            enabled = canSend && (draft.isNotBlank() || hasFiles),
-            modifier = Modifier.testTag("chatSend").semantics { contentDescription = send },
-        ) {
-            Text("➤", Modifier.clearAndSetSemantics {}, color = if (canSend && (draft.isNotBlank() || hasFiles)) WorkspaceAccent else WorkspaceSecondary)
-        }
-    }
+/** Сравнивает соседние обычные сообщения по подтверждённому автору. */
+private fun ChatHistoryRow.Message.sharesBubbleGroup(other: ChatHistoryRow?): Boolean {
+    if (other !is ChatHistoryRow.Message || callId != null || other.callId != null || own != other.own) return false
+    val isDelivered = delivery == null || delivery == ChatMessageDelivery.Confirmed
+    val otherIsDelivered = other.delivery == null || other.delivery == ChatMessageDelivery.Confirmed
+    return isDelivered && otherIsDelivered && (own || (authorId != null && authorId == other.authorId))
 }
 
 @Composable
@@ -693,40 +443,5 @@ internal fun ChatBackButton(onBack: () -> Unit) {
     val label = stringResource(R.string.chat_back)
     IconButton(onClick = onBack, modifier = Modifier.testTag("chatBack").semantics { contentDescription = label }) {
         Text("‹", Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary, style = WorkspaceLabel)
-    }
-}
-
-/** Собирает доступные дополнительные действия редактора в одной кнопке. */
-@Composable
-private fun ChatComposerActions(onAddSticker: (() -> Unit)?, onAddPoll: (() -> Unit)?) {
-    var expanded by remember { mutableStateOf(false) }
-    val label = stringResource(R.string.chat_composer_actions)
-    Box {
-        IconButton(onClick = { expanded = true }, modifier = Modifier.testTag("chatComposerActions")
-            .semantics { contentDescription = label }) {
-            Text("⋯", Modifier.clearAndSetSemantics {}, color = WorkspaceSecondary)
-        }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            if (onAddSticker != null) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_stickers)) },
-                    modifier = Modifier.testTag("chatOpenStickers"),
-                    onClick = {
-                        expanded = false
-                        onAddSticker()
-                    },
-                )
-            }
-            if (onAddPoll != null) {
-                DropdownMenuItem(
-                    text = { Text(stringResource(R.string.chat_poll_create)) },
-                    modifier = Modifier.testTag("chatCreatePoll"),
-                    onClick = {
-                        expanded = false
-                        onAddPoll()
-                    },
-                )
-            }
-        }
     }
 }

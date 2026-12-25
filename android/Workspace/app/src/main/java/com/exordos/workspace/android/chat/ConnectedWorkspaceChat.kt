@@ -231,6 +231,12 @@ internal fun ConnectedWorkspaceChat(
                 chatCatalogAvatar(avatarSubscription, it.toUiRow())
             },
             forwardTargets = forwardTargets,
+            authorNames = historyEntry?.topics.orEmpty().mapNotNull { topic ->
+                val id = topic.previewAuthorId
+                val name = topic.previewAuthor
+                if (id != null && !name.isNullOrBlank()) id to name else null
+            }.toMap(),
+            topicResolved = selectedTopic?.isDone == true,
             onBack = {
                 lastOpenedTopic = topicId
                 historyChannel = null

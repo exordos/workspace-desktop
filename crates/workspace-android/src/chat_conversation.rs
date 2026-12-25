@@ -15,7 +15,8 @@ pub use calls::{
 };
 pub use media::ChatUploadedAttachment;
 pub use message_actions::{
-    ChatForwardEntry, ChatReaction, ChatReactionOption, ChatReactionToggle, chat_quick_reactions,
+    ChatForwardEntry, ChatReaction, ChatReactionOption, ChatReactionToggle,
+    chat_default_quick_reactions, chat_quick_reactions,
 };
 pub use operations::ChatTextDraft;
 pub use polls::{

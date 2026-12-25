@@ -9,7 +9,9 @@ use workspace_core::{
         message_actions::{
             DeleteError, MessageTarget, PlainEditError, StarError, history_delete_target,
         },
-        quick_reactions::{reaction_catalog, reaction_glyph},
+        quick_reactions::{
+            QuickReactionUsage, canonical_reaction_name, reaction_catalog, reaction_glyph,
+        },
         quote::SourceCheckError,
         reactions::{ReactionError, ReactionToggle},
         send::SendError,
@@ -105,6 +107,19 @@ pub fn chat_quick_reactions() -> Vec<ChatReactionOption> {
         .map(|(emoji, glyph)| ChatReactionOption {
             emoji: emoji.into(),
             glyph: glyph.into(),
+        })
+        .collect()
+}
+
+/// Возвращает базовые быстрые реакции Core с именами, которые принимает переключение.
+#[uniffi::export]
+pub fn chat_default_quick_reactions() -> Vec<ChatReactionOption> {
+    QuickReactionUsage::default()
+        .ranked()
+        .into_iter()
+        .map(|glyph| ChatReactionOption {
+            emoji: canonical_reaction_name(&glyph).into_owned(),
+            glyph,
         })
         .collect()
 }

@@ -45,6 +45,7 @@ import com.exordos.workspace.android.shell.rememberWorkspaceDocumentPicker
 import com.exordos.workspace.android.shell.saveWorkspaceAttachment
 import com.exordos.workspace.android.shell.toProblem
 import java.time.Instant
+import java.time.LocalDate
 import java.io.IOException
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
@@ -61,12 +62,14 @@ import uniffi.workspace_android.ChatConversation
 import uniffi.workspace_android.AttachmentException
 import uniffi.workspace_android.WorkspaceAttachmentInfo
 import uniffi.workspace_android.ChatConversationSnapshot
+import uniffi.workspace_android.ChatDetails
 import uniffi.workspace_android.ChatMessageEntry
 import uniffi.workspace_android.ChatMessageDelivery as CoreDelivery
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.SectionReadException
 import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.WorkspaceProfile
+import uniffi.workspace_android.chatDefaultQuickReactions
 import uniffi.workspace_android.chatQuickReactions
 
 /** Привязывает чтение и устойчивую исходящую очередь к нативной истории одного маршрута. */
@@ -83,13 +86,15 @@ internal fun ConnectedChatConversation(
     topicColor: Color?,
     peerAvatar: ImageBitmap?,
     forwardTargets: List<ChatForwardTarget>,
+    authorNames: Map<String, String> = emptyMap(),
+    topicResolved: Boolean = false,
     onBack: () -> Unit,
 ) {
     key(editors, streamId, topicId) {
         val draft = remember { editors.chatDraft(streamId, topicId) }
         ChatConversationContent(
             profile, owner, generation, streamId, topicId, editors, draft, title, subtitle,
-            topicColor, peerAvatar, forwardTargets,
+            topicColor, peerAvatar, forwardTargets, authorNames, topicResolved,
         ) {
             editors.releaseChatDraft(streamId, topicId, draft)
             onBack()
@@ -111,6 +116,8 @@ private fun ChatConversationContent(
     topicColor: Color?,
     peerAvatar: ImageBitmap?,
     forwardTargets: List<ChatForwardTarget>,
+    authorNames: Map<String, String>,
+    topicResolved: Boolean,
     onBack: () -> Unit,
 ) {
     var attempt by remember { mutableIntStateOf(0) }
@@ -364,6 +371,27 @@ private fun ChatConversationContent(
     val current = handle
     val failure = problem
     val data = snapshot
+    var details by remember(profile, owner, generation, streamId, current) {
+        mutableStateOf<ChatDetails?>(null)
+    }
+    LaunchedEffect(profile, owner, generation, streamId, current) {
+        if (current != null) {
+            val result = readWorkspaceSection { profile.loadChatDetails(owner, generation, streamId) }
+            ensureActive()
+            details = (result as? SectionRead.Data)?.value?.takeIf { it.streamId == streamId }
+        }
+    }
+    val memberNames = remember(details, authorNames) {
+        val members = details?.members.orEmpty().mapNotNull { member ->
+            member.displayName?.takeIf(String::isNotBlank)?.let { member.userId to it }
+        }.toMap()
+        authorNames + members
+    }
+    val peer = details?.takeIf { topicId == null }
+    fun senderName(id: String?): String? = id?.let { author ->
+        if (peer?.directPeerId == author) peer.title.takeIf(String::isNotBlank) ?: memberNames[author]
+        else memberNames[author]
+    }
     val eligible = remember(data, visibleMessages) {
         data?.rows.orEmpty().filter {
             it.id in visibleMessages && it.read == false && it.delivery == CoreDelivery.CONFIRMED
@@ -443,12 +471,20 @@ private fun ChatConversationContent(
     }
     val unsupported = stringResource(R.string.chat_message_unsupported)
     val locale = LocalConfiguration.current.locales[0]
-    val formatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT)
-        .withLocale(locale).withZone(ZoneId.systemDefault())
-    val messages = data?.rows.orEmpty().asReversed().map { row ->
-        ChatHistoryRow.Message(
+    val timeZone = ZoneId.systemDefault()
+    val timeFormatter = DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale)
+    val dayFormatter = DateTimeFormatter.ofPattern("d MMMM", locale)
+    val rows = data?.rows.orEmpty().asReversed().map { row ->
+        val sent = row.sentAt?.let { stamp ->
+            try {
+                Instant.parse(stamp).atZone(timeZone)
+            } catch (_: DateTimeParseException) {
+                null
+            }
+        }
+        sent?.toLocalDate() to ChatHistoryRow.Message(
             id = row.id,
-            sender = null,
+            sender = if (row.own) null else senderName(row.authorId),
             body = chatMessageText(row.displayBody, row.attachments.isNotEmpty(), row.forwards.isNotEmpty(), unsupported),
             attachments = row.attachments,
             quotes = row.quotes.map { ChatQuoteUi(it.author, it.excerpt) },
@@ -458,14 +494,10 @@ private fun ChatConversationContent(
             stickerId = row.stickerId,
             poll = row.poll,
             renderFormatting = row.nativeFormatting && row.displayBody != null,
-            timeLabel = row.sentAt?.let {
-                try {
-                    formatter.format(Instant.parse(it))
-                } catch (_: DateTimeParseException) {
-                    null
-                }
-            },
+            timeLabel = sent?.let(timeFormatter::format),
             own = row.own,
+            authorId = row.authorId,
+            avatar = peerAvatar?.takeIf { !row.own && row.authorId != null && peer?.directPeerId == row.authorId },
             reactions = row.reactions.map { ChatReactionUi(it.emoji, it.glyph, it.count, it.isOwn) },
             delivery = when (row.delivery) {
                 CoreDelivery.CONFIRMED -> if (row.own) ChatMessageDelivery.Confirmed else null
@@ -475,12 +507,14 @@ private fun ChatConversationContent(
             },
         )
     }
+    val messages = chatRowsWithDates(rows, dayFormatter)
+    val quickReactions = remember(current) { if (current == null) emptyList() else chatDefaultQuickReactions() }
     val context = composingAction
     val stickerLoader = remember(current) { current?.let { it::loadChatSticker } }
     val extrasAllowed = context == null && current != null && !draft.sending && !draft.uncertain && !acting && !leaving
     val actionFlags = data?.rows.orEmpty().associate { row ->
         row.id to buildSet {
-            if (row.canReply) add(ChatMessageAction.Reply)
+            if (row.canReply && !topicResolved) add(ChatMessageAction.Reply)
             if (row.canReact) add(ChatMessageAction.React)
             if (row.canEdit && row.attachments.isEmpty()) add(ChatMessageAction.Edit)
             if (row.canDelete && !row.deletionPending) add(ChatMessageAction.Delete)
@@ -510,7 +544,7 @@ private fun ChatConversationContent(
         if (current == null || acting || draft.sending || leaving) return
         val activeAction = composingAction
         if (activeAction == null) {
-            send(current)
+            if (!topicResolved) send(current)
             return
         }
         if (actionText.isBlank() || actionUncertain) return
@@ -582,7 +616,8 @@ private fun ChatConversationContent(
                 canSend = current != null && !draft.sending && !acting && !leaving &&
                     (if (context == null) !draft.uncertain && files.ready else
                         !actionUncertain && context.first in actionFlags[context.second.id].orEmpty()),
-                composerVisible = context != null || (data?.composerAvailable == true && draft.ready),
+                composerVisible = context != null || (!topicResolved && data?.composerAvailable == true && draft.ready),
+                topicResolved = topicResolved,
                 topicColor = topicColor,
                 formattingAvailable = current != null && data?.formattingAvailable == true && !draft.sending && !draft.uncertain &&
                     !acting && !leaving && !actionUncertain,
@@ -603,7 +638,7 @@ private fun ChatConversationContent(
             onSend = ::submitComposer,
             onCalls = if (canOpenCalls) ({ selectedCall = null; showCalls = true }) else null,
             onCall = if (canOpenCalls) ({ id ->
-                selectedCall = WorkspaceCallListItem(id, messages.firstOrNull { it.callId == id }?.timeLabel)
+                selectedCall = WorkspaceCallListItem(id, rows.firstOrNull { (_, row) -> row.callId == id }?.second?.timeLabel)
                 showCalls = true
             }) else null,
             callStatuses = if (canOpenCalls) callChecks.statuses else emptyMap(),
@@ -641,6 +676,7 @@ private fun ChatConversationContent(
             onPollVoters = if (current == null) null else ({ target: ChatPollOptionTarget -> pollVoters = target }),
             commandProblem = (commandProblem ?: draft.sendProblem ?: forward.failure)?.let { stringResource(it) },
             commandNotice = when {
+                topicResolved && context?.first == ChatMessageAction.Reply -> stringResource(R.string.chat_conversation_resolved)
                 forward.pending -> stringResource(R.string.chat_forward_queueing)
                 forward.queued -> stringResource(R.string.chat_forward_queued)
                 extraNotice != null -> extraNotice?.let { stringResource(it) }
@@ -650,7 +686,10 @@ private fun ChatConversationContent(
             onVisibleMessages = { visibleMessages = it },
             actions = if (acting) emptyMap() else actionFlags,
             onMessageAction = ::applyMessageAction,
-            composerContext = context?.let { ChatComposeContext(it.first, it.second.displayBody.orEmpty()) },
+            composerContext = context?.let { (action, row) ->
+                ChatComposeContext(action, row.displayBody.orEmpty(), senderName(row.authorId))
+            },
+            quickReactions = quickReactions,
             onCancelComposerContext = if (context != null && !acting) {
                 {
                     composingAction = null
@@ -830,6 +869,25 @@ private fun ChatConversationContent(
             },
         )
     }
+}
+
+/** Вставляет метку после старейшей строки каждой даты в списке от новых к старым. */
+internal fun chatRowsWithDates(
+    rows: List<Pair<LocalDate?, ChatHistoryRow.Message>>,
+    formatter: DateTimeFormatter,
+): List<ChatHistoryRow> = buildList {
+    var dayTail: Pair<LocalDate, String>? = null
+    for ((day, message) in rows) {
+        val previous = dayTail
+        if (day != null) {
+            if (previous != null && previous.first != day) {
+                add(ChatHistoryRow.DateDivider(previous.second, formatter.format(previous.first)))
+            }
+            dayTail = day to message.id
+        }
+        add(message)
+    }
+    dayTail?.let { (day, messageId) -> add(ChatHistoryRow.DateDivider(messageId, formatter.format(day))) }
 }
 
 /** У сообщения с карточками может отсутствовать отдельное текстовое тело. */

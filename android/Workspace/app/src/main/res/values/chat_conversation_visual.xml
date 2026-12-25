@@ -1,0 +1,5 @@
+<resources>
+    <string name="chat_conversation_editing">Editing message</string>
+    <string name="chat_conversation_reply_to">Reply to %1$s</string>
+    <string name="chat_conversation_resolved">This topic is resolved. You can no longer send new messages.</string>
+</resources>

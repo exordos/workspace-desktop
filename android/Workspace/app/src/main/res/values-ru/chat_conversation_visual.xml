@@ -1,0 +1,5 @@
+<resources>
+    <string name="chat_conversation_editing">Редактирование</string>
+    <string name="chat_conversation_reply_to">Ответить %1$s</string>
+    <string name="chat_conversation_resolved">Тема решена. Отправка новых сообщений недоступна.</string>
+</resources>
