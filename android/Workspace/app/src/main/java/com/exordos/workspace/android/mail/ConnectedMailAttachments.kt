@@ -6,7 +6,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -139,9 +138,11 @@ internal fun ConnectedMailAttachments(
         if (compact) {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(rows.orEmpty(), key = { it.id }) { row ->
-                    WorkspaceMailAttachmentRow(row, enabled, { requestSave(row) },
-                        onRemove = onRemove?.let { remove -> { remove(row) } }, modifier = Modifier.width(268.dp),
-                        onPreview = preview(row))
+                    WorkspaceMailDraftAttachmentCard(
+                        row, enabled, { requestSave(row) },
+                        onRemove = onRemove?.let { remove -> { remove(row) } },
+                        onPreview = preview(row),
+                    )
                 }
             }
         } else {

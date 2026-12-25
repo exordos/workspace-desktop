@@ -217,17 +217,26 @@ impl DraftFields {
 
     /// Проверяет, что в сохранённом снимке есть хотя бы один адресат и тело.
     pub(super) fn sendable(&self) -> bool {
-        self.to_addresses
-            .iter()
-            .chain(&self.cc_addresses)
-            .chain(&self.bcc_addresses)
-            .any(|address| !address.trim().is_empty())
-            && (!self.body.text.trim().is_empty()
-                || self
-                    .body
-                    .html
-                    .as_deref()
-                    .is_some_and(|html| !html.trim().is_empty()))
+        Self::has_sendable_content(
+            self.to_addresses
+                .iter()
+                .chain(&self.cc_addresses)
+                .chain(&self.bcc_addresses)
+                .map(String::as_str),
+            &self.body.text,
+            self.body.html.as_deref(),
+        )
+    }
+
+    /// Проверяет наличие адресата и тела до сохранения, чтобы редактор мог показать доступность отправки.
+    /// Проверки редакции и прав остаются частью команды отправки.
+    pub fn has_sendable_content<'a>(
+        mut addresses: impl Iterator<Item = &'a str>,
+        text: &str,
+        html: Option<&str>,
+    ) -> bool {
+        addresses.any(|address| !address.trim().is_empty())
+            && (!text.trim().is_empty() || html.is_some_and(|html| !html.trim().is_empty()))
     }
 
     /// Собирает набор редактируемых полей без изменения UUID или отправителя.
@@ -263,4 +272,34 @@ impl DraftFields {
 /// Защищает поля, которые сервер переносит в почтовые заголовки.
 fn has_line_break(value: &str) -> bool {
     value.contains(['\r', '\n', '\0'])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DraftFields;
+
+    /// Отправка требует адресата и содержимого в обычной текстовой или HTML-части.
+    #[test]
+    fn sendable_content_requires_an_address_and_a_body() {
+        assert!(!DraftFields::has_sendable_content(
+            ["  "].into_iter(),
+            "Письмо",
+            None
+        ));
+        assert!(!DraftFields::has_sendable_content(
+            ["team@example.test"].into_iter(),
+            " \n ",
+            None
+        ));
+        assert!(DraftFields::has_sendable_content(
+            ["team@example.test"].into_iter(),
+            "Письмо",
+            None
+        ));
+        assert!(DraftFields::has_sendable_content(
+            ["team@example.test"].into_iter(),
+            "",
+            Some("<p>Письмо</p>")
+        ));
+    }
 }

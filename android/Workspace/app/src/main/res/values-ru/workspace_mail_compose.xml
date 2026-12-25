@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_compose_title_new">Новое письмо</string>
+    <string name="mail_compose_cancel">Отменить</string>
+    <string name="mail_compose_address_hint">Почтовый адрес</string>
+    <string name="mail_compose_body_hint">Напишите сообщение…</string>
+    <string name="mail_compose_show_copies">Копия/Скрытая копия</string>
+    <string name="mail_compose_hide_copies">Скрыть копии</string>
+    <string name="mail_compose_remove_recipient">Убрать получателя %1$s</string>
+    <string name="mail_compose_send_requirements">Добавьте получателя и напишите сообщение</string>
+    <string name="mail_compose_missing_recipient">Для отправки добавьте получателя.</string>
+    <string name="mail_compose_missing_body">Для отправки напишите сообщение.</string>
+    <string name="mail_compose_working">Обновляем черновик…</string>
+    <string name="mail_compose_retry_save">Проверить и сохранить</string>
+    <string name="mail_compose_resume_send">Продолжить отправку</string>
+    <string name="mail_compose_saved_leave_description">Сохранённый черновик останется. При выходе без сохранения последние изменения будут потеряны.</string>
+    <string name="mail_compose_remove_attachment">Убрать вложение %1$s</string>
+    <string name="mail_compose_attachment_actions">Действия с файлом %1$s</string>
+    <string name="mail_compose_attach_image">Прикрепить изображение</string>
+</resources>

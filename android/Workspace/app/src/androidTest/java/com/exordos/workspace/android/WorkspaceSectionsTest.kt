@@ -60,6 +60,7 @@ import com.exordos.workspace.android.mail.MailInboxState
 import com.exordos.workspace.android.mail.MailMessageContent
 import com.exordos.workspace.android.mail.MailMessageGroup
 import com.exordos.workspace.android.mail.MailMessageRow
+import com.exordos.workspace.android.mail.MailRecipientInput
 import com.exordos.workspace.android.mail.MailSenderOption
 import com.exordos.workspace.android.mail.MailEditorRoute
 import com.exordos.workspace.android.mail.opensReadOnly
@@ -239,9 +240,10 @@ class WorkspaceSectionsTest {
         compose.onNodeWithTag("mailComposeTo").performClick().performTextInput("team@example.com")
         compose.waitUntil(5_000) { imeVisible.get() }
         compose.onNodeWithTag("mailComposeSubject").performTextInput("Review")
+        compose.onNodeWithTag("mailComposeBody").performTextInput("Ready")
         compose.onNodeWithTag("mailComposeSend").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
         compose.runOnIdle {
-            assertEquals(MailComposeText(to = "team@example.com", subject = "Review"), sentMail)
+            assertEquals(MailComposeText(to = MailRecipientInput(input = "team@example.com"), subject = "Review", body = "Ready"), sentMail)
             editingCalendar = true
         }
         compose.onNodeWithTag("calendarEditorTitle").performTextInput("Team sync")
@@ -283,7 +285,7 @@ class WorkspaceSectionsTest {
                 onSectionSelected = {},
             ) {
                 WorkspaceMailCompose(
-                    value = MailComposeText(to = "team@example.com", body = "Unsent"),
+                    value = MailComposeText(to = MailRecipientInput(listOf("team@example.com")), body = "Unsent"),
                     senders = emptyList(),
                     selectedSenderId = null,
                     canChangeSender = false,

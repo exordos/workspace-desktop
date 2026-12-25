@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mail_compose_title_new">New message</string>
+    <string name="mail_compose_cancel">Cancel</string>
+    <string name="mail_compose_address_hint">Email address</string>
+    <string name="mail_compose_body_hint">Write a message…</string>
+    <string name="mail_compose_show_copies">Cc/Bcc</string>
+    <string name="mail_compose_hide_copies">Hide Cc/Bcc</string>
+    <string name="mail_compose_remove_recipient">Remove recipient %1$s</string>
+    <string name="mail_compose_send_requirements">Add a recipient and write a message</string>
+    <string name="mail_compose_missing_recipient">Add a recipient to send this message.</string>
+    <string name="mail_compose_missing_body">Write a message before sending.</string>
+    <string name="mail_compose_working">Updating the draft…</string>
+    <string name="mail_compose_retry_save">Check and save draft</string>
+    <string name="mail_compose_resume_send">Continue sending</string>
+    <string name="mail_compose_saved_leave_description">Your saved draft will remain. Recent changes will be lost if you leave without saving.</string>
+    <string name="mail_compose_remove_attachment">Remove attachment %1$s</string>
+    <string name="mail_compose_attachment_actions">Actions for %1$s</string>
+    <string name="mail_compose_attach_image">Attach image</string>
+</resources>

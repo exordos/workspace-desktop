@@ -42,6 +42,12 @@ pub struct MailComposeFields {
     pub reply_to_id: Option<String>, // Подтверждённый UUID исходного письма для ответа.
 }
 
+/// Сообщает, заполнены ли адресаты и тело в нативном редакторе обычного письма.
+#[uniffi::export]
+pub fn mail_draft_has_sendable_content(addresses: Vec<String>, body: String) -> bool {
+    DraftFields::has_sendable_content(addresses.iter().map(String::as_str), &body, None)
+}
+
 /// Версия черновика, сохранённая для точного владельца и поколения в этом профиле.
 #[derive(uniffi::Object)]
 pub struct MailDraftReference {

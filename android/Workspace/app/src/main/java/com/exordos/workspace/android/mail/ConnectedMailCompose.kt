@@ -46,6 +46,7 @@ import uniffi.workspace_android.MailSenderEntry
 import uniffi.workspace_android.OwnerContext
 import uniffi.workspace_android.SectionWriteException
 import uniffi.workspace_android.WorkspaceProfile
+import uniffi.workspace_android.mailDraftHasSendableContent
 
 internal sealed interface MailEditorRoute {
     data object New : MailEditorRoute
@@ -217,10 +218,14 @@ internal class MailDraftEditorState(
 
     fun apply(editors: WorkspaceEditingSession, action: DraftAction) {
         if (busy || finishedWithError || attachmentRecoveryRequired) return
-        busy = true
-        error = null
         val edited = fields
         val outgoing = edited.toCoreFields(opening.fields?.replyToId)
+        if (pending == null && action == DraftAction.Send && !mailDraftHasSendableContent(edited.recipientAddresses(), edited.body)) {
+            error = R.string.mail_compose_send_requirements
+            return
+        }
+        busy = true
+        error = null
         write = editors.scope.launch {
             var step = pending ?: action
             var unclaimedDraft: MailDraftReference? = null
@@ -406,13 +411,15 @@ internal class MailDraftEditorState(
 private fun EditableMailDraft(model: MailDraftEditorState, editors: WorkspaceEditingSession) {
     val pendingAction = model.pending
     val resolver = LocalContext.current.contentResolver
-    val pick = rememberWorkspaceDocumentPicker { uri ->
+    fun acceptAttachment(uri: Uri?) {
         val requested = model.selectingAttachment
         model.selectingAttachment = false
         if (uri != null && requested && editors.active && editors.mailDraft === model) {
             model.addAttachment(editors, resolver, uri)
         }
     }
+    val pick = rememberWorkspaceDocumentPicker(onPicked = ::acceptAttachment)
+    val pickImage = rememberWorkspaceDocumentPicker(mimeTypes = arrayOf("image/*"), onPicked = ::acceptAttachment)
     WorkspaceMailCompose(
         value = model.fields,
         senders = model.opening.senders.map { MailSenderOption(it.mailboxId, it.address) },
@@ -434,12 +441,22 @@ private fun EditableMailDraft(model: MailDraftEditorState, editors: WorkspaceEdi
         checkingSend = pendingAction == DraftAction.CheckSend,
         confirmLeave = model.unsaved,
         uncertainExit = model.attachmentRecoveryRequired || pendingAction != null,
-        attachments = {
-            TextButton(onClick = { model.selectAttachment(pick) },
-                enabled = model.canChangeAttachments && !model.selectingAttachment,
-                modifier = Modifier.testTag("mailAddAttachment")) {
-                Text(stringResource(R.string.mail_attachment_add))
+        onAttach = { model.selectAttachment(pick) },
+        onAttachImage = { model.selectAttachment(pickImage) },
+        canAttach = model.canChangeAttachments && !model.selectingAttachment,
+        hasSavedDraft = model.hasSavedDraft,
+        retryingSave = pendingAction == DraftAction.Save,
+        resumingSend = pendingAction == DraftAction.Send,
+        title = when (val route = model.route) {
+            MailEditorRoute.New -> R.string.mail_compose_title_new
+            is MailEditorRoute.Saved -> R.string.mail_delivery_draft
+            is MailEditorRoute.Reply -> when (route.mode) {
+                MailReplyMode.REPLY -> R.string.mail_reply
+                MailReplyMode.REPLY_ALL -> R.string.mail_reply_all
+                MailReplyMode.FORWARD -> R.string.mail_forward
             }
+        },
+        attachments = {
             if (model.changingAttachments) {
                 TextButton(onClick = model::cancelAttachmentChange, modifier = Modifier.testTag("mailCancelAttachment")) {
                     Text(stringResource(R.string.mail_attachment_cancel))
@@ -464,12 +481,10 @@ private fun EditableMailDraft(model: MailDraftEditorState, editors: WorkspaceEdi
 }
 
 private fun MailComposeFields.toEditorText(): MailComposeText =
-    MailComposeText(toAddresses.joinToString(), ccAddresses.joinToString(), bccAddresses.joinToString(), subject, body)
+    MailComposeText(MailRecipientInput(toAddresses), MailRecipientInput(ccAddresses), MailRecipientInput(bccAddresses), subject, body)
 
 private fun MailComposeText.toCoreFields(replyTo: String?) =
-    MailComposeFields(to.splitAddresses(), cc.splitAddresses(), bcc.splitAddresses(), subject, body, replyTo)
-
-private fun String.splitAddresses() = split(',', ';', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+    MailComposeFields(to.addressesForWrite(), cc.addressesForWrite(), bcc.addressesForWrite(), subject, body, replyTo)
 
 internal fun SectionWriteException.toReadProblem(): SectionProblem = when (this) {
     is SectionWriteException.StaleSession -> SectionProblem.Stale
