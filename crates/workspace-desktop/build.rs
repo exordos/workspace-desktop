@@ -1,18 +1,28 @@
-//! Отслеживает переводы и настройки выпуска и добавляет значок в Windows-приложение.
+//! Отслеживает ресурсы и настройки выпуска, подключает системный захват экрана и значок Windows.
 
-/// Передаёт Cargo условия пересборки и подключает ресурсы приложения.
+/// Передаёт Cargo условия пересборки и подключает ресурсы и библиотеки приложения.
 fn main() {
     println!("cargo::rerun-if-changed=locales");
     println!("cargo::rerun-if-env-changed=WORKSPACE_DICTATION_MODEL_URL");
     println!("cargo::rerun-if-env-changed=WORKSPACE_DESKTOP_RELEASE_TAG");
 
     #[cfg(feature = "livekit-calls")]
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
-        compile_screen_capture();
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("macos") => compile_screen_capture(),
+        Ok("linux") => link_linux_screen_capture(),
+        _ => {}
     }
 
     #[cfg(all(windows, feature = "gpui"))]
     embed_windows_icon();
+}
+
+/// Подключает библиотеки GLib, которые захват WebRTC использует для портала рабочего стола.
+#[cfg(feature = "livekit-calls")]
+fn link_linux_screen_capture() {
+    for library in ["gio-2.0", "gobject-2.0", "glib-2.0"] {
+        println!("cargo::rustc-link-lib={library}");
+    }
 }
 
 /// Встраивает значок в исполняемый файл Windows, чтобы его могли найти GPUI и проводник.
