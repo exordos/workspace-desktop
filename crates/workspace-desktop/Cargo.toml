@@ -54,8 +54,11 @@ system-configuration = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["windows-manifest"], optional = true }
-windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_WinRT", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "UI_Notifications", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_WinRT", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61", features = ["Win32_Security_Cryptography", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"], optional = true }
+
+[build-dependencies]
+cc = { version = "1", optional = true }
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = { version = "3", optional = true }
@@ -70,7 +73,7 @@ dbus = { version = "0.9.12", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["clock"], optional = true }
 
 [features]
-livekit-calls = ["dep:livekit", "dep:nokhwa", "gpui"]
+livekit-calls = ["dep:cc", "dep:livekit", "dep:nokhwa", "gpui"]
 default = ["gpui", "livekit-calls"]
 macos-adapters = ["dep:block2", "dep:objc2", "dep:objc2-app-kit", "dep:objc2-foundation", "dep:objc2-user-notifications", "dep:raw-window-handle"]
 gpui = ["dep:base64", "dep:chrono", "dep:cpal", "dep:dbus", "dep:embed-resource", "dep:gpui", "dep:icu_locale_core", "dep:icu_plurals", "dep:image", "dep:keyring", "dep:libc", "dep:raw-window-handle", "dep:reqwest", "dep:rust-i18n", "dep:semver", "dep:sha2", "dep:system-configuration", "dep:tracing", "dep:unicode-segmentation", "dep:ort", "dep:rustfft", "dep:tar", "dep:windows-sys", "dep:x11rb", "dep:zeroize", "macos-adapters"]
