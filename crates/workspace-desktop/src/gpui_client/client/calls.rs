@@ -761,6 +761,7 @@ impl CallView {
                                 }
                                 StatusAction::Replace => {
                                     call.stopping = true;
+                                    call.stop_sharing();
                                     call.stop.send_replace(true);
                                 }
                                 StatusAction::Cancel => {
