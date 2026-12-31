@@ -440,6 +440,20 @@ impl Conversation {
     pub(super) fn current_address(&self) -> &ConversationAddress {
         &self.address
     }
+
+    /// Возвращает название канала для снимка звонка при входе.
+    pub(super) fn call_heading(&self) -> Option<String> {
+        self.heading
+            .chat
+            .as_ref()
+            .filter(|name| !name.trim().is_empty())
+            .or(self
+                .heading
+                .topic
+                .as_ref()
+                .filter(|name| !name.trim().is_empty()))
+            .cloned()
+    }
 }
 
 /// Пользователь явно выбрал хвост вместо ожидаемого перехода к сообщению.

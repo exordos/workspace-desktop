@@ -1,0 +1,283 @@
+//! Показывает свёрнутый звонок внизу рабочего списка и возвращает к комнате.
+
+use std::collections::HashSet;
+
+use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use uuid::Uuid;
+use workspace_core::auth::SessionStatus;
+
+use super::{CallView, Client, ShareState};
+use crate::gpui_client::{
+    preferences::Preferences,
+    ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode, popup},
+};
+
+/// Извлекает UUID человека из подтверждённого формата идентификатора LiveKit.
+fn participant_user(identity: &str) -> Option<Uuid> {
+    let parts: Vec<_> = identity.split(':').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return None;
+    }
+    let user = Uuid::parse_str(parts[0]).ok()?;
+    let device = Uuid::parse_str(parts[1]).ok()?;
+    if user.is_nil()
+        || device.is_nil()
+        || (parts.len() == 3
+            && !Uuid::parse_str(parts[2]).is_ok_and(|generation| !generation.is_nil()))
+    {
+        return None;
+    }
+    Some(user)
+}
+
+/// Возвращает первые буквы имени для аватара без фотографии.
+fn initials(name: &str) -> String {
+    name.split_whitespace()
+        .filter_map(|part| part.chars().next())
+        .take(2)
+        .collect()
+}
+
+impl Client {
+    /// Возвращает звонок только для выбранного действующего входа.
+    fn visible_minimized_call(&self) -> Option<&CallView> {
+        let session = self.shell.selected()?;
+        let call = self.call.as_ref()?;
+        (self.selected_session_status() == Some(SessionStatus::Active)
+            && call.belongs_to(session)
+            && call.minimized
+            && !call.stopping)
+            .then_some(call)
+    }
+
+    /// Подписывает карточку на фотографии показанных участников текущего входа.
+    pub(in crate::gpui_client::client) fn refresh_call_avatars(&mut self, cx: &mut Context<Self>) {
+        let Some(call) = self.visible_minimized_call() else {
+            self.call_avatars.clear();
+            return;
+        };
+        let Some(session) = self.shell.selected().cloned() else {
+            self.call_avatars.clear();
+            return;
+        };
+        let mut users = Vec::new();
+        if call.started.is_some() {
+            users.extend(session.user_uuid());
+        }
+        users.extend(
+            call.participants
+                .borrow()
+                .keys()
+                .filter_map(|id| participant_user(id)),
+        );
+        let mut seen = HashSet::new();
+        users.retain(|id| seen.insert(*id));
+        users.truncate(3);
+        self.call_avatars
+            .refresh(users, &self.runtime, &session, cx);
+    }
+
+    /// Рисует компактную карточку звонка и доступные действия.
+    pub(in crate::gpui_client::client) fn minimized_call_card(
+        &self,
+        _palette: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
+        let call = self.visible_minimized_call()?;
+        let locale = Preferences::read_for(cx, &call.owner).language;
+        let dark = Palette::for_mode(ThemeMode::Dark);
+        let green = rgb(0x26c038);
+        let title = if call.finished {
+            locale.tr("call.ended").to_string()
+        } else {
+            call.title.as_deref().map_or_else(
+                || locale.tr("call.messageTitle").to_string(),
+                |name| locale.tr_with("call.inChannel", &[("name", name)]),
+            )
+        };
+        let elapsed = call.started.map(|start| {
+            let seconds = start.elapsed().as_secs();
+            format!("{}:{:02}", seconds / 60, seconds % 60)
+        });
+        let status = if call.finished {
+            locale.tr("call.ended").to_string()
+        } else if *call.reconnecting.borrow() {
+            locale.tr("call.reconnecting").to_string()
+        } else {
+            elapsed.unwrap_or_else(|| locale.tr("call.connecting").to_string())
+        };
+
+        let mut people = Vec::new();
+        let mut seen = HashSet::new();
+        if call.started.is_some() {
+            let user = self
+                .shell
+                .selected()
+                .and_then(|session| session.user_uuid());
+            if let Some(user) = user {
+                seen.insert(user);
+            }
+            let name = self
+                .profile_details
+                .as_ref()
+                .map(|profile| profile.display_name.as_str())
+                .unwrap_or_else(|| locale.tr("call.local"));
+            people.push((user, initials(name)));
+        }
+        for (identity, participant) in call.participants.borrow().iter() {
+            let user = participant_user(identity);
+            if user.is_some_and(|id| !seen.insert(id)) {
+                continue;
+            }
+            people.push((user, initials(&participant.name)));
+            if people.len() == 3 {
+                break;
+            }
+        }
+        let avatars =
+            div()
+                .flex()
+                .items_center()
+                .children(people.into_iter().take(3).enumerate().map(
+                    |(index, (user, initials))| {
+                        let mut avatar = Avatar::from_initials(initials);
+                        avatar.image = user.and_then(|id| self.call_avatars.image(id, cx));
+                        div()
+                            .when(index > 0, |item| item.ml(px(-8.)))
+                            .child(avatar.render_at(dark, px(28.), rgb(0x333333).into()))
+                    },
+                ));
+        let attempt = call.attempt;
+        let weak = cx.entity().downgrade();
+        let mut icon_palette = dark;
+        icon_palette.text = green.into();
+        let mut restore = Button::new("call-restore", "");
+        restore.appearance = ButtonAppearance::Ghost;
+        let restore = restore
+            .with_custom_icon(Icon::Phone.element(px(22.), green.into()), px(22.))
+            .render(icon_palette, None, move |_, app| {
+                let _ = weak.update(app, |client, cx| {
+                    if client
+                        .call
+                        .as_ref()
+                        .is_some_and(|call| call.attempt == attempt)
+                    {
+                        client.open_call_window(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .debug_selector(|| "call-restore".into())
+            .tooltip(move |_, app| popup::tooltip(dark, locale.tr("call.restore").into(), app));
+        let sharing = matches!(
+            *call.share.borrow(),
+            ShareState::Active | ShareState::Pending
+        );
+        let stop = sharing.then(|| {
+            let weak = cx.entity().downgrade();
+            let mut button = Button::new("call-stop-share", "");
+            button.appearance = ButtonAppearance::Ghost;
+            button
+                .with_custom_icon(Icon::Stop.element(px(18.), gpui::white()), px(18.))
+                .render(dark, None, move |_, app| {
+                    let _ = weak.update(app, |client, cx| {
+                        if let Some(call) =
+                            client.call.as_ref().filter(|call| call.attempt == attempt)
+                        {
+                            call.stop_sharing();
+                            cx.notify();
+                        }
+                    });
+                })
+                .debug_selector(|| "call-stop-share".into())
+                .tooltip(move |_, app| {
+                    popup::tooltip(dark, locale.tr("call.stopShare").into(), app)
+                })
+        });
+        Some(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .px(px(8.))
+                .pb(px(16.))
+                .gap(px(19.))
+                .debug_selector(|| "workspace-minimized-call".into())
+                .bg(rgb(0x333333))
+                .child(div().h(px(1.)).bg(rgb(0x4b4b4b)))
+                .child(
+                    div()
+                        .px(px(8.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .line_height(px(17.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(green)
+                                .truncate()
+                                .overflow_hidden()
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .h(px(32.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(20.))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .text_size(px(14.))
+                                                .text_color(rgb(0xb3b3b3))
+                                                .child(
+                                                    Icon::NewWindow
+                                                        .element(px(16.), rgb(0xb3b3b3).into()),
+                                                )
+                                                .child(status),
+                                        )
+                                        .child(avatars),
+                                )
+                                .child(div().flex().items_center().children(stop).child(restore)),
+                        ),
+                ),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Проверяет разбор идентификаторов и подписи аватаров карточки.
+
+    use super::{initials, participant_user};
+
+    /// Принимает только идентификаторы пользователя с UUID устройства.
+    #[test]
+    fn parses_only_user_device_identities() {
+        let user = "a0000000-0000-0000-0000-000000000001";
+        let device = "b0000000-0000-0000-0000-000000000002";
+        assert!(participant_user(&format!("{user}:{device}")).is_some());
+        let generation = "c0000000-0000-0000-0000-000000000003";
+        assert!(participant_user(&format!("{user}:{device}:{generation}")).is_some());
+        assert!(participant_user(&format!("{user}:{device}:3")).is_none());
+        assert!(participant_user(&format!("{user}:{device}:invalid")).is_none());
+        assert!(participant_user("guest:1").is_none());
+        assert!(participant_user("member:2").is_none());
+    }
+
+    /// Берёт буквы имени и фамилии для компактного аватара.
+    #[test]
+    fn uses_two_initials() {
+        assert_eq!(initials("Анна Иванова Петровна"), "АИ");
+        assert_eq!(initials(""), "");
+    }
+}

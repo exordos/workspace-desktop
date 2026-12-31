@@ -23,6 +23,7 @@
   "call.cameraOff": "Выключить камеру",
   "call.cameraOn": "Включить камеру",
   "call.disconnected": "Не удалось подключиться",
+  "call.inChannel": "Идет звонок в «%{name}»",
   "call.restore": "Вернуться к звонку",
   "call.minimize": "Свернуть",
   "call.leave": "Выйти",

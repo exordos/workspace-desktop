@@ -216,6 +216,8 @@ pub(super) struct Client {
     parked_dictations: Vec<dictation::ParkedDictation>, // Композеры с фоновым распознаванием по чатам.
     #[cfg(feature = "livekit-calls")]
     call: Option<calls::CallView>, // Активная комната переживает смену разговора.
+    #[cfg(feature = "livekit-calls")]
+    call_avatars: AvatarImages, // Фото участников выбранного звонка.
     conversation: Option<Entity<Conversation>>,         // Экран актуального адреса, если он открыт.
     pending_sidebar_details: Option<(ChatRoute, SessionGeneration)>, // Сведения после смены разговора.
     message_navigation: Option<MessageNavigation>, // Последний переход по UUID или его ошибка.
@@ -510,6 +512,8 @@ impl Client {
             parked_dictations: Vec::new(),
             #[cfg(feature = "livekit-calls")]
             call: None,
+            #[cfg(feature = "livekit-calls")]
+            call_avatars: AvatarImages::default(),
             conversation: None,
             pending_sidebar_details: None,
             encrypted_channel: None,
@@ -2001,6 +2005,8 @@ impl Client {
         cx: &mut Context<Self>,
     ) -> Div {
         let locale = super::preferences::Preferences::read(cx).language;
+        #[cfg(feature = "livekit-calls")]
+        self.refresh_call_avatars(cx);
         let root = div()
             .size_full()
             .flex()
@@ -2032,15 +2038,11 @@ impl Client {
             }))
             .children(WindowHeader::render(window, cx, palette));
         #[cfg(feature = "livekit-calls")]
-        let root = if self.call.as_ref().is_some_and(|call| {
-            call.minimized
-                && self.selected_session_status() == Some(SessionStatus::Active)
-                && self
-                    .shell
-                    .selected()
-                    .is_some_and(|session| call.belongs_to(session))
-        }) {
-            root.child(self.call.as_ref().unwrap().minimized_bar(cx))
+        let root = if self.section != TopBarSection::Chats || !self.sidebar_visible {
+            root.children(
+                self.minimized_call_card(palette, cx)
+                    .map(|card| div().w(px(315.)).child(card)),
+            )
         } else {
             root
         };
@@ -2201,7 +2203,25 @@ impl Client {
                             .id("workspace-sidebar-and-folders")
                             .track_focus(&self.sidebar_zone),
                         sidebar_width,
-                        sidebar,
+                        {
+                            #[cfg(feature = "livekit-calls")]
+                            {
+                                let rail = self.sidebar.read(cx).folder_rail_width();
+                                div()
+                                    .size_full()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().flex_1().min_h_0().child(sidebar))
+                                    .children(
+                                        self.minimized_call_card(palette, cx)
+                                            .map(|card| div().flex_none().pl(px(rail)).child(card)),
+                                    )
+                            }
+                            #[cfg(not(feature = "livekit-calls"))]
+                            {
+                                sidebar
+                            }
+                        },
                         Some(PanelResize {
                             id: "workspace-sidebar-resize",
                             handle: &self.sidebar_resize,

@@ -1,5 +1,7 @@
 //! Удерживает комнату звонка в окне и закрывает её при выходе или смене входа.
 
+mod minimized;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc, Mutex,
@@ -133,7 +135,8 @@ pub(super) struct CallView {
     picker_focus: FocusHandle,             // Фокус области выбора источника.
     picker_cancel_focus: FocusHandle,      // Возвращает фокус к отмене при переходе назад.
     share_focus: FocusHandle,              // Возвращает фокус кнопке демонстрации.
-    pub(super) separate: bool,             // Режим окна фиксируется при входе.
+    title: Option<String>,                  // Название канала на момент входа в комнату.
+    pub(super) separate: bool,            // Режим окна фиксируется при входе.
     shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
     shown_remote: BTreeMap<String, livekit_media::RemoteVideo>, // Кадры отдельных удалённых публикаций.
     participants: watch::Receiver<BTreeMap<String, livekit_media::RemoteParticipantView>>, // Участники, включая выключивших камеру.
@@ -667,10 +670,15 @@ impl Client {
                 }
             }
         });
+        let title = self
+            .conversation
+            .as_ref()
+            .and_then(|view| view.read(cx).call_heading());
         self.call = Some(CallView {
             picker_focus: cx.focus_handle(),
             picker_cancel_focus: cx.focus_handle(),
             share_focus: cx.focus_handle(),
+            title,
             separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
             shown_local: None,
             shown_remote: BTreeMap::new(),
@@ -711,56 +719,6 @@ impl CallView {
             .unwrap()
             .store(true, Ordering::SeqCst);
         self.share_cancel.send_replace(true);
-    }
-
-    /// Показывает возврат в звонок и остановку демонстрации при свёрнутом окне.
-    pub(super) fn minimized_bar(&self, cx: &Context<Client>) -> Div {
-        let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
-        let dark = Palette::for_mode(ThemeMode::Dark);
-        let attempt = self.attempt;
-        let weak = cx.entity().downgrade();
-        let restore = Button::new("call-restore", locale.tr("call.restore")).render(
-            dark,
-            None,
-            move |_, app| {
-                let _ = weak.update(app, |client, cx| {
-                    client.open_call_window(cx);
-                    cx.notify();
-                });
-            },
-        );
-        let sharing = matches!(
-            &*self.share.borrow(),
-            ShareState::Active | ShareState::Pending
-        );
-        let weak = cx.entity().downgrade();
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .bg(rgb(0x1b1b1d))
-            .text_color(gpui::white())
-            .child(restore)
-            .when(sharing, |bar| {
-                bar.child(locale.tr("call.sharing")).child(
-                    Button::new("call-stop-share", locale.tr("call.stopShare")).render(
-                        dark,
-                        None,
-                        move |_, app| {
-                            let _ = weak.update(app, |client, _| {
-                                if let Some(call) =
-                                    client.call.as_ref().filter(|call| call.attempt == attempt)
-                                {
-                                    call.stop_sharing();
-                                }
-                            });
-                        },
-                    ),
-                )
-            })
     }
 
     /// Освобождает кадры, загруженные в графический кеш GPUI.
@@ -1575,6 +1533,7 @@ mod tests {
             )
         });
         let (share_tx, view_share) = watch::channel(ShareState::Idle);
+        let (share_cancel, share_cancelled) = watch::channel(false);
         let (controls, mut control_rx) = mpsc::channel(8);
         main.update(|_, app| {
             client.update(app, |client, cx| {
@@ -1605,6 +1564,7 @@ mod tests {
                     picker_focus: cx.focus_handle(),
                     picker_cancel_focus: cx.focus_handle(),
                     share_focus: cx.focus_handle(),
+                    title: None,
                     separate: true,
                     shown_local: None,
                     shown_remote: BTreeMap::new(),
@@ -1612,7 +1572,7 @@ mod tests {
                     reconnecting: watch::channel(false).1,
                     share: view_share,
                     share_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
-                    share_cancel: watch::channel(false).0,
+                    share_cancel,
                     selected_share: None,
                     started: Some(Instant::now()),
                     _clock: cx.spawn(async move |_, _| std::future::pending().await),
@@ -1700,6 +1660,17 @@ mod tests {
         call_ui.update(|window, _| window.remove_window());
         main.run_until_parked();
         assert!(main.read(|app| client.read(app).call.as_ref().unwrap().minimized));
+        let card = main.debug_bounds("workspace-minimized-call").expect("Карточка звонка видна");
+        assert_eq!(card.size.height, px(93.));
+        assert!(main.debug_bounds("call-restore").is_some());
+        share_tx.send_replace(ShareState::Active);
+        main.update(|_, app| client.update(app, |_, cx| cx.notify()));
+        main.run_until_parked();
+        let stop_share = main.debug_bounds("call-stop-share").expect("Остановка доступна в карточке");
+        let mut main = main.clone();
+        main.simulate_click(stop_share.center(), gpui::Modifiers::none());
+        main.run_until_parked();
+        assert!(*share_cancelled.borrow());
         main.update(|_, app| client.update(app, |client, cx| client.open_call_window(cx)));
         main.run_until_parked();
         assert_eq!(app_context.windows().len(), 2);
