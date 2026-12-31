@@ -86,6 +86,7 @@ private struct WorkspaceChatListContent: View {
                 }
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) { WorkspaceActiveCallStrip() }
         .background { WorkspaceColors.background.ignoresSafeArea() }
         .task(id: attempt) { await model.observe(attempt: attempt) }
     }

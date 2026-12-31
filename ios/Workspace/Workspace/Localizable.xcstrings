@@ -1,6 +1,16 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "Sharing screen": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Идёт показ экрана" } } } },
+    "Presenter": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участник демонстрации" } } } },
+    "Turn camera on": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Включить камеру" } } } },
+    "Turn camera off": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Выключить камеру" } } } },
+    "Couldn’t share screen": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Не удалось показать экран" } } } },
+    "Other participants can see what you display in Workspace until you stop sharing.": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Участники увидят всё, что вы откроете в Workspace, пока вы не остановите показ." } } } },
+    "Share app screen?": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Показать экран приложения?" } } } },
+    "Stop sharing": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Остановить показ" } } } },
+    "Share app screen": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Показать экран приложения" } } } },
+    "Return to call": { "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Вернуться к звонку" } } } },
     "Reply": {
       "localizations": { "ru": { "stringUnit": { "state": "translated", "value": "Ответить" } } }
     },

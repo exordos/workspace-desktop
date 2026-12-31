@@ -17,6 +17,8 @@ struct WorkspaceApp: App {
                 WorkspaceFolderChannelFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--history-fixture") {
                 WorkspaceHistoryFixture()
+            } else if ProcessInfo.processInfo.arguments.contains("--group-call-tiles-fixture") {
+                WorkspaceCallTilesFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--audio-call-fixture") {
                 WorkspaceAudioCallFixture()
             } else if ProcessInfo.processInfo.arguments.contains("--calendar-fixture") {

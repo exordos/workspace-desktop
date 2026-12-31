@@ -19,6 +19,7 @@ struct WorkspaceHistoryScreen: View {
     var body: some View {
         WorkspaceHistoryContent(route: route, source: source, mentionID: mentionID, channelTitle: channelTitle, topicTitle: title, topicColor: topicColor)
             .id(route)
+            .safeAreaInset(edge: .top, spacing: 0) { WorkspaceActiveCallStrip() }
             .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
