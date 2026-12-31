@@ -20,6 +20,7 @@ final class WorkspaceLiveCall: ObservableObject {
     @Published var screenShareFailed = false
     @Published private(set) var trackRevision = 0
     @Published private(set) var connectedAt: Date?
+    @Published private(set) var callTitle = ""
     @Published var failure = false
     @Published private(set) var room: Room?
     private var grant: MobileWorkspaceCall?
@@ -31,18 +32,22 @@ final class WorkspaceLiveCall: ObservableObject {
     private var pendingScope: WorkspaceSignedInScope.ID?
     private var retryJoin: (() async throws -> MobileWorkspaceCall)?
     private var retryID: String?
+    private var retryTitle: String?
     private var retryScope: WorkspaceSignedInScope.ID?
     private let events = WorkspaceRoomEvents()
     @Published private(set) var deviceBusy = false
     @Published private(set) var busy = false
     private var stopRequested = false
     private var connectingTask: Task<Void, Error>?
+    private var shareOperation: Task<Void, Never>?
+    private var shareOperationID: UUID?
     private var pending: (() async throws -> MobileWorkspaceCall)?
     private var pendingID: String?
+    private var pendingTitle: String?
     @Published var confirmSwitch = false
 
     /// Открывает текущую комнату или предлагает сменить её.
-    func open(id: String, scope: WorkspaceSignedInScope.ID, join: @escaping () async throws -> MobileWorkspaceCall) async {
+    func open(id: String, title: String, scope: WorkspaceSignedInScope.ID, join: @escaping () async throws -> MobileWorkspaceCall) async {
         guard !busy, activeScope == scope else { return }
         if let currentID, let current = self.scope,
            WorkspaceCallIdentity(id: currentID, scope: current) == WorkspaceCallIdentity(id: id, scope: scope) {
@@ -52,6 +57,7 @@ final class WorkspaceLiveCall: ObservableObject {
         if currentID != nil {
             pendingScope = scope
             pendingID = id
+            pendingTitle = title
             pending = join
             confirmSwitch = true
             presented = true
@@ -61,10 +67,12 @@ final class WorkspaceLiveCall: ObservableObject {
         stopRequested = false
         defer { busy = false }
         currentID = id
+        callTitle = title
         self.scope = scope
         roomEpoch = epoch
         let expectedEpoch = epoch
         retryID = id
+        retryTitle = title
         retryScope = scope
         retryJoin = join
         presented = true
@@ -146,6 +154,8 @@ final class WorkspaceLiveCall: ObservableObject {
             return
         }
         busy = true
+        await shareOperation?.value
+        if let room { await stopScreenSharing(room) }
         await room?.disconnect()
         room = nil
         if let grant { try? await grant.leave() }
@@ -154,6 +164,8 @@ final class WorkspaceLiveCall: ObservableObject {
         scope = nil
         retryJoin = nil
         retryID = nil
+        retryTitle = nil
+        callTitle = ""
         retryScope = nil
         microphone = false
         camera = false
@@ -166,20 +178,21 @@ final class WorkspaceLiveCall: ObservableObject {
 
     /// Переключает комнату после подтверждения.
     func switchRoom() async {
-        guard let id = pendingID, let scope = pendingScope, let join = pending else { return }
+        guard let id = pendingID, let title = pendingTitle, let scope = pendingScope, let join = pending else { return }
         let expectedEpoch = epoch
         pending = nil
         pendingID = nil
+        pendingTitle = nil
         await leave()
         guard isCurrent(scope, epoch: expectedEpoch) else { return }
-        await open(id: id, scope: scope, join: join)
+        await open(id: id, title: title, scope: scope, join: join)
     }
 
     /// Повторяет вход после ошибки с исходным адресом.
     func retry() async {
-        guard let id = retryID, let scope = retryScope, let join = retryJoin,
+        guard let id = retryID, let title = retryTitle, let scope = retryScope, let join = retryJoin,
               activeScope == scope else { return }
-        await open(id: id, scope: scope, join: join)
+        await open(id: id, title: title, scope: scope, join: join)
     }
 
     /// Обновляет состояние только для текущей комнаты.
@@ -192,11 +205,14 @@ final class WorkspaceLiveCall: ObservableObject {
             guard !busy else { return }
             let expectedEpoch = epoch
             let savedID = retryID
+            let savedTitle = retryTitle
             let savedScope = retryScope
             let savedJoin = retryJoin
             await leave()
             guard let savedScope, isCurrent(savedScope, epoch: expectedEpoch), currentID == nil else { return }
             retryID = savedID
+            retryTitle = savedTitle
+            callTitle = savedTitle ?? ""
             retryScope = savedScope
             retryJoin = savedJoin
             scope = savedScope
@@ -237,27 +253,71 @@ final class WorkspaceLiveCall: ObservableObject {
 
     /// Передаёт экран приложения через LiveKit и обновляет состояние текущей комнаты.
     func setScreenSharing(_ enabled: Bool) async {
-        guard let room, !busy, !deviceBusy, room.connectionState == .connected else { return }
-        deviceBusy = true
-        defer { deviceBusy = false }
-        do {
-            try await room.localParticipant.setScreenShare(enabled: enabled)
-            if enabled, self.room === room, room.localParticipant.isScreenShareEnabled() { presented = false }
-        } catch {
-            if self.room === room { screenShareFailed = true }
+        guard let room else { return }
+        if enabled {
+            guard !busy, !deviceBusy, room.connectionState == .connected else { return }
         }
-        // Приложение могло уйти в фон, пока система запускала захват.
-        if enabled, UIApplication.shared.applicationState == .background {
-            _ = try? await room.localParticipant.setScreenShare(enabled: false)
+        // Операции захвата идут по очереди, даже если пользователь быстро нажал стоп.
+        let previous = shareOperation
+        let id = UUID()
+        let operation = Task { @MainActor in
+            await previous?.value
+            guard self.room === room else { return }
+            if enabled {
+                guard !self.busy, room.connectionState == .connected else { return }
+                do {
+                    try await room.localParticipant.setScreenShare(enabled: true)
+                    if self.room === room, room.localParticipant.isScreenShareEnabled() {
+                        self.presented = false
+                    }
+                } catch {
+                    if self.room === room { self.screenShareFailed = true }
+                }
+                if UIApplication.shared.applicationState == .background || self.busy {
+                    await self.stopScreenSharing(room)
+                }
+                self.syncDevices(room)
+            } else {
+                await self.stopScreenSharing(room)
+            }
+        }
+        shareOperation = operation
+        shareOperationID = id
+        await operation.value
+        if shareOperationID == id {
+            shareOperation = nil
+            shareOperationID = nil
+        }
+    }
+
+    /// Останавливает захват до снятия публикации, даже при потере соединения.
+    private func stopScreenSharing(_ room: Room) async {
+        guard let publication = room.localParticipant.videoTracks.first(where: { $0.source == .screenShareVideo }) else {
+            syncDevices(room)
+            return
+        }
+        var captureStopped = false
+        if let track = publication.track as? LocalVideoTrack {
+            do {
+                try await track.stop()
+                captureStopped = true
+            } catch {}
+        }
+        do {
+            try await room.localParticipant.setScreenShare(enabled: false)
+        } catch {
+            // Если SDK не смог остановить захват, разрываем комнату для защиты экрана.
+            if !captureStopped { await room.disconnect() }
+            if self.room === room { screenShareFailed = true }
         }
         syncDevices(room)
     }
 
     /// Останавливает захват приложения при переходе в фон, включая незавершённый запуск.
     func stopScreenSharingInBackground() async {
-        guard let room else { return }
-        _ = try? await room.localParticipant.setScreenShare(enabled: false)
-        syncDevices(room)
+        if shareOperation != nil || screenSharing {
+            await setScreenSharing(false)
+        }
     }
 
     /// Меняет микрофон и учитывает только ответ текущей комнаты.
@@ -288,6 +348,12 @@ struct WorkspaceCallPresentation: ViewModifier {
                 Task { await call.stopScreenSharingInBackground() }
             }
         }
+        .alert("Screen sharing failed", isPresented: Binding(
+            get: { !call.presented && call.screenShareFailed },
+            set: { if !$0 { call.screenShareFailed = false } }
+        )) {
+            Button("Close", role: .cancel) {}
+        }
         .fullScreenCover(isPresented: $call.presented) {
             WorkspaceGroupCallScreen(call: call)
         }
@@ -304,7 +370,7 @@ struct WorkspaceActiveCallStrip: View {
             HStack(spacing: 0) {
                 Button { call.presented = true } label: {
                     HStack {
-                        Text(call.room?.name ?? workspaceLocalized("Call"))
+                        Text((call.callTitle.isEmpty ? workspaceLocalized("Call") : call.callTitle))
                             .lineLimit(1)
                         if call.screenSharing {
                             Image(systemName: "rectangle.on.rectangle")
@@ -343,18 +409,6 @@ struct WorkspaceActiveCallStrip: View {
     }
 }
 
-/// Оставляет управление показом доступным при переходе в другой раздел.
-struct WorkspaceSharingStrip: View {
-    @ObservedObject private var call = WorkspaceLiveCall.shared
-
-    /// В других разделах показывает полосу только во время демонстрации.
-    var body: some View {
-        if call.screenSharing {
-            WorkspaceActiveCallStrip()
-        }
-    }
-}
-
 /// Показывает участников, демонстрацию и управление текущим звонком.
 private struct WorkspaceGroupCallScreen: View {
     @ObservedObject var call: WorkspaceLiveCall
@@ -371,13 +425,16 @@ private struct WorkspaceGroupCallScreen: View {
                 .accessibilityLabel("Minimize")
                 Spacer()
                 VStack(spacing: 4) {
-                    Text(call.room?.name ?? workspaceLocalized("Call"))
+                    Text((call.callTitle.isEmpty ? workspaceLocalized("Call") : call.callTitle))
                         .font(.system(size: 20, weight: .medium))
                         .lineLimit(1)
                     if let date = call.connectedAt {
                         Text(date, style: .timer).monospacedDigit()
                             .font(.system(size: 16))
                             .foregroundStyle(.white.opacity(0.75))
+                        if call.room?.connectionState == .reconnecting {
+                            Text(call.state).font(.caption).foregroundStyle(.white.opacity(0.75))
+                        }
                     } else {
                         Text(call.state).font(.system(size: 16))
                     }
@@ -435,7 +492,7 @@ private struct WorkspaceGroupCallScreen: View {
         } message: {
             Text("Other participants can see what you display in Workspace until you stop sharing.")
         }
-        .alert("Couldn’t share screen", isPresented: $call.screenShareFailed) {
+        .alert("Screen sharing failed", isPresented: $call.screenShareFailed) {
             Button("Close", role: .cancel) {}
         }
     }

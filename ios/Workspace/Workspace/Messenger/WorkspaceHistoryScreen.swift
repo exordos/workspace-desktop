@@ -19,8 +19,7 @@ struct WorkspaceHistoryScreen: View {
     var body: some View {
         WorkspaceHistoryContent(route: route, source: source, mentionID: mentionID, channelTitle: channelTitle, topicTitle: title, topicColor: topicColor)
             .id(route)
-            .safeAreaInset(edge: .top, spacing: 0) { WorkspaceActiveCallStrip() }
-            .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
+                .navigationTitle(channelTitle == nil ? Text(verbatim: title) : Text(""))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 if let channelSource, channelSource.scopeID == route.scopeID,
@@ -247,7 +246,7 @@ private struct WorkspaceHistoryContent: View {
                     Button {
                         let id = workspaceAttempt
                         Task {
-                            await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                            await WorkspaceLiveCall.shared.open(id: id, title: topicTitle, scope: model.routeForFiles.scopeID) {
                                 let call = try await model.createWorkspaceCall(id)
                                 workspaceAttempt = UUID().uuidString
                                 return call
@@ -322,7 +321,7 @@ private struct WorkspaceHistoryContent: View {
                             Button {
                                 showingWorkspaceCalls = false
                                 Task {
-                                    await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) {
+                                    await WorkspaceLiveCall.shared.open(id: id, title: topicTitle, scope: model.routeForFiles.scopeID) {
                                         try await model.joinWorkspaceCall(id)
                                     }
                                 }
@@ -565,7 +564,7 @@ private struct WorkspaceHistoryContent: View {
                         if row.callID != nil {
                             guard let id = row.nativeCallID else { return }
                             Task {
-                                await WorkspaceLiveCall.shared.open(id: id, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
+                                await WorkspaceLiveCall.shared.open(id: id, title: topicTitle, scope: model.routeForFiles.scopeID) { try await model.joinWorkspaceCall(id) }
                             }
                         }
                     },

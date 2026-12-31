@@ -123,9 +123,7 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            if currentNavigation.selection != .messenger {
-                WorkspaceSharingStrip()
-            }
+            WorkspaceActiveCallStrip()
         }
         .onChange(of: sections) {
             navigation = currentNavigation
