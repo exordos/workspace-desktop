@@ -36,7 +36,6 @@ struct WorkspaceApp: App {
             WorkspaceSessionRoot()
             #endif
             }
-            .modifier(WorkspaceCallPresentation())
         }
     }
 

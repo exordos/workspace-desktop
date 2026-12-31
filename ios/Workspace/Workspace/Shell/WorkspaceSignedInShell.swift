@@ -123,7 +123,7 @@ private struct WorkspaceSignedInTabs<SectionRoot: View>: View {
             }
         }
         .safeAreaInset(edge: .top, spacing: 0) {
-            WorkspaceActiveCallStrip()
+            WorkspaceActiveCallStrip(scope: scopeID)
         }
         .onChange(of: sections) {
             navigation = currentNavigation

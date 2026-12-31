@@ -8,10 +8,13 @@ struct WorkspaceSessionRoot: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var foreground = WorkspaceForegroundRecovery()
     @State private var session = WorkspaceSessionCoordinator()
+    @ObservedObject private var call = WorkspaceLiveCall.shared
 
     var body: some View {
         Group {
-            if session.openFailed {
+            if call.needsCaptureShield(for: session.signedIn?.scope.id) {
+                status(.loading(title: workspaceLocalized("Confirming your session")))
+            } else if session.openFailed {
                 status(error("Couldn’t open your Workspace profile", retry: session.retryOpen))
             } else if session.isLoggingOut {
                 status(.loading(title: workspaceLocalized("Signing out")))
@@ -58,6 +61,7 @@ struct WorkspaceSessionRoot: View {
         }
         .onOpenURL(perform: session.receiveTopicLink)
         .task(id: session.openRequest) { await session.run() }
+        .modifier(WorkspaceCallPresentation(scope: session.signedIn?.scope.id))
     }
 
     /// Показывает ошибку рядом с рабочими разделами, сохраняя их текущий экран.
