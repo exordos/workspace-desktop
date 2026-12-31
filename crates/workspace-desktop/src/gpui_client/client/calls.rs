@@ -1479,6 +1479,7 @@ impl CallView {
                                             .h(px(44.))
                                             .justify_start()
                                             .px_3()
+                                            .bg(rgb(0x373737))
                                     },
                                 )),
                         )
