@@ -1,5 +1,6 @@
 //! Удерживает комнату звонка в окне и закрывает её при выходе или смене входа.
 
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
@@ -49,33 +50,49 @@ enum StatusAction {
 /// Действие с устройством текущей комнаты.
 #[derive(Clone, Copy)]
 enum DeviceAction {
-    Microphone, // Переключить микрофон.
-    Camera,     // Переключить камеру.
+    Microphone,          // Переключить микрофон.
+    Camera,              // Переключить камеру.
+    Share,               // Открыть выбор источника или остановить демонстрацию.
+    SelectScreen(usize), // Начать демонстрацию выбранного источника.
+    CancelShare,         // Закрыть выбор источника.
+}
+
+/// Состояние выбора и публикации экрана для панели звонка.
+#[derive(Clone, Default)]
+enum ShareState {
+    #[default]
+    Idle, // Демонстрация выключена.
+    Picking(Vec<livekit_media::screen::ScreenSource>), // Источники для выбора.
+    Pending,                                           // Ожидается выбор источника или первый кадр.
+    Active,                                            // Публикация экрана включена.
+    Failed, // Захват не удался или пользователь отменил выбор.
 }
 
 /// Представление комнаты и сигналы управления фоновым соединением.
 pub(super) struct CallView {
-    pub(super) separate: bool,              // Режим окна фиксируется при входе.
-    shown_local: Option<Arc<RenderImage>>,  // Последний показанный кадр камеры.
-    shown_remote: Option<Arc<RenderImage>>, // Последний показанный кадр собеседника.
-    started: Option<Instant>,               // Время начала попытки для счётчика.
-    _clock: gpui::Task<()>,                 // Обновляет счётчик раз в секунду.
+    pub(super) separate: bool,             // Режим окна фиксируется при входе.
+    shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
+    shown_remote: BTreeMap<String, livekit_media::RemoteVideo>, // Кадры отдельных удалённых публикаций.
+    share: watch::Receiver<ShareState>, // Состояние выбора и публикации экрана.
+    selected_share: Option<String>,     // Выбранная демонстрация сохраняется при новых публикациях.
+    started: Option<Instant>,           // Время начала попытки для счётчика.
+    _clock: gpui::Task<()>,             // Обновляет счётчик раз в секунду.
     window: Option<WindowHandle<CallWindow>>, // Окно звонка, если оно открыто.
-    attempt: u64,                           // Номер конкретной попытки входа.
-    finished: bool,                         // Соединение завершилось без команды пользователя.
-    stopping: bool,                         // Ожидаем освобождения устройств и выхода.
-    owner: OwnerContext,                    // Владелец входа.
-    generation: SessionGeneration,          // Поколение входа.
-    meet: Uuid,                             // Комната текущего звонка.
-    stop: watch::Sender<bool>,              // Закрывает соединение, в том числе во время входа.
+    attempt: u64,                       // Номер конкретной попытки входа.
+    finished: bool,                     // Соединение завершилось без команды пользователя.
+    stopping: bool,                     // Ожидаем освобождения устройств и выхода.
+    owner: OwnerContext,                // Владелец входа.
+    generation: SessionGeneration,      // Поколение входа.
+    meet: Uuid,                         // Комната текущего звонка.
+    stop: watch::Sender<bool>,          // Закрывает соединение, в том числе во время входа.
     speakers: watch::Receiver<(bool, bool)>, // Говорят ли локальный и удалённый участники.
     local_frames: watch::Receiver<Option<Arc<RenderImage>>>, // Последний кадр своей камеры.
-    frames: watch::Receiver<Option<Arc<RenderImage>>>, // Последний удалённый кадр.
-    controls: mpsc::Sender<DeviceAction>,   // Команды включения устройств.
+    frames: watch::Receiver<BTreeMap<String, livekit_media::RemoteVideo>>, // Кадры удалённых публикаций.
+    controls: mpsc::Sender<DeviceAction>, // Команды включения устройств.
     devices: watch::Receiver<(bool, bool)>, // Фактическое состояние микрофона и камеры.
-    pub(super) minimized: bool,             // Сохраняет соединение при возврате к истории.
-    pending: Option<OpenWorkspaceCall>,     // Вторая комната ждёт подтверждения.
-    _updates: gpui::Task<()>,               // Будит окно при получении кадра.
+    pub(super) minimized: bool,           // Сохраняет соединение при возврате к истории.
+    pending: Option<OpenWorkspaceCall>,   // Вторая комната ждёт подтверждения.
+    _updates: gpui::Task<()>,             // Будит окно при получении кадра.
 }
 
 /// Отдельное окно показывает состояние комнаты, которым владеет клиент.
@@ -249,7 +266,9 @@ impl Client {
         let (done_tx, mut done) = tokio::sync::oneshot::channel::<()>();
         let (ended_tx, mut ended) = tokio::sync::oneshot::channel();
         let (stop, stop_rx) = watch::channel(false);
-        let (frames_tx, mut frames) = watch::channel(None);
+        let (frames_tx, mut frames) = watch::channel(BTreeMap::new());
+        let (share_tx, mut share_rx) = watch::channel(ShareState::Idle);
+        let view_share = share_rx.clone();
         let (speakers_tx, mut speakers_rx) = watch::channel((false, false));
         let speakers = speakers_rx.clone();
         let (preview_tx, mut preview_rx) = watch::channel(None);
@@ -319,8 +338,10 @@ impl Client {
                             let mut camera: Option<livekit_media::Camera> = None;
                             devices_tx.send_replace((microphone.is_some(), false));
                             let mut stop_rx = stop_rx;
-                            let mut streams = tokio::task::JoinSet::new();
-                            let mut selected_video = None;
+                            let mut video_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+                            let mut share: Option<livekit_media::screen::ScreenShare> = None;
+                            let mut starting: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<livekit_media::screen::ScreenShare, Box<dyn std::error::Error + Send + Sync>>> + Send + '_>>> = None;
+                            let (share_failed_tx, mut share_failed) = watch::channel(false);
                             loop {
                                 tokio::select! {
                                     _ = stop_rx.changed() => break,
@@ -352,8 +373,58 @@ impl Client {
                                                 devices_tx.send_replace((microphone.is_some(), camera.is_some()));
                                             }
                                         }
+                                        Some(DeviceAction::Share) => {
+                                            if starting.take().is_some() {
+                                                share_tx.send_replace(ShareState::Idle);
+                                            } else if let Some(active) = share.take() {
+                                                active.close(&room).await;
+                                                share_tx.send_replace(ShareState::Idle);
+                                            } else {
+                                                #[cfg(target_os = "macos")]
+                                                {
+                                                    share_failed_tx.send_replace(false);
+                                                    share_tx.send_replace(ShareState::Pending);
+                                                    starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, None, share_failed_tx.clone())));
+                                                }
+                                                #[cfg(not(target_os = "macos"))]
+                                                {
+                                                    let sources = tokio::task::spawn_blocking(livekit_media::screen::sources).await.unwrap_or_default();
+                                                    share_tx.send_replace(if sources.is_empty() { ShareState::Failed } else { ShareState::Picking(sources) });
+                                                }
+                                            }
+                                        }
+                                        Some(DeviceAction::SelectScreen(index)) => {
+                                            let selection = match &*share_tx.borrow() {
+                                                ShareState::Picking(sources) => sources.get(index).cloned(),
+                                                _ => None,
+                                            };
+                                            if let Some(selection) = selection {
+                                                share_failed_tx.send_replace(false);
+                                                share_tx.send_replace(ShareState::Pending);
+                                                starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, Some(selection), share_failed_tx.clone())));
+                                            }
+                                        }
+                                        Some(DeviceAction::CancelShare) => { share_tx.send_replace(ShareState::Idle); }
                                         None => break,
                                     },
+                                    result = async {
+                                        match starting.as_mut() {
+                                            Some(future) => future.await,
+                                            None => std::future::pending().await,
+                                        }
+                                    } => {
+                                        starting.take();
+                                        match result {
+                                            Ok(active) => { share = Some(active); share_tx.send_replace(ShareState::Active); }
+                                            Err(_) => { share_tx.send_replace(ShareState::Failed); }
+                                        }
+                                    }
+                                    _ = share_failed.changed() => {
+                                        if *share_failed.borrow() {
+                                            if let Some(active) = share.take() { active.close(&room).await; }
+                                            share_tx.send_replace(ShareState::Failed);
+                                        }
+                                    }
                                     event = events.recv() => match event {
                                         Some(livekit::RoomEvent::ActiveSpeakersChanged { speakers }) => {
                                             let local = room.local_participant().identity();
@@ -362,20 +433,20 @@ impl Client {
                                                 speakers.iter().any(|speaker| speaker.identity() != local),
                                             ));
                                         }
-                                        Some(livekit::RoomEvent::TrackSubscribed { track: livekit::prelude::RemoteTrack::Video(track), publication, .. }) => {
-                                            if selected_video.is_none() {
-                                                selected_video = Some(publication.sid());
-                                                let frames = frames_tx.clone();
-                                                streams.spawn(livekit_media::receive_video(track, frames));
-                                            }
+                                        Some(livekit::RoomEvent::TrackSubscribed { track: livekit::prelude::RemoteTrack::Video(track), publication, participant }) => {
+                                            let sid = publication.sid().to_string();
+                                            let screen = track.source() == livekit::prelude::TrackSource::ScreenShare;
+                                            let name = participant.name();
+                                            frames_tx.send_modify(|videos| {
+                                                videos.insert(sid.clone(), livekit_media::RemoteVideo { screen, name, frame: None });
+                                            });
+                                            if let Some(task) = video_tasks.remove(&sid) { task.abort(); }
+                                            video_tasks.insert(sid.clone(), tokio::spawn(livekit_media::receive_remote_video(track, sid, frames_tx.clone())));
                                         }
                                         Some(livekit::RoomEvent::TrackUnsubscribed { track: livekit::prelude::RemoteTrack::Video(_), publication, .. }) => {
-                                            if selected_video.as_ref() == Some(&publication.sid()) {
-                                                selected_video = None;
-                                                streams.abort_all();
-                                                while streams.join_next().await.is_some() {}
-                                                frames_tx.send_replace(None);
-                                            }
+                                            let sid = publication.sid().to_string();
+                                            if let Some(task) = video_tasks.remove(&sid) { task.abort(); }
+                                            frames_tx.send_modify(|videos| { videos.remove(&sid); });
                                         }
                                     Some(livekit::RoomEvent::Disconnected { .. }) | None => {
                                         log::info!("event=workspace_call_disconnected stage=rtc"); break;
@@ -384,7 +455,9 @@ impl Client {
                                     }
                                 }
                             }
-                            streams.abort_all();
+                            drop(starting);
+                            for (_, task) in video_tasks { task.abort(); }
+                            if let Some(share) = share { share.close(&room).await; }
                             #[cfg(target_os = "macos")]
                             if let Some(camera) = camera { camera.close(&room).await; }
                             if let Some(microphone) = microphone {
@@ -407,23 +480,32 @@ impl Client {
                         changed = preview_rx.changed() => if changed.is_err() { break; },
                         changed = frames.changed() => if changed.is_err() { break; },
                         changed = devices.changed() => if changed.is_err() { break; },
+                        changed = share_rx.changed() => if changed.is_err() { break; },
                     }
                     if weak.update(cx, |client, cx| {
                         if let Some(call) = client.call.as_mut().filter(|call| call.attempt == attempt) {
                             let local = call.local_frames.borrow().clone();
                             let remote = call.frames.borrow().clone();
-                            for (shown, next) in [(&mut call.shown_local, local), (&mut call.shown_remote, remote)] {
-                                let same = match (shown.as_ref(), next.as_ref()) {
-                                    (Some(old), Some(new)) => Arc::ptr_eq(old, new),
-                                    (None, None) => true,
-                                    _ => false,
-                                };
-                                if !same {
-                                    if let Some(old) = std::mem::replace(shown, next) {
-                                        cx.defer(move |app| app.drop_image(old, None));
-                                    }
+                            let same_local = match (call.shown_local.as_ref(), local.as_ref()) {
+                                (Some(old), Some(new)) => Arc::ptr_eq(old, new),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !same_local {
+                                if let Some(old) = std::mem::replace(&mut call.shown_local, local) {
+                                    cx.defer(move |app| app.drop_image(old, None));
                                 }
                             }
+                            for (sid, old) in &call.shown_remote {
+                                let same = remote.get(sid).and_then(|v| v.frame.as_ref()).zip(old.frame.as_ref()).is_some_and(|(new, old)| Arc::ptr_eq(new, old));
+                                if !same && let Some(image) = old.frame.clone() {
+                                    cx.defer(move |app| app.drop_image(image, None));
+                                }
+                            }
+                            if !call.selected_share.as_ref().is_some_and(|sid| remote.get(sid).is_some_and(|video| video.screen)) {
+                                call.selected_share = remote.iter().find(|(_, video)| video.screen).map(|(sid, _)| sid.clone());
+                            }
+                            call.shown_remote = remote;
                             if call.started.is_none() && call.devices.borrow().0 {
                                 call.started = Some(Instant::now());
                             }
@@ -483,7 +565,9 @@ impl Client {
         self.call = Some(CallView {
             separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
             shown_local: None,
-            shown_remote: None,
+            shown_remote: BTreeMap::new(),
+            share: view_share,
+            selected_share: None,
             started: None,
             _clock: clock,
             window: None,
@@ -508,12 +592,64 @@ impl Client {
 }
 
 impl CallView {
+    /// Показывает возврат в звонок и остановку демонстрации при свёрнутом окне.
+    pub(super) fn minimized_bar(&self, cx: &Context<Client>) -> Div {
+        let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
+        let dark = Palette::for_mode(ThemeMode::Dark);
+        let attempt = self.attempt;
+        let weak = cx.entity().downgrade();
+        let restore = Button::new("call-restore", locale.tr("call.restore")).render(
+            dark,
+            None,
+            move |_, app| {
+                let _ = weak.update(app, |client, cx| {
+                    client.open_call_window(cx);
+                    cx.notify();
+                });
+            },
+        );
+        let sharing = matches!(
+            &*self.share.borrow(),
+            ShareState::Active | ShareState::Pending
+        );
+        let weak = cx.entity().downgrade();
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_2()
+            .bg(rgb(0x1b1b1d))
+            .text_color(gpui::white())
+            .child(restore)
+            .when(sharing, |bar| {
+                bar.child(locale.tr("call.sharing")).child(
+                    Button::new("call-stop-share", locale.tr("call.stopShare")).render(
+                        dark,
+                        None,
+                        move |_, app| {
+                            let _ = weak.update(app, |client, _| {
+                                if let Some(call) =
+                                    client.call.as_ref().filter(|call| call.attempt == attempt)
+                                {
+                                    let _ = call.controls.try_send(DeviceAction::Share);
+                                }
+                            });
+                        },
+                    ),
+                )
+            })
+    }
+
     /// Освобождает кадры, загруженные в графический кеш GPUI.
     pub(super) fn release_images(&mut self, cx: &mut Context<Client>) {
-        for image in [self.shown_local.take(), self.shown_remote.take()]
-            .into_iter()
-            .flatten()
-        {
+        let mut images: Vec<_> = std::mem::take(&mut self.shown_remote)
+            .into_values()
+            .filter_map(|video| video.frame)
+            .collect();
+        images.extend(self.shown_local.take());
+        for image in images {
             cx.defer(move |app| app.drop_image(image, None));
         }
     }
@@ -690,13 +826,18 @@ impl CallView {
                         ),
                     )
                 })
-                .children(frame.map(|frame| img(frame).absolute().size_full()))
+                .children(frame.map(|frame| {
+                    img(frame)
+                        .absolute()
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Contain)
+                }))
                 .child(
                     div()
                         .absolute()
                         .bottom_2()
                         .left_2()
-                        .bg(rgb(0x202020))
+                        .bg(rgb(0x373737))
                         .rounded_md()
                         .px_2()
                         .child(format!("{}{}", label, if muted { " · ×" } else { "" })),
@@ -706,15 +847,15 @@ impl CallView {
                         .absolute()
                         .size_full()
                         .rounded_lg()
-                        .border_2()
-                        .border_color(rgb(if active { 0x52c878 } else { 0x373737 })),
+                        .border(px(3.))
+                        .border_color(rgb(if active { 0x26c038 } else { 0x373737 })),
                 )
         };
         let elapsed = self.started.map(|start| start.elapsed().as_secs());
         div()
             .size_full()
             .relative()
-            .bg(rgb(0x202020))
+            .bg(rgb(0x1b1b1d))
             .text_color(rgb(0xffffff))
             .flex()
             .flex_col()
@@ -742,124 +883,292 @@ impl CallView {
                             }),
                     ),
             )
-            .child(
+            .child({
+                let selected = self
+                    .selected_share
+                    .as_ref()
+                    .and_then(|sid| self.shown_remote.get(sid));
+                let cameras: Vec<_> = self
+                    .shown_remote
+                    .values()
+                    .filter(|video| !video.screen)
+                    .collect();
+                let camera_row = |compact: bool| {
+                    div()
+                        .w_full()
+                        .when(compact, |row| row.h(px(120.)))
+                        .when(!compact, |row| row.flex_1())
+                        .min_h_0()
+                        .flex()
+                        .gap_5()
+                        .child(tile(
+                            &locale.tr("call.local"),
+                            self.speakers.borrow().0,
+                            self.shown_local.clone(),
+                            !microphone,
+                        ))
+                        .when(cameras.is_empty(), |row| {
+                            row.child(tile(
+                                &locale.tr("call.remote"),
+                                self.speakers.borrow().1,
+                                None,
+                                false,
+                            ))
+                        })
+                        .children(cameras.iter().map(|video| {
+                            tile(
+                                &video.name,
+                                self.speakers.borrow().1,
+                                video.frame.clone(),
+                                false,
+                            )
+                        }))
+                };
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .gap_5()
-                    .child(tile(
-                        &locale.tr("call.local"),
-                        self.speakers.borrow().0,
-                        self.shown_local.clone(),
-                        !microphone,
-                    ))
-                    .child(tile(
-                        &locale.tr("call.remote"),
-                        self.speakers.borrow().1,
-                        self.shown_remote.clone(),
-                        false,
-                    )),
+                    .flex_col()
+                    .gap_3()
+                    .when_some(selected, |view, video| {
+                        view.child(tile(
+                            &format!(
+                                "{} · {}",
+                                if video.name.is_empty() {
+                                    locale.tr("call.remote")
+                                } else {
+                                    &video.name
+                                },
+                                locale.tr("call.sharing")
+                            ),
+                            false,
+                            video.frame.clone(),
+                            false,
+                        ))
+                    })
+                    .child(camera_row(selected.is_some()))
+            })
+            .when(
+                self.shown_remote
+                    .values()
+                    .filter(|video| video.screen)
+                    .count()
+                    > 1,
+                |view| {
+                    view.child(
+                        div().flex().gap_2().children(
+                            self.shown_remote
+                                .iter()
+                                .filter(|(_, video)| video.screen)
+                                .map(|(sid, video)| {
+                                    let sid = sid.clone();
+                                    let weak = cx.entity().downgrade();
+                                    Button::new(
+                                        ("call-share-select", sid.clone()),
+                                        video.name.clone(),
+                                    )
+                                    .render(
+                                        dark,
+                                        None,
+                                        move |_, app| {
+                                            let _ = weak.update(app, |client, cx| {
+                                                if let Some(call) = client
+                                                    .call
+                                                    .as_mut()
+                                                    .filter(|call| call.attempt == attempt)
+                                                {
+                                                    call.selected_share = Some(sid.clone());
+                                                }
+                                                cx.notify();
+                                            });
+                                        },
+                                    )
+                                }),
+                        ),
+                    )
+                },
             )
-            .child(
+            .when(
+                matches!(
+                    &*self.share.borrow(),
+                    ShareState::Picking(_) | ShareState::Failed
+                ),
+                |view| {
+                    let state = self.share.borrow().clone();
+                    let weak = cx.entity().downgrade();
+                    let panel = div()
+                        .w_full()
+                        .max_h(px(240.))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .bg(rgb(0x333333))
+                        .rounded_lg();
+                    match state {
+                        ShareState::Picking(sources) => view.child(
+                            panel
+                                .child(locale.tr("call.chooseScreen"))
+                                .children(sources.into_iter().enumerate().map(|(index, source)| {
+                                    let label = if source.title.trim().is_empty() {
+                                        format!("{} {}", locale.tr("call.screen"), index + 1)
+                                    } else {
+                                        source.title
+                                    };
+                                    let weak = weak.clone();
+                                    Button::new(("call-screen-source", index), label).render(
+                                        dark,
+                                        None,
+                                        move |_, app| {
+                                            let _ = weak.update(app, |client, _| {
+                                                if let Some(call) = client
+                                                    .call
+                                                    .as_ref()
+                                                    .filter(|call| call.attempt == attempt)
+                                                {
+                                                    let _ = call.controls.try_send(
+                                                        DeviceAction::SelectScreen(index),
+                                                    );
+                                                }
+                                            });
+                                        },
+                                    )
+                                }))
+                                .child(
+                                    Button::new("call-cancel-share", locale.tr("call.cancel"))
+                                        .render(dark, None, move |_, app| {
+                                            let _ = weak.update(app, |client, _| {
+                                                if let Some(call) = client
+                                                    .call
+                                                    .as_ref()
+                                                    .filter(|call| call.attempt == attempt)
+                                                {
+                                                    let _ = call
+                                                        .controls
+                                                        .try_send(DeviceAction::CancelShare);
+                                                }
+                                            });
+                                        }),
+                                ),
+                        ),
+                        ShareState::Failed => {
+                            view.child(panel.child(locale.tr("call.shareFailed")))
+                        }
+                        _ => view,
+                    }
+                },
+            )
+            .child({
+                let share_state = self.share.borrow().clone();
+                let sharing = matches!(share_state, ShareState::Active | ShareState::Pending);
+                let control = |id: &'static str,
+                               label: &'static str,
+                               icon: Icon,
+                               action: DeviceAction,
+                               primary: bool| {
+                    let weak = cx.entity().downgrade();
+                    let mut button = Button::new(id, label);
+                    button.icon = Some(icon);
+                    if primary {
+                        button.appearance = ButtonAppearance::Primary;
+                    }
+                    button.render(dark, None, move |_, app| {
+                        let _ = weak.update(app, |client, _| {
+                            if let Some(call) =
+                                client.call.as_ref().filter(|call| call.attempt == attempt)
+                            {
+                                let _ = call.controls.try_send(action);
+                            }
+                        });
+                    })
+                };
+                let weak = cx.entity().downgrade();
+                let end = Button::new("call-end", locale.tr("call.leave"))
+                    .with_custom_icon(Icon::CallHangup.element(px(20.), gpui::white()), px(20.))
+                    .render(dark, None, move |_, app| {
+                        let _ = weak.update(app, |client, cx| {
+                            if let Some(call) =
+                                client.call.as_mut().filter(|call| call.attempt == attempt)
+                            {
+                                call.stopping = true;
+                                call.stop.send_replace(true);
+                                cx.notify();
+                            }
+                        });
+                    });
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(control(
+                        "call-microphone",
+                        locale.tr(if microphone {
+                            "call.mute"
+                        } else {
+                            "call.unmute"
+                        }),
+                        if microphone {
+                            Icon::CallMicrophone
+                        } else {
+                            Icon::CallMicrophoneOff
+                        },
+                        DeviceAction::Microphone,
+                        false,
+                    ))
                     .when(cfg!(target_os = "macos"), |view| {
-                        view.child(
-                            div()
-                                .id("call-camera")
-                                .w(px(72.))
-                                .h(px(52.))
-                                .rounded_md()
-                                .bg(rgb(if camera { 0x53695b } else { 0x373737 }))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(
-                                    (if camera {
-                                        Icon::CallCamera
-                                    } else {
-                                        Icon::CallCameraOff
-                                    })
-                                    .element(px(32.), gpui::white()),
-                                )
-                                .on_click(cx.listener(move |client, _, _, _| {
-                                    if let Some(call) =
-                                        client.call.as_ref().filter(|call| call.attempt == attempt)
-                                    {
-                                        let _ = call.controls.try_send(DeviceAction::Camera);
-                                    }
-                                })),
-                        )
+                        view.child(control(
+                            "call-camera",
+                            locale.tr(if camera {
+                                "call.cameraOff"
+                            } else {
+                                "call.cameraOn"
+                            }),
+                            if camera {
+                                Icon::CallCamera
+                            } else {
+                                Icon::CallCameraOff
+                            },
+                            DeviceAction::Camera,
+                            false,
+                        ))
                     })
-                    .child(
-                        div()
-                            .id("call-microphone")
-                            .w(px(72.))
-                            .h(px(52.))
-                            .rounded_md()
-                            .bg(rgb(if microphone { 0x373737 } else { 0x765050 }))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                (if microphone {
-                                    Icon::CallMicrophone
-                                } else {
-                                    Icon::CallMicrophoneOff
-                                })
-                                .element(px(32.), gpui::white()),
-                            )
-                            .on_click(cx.listener(move |client, _, _, _| {
-                                if let Some(call) =
-                                    client.call.as_ref().filter(|call| call.attempt == attempt)
-                                {
-                                    let _ = call.controls.try_send(DeviceAction::Microphone);
-                                }
-                            })),
-                    )
+                    .child(control(
+                        "call-share",
+                        locale.tr(if sharing {
+                            "call.stopShare"
+                        } else {
+                            "call.share"
+                        }),
+                        Icon::CallScreen,
+                        DeviceAction::Share,
+                        sharing,
+                    ))
                     .child(div().flex_1())
                     .when(inline, |view| {
+                        let weak = cx.entity().downgrade();
                         view.child(
-                            div()
-                                .id("call-minimize")
-                                .child(locale.tr("call.minimize"))
-                                .on_click(cx.listener(move |client, _, _, cx| {
-                                    if let Some(call) =
-                                        client.call.as_mut().filter(|call| call.attempt == attempt)
-                                    {
-                                        call.minimized = true;
-                                    }
-                                    cx.notify();
-                                })),
+                            Button::new("call-minimize", locale.tr("call.minimize")).render(
+                                dark,
+                                None,
+                                move |_, app| {
+                                    let _ = weak.update(app, |client, cx| {
+                                        if let Some(call) = client
+                                            .call
+                                            .as_mut()
+                                            .filter(|call| call.attempt == attempt)
+                                        {
+                                            call.minimized = true;
+                                        }
+                                        cx.notify();
+                                    });
+                                },
+                            ),
                         )
                     })
-                    .child(
-                        div()
-                            .id("call-end")
-                            .w(px(72.))
-                            .h(px(52.))
-                            .rounded_md()
-                            .bg(rgb(0xf04c4c))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(Icon::CallHangup.element(px(32.), gpui::white()))
-                            .on_click(cx.listener(move |client, _, _, cx| {
-                                if let Some(call) =
-                                    client.call.as_mut().filter(|call| call.attempt == attempt)
-                                {
-                                    call.stopping = true;
-                                    call.pending = None;
-                                    call.stop.send_replace(true);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
+                    .child(end)
+            })
     }
 }
 
@@ -885,10 +1194,14 @@ mod tests {
         let (connected, wait) = tokio::sync::oneshot::channel();
         let (started, pending) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            finish_connect(async move {
-                started.send(()).unwrap();
-                wait.await
-            }, &receiver).await
+            finish_connect(
+                async move {
+                    started.send(()).unwrap();
+                    wait.await
+                },
+                &receiver,
+            )
+            .await
         });
         pending.await.unwrap();
         stop.send_replace(true);
@@ -912,7 +1225,8 @@ mod tests {
                 let (stop, _) = watch::channel(false);
                 let (_, speakers) = watch::channel((false, false));
                 let (_, local_frames) = watch::channel(None);
-                let (_, frames) = watch::channel(None);
+                let (_, frames) = watch::channel(BTreeMap::new());
+                let (_, view_share) = watch::channel(ShareState::Idle);
                 let (_, devices) = watch::channel((true, false));
                 let (controls, _) = mpsc::channel(8);
                 let owner = OwnerContext {
@@ -936,7 +1250,9 @@ mod tests {
                 client.call = Some(CallView {
                     separate: true,
                     shown_local: None,
-                    shown_remote: None,
+                    shown_remote: BTreeMap::new(),
+                    share: view_share,
+                    selected_share: None,
                     started: Some(Instant::now()),
                     _clock: cx.spawn(async move |_, _| std::future::pending().await),
                     window: None,

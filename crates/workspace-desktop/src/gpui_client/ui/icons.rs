@@ -221,6 +221,7 @@ workspace_icons! {
     FolderList => ("more.svg", "Быстрый выбор папки."),
     More => ("more_vert.svg", "Дополнительные действия."),
     Pending => ("schedule.svg", "Отправка ожидает подтверждения."),
+    CallScreen => ("call-screen.svg", "Демонстрация экрана."),
     CallCamera => ("call-camera.svg", "Камера звонка."),
     CallCameraOff => ("call-camera-off.svg", "Выключенная камера звонка."),
     CallMicrophone => ("call-microphone.svg", "Микрофон звонка."),

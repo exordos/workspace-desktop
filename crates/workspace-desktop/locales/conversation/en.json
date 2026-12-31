@@ -1,4 +1,10 @@
 {
+  "call.share": "Share screen",
+  "call.stopShare": "Stop sharing",
+  "call.chooseScreen": "Choose a screen or window",
+  "call.screen": "Screen",
+  "call.shareFailed": "Could not share the screen. Check screen recording permissions and try again.",
+  "call.sharing": "Screen sharing",
   "call.retry": "Retry",
   "call.join": "Join",
   "call.close": "Close",

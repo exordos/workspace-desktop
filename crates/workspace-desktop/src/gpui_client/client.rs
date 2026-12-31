@@ -2040,19 +2040,7 @@ impl Client {
                     .selected()
                     .is_some_and(|session| call.belongs_to(session))
         }) {
-            root.child(
-                div()
-                    .id("call-restore")
-                    .child(
-                        super::preferences::Preferences::read(cx)
-                            .language
-                            .tr("call.restore"),
-                    )
-                    .on_click(cx.listener(|client, _, _, cx| {
-                        client.open_call_window(cx);
-                        cx.notify();
-                    })),
-            )
+            root.child(self.call.as_ref().unwrap().minimized_bar(cx))
         } else {
             root
         };

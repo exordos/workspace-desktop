@@ -38,6 +38,35 @@ pub async fn receive_video(
     }
 }
 
+/// Кадр удалённой камеры или экрана с данными публикации.
+#[derive(Clone)]
+pub struct RemoteVideo {
+    pub screen: bool, // Демонстрация экрана получает приоритет в раскладке.
+    pub name: String, // Имя владельца публикации.
+    pub frame: Option<Arc<RenderImage>>, // Последний кадр этого трека.
+}
+
+/// Обновляет только свой трек, сохраняя кадры остальных участников.
+pub async fn receive_remote_video(
+    track: livekit::prelude::RemoteVideoTrack,
+    sid: String,
+    videos: watch::Sender<std::collections::BTreeMap<String, RemoteVideo>>,
+) {
+    let mut stream = NativeVideoStream::new(track.rtc_track());
+    while let Some(frame) = stream.next().await {
+        let Some(image) = render_frame(&frame) else {
+            continue;
+        };
+        videos.send_if_modified(|videos| {
+            let Some(video) = videos.get_mut(&sid) else {
+                return false;
+            };
+            video.frame = Some(Arc::new(image));
+            true
+        });
+    }
+}
+
 /// Переводит кадр WebRTC в формат пикселей GPUI.
 fn render_frame(
     frame: &VideoFrame<impl AsRef<dyn livekit::webrtc::video_frame::VideoBuffer>>,
@@ -287,3 +316,6 @@ fn rgb_to_i420(rgb: &image::RgbImage) -> livekit::webrtc::video_frame::I420Buffe
     }
     buffer
 }
+
+/// Захват и публикация экрана.
+pub mod screen;
