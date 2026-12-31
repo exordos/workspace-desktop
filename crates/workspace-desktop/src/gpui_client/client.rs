@@ -2037,15 +2037,6 @@ impl Client {
                     .update(cx, |panel, cx| panel.close_all(window, cx));
             }))
             .children(WindowHeader::render(window, cx, palette));
-        #[cfg(feature = "livekit-calls")]
-        let root = if self.section != TopBarSection::Chats || !self.sidebar_visible {
-            root.children(
-                self.minimized_call_card(palette, cx)
-                    .map(|card| div().w(px(315.)).child(card)),
-            )
-        } else {
-            root
-        };
         if let Some(sign_in) = &self.sign_in {
             return root
                 .children(self.toasts.read(cx).banner(palette))
@@ -2213,7 +2204,7 @@ impl Client {
                                     .flex_col()
                                     .child(div().flex_1().min_h_0().child(sidebar))
                                     .children(
-                                        self.minimized_call_card(palette, cx)
+                                        self.minimized_call_card(palette, sidebar_width - px(rail), cx)
                                             .map(|card| div().flex_none().pl(px(rail)).child(card)),
                                     )
                             }
@@ -2313,6 +2304,19 @@ impl Client {
                 .pt(px(PANEL_GAP))
                 .child(content),
         )
+        .children({
+            #[cfg(feature = "livekit-calls")]
+            {
+                if self.section != TopBarSection::Chats || !self.sidebar_visible {
+                    self.minimized_call_card(palette, px(315.), cx)
+                        .map(|card| div().flex_none().w(px(315.)).child(card))
+                } else {
+                    None
+                }
+            }
+            #[cfg(not(feature = "livekit-calls"))]
+            { None::<Div> }
+        })
         .child(ToastHost::frame(
             self.toasts.clone(),
             WindowHeader::height(window, cx).unwrap_or_default() + px(TopBar::HEIGHT + 8.),

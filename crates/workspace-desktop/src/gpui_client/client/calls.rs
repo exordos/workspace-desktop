@@ -1667,7 +1667,6 @@ mod tests {
         main.update(|_, app| client.update(app, |_, cx| cx.notify()));
         main.run_until_parked();
         let stop_share = main.debug_bounds("call-stop-share").expect("Остановка доступна в карточке");
-        let mut main = main.clone();
         main.simulate_click(stop_share.center(), gpui::Modifiers::none());
         main.run_until_parked();
         assert!(*share_cancelled.borrow());

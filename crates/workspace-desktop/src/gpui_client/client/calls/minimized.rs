@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, Pixels, div, prelude::*, px, rgb};
 use uuid::Uuid;
 use workspace_core::auth::SessionStatus;
 
@@ -81,6 +81,7 @@ impl Client {
     pub(in crate::gpui_client::client) fn minimized_call_card(
         &self,
         _palette: Palette,
+        width: Pixels,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let call = self.visible_minimized_call()?;
@@ -100,7 +101,7 @@ impl Client {
             format!("{}:{:02}", seconds / 60, seconds % 60)
         });
         let status = if call.finished {
-            locale.tr("call.ended").to_string()
+            elapsed.unwrap_or_default()
         } else if *call.reconnecting.borrow() {
             locale.tr("call.reconnecting").to_string()
         } else {
@@ -134,11 +135,17 @@ impl Client {
                 break;
             }
         }
+        // При узком каталоге оставляем место для таймера и кнопок.
+        let avatar_count = if width >= px(280.) {
+            3
+        } else if width >= px(250.) {
+            2
+        } else {
+            1
+        };
         let avatars =
-            div()
-                .flex()
-                .items_center()
-                .children(people.into_iter().take(3).enumerate().map(
+            div().flex().flex_none().items_center().children(
+                people.into_iter().take(avatar_count).enumerate().map(
                     |(index, (user, initials))| {
                         let mut avatar = Avatar::from_initials(initials);
                         avatar.image = user.and_then(|id| self.call_avatars.image(id, cx));
@@ -146,7 +153,8 @@ impl Client {
                             .when(index > 0, |item| item.ml(px(-8.)))
                             .child(avatar.render_at(dark, px(28.), rgb(0x333333).into()))
                     },
-                ));
+                ),
+            );
         let attempt = call.attempt;
         let weak = cx.entity().downgrade();
         let mut icon_palette = dark;
@@ -230,11 +238,15 @@ impl Client {
                                 .child(
                                     div()
                                         .flex()
+                                        .flex_1()
+                                        .min_w_0()
                                         .items_center()
-                                        .gap(px(20.))
+                                        .gap(if width >= px(280.) { px(20.) } else { px(8.) })
                                         .child(
                                             div()
                                                 .flex()
+                                                .flex_1()
+                                                .min_w_0()
                                                 .items_center()
                                                 .gap(px(4.))
                                                 .text_size(px(14.))
@@ -243,11 +255,18 @@ impl Client {
                                                     Icon::NewWindow
                                                         .element(px(16.), rgb(0xb3b3b3).into()),
                                                 )
-                                                .child(status),
+                                                .child(div().min_w_0().truncate().child(status)),
                                         )
                                         .child(avatars),
                                 )
-                                .child(div().flex().items_center().children(stop).child(restore)),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_none()
+                                        .items_center()
+                                        .children(stop)
+                                        .child(restore),
+                                ),
                         ),
                 ),
         )
