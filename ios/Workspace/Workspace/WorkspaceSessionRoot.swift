@@ -5,11 +5,14 @@ import SwiftUI
 
 /// Оболочка приложения открывает системный профиль до показа формы входа.
 struct WorkspaceSessionRoot: View {
+    let push: WorkspacePushRegistration
     @Environment(\.scenePhase) private var scenePhase
     @State private var foreground = WorkspaceForegroundRecovery()
     @State private var session = WorkspaceSessionCoordinator()
 
     var body: some View {
+        let request = push.request(for: session.pushSessions)
+        let canRegister = scenePhase == .active && !request.sessions.isEmpty
         Group {
             if session.openFailed {
                 status(error("Couldn’t open your Workspace profile", retry: session.retryOpen))
@@ -57,6 +60,19 @@ struct WorkspaceSessionRoot: View {
             Button("OK", role: .cancel, action: session.clearCacheError)
         }
         .onOpenURL(perform: session.receiveTopicLink)
+        .task(id: canRegister) {
+            if canRegister {
+                await push.refreshFromSystem()
+            } else {
+                push.reset()
+            }
+        }
+        .task(id: request) {
+            guard canRegister, let auth = session.auth else { return }
+            await push.reconcile(request, send: auth.reconcilePushRegistration) { failure in
+                Logger().error("Push registration failed: \(String(describing: failure), privacy: .public)")
+            }
+        }
         .task(id: session.openRequest) { await session.run() }
     }
 
@@ -233,7 +249,7 @@ private final class WorkspaceSessionCoordinator {
     private(set) var foregroundFailure: UUID?
     private var preferredAccountID: String?
     private var initialRestorePending = true
-    private var auth: MobileAuth?
+    private(set) var auth: MobileAuth?
     private var snapshots: [SessionSnapshot] = []
     private var restoreCommandFailed = false
     private(set) var cacheClearFailed = false
@@ -244,6 +260,16 @@ private final class WorkspaceSessionCoordinator {
     private var failedBackgroundLogouts: Set<String> = []
 
     var needsBackgroundLogoutRetry: Bool { !failedBackgroundLogouts.isEmpty }
+
+    /// Исключает входы, для которых уже начался выход или истёк срок активности.
+    var pushSessions: [SessionSnapshot] {
+        guard !isRestoring, auth != nil else { return [] }
+        let now = Date()
+        return snapshots.filter {
+            $0.owner != logoutTarget?.owner && $0.owner.accountId != backgroundLogoutOwner
+                && !inactivity.isExpired($0.owner.accountId, now: now)
+        }
+    }
 
     /// Повторяет выход фонового аккаунта по актуальному снимку.
     func retryBackgroundLogout() {

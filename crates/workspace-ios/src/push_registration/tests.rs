@@ -42,7 +42,7 @@ use crate::{
 const PROJECT: &str = "11111111-1111-4111-8111-111111111111";
 const ALICE: &str = "22222222-2222-4222-8222-222222222222";
 const BOB: &str = "33333333-3333-4333-8333-333333333333";
-const APP: &str = "com.example.workspace";
+const APP: &str = "com.exordos.workspace.desktop";
 const CA: &[u8] = include_bytes!("../../../../tests/fixtures/tls/ca.pem");
 const CERT: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost.pem");
 const KEY: &[u8] = include_bytes!("../../../../tests/fixtures/tls/localhost-key.pem");
@@ -221,7 +221,7 @@ impl Server {
         request
             .respond(
                 "200 OK",
-                Some(json!({"apns_push_notifications_enabled": enabled})),
+                Some(json!({"apns_push_notifications_enabled": enabled, "apns_app_ids": [APP]})),
             )
             .await;
     }
@@ -270,7 +270,7 @@ impl Request {
     async fn confirm(self, status: &str, id: uuid::Uuid, user: &str) {
         self.respond(
             status,
-            Some(json!({"uuid": id, "project_id": PROJECT, "user_uuid": user})),
+            Some(json!({"uuid": id, "project_id": PROJECT, "user_uuid": user, "app_id": APP})),
         )
         .await;
     }
@@ -329,6 +329,36 @@ fn register(
     })
 }
 
+/// Старый сервер или другой Bundle ID не должен получить токен нового приложения.
+#[tokio::test]
+async fn requires_advertised_application_and_matching_confirmation() {
+    let server = Server::start().await;
+    let mobile = mobile(&server, Arc::new(PushStore::default()));
+    let (owner, generation) = login(&mobile, ALICE).await;
+    for settings in [
+        json!({"apns_push_notifications_enabled": true}),
+        json!({"apns_push_notifications_enabled": true, "apns_app_ids": ["com.exordos.workspace"]}),
+    ] {
+        let task = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+        server.next().await.respond("200 OK", Some(settings)).await;
+        assert_eq!(
+            task.await.unwrap(),
+            Ok(MobilePushRegistrationStatus::ServerDisabled)
+        );
+    }
+    let task = register(&mobile, &owner, generation, MobileApnsEnvironment::Sandbox);
+    server.discovery(true).await;
+    let request = server.next().await;
+    let id = request.registration_id("PUT", ALICE);
+    request.respond("201 Created", Some(json!({
+        "uuid": id, "project_id": PROJECT, "user_uuid": ALICE, "app_id": "com.exordos.workspace"
+    }))).await;
+    assert_eq!(
+        task.await.unwrap(),
+        Err(MobilePushRegistrationError::Rejected)
+    );
+}
+
 /// Проверяет форму PUT, повтор, отклонение чужого ответа и отзыв с недоступной сетью.
 #[tokio::test]
 async fn reconciles_apns_and_retries_removal_only_for_original_owner() {
@@ -358,6 +388,7 @@ async fn reconciles_apns_and_retries_removal_only_for_original_owner() {
     let encryption = request.body["encryption"].clone();
     assert_eq!(request.body["transport"], "apns_sandbox");
     assert_eq!(request.body["platform"], "ios");
+    assert_eq!(request.body["app_id"], APP);
     assert_eq!(request.body["registration_token"], "0a10ff");
     assert_eq!(encryption["kind"], "HPKE");
     assert_eq!(

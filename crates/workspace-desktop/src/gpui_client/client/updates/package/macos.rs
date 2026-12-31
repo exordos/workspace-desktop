@@ -13,7 +13,7 @@ use std::{
 };
 
 const APP_NAME: &str = "Workspace Desktop.app";
-const APP_IDENTITY: &str = r#"identifier "com.exordos.workspace-desktop" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#;
+const APP_IDENTITY: &str = r#"identifier "com.exordos.workspace.desktop" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"#;
 
 /// Установка, готовая к замене приложения после остановки фоновой работы.
 pub(in crate::gpui_client::client::updates) struct Prepared {

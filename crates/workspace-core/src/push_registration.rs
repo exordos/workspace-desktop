@@ -324,7 +324,7 @@ impl PushRegistration {
             return Ok(PushRegistrationStatus::PermissionDenied);
         }
         auth.with_confirmed_generation(owner, generation, || ())?;
-        let supported = self.http.enabled(owner).await;
+        let supported = self.http.enabled(owner, application_id).await;
         auth.with_confirmed_generation(owner, generation, || ())?;
         if !supported? {
             self.update_journal(auth, owner, generation, |journal| {
@@ -341,7 +341,10 @@ impl PushRegistration {
         let registration = self.update_journal(auth, owner, generation, |journal| {
             journal.registration(application_id)
         })?;
-        let result = self.http.put(owner, &access, &registration, delivery).await;
+        let result = self
+            .http
+            .put(owner, &access, &registration, application_id, delivery)
+            .await;
         self.check_open()?;
         auth.with_confirmed_generation(owner, generation, || ())?;
         result?;

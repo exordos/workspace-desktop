@@ -19,11 +19,14 @@ pub(super) struct PushHttp(Client); // HTTPS с системной провер�
 struct Settings {
     #[serde(default)]
     apns_push_notifications_enabled: bool, // Старый сервер не возвращает поле.
+    #[serde(default)]
+    apns_app_ids: Vec<String>, // Только приложения с настроенным маршрутом.
 }
 
 /// Тело регистрации из серверного контракта Workspace.
 #[derive(Serialize)]
 struct WireDevice<'a> {
+    app_id: &'a str,                // Bundle ID подписанного приложения.
     transport: &'static str,        // apns или apns_sandbox.
     platform: &'static str,         // ios для обоих окружений.
     registration_token: &'a str,    // Байты APNs в lowercase hex.
@@ -42,9 +45,10 @@ struct WireEncryption<'a> {
 /// Поля владельца из подтверждения сервера. Токен и шифрование из ответа не используются.
 #[derive(Deserialize)]
 struct ConfirmedDevice {
-    uuid: Uuid,       // UUID, который принял сервер.
-    project_id: Uuid, // Проект авторизованного запроса.
-    user_uuid: Uuid,  // Пользователь авторизованного запроса.
+    app_id: Option<String>, // Старый сервер не подтверждает маршрут приложения.
+    uuid: Uuid,             // UUID, который принял сервер.
+    project_id: Uuid,       // Проект авторизованного запроса.
+    user_uuid: Uuid,        // Пользователь авторизованного запроса.
 }
 
 impl PushHttp {
@@ -61,6 +65,7 @@ impl PushHttp {
     pub(super) async fn enabled(
         &self,
         owner: &OwnerContext,
+        application_id: &str,
     ) -> Result<bool, PushRegistrationError> {
         let mut url = https_origin(&owner.server).ok_or(PushRegistrationError::InvalidInput)?;
         url.set_path("/api/workspace/v1/messenger/server_settings");
@@ -75,7 +80,9 @@ impl PushHttp {
             return Err(status_error(response.status()));
         }
         let settings: Settings = response.json().await.map_err(network_error)?;
-        Ok(settings.apns_push_notifications_enabled)
+        // Общий флаг старого сервера относится только к прежнему iOS-клиенту.
+        Ok(settings.apns_push_notifications_enabled
+            && settings.apns_app_ids.iter().any(|id| id == application_id))
     }
 
     /// Отправляет адрес и открытый ключ. Подтверждает UUID и точного владельца ответа.
@@ -84,6 +91,7 @@ impl PushHttp {
         owner: &OwnerContext,
         access: &str,
         registration: &Registration,
+        application_id: &str,
         delivery: ApnsDelivery,
     ) -> Result<(), PushRegistrationError> {
         let ApnsDelivery::Allowed { environment, token } = delivery else {
@@ -97,6 +105,7 @@ impl PushHttp {
         let response = self
             .request(Method::PUT, owner, access, registration.id)?
             .json(&WireDevice {
+                app_id: application_id,
                 transport: match environment {
                     ApnsEnvironment::Sandbox => "apns_sandbox",
                     ApnsEnvironment::Production => "apns",
@@ -118,6 +127,7 @@ impl PushHttp {
         }
         let confirmed: ConfirmedDevice = response.json().await.map_err(network_error)?;
         if confirmed.uuid != registration.id
+            || confirmed.app_id.as_deref() != Some(application_id)
             || confirmed.project_id != project_id
             || confirmed.user_uuid != user_uuid
         {

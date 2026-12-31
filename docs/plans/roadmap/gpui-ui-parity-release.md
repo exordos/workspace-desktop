@@ -88,7 +88,7 @@ app="$(sh scripts/bundle-workspace-desktop-macos.sh "$out/workspace-desktop" 2>"
 codesign --verify --strict "$app" >"$out/codesign.log" 2>&1
 file "$app/Contents/MacOS/workspace-desktop" >"$out/binary.log"
 shasum -a 256 "$app/Contents/MacOS/workspace-desktop" "$app/Contents/Info.plist" >"$out/package.sha256"
-test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.exordos.workspace-desktop
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.exordos.workspace.desktop
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")" = workspace-desktop
 ```
 

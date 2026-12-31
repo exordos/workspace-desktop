@@ -88,9 +88,11 @@
 		6E7F664F8BD14D4B9C9D2F7B /* WorkspaceAudioCallModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E3CAEA04ABF4B5287100725 /* WorkspaceAudioCallModel.swift */; };
 		72FC147014A648EAA2EEBAD6 /* WorkspaceAudioCallScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC770B09CB9B4253A57A20A7 /* WorkspaceAudioCallScreen.swift */; };
 		535EE621C7B04B46A8E1AACD /* WorkspaceCameraPermission.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B5697357CDF4D6ABF6C04F1 /* WorkspaceCameraPermission.swift */; };
+		CC1000000000000000000001 /* WorkspacePushRegistration.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000002 /* WorkspacePushRegistration.swift */; };
 		3D2B6E1A19A441F7A2E1D9EE /* WorkspaceNotificationRoute.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1BAE69D2EA5F4F6395FFEC3F /* WorkspaceNotificationRoute.swift */; };
 		0B3C4E4A8B2747F2BE79E144 /* WorkspaceAudioCallTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA7B574C7653448998B45B8E /* WorkspaceAudioCallTests.swift */; };
 		1565AAB5460A453BAE7E01F2 /* WorkspaceCallVideoToggleTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */; };
+		CC1000000000000000000003 /* WorkspacePushRegistrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC1000000000000000000004 /* WorkspacePushRegistrationTests.swift */; };
 		86E2CC1ECBC44B72922C55A1 /* WorkspaceNotificationRouteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */; };
 		9733F6035D184D21A537DAB5 /* WorkspaceMailSource.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */; };
 		ACF130F7C4E145BAA1873602 /* WorkspaceMailRemoteImages.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */; };
@@ -125,6 +127,7 @@
 		BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProfileScreen.swift; sourceTree = "<group>"; };
 		F00000000000000000000004 /* WorkspaceLiveCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceLiveCall.swift; sourceTree = SOURCE_ROOT; };
 		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
+		CC1000000000000000000005 /* Workspace.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Workspace.entitlements; sourceTree = "<group>"; };
 		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000006 /* OFL.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = OFL.txt; sourceTree = "<group>"; };
@@ -199,9 +202,11 @@
 		3E3CAEA04ABF4B5287100725 /* WorkspaceAudioCallModel.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAudioCallModel.swift; sourceTree = "<group>"; };
 		EC770B09CB9B4253A57A20A7 /* WorkspaceAudioCallScreen.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAudioCallScreen.swift; sourceTree = "<group>"; };
 		7B5697357CDF4D6ABF6C04F1 /* WorkspaceCameraPermission.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceCameraPermission.swift; sourceTree = "<group>"; };
+		CC1000000000000000000002 /* WorkspacePushRegistration.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspacePushRegistration.swift; sourceTree = "<group>"; };
 		1BAE69D2EA5F4F6395FFEC3F /* WorkspaceNotificationRoute.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceNotificationRoute.swift; sourceTree = "<group>"; };
 		CA7B574C7653448998B45B8E /* WorkspaceAudioCallTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceAudioCallTests.swift; sourceTree = "<group>"; };
 		626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceCallVideoToggleTests.swift; sourceTree = "<group>"; };
+		CC1000000000000000000004 /* WorkspacePushRegistrationTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspacePushRegistrationTests.swift; sourceTree = "<group>"; };
 		CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceNotificationRouteTests.swift; sourceTree = "<group>"; };
 		DF74AE6054F84C11B53A8123 /* WorkspaceMailSource.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailSource.swift; sourceTree = "<group>"; };
 		ACF130F7C4E145BAA1873601 /* WorkspaceMailRemoteImages.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WorkspaceMailRemoteImages.swift; sourceTree = "<group>"; };
@@ -291,6 +296,7 @@
 				062125534DC11136BEEDCFE4 /* DesignSystem */,
 				E1F000000000000000000007 /* Fonts */,
 				E1F000000000000000000009 /* Localizable.xcstrings */,
+				CC1000000000000000000005 /* Workspace.entitlements */,
 			);
 			name = Workspace;
 			path = Workspace;
@@ -325,6 +331,7 @@
 				96315B2D6078477599E0A92B /* WorkspaceMailComposerTests.swift */,
 				CA7B574C7653448998B45B8E /* WorkspaceAudioCallTests.swift */,
 				626D7EE4B29C41E6A2F77958 /* WorkspaceCallVideoToggleTests.swift */,
+				CC1000000000000000000004 /* WorkspacePushRegistrationTests.swift */,
 				CBCCE77A462C4A2B8DE9CFDE /* WorkspaceNotificationRouteTests.swift */,
 			);
 			name = WorkspaceTests;
@@ -420,6 +427,7 @@
 			isa = PBXGroup;
 			children = (
 				7B5697357CDF4D6ABF6C04F1 /* WorkspaceCameraPermission.swift */,
+				CC1000000000000000000002 /* WorkspacePushRegistration.swift */,
 			);
 			path = Platform;
 			sourceTree = "<group>";
@@ -596,6 +604,7 @@
 				08651982273E4EF68F09D113 /* WorkspaceMailComposerTests.swift in Sources */,
 				0B3C4E4A8B2747F2BE79E144 /* WorkspaceAudioCallTests.swift in Sources */,
 				1565AAB5460A453BAE7E01F2 /* WorkspaceCallVideoToggleTests.swift in Sources */,
+				CC1000000000000000000003 /* WorkspacePushRegistrationTests.swift in Sources */,
 				86E2CC1ECBC44B72922C55A1 /* WorkspaceNotificationRouteTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -652,6 +661,7 @@
 				32FFF49AE0264BE092516B55 /* WorkspaceHistoryFixture.swift in Sources */,
 				3D2B6E1A19A441F7A2E1D9EE /* WorkspaceNotificationRoute.swift in Sources */,
 				535EE621C7B04B46A8E1AACD /* WorkspaceCameraPermission.swift in Sources */,
+				CC1000000000000000000001 /* WorkspacePushRegistration.swift in Sources */,
 				8C431E04A2B55B169DF95CDF /* WorkspaceCalendarSource.swift in Sources */,
 				15C815A6E4E45C2BAF87458C /* WorkspaceCalendarModel.swift in Sources */,
 				1E24CAB4462B5708BB1EE8BD /* WorkspaceCalendarScreen.swift in Sources */,
@@ -817,7 +827,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.ios.dev.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.desktop.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -848,7 +858,9 @@
 					SystemConfiguration,
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.ios.dev;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = Workspace/Workspace.entitlements;
+				WORKSPACE_APNS_ENVIRONMENT = production;
+				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.desktop;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -863,7 +875,7 @@
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				GENERATE_INFOPLIST_FILE = YES;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.ios.dev.tests;
+				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.desktop.tests;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
@@ -895,7 +907,9 @@
 					SystemConfiguration,
 					"-lz",
 				);
-				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.ios.dev;
+				"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]" = Workspace/Workspace.entitlements;
+				WORKSPACE_APNS_ENVIRONMENT = development;
+				PRODUCT_BUNDLE_IDENTIFIER = com.exordos.workspace.desktop;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = 1;
