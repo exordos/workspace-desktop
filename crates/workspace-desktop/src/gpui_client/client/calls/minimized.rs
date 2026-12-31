@@ -252,7 +252,6 @@ impl Client {
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_1()
                                                 .min_w_0()
                                                 .items_center()
                                                 .gap(px(4.))
