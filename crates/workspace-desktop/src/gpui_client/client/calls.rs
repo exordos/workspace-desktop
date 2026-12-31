@@ -135,8 +135,8 @@ pub(super) struct CallView {
     picker_focus: FocusHandle,             // Фокус области выбора источника.
     picker_cancel_focus: FocusHandle,      // Возвращает фокус к отмене при переходе назад.
     share_focus: FocusHandle,              // Возвращает фокус кнопке демонстрации.
-    title: Option<String>,                  // Название канала на момент входа в комнату.
-    pub(super) separate: bool,            // Режим окна фиксируется при входе.
+    title: Option<String>,                 // Название канала на момент входа в комнату.
+    pub(super) separate: bool,             // Режим окна фиксируется при входе.
     shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
     shown_remote: BTreeMap<String, livekit_media::RemoteVideo>, // Кадры отдельных удалённых публикаций.
     participants: watch::Receiver<BTreeMap<String, livekit_media::RemoteParticipantView>>, // Участники, включая выключивших камеру.
@@ -1662,13 +1662,17 @@ mod tests {
         call_ui.update(|window, _| window.remove_window());
         main.run_until_parked();
         assert!(main.read(|app| client.read(app).call.as_ref().unwrap().minimized));
-        let card = main.debug_bounds("workspace-minimized-call").expect("Карточка звонка видна");
+        let card = main
+            .debug_bounds("workspace-minimized-call")
+            .expect("Карточка звонка видна");
         assert_eq!(card.size.height, px(93.));
         assert!(main.debug_bounds("call-restore").is_some());
         share_tx.send_replace(ShareState::Active);
         main.update(|_, app| client.update(app, |_, cx| cx.notify()));
         main.run_until_parked();
-        let stop_share = main.debug_bounds("call-stop-share").expect("Остановка доступна в карточке");
+        let stop_share = main
+            .debug_bounds("call-stop-share")
+            .expect("Остановка доступна в карточке");
         main.simulate_click(stop_share.center(), gpui::Modifiers::none());
         main.run_until_parked();
         assert!(*share_cancelled.borrow());

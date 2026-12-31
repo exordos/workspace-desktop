@@ -2204,8 +2204,12 @@ impl Client {
                                     .flex_col()
                                     .child(div().flex_1().min_h_0().child(sidebar))
                                     .children(
-                                        self.minimized_call_card(palette, sidebar_width - px(rail), cx)
-                                            .map(|card| div().flex_none().pl(px(rail)).child(card)),
+                                        self.minimized_call_card(
+                                            palette,
+                                            sidebar_width - px(rail),
+                                            cx,
+                                        )
+                                        .map(|card| div().flex_none().pl(px(rail)).child(card)),
                                     )
                             }
                             #[cfg(not(feature = "livekit-calls"))]
@@ -2315,7 +2319,9 @@ impl Client {
                 }
             }
             #[cfg(not(feature = "livekit-calls"))]
-            { None::<Div> }
+            {
+                None::<Div>
+            }
         })
         .child(ToastHost::frame(
             self.toasts.clone(),
