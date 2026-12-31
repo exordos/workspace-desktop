@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::{Duration, Instant};
 
@@ -73,18 +73,22 @@ pub(super) struct CallView {
     pub(super) separate: bool,             // Режим окна фиксируется при входе.
     shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
     shown_remote: BTreeMap<String, livekit_media::RemoteVideo>, // Кадры отдельных удалённых публикаций.
-    share: watch::Receiver<ShareState>, // Состояние выбора и публикации экрана.
-    selected_share: Option<String>,     // Выбранная демонстрация сохраняется при новых публикациях.
-    started: Option<Instant>,           // Время начала попытки для счётчика.
-    _clock: gpui::Task<()>,             // Обновляет счётчик раз в секунду.
+    participants: watch::Receiver<BTreeMap<String, livekit_media::RemoteParticipantView>>, // Участники, включая выключивших камеру.
+    reconnecting: watch::Receiver<bool>, // Состояние восстановления соединения.
+    share: watch::Receiver<ShareState>,  // Состояние выбора и публикации экрана.
+    share_stop: Arc<Mutex<Arc<AtomicBool>>>, // Немедленно прекращает передачу кадров.
+    share_cancel: watch::Sender<bool>,   // Будит обработчик для удаления публикации.
+    selected_share: Option<String>, // Выбранная демонстрация сохраняется при новых публикациях.
+    started: Option<Instant>,       // Время начала попытки для счётчика.
+    _clock: gpui::Task<()>,         // Обновляет счётчик раз в секунду.
     window: Option<WindowHandle<CallWindow>>, // Окно звонка, если оно открыто.
-    attempt: u64,                       // Номер конкретной попытки входа.
-    finished: bool,                     // Соединение завершилось без команды пользователя.
-    stopping: bool,                     // Ожидаем освобождения устройств и выхода.
-    owner: OwnerContext,                // Владелец входа.
-    generation: SessionGeneration,      // Поколение входа.
-    meet: Uuid,                         // Комната текущего звонка.
-    stop: watch::Sender<bool>,          // Закрывает соединение, в том числе во время входа.
+    attempt: u64,                   // Номер конкретной попытки входа.
+    finished: bool,                 // Соединение завершилось без команды пользователя.
+    stopping: bool,                 // Ожидаем освобождения устройств и выхода.
+    owner: OwnerContext,            // Владелец входа.
+    generation: SessionGeneration,  // Поколение входа.
+    meet: Uuid,                     // Комната текущего звонка.
+    stop: watch::Sender<bool>,      // Закрывает соединение, в том числе во время входа.
     speakers: watch::Receiver<(bool, bool)>, // Говорят ли локальный и удалённый участники.
     local_frames: watch::Receiver<Option<Arc<RenderImage>>>, // Последний кадр своей камеры.
     frames: watch::Receiver<BTreeMap<String, livekit_media::RemoteVideo>>, // Кадры удалённых публикаций.
@@ -267,8 +271,15 @@ impl Client {
         let (ended_tx, mut ended) = tokio::sync::oneshot::channel();
         let (stop, stop_rx) = watch::channel(false);
         let (frames_tx, mut frames) = watch::channel(BTreeMap::new());
+        let (participants_tx, mut participants_rx) = watch::channel(BTreeMap::new());
+        let view_participants = participants_rx.clone();
+        let (reconnect_tx, mut reconnect_rx) = watch::channel(false);
+        let view_reconnect = reconnect_rx.clone();
         let (share_tx, mut share_rx) = watch::channel(ShareState::Idle);
         let view_share = share_rx.clone();
+        let share_stop = Arc::new(Mutex::new(Arc::new(AtomicBool::new(false))));
+        let capture_stop = share_stop.clone();
+        let (share_cancel, mut share_cancel_rx) = watch::channel(false);
         let (speakers_tx, mut speakers_rx) = watch::channel((false, false));
         let speakers = speakers_rx.clone();
         let (preview_tx, mut preview_rx) = watch::channel(None);
@@ -338,6 +349,7 @@ impl Client {
                             let mut camera: Option<livekit_media::Camera> = None;
                             devices_tx.send_replace((microphone.is_some(), false));
                             let mut stop_rx = stop_rx;
+                            participants_tx.send_replace(livekit_media::participants(&room));
                             let mut video_tasks: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
                             let mut share: Option<livekit_media::screen::ScreenShare> = None;
                             let mut starting: Option<std::pin::Pin<Box<dyn std::future::Future<Output = Result<livekit_media::screen::ScreenShare, Box<dyn std::error::Error + Send + Sync>>> + Send + '_>>> = None;
@@ -374,17 +386,20 @@ impl Client {
                                             }
                                         }
                                         Some(DeviceAction::Share) => {
-                                            if starting.take().is_some() {
-                                                share_tx.send_replace(ShareState::Idle);
-                                            } else if let Some(active) = share.take() {
+                                            if *reconnect_tx.borrow() { continue; }
+                                            if starting.is_some() { continue; }
+                                            if let Some(active) = share.take() {
                                                 active.close(&room).await;
                                                 share_tx.send_replace(ShareState::Idle);
                                             } else {
                                                 #[cfg(target_os = "macos")]
                                                 {
+                                                    let token = Arc::new(AtomicBool::new(false));
+                                                    *capture_stop.lock().unwrap() = token.clone();
+                                                    share_cancel_rx.borrow_and_update();
                                                     share_failed_tx.send_replace(false);
                                                     share_tx.send_replace(ShareState::Pending);
-                                                    starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, None, share_failed_tx.clone())));
+                                                    starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, None, share_failed_tx.clone(), token)));
                                                 }
                                                 #[cfg(not(target_os = "macos"))]
                                                 {
@@ -394,14 +409,18 @@ impl Client {
                                             }
                                         }
                                         Some(DeviceAction::SelectScreen(index)) => {
+                                            if *reconnect_tx.borrow() { continue; }
                                             let selection = match &*share_tx.borrow() {
                                                 ShareState::Picking(sources) => sources.get(index).cloned(),
                                                 _ => None,
                                             };
                                             if let Some(selection) = selection {
+                                                let token = Arc::new(AtomicBool::new(false));
+                                                *capture_stop.lock().unwrap() = token.clone();
+                                                share_cancel_rx.borrow_and_update();
                                                 share_failed_tx.send_replace(false);
                                                 share_tx.send_replace(ShareState::Pending);
-                                                starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, Some(selection), share_failed_tx.clone())));
+                                                starting = Some(Box::pin(livekit_media::screen::ScreenShare::publish(&room, Some(selection), share_failed_tx.clone(), token)));
                                             }
                                         }
                                         Some(DeviceAction::CancelShare) => { share_tx.send_replace(ShareState::Idle); }
@@ -416,16 +435,27 @@ impl Client {
                                         starting.take();
                                         match result {
                                             Ok(active) => { share = Some(active); share_tx.send_replace(ShareState::Active); }
-                                            Err(_) => { share_tx.send_replace(ShareState::Failed); }
+                                            Err(_) => { share_tx.send_replace(if capture_stop.lock().unwrap().load(Ordering::SeqCst) { ShareState::Idle } else { ShareState::Failed }); }
+                                        }
+                                    }
+                                    _ = share_cancel_rx.changed() => {
+                                        if *share_cancel_rx.borrow() {
+                                            if starting.is_none() {
+                                                let stopped = match share.take() { Some(active) => active.close(&room).await, None => true };
+                                                share_tx.send_replace(if stopped { ShareState::Idle } else { ShareState::Failed });
+                                            }
                                         }
                                     }
                                     _ = share_failed.changed() => {
-                                        if *share_failed.borrow() {
+                                        if *share_failed.borrow() && starting.is_none() {
                                             if let Some(active) = share.take() { active.close(&room).await; }
                                             share_tx.send_replace(ShareState::Failed);
                                         }
                                     }
-                                    event = events.recv() => match event {
+                                    event = events.recv() => {
+                                      match event {
+                                        Some(livekit::RoomEvent::Reconnecting) => { reconnect_tx.send_replace(true); }
+                                        Some(livekit::RoomEvent::Reconnected) => { reconnect_tx.send_replace(false); }
                                         Some(livekit::RoomEvent::ActiveSpeakersChanged { speakers }) => {
                                             let local = room.local_participant().identity();
                                             speakers_tx.send_replace((
@@ -438,7 +468,7 @@ impl Client {
                                             let screen = track.source() == livekit::prelude::TrackSource::ScreenShare;
                                             let name = participant.name();
                                             frames_tx.send_modify(|videos| {
-                                                videos.insert(sid.clone(), livekit_media::RemoteVideo { screen, name, frame: None });
+                                                videos.insert(sid.clone(), livekit_media::RemoteVideo { identity: participant.identity().0, muted: track.is_muted(), screen, name, frame: None });
                                             });
                                             if let Some(task) = video_tasks.remove(&sid) { task.abort(); }
                                             video_tasks.insert(sid.clone(), tokio::spawn(livekit_media::receive_remote_video(track, sid, frames_tx.clone())));
@@ -451,7 +481,17 @@ impl Client {
                                     Some(livekit::RoomEvent::Disconnected { .. }) | None => {
                                         log::info!("event=workspace_call_disconnected stage=rtc"); break;
                                     },
+                                        Some(livekit::RoomEvent::TrackMuted { publication, .. }) => {
+                                            let sid = publication.sid().to_string();
+                                            frames_tx.send_modify(|videos| { if let Some(video) = videos.get_mut(&sid) { video.muted = true; video.frame = None; } });
+                                        }
+                                        Some(livekit::RoomEvent::TrackUnmuted { publication, .. }) => {
+                                            let sid = publication.sid().to_string();
+                                            frames_tx.send_modify(|videos| { if let Some(video) = videos.get_mut(&sid) { video.muted = false; } });
+                                        }
                                         _ => {}
+                                      }
+                                      participants_tx.send_replace(livekit_media::participants(&room));
                                     }
                                 }
                             }
@@ -481,6 +521,8 @@ impl Client {
                         changed = frames.changed() => if changed.is_err() { break; },
                         changed = devices.changed() => if changed.is_err() { break; },
                         changed = share_rx.changed() => if changed.is_err() { break; },
+                        changed = participants_rx.changed() => if changed.is_err() { break; },
+                        changed = reconnect_rx.changed() => if changed.is_err() { break; },
                     }
                     if weak.update(cx, |client, cx| {
                         if let Some(call) = client.call.as_mut().filter(|call| call.attempt == attempt) {
@@ -502,8 +544,8 @@ impl Client {
                                     cx.defer(move |app| app.drop_image(image, None));
                                 }
                             }
-                            if !call.selected_share.as_ref().is_some_and(|sid| remote.get(sid).is_some_and(|video| video.screen)) {
-                                call.selected_share = remote.iter().find(|(_, video)| video.screen).map(|(sid, _)| sid.clone());
+                            if !call.selected_share.as_ref().is_some_and(|sid| remote.get(sid).is_some_and(|video| video.screen && !video.muted)) {
+                                call.selected_share = remote.iter().find(|(_, video)| video.screen && !video.muted).map(|(sid, _)| sid.clone());
                             }
                             call.shown_remote = remote;
                             if call.started.is_none() && call.devices.borrow().0 {
@@ -566,7 +608,11 @@ impl Client {
             separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
             shown_local: None,
             shown_remote: BTreeMap::new(),
+            participants: view_participants,
+            reconnecting: view_reconnect,
             share: view_share,
+            share_stop,
+            share_cancel,
             selected_share: None,
             started: None,
             _clock: clock,
@@ -592,6 +638,15 @@ impl Client {
 }
 
 impl CallView {
+    /// Сразу останавливает кадры, затем просит обработчик удалить публикацию.
+    fn stop_sharing(&self) {
+        self.share_stop
+            .lock()
+            .unwrap()
+            .store(true, Ordering::SeqCst);
+        self.share_cancel.send_replace(true);
+    }
+
     /// Показывает возврат в звонок и остановку демонстрации при свёрнутом окне.
     pub(super) fn minimized_bar(&self, cx: &Context<Client>) -> Div {
         let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
@@ -633,7 +688,7 @@ impl CallView {
                                 if let Some(call) =
                                     client.call.as_ref().filter(|call| call.attempt == attempt)
                                 {
-                                    let _ = call.controls.try_send(DeviceAction::Share);
+                                    call.stop_sharing();
                                 }
                             });
                         },
@@ -663,6 +718,7 @@ impl CallView {
             self.stopping = true;
             self.minimized = true;
             self.pending = None;
+            self.stop_sharing();
             self.stop.send_replace(true);
         }
         false
@@ -797,7 +853,11 @@ impl CallView {
                 );
         }
         let (microphone, camera) = *self.devices.borrow();
-        let tile = |label: &str, active: bool, frame: Option<Arc<RenderImage>>, muted: bool| {
+        let tile = |label: &str,
+                    active: bool,
+                    frame: Option<Arc<RenderImage>>,
+                    muted: bool,
+                    screen: bool| {
             div()
                 .relative()
                 .flex_1()
@@ -827,16 +887,20 @@ impl CallView {
                     )
                 })
                 .children(frame.map(|frame| {
-                    img(frame)
-                        .absolute()
-                        .size_full()
-                        .object_fit(gpui::ObjectFit::Contain)
+                    img(frame).absolute().size_full().object_fit(if screen {
+                        gpui::ObjectFit::Contain
+                    } else {
+                        gpui::ObjectFit::Cover
+                    })
                 }))
                 .child(
                     div()
                         .absolute()
                         .bottom_2()
                         .left_2()
+                        .right_2()
+                        .flex()
+                        .justify_center()
                         .bg(rgb(0x373737))
                         .rounded_md()
                         .px_2()
@@ -869,6 +933,13 @@ impl CallView {
                     .items_center()
                     .text_size(px(20.))
                     .child(locale.tr("call.messageTitle"))
+                    .when(*self.reconnecting.borrow(), |header| {
+                        header.child(
+                            div()
+                                .text_size(px(14.))
+                                .child(locale.tr("call.reconnecting")),
+                        )
+                    })
                     .child(
                         elapsed
                             .map(|secs| {
@@ -888,42 +959,56 @@ impl CallView {
                     .selected_share
                     .as_ref()
                     .and_then(|sid| self.shown_remote.get(sid));
-                let cameras: Vec<_> = self
-                    .shown_remote
-                    .values()
-                    .filter(|video| !video.screen)
-                    .collect();
-                let camera_row = |compact: bool| {
-                    div()
-                        .w_full()
-                        .when(compact, |row| row.h(px(120.)))
-                        .when(!compact, |row| row.flex_1())
-                        .min_h_0()
-                        .flex()
-                        .gap_5()
-                        .child(tile(
-                            &locale.tr("call.local"),
-                            self.speakers.borrow().0,
-                            self.shown_local.clone(),
-                            !microphone,
-                        ))
-                        .when(cameras.is_empty(), |row| {
-                            row.child(tile(
-                                &locale.tr("call.remote"),
-                                self.speakers.borrow().1,
-                                None,
-                                false,
-                            ))
-                        })
-                        .children(cameras.iter().map(|video| {
-                            tile(
-                                &video.name,
-                                self.speakers.borrow().1,
-                                video.frame.clone(),
-                                false,
-                            )
-                        }))
-                };
+                let participants = self.participants.borrow().clone();
+                let mut tiles = vec![tile(
+                    &locale.tr("call.local"),
+                    self.speakers.borrow().0,
+                    self.shown_local.clone(),
+                    !microphone,
+                    false,
+                )];
+                for (identity, participant) in &participants {
+                    let frame = self
+                        .shown_remote
+                        .values()
+                        .find(|video| !video.screen && !video.muted && video.identity == *identity)
+                        .and_then(|video| video.frame.clone());
+                    let name = if participant.name.is_empty() {
+                        locale.tr("call.remote")
+                    } else {
+                        &participant.name
+                    };
+                    tiles.push(tile(
+                        name,
+                        participant.speaking,
+                        frame,
+                        participant.muted,
+                        false,
+                    ));
+                }
+                let count = tiles.len();
+                let columns = if count > 4 { 3 } else { count.min(2) };
+                let grid =
+                    if selected.is_some() {
+                        div()
+                            .w_full()
+                            .h(px(120.))
+                            .overflow_x_scroll()
+                            .flex()
+                            .gap_3()
+                            .children(tiles.into_iter().map(|tile| {
+                                div().w(px(200.)).h_full().flex_none().flex().child(tile)
+                            }))
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .grid()
+                            .grid_cols(columns as u16)
+                            .grid_rows(count.div_ceil(columns) as u16)
+                            .gap_3()
+                            .children(tiles)
+                    };
                 div()
                     .flex_1()
                     .min_h_0()
@@ -944,9 +1029,10 @@ impl CallView {
                             false,
                             video.frame.clone(),
                             false,
+                            true,
                         ))
                     })
-                    .child(camera_row(selected.is_some()))
+                    .child(grid)
             })
             .when(
                 self.shown_remote
@@ -1070,6 +1156,9 @@ impl CallView {
                     let weak = cx.entity().downgrade();
                     let mut button = Button::new(id, label);
                     button.icon = Some(icon);
+                    button.disabled = matches!(action, DeviceAction::Share)
+                        && *self.reconnecting.borrow()
+                        && !sharing;
                     if primary {
                         button.appearance = ButtonAppearance::Primary;
                     }
@@ -1078,7 +1167,16 @@ impl CallView {
                             if let Some(call) =
                                 client.call.as_ref().filter(|call| call.attempt == attempt)
                             {
-                                let _ = call.controls.try_send(action);
+                                if matches!(action, DeviceAction::Share)
+                                    && matches!(
+                                        &*call.share.borrow(),
+                                        ShareState::Active | ShareState::Pending
+                                    )
+                                {
+                                    call.stop_sharing();
+                                } else {
+                                    let _ = call.controls.try_send(action);
+                                }
                             }
                         });
                     })
@@ -1092,6 +1190,7 @@ impl CallView {
                                 client.call.as_mut().filter(|call| call.attempt == attempt)
                             {
                                 call.stopping = true;
+                                call.stop_sharing();
                                 call.stop.send_replace(true);
                                 cx.notify();
                             }
@@ -1251,7 +1350,11 @@ mod tests {
                     separate: true,
                     shown_local: None,
                     shown_remote: BTreeMap::new(),
+                    participants: watch::channel(BTreeMap::new()).1,
+                    reconnecting: watch::channel(false).1,
                     share: view_share,
+                    share_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
+                    share_cancel: watch::channel(false).0,
                     selected_share: None,
                     started: Some(Instant::now()),
                     _clock: cx.spawn(async move |_, _| std::future::pending().await),

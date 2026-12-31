@@ -1,4 +1,5 @@
 {
+  "call.reconnecting": "Восстанавливаем соединение…",
   "call.share": "Показать экран",
   "call.stopShare": "Остановить демонстрацию",
   "call.chooseScreen": "Выберите экран или окно",

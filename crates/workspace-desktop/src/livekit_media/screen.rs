@@ -76,6 +76,7 @@ impl ScreenShare {
         room: &Room,
         selection: Option<ScreenSource>,
         failed: watch::Sender<bool>,
+        stop: Arc<AtomicBool>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         use livekit::prelude::{LocalTrack, LocalVideoTrack, TrackPublishOptions, TrackSource};
         let source = NativeVideoSource::new(
@@ -86,7 +87,6 @@ impl ScreenShare {
             true,
         );
         let video = source.clone();
-        let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let (ready, first_frame) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
@@ -166,7 +166,7 @@ impl ScreenShare {
             thread: Some(thread),
         };
         tokio::time::timeout(Duration::from_secs(120), first_frame).await??;
-        if *failed.borrow() {
+        if *failed.borrow() || capture.stop.load(Ordering::SeqCst) {
             return Err("Захват экрана остановлен".into());
         }
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
@@ -178,6 +178,13 @@ impl ScreenShare {
             .local_participant()
             .publish_track(LocalTrack::Video(track), options)
             .await?;
+        if capture.stop.load(Ordering::SeqCst) {
+            let _ = room
+                .local_participant()
+                .unpublish_track(&publication.sid())
+                .await;
+            return Err("Захват экрана остановлен".into());
+        }
         Ok(Self {
             capture,
             sid: publication.sid(),
@@ -185,59 +192,57 @@ impl ScreenShare {
     }
 
     /// Останавливает захват и удаляет публикацию из комнаты.
-    pub async fn close(mut self, room: &Room) {
+    pub async fn close(mut self, room: &Room) -> bool {
         self.capture.stop.store(true, Ordering::Relaxed);
-        let _ = room.local_participant().unpublish_track(&self.sid).await;
+        let unpublished = room
+            .local_participant()
+            .unpublish_track(&self.sid)
+            .await
+            .is_ok();
         if let Some(thread) = self.capture.thread.take() {
             let _ = tokio::task::spawn_blocking(move || thread.join()).await;
         }
+        unpublished
     }
 }
 
-/// Масштабирует BGRA-кадр экрана в пределах 1280×720 и переводит его в I420.
+/// Переводит BGRA в I420 средствами WebRTC и ограничивает размер кадра.
 fn screen_to_i420(data: &[u8], width: i32, height: i32, stride: u32) -> Option<I420Buffer> {
     let (width, height) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);
     if width == 0
         || height == 0
+        || width > 8192
+        || height > 8192
+        || stride > i32::MAX as u32
         || stride < width.checked_mul(4)?
         || data.len() < (stride as usize).checked_mul(height as usize)?
     {
         return None;
     }
-    let scale = (1280.0 / width as f64).min(720.0 / height as f64).min(1.0);
-    let (out_w, out_h) = (
-        ((width as f64 * scale) as u32).max(1),
-        ((height as f64 * scale) as u32).max(1),
-    );
-    let mut buffer = I420Buffer::new(out_w, out_h);
+    let mut buffer = I420Buffer::new(width, height);
     let (sy, su, sv) = buffer.strides();
     let (y, u, v) = buffer.data_mut();
-    let pixel = |x: u32, row: u32| {
-        let offset = ((row as u64 * height as u64 / out_h as u64) * stride as u64
-            + (x as u64 * width as u64 / out_w as u64) * 4) as usize;
-        [
-            data[offset + 2] as f32,
-            data[offset + 1] as f32,
-            data[offset] as f32,
-        ]
-    };
-    for row in 0..out_h {
-        for col in 0..out_w {
-            let [r, g, b] = pixel(col, row);
-            y[(row * sy + col) as usize] =
-                (16.0 + 0.257 * r + 0.504 * g + 0.098 * b).clamp(0.0, 255.0) as u8;
-        }
+    // В libyuv имя ARGB означает порядок байтов BGRA на little-endian машине.
+    livekit::webrtc::native::yuv_helper::argb_to_i420(
+        data,
+        stride,
+        y,
+        sy,
+        u,
+        su,
+        v,
+        sv,
+        width as i32,
+        height as i32,
+    );
+    let scale = (1280.0 / width as f64).min(720.0 / height as f64).min(1.0);
+    if scale < 1.0 {
+        let w = ((width as f64 * scale) as i32).max(1);
+        let h = ((height as f64 * scale) as i32).max(1);
+        Some(buffer.scale(w, h))
+    } else {
+        Some(buffer)
     }
-    for row in (0..out_h).step_by(2) {
-        for col in (0..out_w).step_by(2) {
-            let [r, g, b] = pixel(col, row);
-            u[(row / 2 * su + col / 2) as usize] =
-                (128.0 - 0.148 * r - 0.291 * g + 0.439 * b).clamp(0.0, 255.0) as u8;
-            v[(row / 2 * sv + col / 2) as usize] =
-                (128.0 + 0.439 * r - 0.368 * g - 0.071 * b).clamp(0.0, 255.0) as u8;
-        }
-    }
-    Some(buffer)
 }
 
 #[cfg(test)]
@@ -251,6 +256,8 @@ mod tests {
         assert!(screen_to_i420(&[0; 4], -1, 1, 4).is_none());
         let frame = screen_to_i420(&[0, 0, 255, 255], 1, 1, 4).unwrap();
         let (y, u, v) = frame.data();
-        assert_eq!((y[0], u[0], v[0]), (81, 90, 239));
+        assert!((80..=83).contains(&y[0]));
+        assert!((89..=92).contains(&u[0]));
+        assert!((239..=241).contains(&v[0]));
     }
 }

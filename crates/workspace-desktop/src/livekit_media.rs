@@ -41,9 +41,43 @@ pub async fn receive_video(
 /// Кадр удалённой камеры или экрана с данными публикации.
 #[derive(Clone)]
 pub struct RemoteVideo {
-    pub screen: bool, // Демонстрация экрана получает приоритет в раскладке.
-    pub name: String, // Имя владельца публикации.
+    pub identity: String, // Владелец трека для связи со списком участников.
+    pub muted: bool,      // При выключении трека старый кадр скрывается.
+    pub screen: bool,     // Демонстрация экрана получает приоритет в раскладке.
+    pub name: String,     // Имя владельца публикации.
     pub frame: Option<Arc<RenderImage>>, // Последний кадр этого трека.
+}
+
+/// Состояние участника независимо от наличия видеотрека.
+#[derive(Clone, PartialEq)]
+pub struct RemoteParticipantView {
+    pub name: String,   // Отображаемое имя участника.
+    pub speaking: bool, // Участник сейчас говорит.
+    pub muted: bool,    // Микрофон выключен или ещё не опубликован.
+}
+
+/// Читает участников комнаты и состояние их микрофонов.
+pub fn participants(room: &Room) -> std::collections::BTreeMap<String, RemoteParticipantView> {
+    room.remote_participants()
+        .into_iter()
+        .map(|(identity, participant)| {
+            let microphone = participant
+                .track_publications()
+                .values()
+                .any(|publication| {
+                    publication.source() == livekit::prelude::TrackSource::Microphone
+                        && !publication.is_muted()
+                });
+            (
+                identity.0,
+                RemoteParticipantView {
+                    name: participant.name(),
+                    speaking: participant.is_speaking(),
+                    muted: !microphone,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Обновляет только свой трек, сохраняя кадры остальных участников.
@@ -61,6 +95,9 @@ pub async fn receive_remote_video(
             let Some(video) = videos.get_mut(&sid) else {
                 return false;
             };
+            if video.muted {
+                return false;
+            }
             video.frame = Some(Arc::new(image));
             true
         });
