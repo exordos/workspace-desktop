@@ -84,11 +84,6 @@ fn call_icon_button(
         CallButtonTone::Active => 0x26c038,
         _ => 0xffffff,
     };
-    let hover = match tone {
-        CallButtonTone::End => 0xd83e3e,
-        CallButtonTone::Active => 0x263e2b,
-        _ => 0x454545,
-    };
     button
         .render(palette, focus, action)
         .w(px(72.))
@@ -98,9 +93,6 @@ fn call_icon_button(
         .px_0()
         .rounded(px(8.))
         .bg(rgb(background))
-        .when(tone != CallButtonTone::Disabled, |button| {
-            button.hover(|style| style.bg(rgb(hover)))
-        })
         .child(icon.element(px(40.), rgb(foreground).into()))
         .tooltip(move |_, app| crate::gpui_client::ui::popup::tooltip(palette, hint.into(), app))
         .debug_selector(move || id.into())
@@ -139,6 +131,7 @@ enum ShareState {
 /// Представление комнаты и сигналы управления фоновым соединением.
 pub(super) struct CallView {
     picker_focus: FocusHandle,             // Фокус области выбора источника.
+    picker_cancel_focus: FocusHandle,      // Возвращает фокус к отмене при переходе назад.
     share_focus: FocusHandle,              // Возвращает фокус кнопке демонстрации.
     pub(super) separate: bool,             // Режим окна фиксируется при входе.
     shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
@@ -676,6 +669,7 @@ impl Client {
         });
         self.call = Some(CallView {
             picker_focus: cx.focus_handle(),
+            picker_cancel_focus: cx.focus_handle(),
             share_focus: cx.focus_handle(),
             separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
             shown_local: None,
@@ -1389,12 +1383,35 @@ impl CallView {
                         .shadow_lg()
                         .occlude()
                         .track_focus(&self.picker_focus)
+                        .on_action({
+                            let region = self.picker_focus.clone();
+                            move |_: &crate::gpui_client::NextControl, window, app| {
+                                app.stop_propagation();
+                                window.focus_next();
+                                if !region.contains_focused(window, app) {
+                                    window.focus(&region);
+                                    window.focus_next();
+                                }
+                            }
+                        })
+                        .on_action({
+                            let region = self.picker_focus.clone();
+                            let cancel = self.picker_cancel_focus.clone();
+                            move |_: &crate::gpui_client::PreviousControl, window, app| {
+                                app.stop_propagation();
+                                window.focus_prev();
+                                if !region.contains_focused(window, app) {
+                                    window.focus(&cancel);
+                                }
+                            }
+                        })
                         .on_key_down({
                             let weak = weak.clone();
                             move |event: &gpui::KeyDownEvent, _, app| {
                                 if event.keystroke.key == "escape"
                                     && !event.keystroke.modifiers.modified()
                                 {
+                                    app.stop_propagation();
                                     let _ = weak.update(app, |client, _| {
                                         if let Some(call) = client
                                             .call
@@ -1468,7 +1485,7 @@ impl CallView {
                         .child(div().flex().justify_end().child(
                             Button::new("call-cancel-share", locale.tr("call.cancel")).render(
                                 dark,
-                                None,
+                                Some(&self.picker_cancel_focus),
                                 move |_, app| {
                                     let _ = weak.update(app, |client, _| {
                                         if let Some(call) = client
@@ -1545,17 +1562,23 @@ mod tests {
         cx.update(|app| Preferences::install(profile.path(), app));
         let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
         let app_context = cx.clone();
-        let (client, main) =
-            cx.add_window_view(|_, cx| Client::new(Options::default(), runtime.clone(), cx));
+        let (client, main) = cx.add_window_view(|_, cx| {
+            Client::new_with_profile(
+                Options::default(),
+                runtime.clone(),
+                profile.path().into(),
+                cx,
+            )
+        });
+        let (share_tx, view_share) = watch::channel(ShareState::Idle);
+        let (controls, mut control_rx) = mpsc::channel(8);
         main.update(|_, app| {
             client.update(app, |client, cx| {
                 let (stop, _) = watch::channel(false);
                 let (_, speakers) = watch::channel((false, false));
                 let (_, local_frames) = watch::channel(None);
                 let (_, frames) = watch::channel(BTreeMap::new());
-                let (_, view_share) = watch::channel(ShareState::Idle);
                 let (_, devices) = watch::channel((true, false));
-                let (controls, _) = mpsc::channel(8);
                 let owner = OwnerContext {
                     account_id: AccountId("test".into()),
                     server: "https://workspace.test".into(),
@@ -1576,6 +1599,7 @@ mod tests {
                     }]));
                 client.call = Some(CallView {
                     picker_focus: cx.focus_handle(),
+                    picker_cancel_focus: cx.focus_handle(),
                     share_focus: cx.focus_handle(),
                     separate: true,
                     shown_local: None,
@@ -1612,6 +1636,61 @@ mod tests {
         let handle = main.read(|app| client.read(app).call.as_ref().unwrap().window.unwrap());
         assert_eq!(app_context.windows().len(), 2);
         let mut call_ui = VisualTestContext::from_window(handle.into(), &app_context);
+        let mic = call_ui
+            .debug_bounds("call-microphone")
+            .expect("Кнопка микрофона видна");
+        call_ui.simulate_click(mic.center(), gpui::Modifiers::none());
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(DeviceAction::Microphone)
+        ));
+
+        // Выбор источника удерживает клавиатуру внутри панели до отмены.
+        share_tx.send_replace(ShareState::Picking(vec![
+            livekit_media::screen::ScreenSource {
+                id: 1,
+                window: false,
+                title: "Экран".into(),
+            },
+            livekit_media::screen::ScreenSource {
+                id: 2,
+                window: true,
+                title: "Окно".into(),
+            },
+        ]));
+        main.update(|_, app| client.update(app, |_, cx| cx.notify()));
+        main.run_until_parked();
+        for key in [
+            "tab",
+            "tab",
+            "tab",
+            "tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+            "shift-tab",
+        ] {
+            call_ui.simulate_keystrokes(key);
+            call_ui.update(|window, app| {
+                assert!(
+                    client
+                        .read(app)
+                        .call
+                        .as_ref()
+                        .unwrap()
+                        .picker_focus
+                        .contains_focused(window, app)
+                );
+            });
+        }
+        call_ui.simulate_keystrokes("escape");
+        assert!(matches!(
+            control_rx.try_recv(),
+            Ok(DeviceAction::CancelShare)
+        ));
+        share_tx.send_replace(ShareState::Idle);
+        main.update(|_, app| client.update(app, |_, cx| cx.notify()));
+        main.run_until_parked();
         assert!(call_ui.simulate_close());
         // Тестовая платформа возвращает решение обработчика, закрытие выполняем явно.
         call_ui.update(|window, _| window.remove_window());
