@@ -815,6 +815,7 @@ impl CallView {
         let attempt = self.attempt;
         let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
         let dark = Palette::for_mode(ThemeMode::Dark);
+        let compact = window.viewport_size().width < px(520.);
         let picking = matches!(&*self.share.borrow(), ShareState::Picking(_));
         if picking && !self.picker_focus.contains_focused(window, cx) {
             window.focus(&self.picker_focus);
@@ -1012,6 +1013,7 @@ impl CallView {
             .gap_5()
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .flex()
                     .flex_col()
@@ -1037,7 +1039,44 @@ impl CallView {
                             .unwrap_or_else(|| {
                                 div().text_size(px(14.)).child(locale.tr("call.connecting"))
                             }),
-                    ),
+                    )
+                    .when(inline, |header| {
+                        let weak = cx.entity().downgrade();
+                        let hint = locale.tr("call.minimize");
+                        let mut button = Button::new("call-minimize", "");
+                        button.disabled = picking;
+                        header.child(
+                            div().absolute().top_0().right_0().child(
+                                button
+                                    .render(dark, None, move |_, app| {
+                                        let _ = weak.update(app, |client, cx| {
+                                            if let Some(call) = client
+                                                .call
+                                                .as_mut()
+                                                .filter(|call| call.attempt == attempt)
+                                            {
+                                                call.minimized = true;
+                                                cx.notify();
+                                            }
+                                        });
+                                    })
+                                    .w(px(32.))
+                                    .min_w(px(32.))
+                                    .h(px(32.))
+                                    .px_0()
+                                    .child(
+                                        Icon::MailComposeMinimize.element(px(24.), gpui::white()),
+                                    )
+                                    .tooltip(move |_, app| {
+                                        crate::gpui_client::ui::popup::tooltip(
+                                            dark,
+                                            hint.into(),
+                                            app,
+                                        )
+                                    }),
+                            ),
+                        )
+                    }),
             )
             .child({
                 let selected = self
@@ -1137,28 +1176,25 @@ impl CallView {
                                 .map(|(sid, video)| {
                                     let sid = sid.clone();
                                     let weak = cx.entity().downgrade();
-                                    Button::new(
+                                    let mut button = Button::new(
                                         gpui::SharedString::from(format!(
                                             "call-share-select-{sid}"
                                         )),
                                         video.name.clone(),
-                                    )
-                                    .render(
-                                        dark,
-                                        None,
-                                        move |_, app| {
-                                            let _ = weak.update(app, |client, cx| {
-                                                if let Some(call) = client
-                                                    .call
-                                                    .as_mut()
-                                                    .filter(|call| call.attempt == attempt)
-                                                {
-                                                    call.selected_share = Some(sid.clone());
-                                                }
-                                                cx.notify();
-                                            });
-                                        },
-                                    )
+                                    );
+                                    button.disabled = picking;
+                                    button.render(dark, None, move |_, app| {
+                                        let _ = weak.update(app, |client, cx| {
+                                            if let Some(call) = client
+                                                .call
+                                                .as_mut()
+                                                .filter(|call| call.attempt == attempt)
+                                            {
+                                                call.selected_share = Some(sid.clone());
+                                            }
+                                            cx.notify();
+                                        });
+                                    })
                                 }),
                         ),
                     )
@@ -1241,6 +1277,7 @@ impl CallView {
                             });
                         },
                     )
+                    .when(compact, |button| button.w(px(48.)).min_w(px(48.)))
                 };
                 let weak = cx.entity().downgrade();
                 let end = call_icon_button(
@@ -1266,12 +1303,14 @@ impl CallView {
                             }
                         });
                     },
-                );
+                )
+                .when(compact, |button| button.w(px(48.)).min_w(px(48.)));
                 let left = div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .when(compact, |group| group.gap_1())
                     .when(cfg!(target_os = "macos"), |view| {
                         view.child(control(
                             "call-camera",
@@ -1309,32 +1348,6 @@ impl CallView {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap_2()
-                    .when(inline, |view| {
-                        let weak = cx.entity().downgrade();
-                        view.child(call_icon_button(
-                            "call-minimize",
-                            locale.tr("call.minimize"),
-                            Icon::MailComposeMinimize,
-                            dark,
-                            if picking {
-                                CallButtonTone::Disabled
-                            } else {
-                                CallButtonTone::Normal
-                            },
-                            None,
-                            move |_, app| {
-                                let _ = weak.update(app, |client, cx| {
-                                    if let Some(call) =
-                                        client.call.as_mut().filter(|call| call.attempt == attempt)
-                                    {
-                                        call.minimized = true;
-                                        cx.notify();
-                                    }
-                                });
-                            },
-                        ))
-                    })
                     .child(end);
                 div()
                     .w_full()
