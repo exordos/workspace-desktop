@@ -178,7 +178,7 @@ impl ScreenShare {
             .local_participant()
             .publish_track(LocalTrack::Video(track), options)
             .await?;
-        if capture.stop.load(Ordering::SeqCst) {
+        if *failed.borrow() || capture.stop.load(Ordering::SeqCst) {
             let _ = room
                 .local_participant()
                 .unpublish_track(&publication.sid())
