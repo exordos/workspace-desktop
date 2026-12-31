@@ -9,7 +9,7 @@ use workspace_core::auth::SessionStatus;
 use super::{CallView, Client, ShareState};
 use crate::gpui_client::{
     preferences::Preferences,
-    ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode, popup},
+    ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode, activate_click, popup},
 };
 
 /// Извлекает UUID человека из подтверждённого формата идентификатора LiveKit.
@@ -157,13 +157,19 @@ impl Client {
             );
         let attempt = call.attempt;
         let weak = cx.entity().downgrade();
-        let mut icon_palette = dark;
-        icon_palette.text = green.into();
-        let mut restore = Button::new("call-restore", "");
-        restore.appearance = ButtonAppearance::Ghost;
-        let restore = restore
-            .with_custom_icon(Icon::Phone.element(px(22.), green.into()), px(22.))
-            .render(icon_palette, None, move |_, app| {
+        let restore = activate_click(
+            div()
+                .id("call-restore")
+                .size(px(32.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .hover(|style| style.bg(rgb(0x414141)))
+                .child(Icon::CallRestore.element(px(32.), green.into())),
+            None,
+            dark,
+            move |_, _, app| {
                 let _ = weak.update(app, |client, cx| {
                     if client
                         .call
@@ -174,9 +180,10 @@ impl Client {
                         cx.notify();
                     }
                 });
-            })
-            .debug_selector(|| "call-restore".into())
-            .tooltip(move |_, app| popup::tooltip(dark, locale.tr("call.restore").into(), app));
+            },
+        )
+        .debug_selector(|| "call-restore".into())
+        .tooltip(move |_, app| popup::tooltip(dark, locale.tr("call.restore").into(), app));
         let sharing = matches!(
             *call.share.borrow(),
             ShareState::Active | ShareState::Pending
@@ -252,7 +259,7 @@ impl Client {
                                                 .text_size(px(14.))
                                                 .text_color(rgb(0xb3b3b3))
                                                 .child(
-                                                    Icon::NewWindow
+                                                    Icon::CallExpand
                                                         .element(px(16.), rgb(0xb3b3b3).into()),
                                                 )
                                                 .child(div().min_w_0().truncate().child(status)),
