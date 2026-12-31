@@ -1549,6 +1549,8 @@ mod tests {
                     project_id: "project".into(),
                     user_id: "user".into(),
                 };
+                client.ready = true;
+                client.received_accounts = true;
                 client
                     .shell
                     .handle_runtime(RuntimeEvent::Accounts(vec![AccountSnapshot {
