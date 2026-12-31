@@ -1,6 +1,8 @@
 //! Связывает главное окно GPUI со значком приложения, треем, уведомлениями и остановкой фоновой работы.
 //! Здесь находятся настройки окна и обработчики системных действий.
 
+#[cfg(all(target_os = "macos", feature = "livekit-calls"))]
+pub(super) mod call_window;
 pub(super) mod header;
 #[cfg(target_os = "linux")]
 mod linux_icon;

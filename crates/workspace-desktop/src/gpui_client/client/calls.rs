@@ -2,7 +2,9 @@
 
 mod minimized;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -12,8 +14,9 @@ use std::time::{Duration, Instant};
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 use gpui::{
-    Bounds, Context, Div, Entity, FocusHandle, Render, RenderImage, Subscription, TitlebarOptions,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
+    Bounds, Context, Div, Entity, FocusHandle, Render, RenderImage, ScrollHandle, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px,
+    rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -26,10 +29,156 @@ use super::Client;
 use crate::{
     gpui_client::{
         conversation::OpenWorkspaceCall,
-        ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode},
+        ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode, popup},
     },
     livekit_media,
 };
+
+/// Возвращает полную подпись демонстрации с номером для различения источников.
+fn share_selector_label(index: usize, name: &str, fallback: &str) -> String {
+    let name = if name.trim().is_empty() {
+        fallback
+    } else {
+        name.trim()
+    };
+    format!("#{} · {}", index + 1, name)
+}
+
+/// Хранит фокус и прокрутку списка входящих демонстраций.
+struct ShareSelector {
+    scroll: ScrollHandle,                          // Прокрутка списка.
+    focus: RefCell<BTreeMap<String, FocusHandle>>, // Фокус кнопок по SID публикации.
+    last_focus: Rc<RefCell<Option<(String, usize, FocusHandle)>>>, // Последний фокус и его позиция.
+    last_selected: RefCell<Option<String>>,        // Последняя показанная демонстрация.
+}
+
+impl ShareSelector {
+    /// Создаёт пустой список с собственной прокруткой.
+    fn new() -> Self {
+        Self {
+            scroll: ScrollHandle::new(),
+            focus: RefCell::default(),
+            last_focus: Rc::default(),
+            last_selected: RefCell::default(),
+        }
+    }
+
+    /// Показывает источники с переносом строк и прокруткой к клавиатурному фокусу.
+    fn render(
+        &self,
+        items: Vec<(String, String)>,
+        selected: Option<&str>,
+        palette: Palette,
+        disabled: bool,
+        app: &mut gpui::App,
+        on_select: impl Fn(String, &mut gpui::App) + 'static,
+    ) -> gpui::Stateful<Div> {
+        // При смене источника из-за отключения трека показываем новый выбор.
+        if self.last_selected.borrow().as_deref() != selected {
+            *self.last_selected.borrow_mut() = selected.map(str::to_owned);
+            if let Some(index) = items
+                .iter()
+                .position(|(sid, _)| Some(sid.as_str()) == selected)
+            {
+                self.scroll.scroll_to_item(index);
+            }
+        }
+        let focus: Vec<_> = {
+            let mut focus = self.focus.borrow_mut();
+            focus.retain(|sid, _| items.iter().any(|(id, _)| id == sid));
+            items
+                .iter()
+                .map(|(sid, _)| {
+                    (
+                        sid.clone(),
+                        focus
+                            .entry(sid.clone())
+                            .or_insert_with(|| app.focus_handle())
+                            .clone(),
+                    )
+                })
+                .collect()
+        };
+        let focus_for_scroll = focus.clone();
+        let selected_for_focus = selected.map(str::to_owned);
+        let scroll = self.scroll.clone();
+        let last_focus = self.last_focus.clone();
+        let on_select = Rc::new(on_select);
+        div()
+            .on_children_prepainted(move |_, window, app| {
+                let focused = focus_for_scroll
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, handle))| handle.is_focused(window))
+                    .map(|(index, (sid, handle))| (sid.clone(), index, handle.clone()));
+                let previous = last_focus.replace(focused.clone());
+                if let Some((sid, index, handle)) = focused {
+                    if !previous.as_ref().is_some_and(|(old_sid, old_index, _)| {
+                        *old_sid == sid && *old_index == index
+                    }) {
+                        let scroll = scroll.clone();
+                        window.defer(app, move |window, _| {
+                            if handle.is_focused(window) {
+                                scroll.scroll_to_item(index);
+                                window.refresh();
+                            }
+                        });
+                    }
+                } else if !disabled
+                    && let Some((_, _, old_handle)) = previous
+                    && old_handle.is_focused(window)
+                    && let Some((_, new_handle)) = focus_for_scroll
+                        .iter()
+                        .find(|(sid, _)| Some(sid.as_str()) == selected_for_focus.as_deref())
+                        .or_else(|| focus_for_scroll.first())
+                {
+                    // Удалённая кнопка передаёт фокус только если он всё ещё был в списке.
+                    let new_handle = new_handle.clone();
+                    window.defer(app, move |window, _| {
+                        if old_handle.is_focused(window) {
+                            window.focus(&new_handle);
+                            window.refresh();
+                        }
+                    });
+                }
+            })
+            .id("call-share-selector")
+            .w_full()
+            .max_h(px(100.))
+            .flex_none()
+            .overflow_y_scroll()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .track_scroll(&self.scroll)
+            .children(items.into_iter().enumerate().map(|(index, (sid, label))| {
+                let selected = selected == Some(sid.as_str());
+                let hint = label.clone();
+                let on_select = on_select.clone();
+                let mut button = Button::new(
+                    gpui::SharedString::from(format!("call-share-select-{sid}")),
+                    "",
+                );
+                button.icon = Some(if selected {
+                    Icon::Check
+                } else {
+                    Icon::CallScreen
+                });
+                button.disabled = disabled;
+                button
+                    .render(palette, Some(&focus[index].1), move |_, app| {
+                        on_select(sid.clone(), app)
+                    })
+                    .max_w(px(180.))
+                    .flex_none()
+                    .child(div().min_w_0().truncate().child(label))
+                    .when(selected, |button| {
+                        button.bg(rgb(0x1c2b20)).border_color(rgb(0x26c038))
+                    })
+                    .tooltip(move |_, app| popup::tooltip(palette, hint.clone().into(), app))
+            }))
+    }
+}
 
 /// Создаёт токен захвата под тем же замком, который использует остановка звонка.
 fn capture_token(
@@ -130,6 +279,62 @@ enum ShareState {
     Failed,  // Захват не удался или пользователь отменил выбор.
 }
 
+/// Результат звонка хранит момент завершения и причину сообщения.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CallFinish {
+    Ended(Instant), // Комната завершилась после входа или сервер подтвердил её завершение.
+    Failed(Instant), // Войти в комнату не удалось.
+}
+
+impl CallFinish {
+    /// Возвращает момент остановки счётчика.
+    fn at(self) -> Instant {
+        match self {
+            Self::Ended(at) | Self::Failed(at) => at,
+        }
+    }
+
+    /// Возвращает ключ сообщения для экрана и карточки.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ended(_) => "call.ended",
+            Self::Failed(_) => "call.disconnected",
+        }
+    }
+}
+
+/// Данные для экрана и карточки одного звонка.
+#[derive(Debug, PartialEq)]
+struct CallPresentation {
+    terminal: Option<&'static str>, // Ключ сообщения после завершения или отказа входа.
+    elapsed: Option<u64>,           // Длительность в секундах до завершения или текущего момента.
+    sharing: bool,                  // Остановка доступна, пока комната и демонстрация работают.
+}
+
+impl CallPresentation {
+    /// Согласует состояние комнаты, счётчик и действия для обоих экранов.
+    fn new(
+        started: Option<Instant>,
+        finished: Option<CallFinish>,
+        stopping: bool,
+        share: &ShareState,
+        now: Instant,
+    ) -> Self {
+        Self {
+            terminal: finished.map(CallFinish::label),
+            elapsed: started.map(|start| {
+                finished
+                    .map_or(now, CallFinish::at)
+                    .saturating_duration_since(start)
+                    .as_secs()
+            }),
+            sharing: finished.is_none()
+                && !stopping
+                && matches!(share, ShareState::Active | ShareState::Pending),
+        }
+    }
+}
+
 /// Представление комнаты и сигналы управления фоновым соединением.
 pub(super) struct CallView {
     picker_focus: FocusHandle,             // Фокус области выбора источника.
@@ -145,11 +350,13 @@ pub(super) struct CallView {
     share_stop: Arc<Mutex<Arc<AtomicBool>>>, // Немедленно прекращает передачу кадров.
     share_cancel: watch::Sender<bool>,   // Будит обработчик для удаления публикации.
     selected_share: Option<String>, // Выбранная демонстрация сохраняется при новых публикациях.
-    started: Option<Instant>,       // Время начала попытки для счётчика.
+    share_selector: ShareSelector,  // Прокрутка и фокус списка входящих демонстраций.
+    started: Option<Instant>,       // Время начала звонка для счётчика.
     _clock: gpui::Task<()>,         // Обновляет счётчик раз в секунду.
     window: Option<WindowHandle<CallWindow>>, // Окно звонка, если оно открыто.
     attempt: u64,                   // Номер конкретной попытки входа.
-    finished: bool,                 // Соединение завершилось без команды пользователя.
+    finished: Option<CallFinish>,   // Итог и время завершения соединения.
+    media_ended: Option<Instant>,   // Медиа завершено, освобождение ресурсов ещё может идти.
     stopping: bool,                 // Ожидаем освобождения устройств и выхода.
     owner: OwnerContext,            // Владелец входа.
     generation: SessionGeneration,  // Поколение входа.
@@ -170,6 +377,10 @@ struct CallWindow {
     client: Entity<Client>, // Клиент удерживает комнату при закрытии окна.
     attempt: u64,           // Окно относится к одной попытке входа.
     _observe: Subscription, // Обновляет окно при изменении клиента.
+    #[cfg(target_os = "macos")]
+    _native_minimize: Option<crate::gpui_client::platform_window::call_window::MinimizeObserver>, // Подписка на AppKit.
+    #[cfg(target_os = "macos")]
+    _native_updates: Option<gpui::Task<()>>, // Передаёт состояние окна клиенту.
 }
 
 impl Render for CallWindow {
@@ -221,7 +432,11 @@ impl Client {
                 return;
             };
             if let Some(window) = call.window {
-                let _ = window.update(app, |_, window, _| window.activate_window());
+                let _ = window.update(app, |_, window, _| {
+                    #[cfg(target_os = "macos")]
+                    crate::gpui_client::platform_window::call_window::restore(window);
+                    window.activate_window();
+                });
                 return;
             }
             let bounds = Bounds::centered(None, size(px(800.), px(560.)), app);
@@ -251,10 +466,42 @@ impl Client {
                     });
                     cx.new(|cx| {
                         let observe = cx.observe(&view_client, |_, _, cx| cx.notify());
+                        #[cfg(target_os = "macos")]
+                        let (native_minimize, native_updates) = {
+                            let handle = window.window_handle();
+                            let native = crate::gpui_client::platform_window::call_window::MinimizeObserver::install(window);
+                            match native {
+                                Some((observer, mut state)) => {
+                                    let client = view_client.downgrade();
+                                    let updates = cx.spawn(async move |_, cx| {
+                                        while state.changed().await.is_ok() {
+                                            let minimized = *state.borrow_and_update();
+                                            let _ = client.update(cx, |client, cx| {
+                                                // Старое окно той же попытки не управляет новым окном.
+                                                if let Some(call) = client.call.as_mut().filter(|call| {
+                                                    call.attempt == attempt
+                                                        && call.window.is_some_and(|window| gpui::AnyWindowHandle::from(window) == handle)
+                                                        && !call.stopping
+                                                }) {
+                                                    call.minimized = minimized;
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    });
+                                    (Some(observer), Some(updates))
+                                }
+                                None => (None, None),
+                            }
+                        };
                         CallWindow {
                             client: view_client,
                             attempt,
                             _observe: observe,
+                            #[cfg(target_os = "macos")]
+                            _native_minimize: native_minimize,
+                            #[cfg(target_os = "macos")]
+                            _native_updates: native_updates,
                         }
                     })
                 },
@@ -286,7 +533,11 @@ impl Client {
         {
             return;
         }
-        if self.call.as_ref().is_some_and(|call| call.finished) {
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.finished.is_some() && call.pending.is_none())
+        {
             if let Some(mut call) = self.call.take() {
                 call.release_images(cx);
             }
@@ -335,6 +586,7 @@ impl Client {
         let attempt = NEXT_ATTEMPT.fetch_add(1, Ordering::Relaxed);
         let (done_tx, mut done) = tokio::sync::oneshot::channel::<()>();
         let (ended_tx, mut ended) = tokio::sync::oneshot::channel();
+        let (timing, mut timing_rx) = watch::channel((None::<Instant>, None::<Instant>));
         let (stop, stop_rx) = watch::channel(false);
         let (frames_tx, mut frames) = watch::channel(BTreeMap::new());
         let (participants_tx, mut participants_rx) = watch::channel(BTreeMap::new());
@@ -413,6 +665,7 @@ impl Client {
                             };
                             #[cfg(target_os = "macos")]
                             let mut camera: Option<livekit_media::Camera> = None;
+                            timing.send_modify(|(started, _)| *started = Some(Instant::now()));
                             devices_tx.send_replace((microphone.is_some(), false));
                             let mut stop_rx = stop_rx;
                             participants_tx.send_replace(livekit_media::participants(&room));
@@ -561,6 +814,8 @@ impl Client {
                                     }
                                 }
                             }
+                            // Завершение фиксируем до асинхронного освобождения устройств и grant.
+                            timing.send_modify(|(_, finished)| *finished = Some(Instant::now()));
                             drop(starting);
                             for (_, task) in video_tasks { task.abort(); }
                             if let Some(share) = share { share.close(&room).await; }
@@ -579,9 +834,13 @@ impl Client {
                 });
             }).await;
             if result.is_ok() {
+                let mut timing_open = true;
                 loop {
                     tokio::select! {
                         _ = &mut done => break,
+                        changed = timing_rx.changed(), if timing_open => {
+                            if changed.is_err() { timing_open = false; }
+                        },
                         changed = speakers_rx.changed() => if changed.is_err() { break; },
                         changed = preview_rx.changed() => if changed.is_err() { break; },
                         changed = frames.changed() => if changed.is_err() { break; },
@@ -614,9 +873,8 @@ impl Client {
                                 call.selected_share = remote.iter().find(|(_, video)| video.screen && !video.muted).map(|(sid, _)| sid.clone());
                             }
                             call.shown_remote = remote;
-                            if call.started.is_none() && call.devices.borrow().0 {
-                                call.started = Some(Instant::now());
-                            }
+                            let timing = *timing_rx.borrow_and_update();
+                            call.apply_timing(timing);
                         }
                         cx.notify();
                     }).is_err() { return; }
@@ -641,7 +899,16 @@ impl Client {
                             client.request_workspace_call(&target, cx);
                         }
                     } else if let Some(call) = client.call.as_mut() {
-                        call.finished = true;
+                        // Завершение может прийти раньше уведомления об устройствах.
+                        if call.started.is_none() {
+                            call.started = timing_rx.borrow().0;
+                        }
+                        let at = timing_rx.borrow().1.unwrap_or_else(Instant::now);
+                        call.finished = Some(if ended || call.started.is_some() {
+                            CallFinish::Ended(at)
+                        } else {
+                            CallFinish::Failed(at)
+                        });
                     }
                     cx.notify();
                 }
@@ -652,11 +919,11 @@ impl Client {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if weak
                     .update(cx, |client, cx| {
-                        if client
-                            .call
-                            .as_ref()
-                            .is_some_and(|call| call.attempt == attempt)
-                        {
+                        if client.call.as_ref().is_some_and(|call| {
+                            call.attempt == attempt
+                                && call.finished.is_none()
+                                && call.media_ended.is_none()
+                        }) {
                             cx.notify();
                             true
                         } else {
@@ -688,11 +955,13 @@ impl Client {
             share_stop,
             share_cancel,
             selected_share: None,
+            share_selector: ShareSelector::new(),
             started: None,
             _clock: clock,
             window: None,
             attempt,
-            finished: false,
+            finished: None,
+            media_ended: None,
             stopping: false,
             owner: address.route.owner,
             generation,
@@ -712,6 +981,23 @@ impl Client {
 }
 
 impl CallView {
+    /// Обновляет время медиа до окончания очистки комнаты.
+    fn apply_timing(&mut self, (started, ended): (Option<Instant>, Option<Instant>)) {
+        self.started = self.started.or(started);
+        self.media_ended = self.media_ended.or(ended);
+    }
+
+    /// Возвращает общие данные для полного экрана и свёрнутой карточки.
+    fn presentation(&self) -> CallPresentation {
+        CallPresentation::new(
+            self.started,
+            self.finished.or(self.media_ended.map(CallFinish::Ended)),
+            self.stopping,
+            &self.share.borrow(),
+            Instant::now(),
+        )
+    }
+
     /// Сразу останавливает кадры, затем просит обработчик удалить публикацию.
     fn stop_sharing(&self) {
         self.share_stop
@@ -735,7 +1021,7 @@ impl CallView {
 
     /// Останавливает комнату при смене входа и скрывает её из окна.
     pub(super) fn stop_for_session_change(&mut self) -> bool {
-        if self.finished {
+        if self.finished.is_some() {
             return true;
         }
         if !self.stopping {
@@ -768,7 +1054,10 @@ impl CallView {
         let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
         let dark = Palette::for_mode(ThemeMode::Dark);
         let compact = window.viewport_size().width < px(520.);
-        let picking = matches!(&*self.share.borrow(), ShareState::Picking(_));
+        let picking = self.finished.is_none()
+            && self.media_ended.is_none()
+            && !self.stopping
+            && matches!(&*self.share.borrow(), ShareState::Picking(_));
         if picking && !self.picker_focus.contains_focused(window, cx) {
             window.focus(&self.picker_focus);
         } else if !picking && self.picker_focus.contains_focused(window, cx) {
@@ -793,13 +1082,24 @@ impl CallView {
                             };
                             match operation {
                                 StatusAction::Close => {
+                                    // Задача ещё владеет grant до завершения очистки.
+                                    if call.finished.is_none() {
+                                        return;
+                                    }
                                     let mut call = client.call.take().unwrap();
                                     call.release_images(cx);
                                 }
                                 StatusAction::Replace => {
-                                    call.stopping = true;
-                                    call.stop.send_replace(true);
-                                    call.stop_sharing();
+                                    if call.finished.is_some() {
+                                        // Очистка уже завершилась, проверяем маршрут перед новым входом.
+                                        if let Some(target) = call.pending.take() {
+                                            client.request_workspace_call(&target, cx);
+                                        }
+                                    } else {
+                                        call.stopping = true;
+                                        call.stop.send_replace(true);
+                                        call.stop_sharing();
+                                    }
                                 }
                                 StatusAction::Cancel => {
                                     call.pending = None;
@@ -810,21 +1110,8 @@ impl CallView {
                     })
                     .debug_selector(move || id.into())
             };
-        let status = if self.finished {
-            Some((
-                locale.tr(if self.started.is_some() {
-                    "call.ended"
-                } else {
-                    "call.disconnected"
-                }),
-                div().child(action(
-                    "call-close",
-                    locale.tr("call.close"),
-                    true,
-                    StatusAction::Close,
-                )),
-            ))
-        } else if self.pending.is_some() {
+        let presentation = self.presentation();
+        let status = if self.pending.is_some() {
             Some((
                 locale.tr("call.replace"),
                 div()
@@ -842,6 +1129,18 @@ impl CallView {
                         true,
                         StatusAction::Replace,
                     )),
+            ))
+        } else if let Some(key) = presentation.terminal {
+            Some((
+                locale.tr(key),
+                div().when(self.finished.is_some(), |view| {
+                    view.child(action(
+                        "call-close",
+                        locale.tr("call.close"),
+                        true,
+                        StatusAction::Close,
+                    ))
+                }),
             ))
         } else {
             None
@@ -953,7 +1252,17 @@ impl CallView {
                         .border_color(rgb(if active { 0x26c038 } else { 0x373737 })),
                 )
         };
-        let elapsed = self.started.map(|start| start.elapsed().as_secs());
+        let elapsed = presentation.elapsed;
+        let shares: Vec<_> = self
+            .shown_remote
+            .iter()
+            .filter(|(_, video)| video.screen && !video.muted)
+            .collect();
+        let selected_share = self
+            .selected_share
+            .as_ref()
+            .filter(|sid| shares.iter().any(|(id, _)| id == sid))
+            .or_else(|| shares.first().map(|(sid, _)| *sid));
         div()
             .size_full()
             .relative()
@@ -1031,10 +1340,7 @@ impl CallView {
                     }),
             )
             .child({
-                let selected = self
-                    .selected_share
-                    .as_ref()
-                    .and_then(|sid| self.shown_remote.get(sid));
+                let selected = selected_share.and_then(|sid| self.shown_remote.get(sid));
                 let participants = self.participants.borrow().clone();
                 let mut tiles = vec![tile(
                     &locale.tr("call.local"),
@@ -1113,45 +1419,43 @@ impl CallView {
                     })
                     .child(grid)
             })
-            .when(
-                self.shown_remote
-                    .values()
-                    .filter(|video| video.screen)
-                    .count()
-                    > 1,
-                |view| {
-                    view.child(
-                        div().flex().gap_2().children(
-                            self.shown_remote
-                                .iter()
-                                .filter(|(_, video)| video.screen)
-                                .map(|(sid, video)| {
-                                    let sid = sid.clone();
-                                    let weak = cx.entity().downgrade();
-                                    let mut button = Button::new(
-                                        gpui::SharedString::from(format!(
-                                            "call-share-select-{sid}"
-                                        )),
-                                        video.name.clone(),
-                                    );
-                                    button.disabled = picking;
-                                    button.render(dark, None, move |_, app| {
-                                        let _ = weak.update(app, |client, cx| {
-                                            if let Some(call) = client
-                                                .call
-                                                .as_mut()
-                                                .filter(|call| call.attempt == attempt)
-                                            {
-                                                call.selected_share = Some(sid.clone());
-                                            }
-                                            cx.notify();
-                                        });
-                                    })
-                                }),
-                        ),
-                    )
-                },
-            )
+            .children((shares.len() > 1).then(|| {
+                let items = shares
+                    .iter()
+                    .enumerate()
+                    .map(|(index, (sid, video))| {
+                        (
+                            (*sid).clone(),
+                            share_selector_label(index, &video.name, locale.tr("call.sharing")),
+                        )
+                    })
+                    .collect();
+                let weak = cx.entity().downgrade();
+                self.share_selector.render(
+                    items,
+                    selected_share.map(String::as_str),
+                    dark,
+                    picking,
+                    cx,
+                    move |sid, app| {
+                        let _ = weak.update(app, |client, cx| {
+                            if let Some(call) = client
+                                .call
+                                .as_mut()
+                                .filter(|call| call.attempt == attempt)
+                                .filter(|call| {
+                                    call.shown_remote
+                                        .get(&sid)
+                                        .is_some_and(|video| video.screen && !video.muted)
+                                })
+                            {
+                                call.selected_share = Some(sid);
+                                cx.notify();
+                            }
+                        });
+                    },
+                )
+            }))
             .when(
                 matches!(&*self.share.borrow(), ShareState::Failed),
                 |view| {
@@ -1179,10 +1483,7 @@ impl CallView {
                 },
             )
             .child({
-                let sharing = matches!(
-                    &*self.share.borrow(),
-                    ShareState::Active | ShareState::Pending
-                );
+                let sharing = presentation.sharing;
                 let control = |id: &'static str,
                                hint: &'static str,
                                icon: Icon,
@@ -1482,7 +1783,10 @@ mod tests {
     use super::*;
     use crate::gpui_client::{
         Options,
-        contracts::{AccountSession, AccountSnapshot, RuntimeEvent},
+        contracts::{
+            AccountSession, AccountSnapshot, ChatEntry, ChatRoute, ConversationAddress,
+            NavigationRevision, RuntimeEvent,
+        },
         preferences::Preferences,
         runtime::RuntimeClient,
     };
@@ -1576,11 +1880,13 @@ mod tests {
                     share_stop: Arc::new(Mutex::new(Arc::new(AtomicBool::new(false)))),
                     share_cancel,
                     selected_share: None,
+                    share_selector: ShareSelector::new(),
                     started: Some(Instant::now()),
                     _clock: cx.spawn(async move |_, _| std::future::pending().await),
                     window: None,
                     attempt: 1,
-                    finished: false,
+                    finished: None,
+                    media_ended: None,
                     stopping: false,
                     owner,
                     generation: SessionGeneration(1),
@@ -1676,16 +1982,75 @@ mod tests {
         main.simulate_click(stop_share.center(), gpui::Modifiers::none());
         main.run_until_parked();
         assert!(*share_cancelled.borrow());
+        // Медиа уже закончилось, но задача ещё удерживает grant при очистке.
+        let start = main.read(|app| client.read(app).call.as_ref().unwrap().started.unwrap());
+        let end = start + Duration::from_secs(47);
+        main.update(|_, app| {
+            client.update(app, |client, cx| {
+                let call = client.call.as_mut().unwrap();
+                call.share_cancel.send_replace(false);
+                call.apply_timing((Some(start), Some(end)));
+                assert!(call.finished.is_none());
+                assert_eq!(call.presentation().elapsed, Some(47));
+                assert!(!call.presentation().sharing);
+                cx.notify();
+            })
+        });
+        main.run_until_parked();
+        // GPUI хранит старые debug bounds, поэтому проверяем действие в прежней точке.
+        main.simulate_click(stop_share.center(), gpui::Modifiers::none());
+        main.run_until_parked();
+        assert!(!*share_cancelled.borrow());
         main.update(|_, app| client.update(app, |client, cx| client.open_call_window(cx)));
         main.run_until_parked();
         assert_eq!(app_context.windows().len(), 2);
         let handle = main.read(|app| client.read(app).call.as_ref().unwrap().window.unwrap());
         let mut call_ui = VisualTestContext::from_window(handle.into(), &app_context);
+        assert!(call_ui.debug_bounds("call-close").is_none());
+        // Запрос другого звонка во время очистки требует подтверждения и после неё.
+        main.update(|_, app| {
+            client.update(app, |client, cx| {
+                let call = client.call.as_mut().unwrap();
+                call.pending = Some(OpenWorkspaceCall {
+                    address: ConversationAddress {
+                        route: ChatRoute {
+                            owner: call.owner.clone(),
+                            scope: workspace_core::storage::HistoryScope {
+                                stream_id: Uuid::from_u128(2),
+                                topic_id: None,
+                            },
+                            entry: ChatEntry::Latest,
+                        },
+                        generation: call.generation,
+                        revision: NavigationRevision(1),
+                    },
+                    message: Uuid::from_u128(3),
+                    meet: Uuid::from_u128(4),
+                });
+                cx.notify();
+            })
+        });
+        main.run_until_parked();
+        assert!(call_ui.debug_bounds("call-replace").is_some());
+        main.update(|_, app| {
+            client.update(app, |client, cx| {
+                let call = client.call.as_mut().unwrap();
+                call.finished = Some(CallFinish::Ended(end));
+                assert!(call.pending.is_some());
+                cx.notify();
+            })
+        });
+        main.run_until_parked();
+        let cancel = call_ui.debug_bounds("call-cancel").unwrap();
+        call_ui.simulate_click(cancel.center(), gpui::Modifiers::none());
+        main.run_until_parked();
+        assert!(main.read(|app| client.read(app).call.as_ref().unwrap().pending.is_none()));
         main.update(|_, app| {
             client.update(app, |client, cx| {
                 let call = client.call.as_mut().unwrap();
                 call.started = None;
-                call.finished = true;
+                call.media_ended = None;
+                call.finished = Some(CallFinish::Failed(Instant::now()));
                 cx.notify();
             })
         });
@@ -1698,5 +2063,164 @@ mod tests {
         assert!(main.read(|app| client.read(app).call.is_none()));
         assert_eq!(app_context.windows().len(), 1);
         futures::executor::block_on(runtime.shutdown());
+    }
+}
+
+#[cfg(all(test, feature = "gpui-test"))]
+mod share_selector_tests {
+    //! Проверяет подписи и клавиатурный выбор демонстрации в узком окне.
+
+    use gpui::{
+        Context, FocusHandle, KeyBinding, KeyUpEvent, Keystroke, Render, TestAppContext, Window,
+        div, prelude::*, px, size,
+    };
+
+    use super::{Palette, ShareSelector, ThemeMode, share_selector_label};
+
+    gpui::actions!(share_selector_test, [Next]);
+
+    /// Показывает рабочий селектор с длинными именами.
+    struct SelectorView {
+        selector: ShareSelector,  // Рабочий список демонстраций.
+        initial: FocusHandle,     // Начальный фокус перед списком.
+        selected: Option<String>, // Последний выбранный источник.
+        inserted: bool,           // Новый источник перед существующими.
+        removed: bool,            // Сфокусированный источник отключился.
+    }
+
+    impl Render for SelectorView {
+        /// Рисует список с теми же кнопками и прокруткой, что в звонке.
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let weak = cx.entity().downgrade();
+            let mut items: Vec<_> = (0..8)
+                .filter(|index| !self.removed || *index != 1)
+                .map(|index| {
+                    (
+                        index.to_string(),
+                        share_selector_label(index, "", "Screen sharing"),
+                    )
+                })
+                .collect();
+            if self.inserted {
+                items.insert(0, ("new".into(), "Новый экран".into()));
+            }
+            let selector = self.selector.render(
+                items,
+                self.selected.as_deref(),
+                Palette::for_mode(ThemeMode::Dark),
+                false,
+                cx,
+                move |sid, app| {
+                    let _ = weak.update(app, |view, cx| {
+                        view.selected = Some(sid);
+                        cx.notify();
+                    });
+                },
+            );
+            div()
+                .size_full()
+                .track_focus(&self.initial)
+                .on_action(|_: &Next, window, _| window.focus_next())
+                .child(selector)
+        }
+    }
+
+    /// Пустые имена получают разные номера, а непустые сохраняют полный текст.
+    #[test]
+    fn labels_distinguish_unnamed_sources() {
+        assert_eq!(share_selector_label(0, "  ", "Экран"), "#1 · Экран");
+        assert_eq!(share_selector_label(1, "", "Экран"), "#2 · Экран");
+        assert_eq!(
+            share_selector_label(2, "  Длинное имя  ", "Экран"),
+            "#3 · Длинное имя"
+        );
+    }
+
+    /// Tab прокручивает список к последнему источнику и позволяет выбрать его.
+    #[gpui::test]
+    fn narrow_selector_reveals_keyboard_focus(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys([KeyBinding::new("tab", Next, None)]));
+        let (view, ui) = cx.add_window_view(|window, cx| {
+            let initial = cx.focus_handle();
+            window.focus(&initial);
+            SelectorView {
+                selector: ShareSelector::new(),
+                initial,
+                selected: None,
+                inserted: false,
+                removed: false,
+            }
+        });
+        ui.simulate_resize(size(px(180.), px(140.)));
+        ui.run_until_parked();
+        for _ in 0..8 {
+            ui.simulate_keystrokes("tab");
+            ui.run_until_parked();
+        }
+        ui.update(|window, app| {
+            let selector = &view.read(app).selector;
+            assert!(selector.focus.borrow()["7"].is_focused(window));
+            let bounds = selector.scroll.bounds_for_item(7).unwrap();
+            let viewport = selector.scroll.bounds();
+            let offset = selector.scroll.offset();
+            assert!(offset.y < px(0.));
+            assert!(bounds.top() + offset.y >= viewport.top());
+            assert!(bounds.bottom() + offset.y <= viewport.bottom());
+        });
+        ui.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        ui.run_until_parked();
+        ui.read(|app| assert_eq!(view.read(app).selected.as_deref(), Some("7")));
+    }
+
+    /// Вставка перед сфокусированным источником сохраняет его выбор по SID.
+    #[gpui::test]
+    fn inserting_source_keeps_focused_sid(cx: &mut TestAppContext) {
+        cx.update(|app| app.bind_keys([KeyBinding::new("tab", Next, None)]));
+        let (view, ui) = cx.add_window_view(|window, cx| {
+            let initial = cx.focus_handle();
+            window.focus(&initial);
+            SelectorView {
+                selector: ShareSelector::new(),
+                initial,
+                selected: None,
+                inserted: false,
+                removed: false,
+            }
+        });
+        ui.simulate_resize(size(px(180.), px(140.)));
+        ui.run_until_parked();
+        for _ in 0..2 {
+            ui.simulate_keystrokes("tab");
+            ui.run_until_parked();
+        }
+        ui.update(|window, app| {
+            assert!(view.read(app).selector.focus.borrow()["1"].is_focused(window));
+            view.update(app, |view, cx| {
+                view.inserted = true;
+                cx.notify();
+            });
+        });
+        ui.run_until_parked();
+        ui.update(|window, app| {
+            assert!(view.read(app).selector.focus.borrow()["1"].is_focused(window));
+        });
+        ui.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        ui.run_until_parked();
+        ui.read(|app| assert_eq!(view.read(app).selected.as_deref(), Some("1")));
+        ui.update(|_, app| {
+            view.update(app, |view, cx| {
+                view.removed = true;
+                view.selected = Some("new".into());
+                cx.notify();
+            });
+        });
+        ui.run_until_parked();
+        ui.update(|window, app| {
+            assert!(view.read(app).selector.focus.borrow()["new"].is_focused(window));
+        });
     }
 }

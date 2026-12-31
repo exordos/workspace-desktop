@@ -6,7 +6,7 @@ use gpui::{Context, Div, FontWeight, Pixels, div, prelude::*, px, rgb};
 use uuid::Uuid;
 use workspace_core::auth::SessionStatus;
 
-use super::{CallView, Client, ShareState};
+use super::{CallView, Client};
 use crate::gpui_client::{
     preferences::Preferences,
     ui::{Avatar, Button, ButtonAppearance, Icon, Palette, ThemeMode, activate_click, popup},
@@ -88,19 +88,19 @@ impl Client {
         let locale = Preferences::read_for(cx, &call.owner).language;
         let dark = Palette::for_mode(ThemeMode::Dark);
         let green = rgb(0x26c038);
-        let title = if call.finished {
-            locale.tr("call.ended").to_string()
+        let presentation = call.presentation();
+        let title = if let Some(key) = presentation.terminal {
+            locale.tr(key).to_string()
         } else {
             call.title.as_deref().map_or_else(
                 || locale.tr("call.messageTitle").to_string(),
                 |name| locale.tr_with("call.inChannel", &[("name", name)]),
             )
         };
-        let elapsed = call.started.map(|start| {
-            let seconds = start.elapsed().as_secs();
-            format!("{}:{:02}", seconds / 60, seconds % 60)
-        });
-        let status = if call.finished {
+        let elapsed = presentation
+            .elapsed
+            .map(|seconds| format!("{}:{:02}", seconds / 60, seconds % 60));
+        let status = if presentation.terminal.is_some() {
             elapsed.unwrap_or_default()
         } else if *call.reconnecting.borrow() {
             locale.tr("call.reconnecting").to_string()
@@ -184,11 +184,7 @@ impl Client {
         )
         .debug_selector(|| "call-restore".into())
         .tooltip(move |_, app| popup::tooltip(dark, locale.tr("call.restore").into(), app));
-        let sharing = matches!(
-            *call.share.borrow(),
-            ShareState::Active | ShareState::Pending
-        );
-        let stop = sharing.then(|| {
+        let stop = presentation.sharing.then(|| {
             let weak = cx.entity().downgrade();
             let mut button = Button::new("call-stop-share", "");
             button.appearance = ButtonAppearance::Ghost;
@@ -284,6 +280,50 @@ mod tests {
     //! Проверяет разбор идентификаторов и подписи аватаров карточки.
 
     use super::{initials, participant_user};
+
+    /// Проверяет, что завершённый звонок сохраняет время и скрывает остановку показа.
+    #[test]
+    fn terminal_presentation_freezes_time_and_hides_sharing() {
+        use super::super::{CallFinish, CallPresentation, ShareState};
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let end = start + Duration::from_secs(47);
+        let later = end + Duration::from_secs(30);
+        let active = CallPresentation::new(Some(start), None, false, &ShareState::Active, end);
+        assert_eq!(active.elapsed, Some(47));
+        assert!(active.sharing);
+        let ended = CallPresentation::new(
+            Some(start),
+            Some(CallFinish::Ended(end)),
+            false,
+            &ShareState::Active,
+            later,
+        );
+        assert_eq!(ended.terminal, Some("call.ended"));
+        assert_eq!(ended.elapsed, Some(47));
+        assert!(!ended.sharing);
+        let failed = CallPresentation::new(
+            None,
+            Some(CallFinish::Failed(end)),
+            false,
+            &ShareState::Pending,
+            later,
+        );
+        assert_eq!(failed.terminal, Some("call.disconnected"));
+        assert_eq!(failed.elapsed, None);
+        assert!(!failed.sharing);
+        // Сервер может подтвердить завершение ещё до подключения медиа.
+        let already_ended = CallPresentation::new(
+            None,
+            Some(CallFinish::Ended(end)),
+            false,
+            &ShareState::Idle,
+            later,
+        );
+        assert_eq!(already_ended.terminal, Some("call.ended"));
+        assert_eq!(already_ended.elapsed, None);
+    }
 
     /// Принимает только идентификаторы пользователя с UUID устройства.
     #[test]
