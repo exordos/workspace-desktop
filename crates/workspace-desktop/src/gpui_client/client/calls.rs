@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
 
 use gpui::{
-    Bounds, Context, Div, Entity, Render, RenderImage, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
+    Bounds, Context, Div, Entity, FocusHandle, Render, RenderImage, Subscription, TitlebarOptions,
+    Window, WindowBounds, WindowHandle, WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
@@ -53,6 +53,59 @@ async fn finish_connect<T>(
     (result, stopped)
 }
 
+/// Оформление кнопки на панели звонка.
+#[derive(Clone, Copy, PartialEq)]
+enum CallButtonTone {
+    Normal,   // Обычное действие.
+    Active,   // Включённая демонстрация.
+    End,      // Завершение звонка.
+    Disabled, // Действие временно недоступно.
+}
+
+/// Рисует кнопку звонка с подсказкой и поддержкой клавиатуры.
+fn call_icon_button(
+    id: &'static str,
+    hint: &'static str,
+    icon: Icon,
+    palette: Palette,
+    tone: CallButtonTone,
+    focus: Option<&FocusHandle>,
+    action: impl Fn(&mut Window, &mut gpui::App) + 'static,
+) -> gpui::Stateful<Div> {
+    let mut button = Button::new(id, "");
+    button.disabled = tone == CallButtonTone::Disabled;
+    let background = match tone {
+        CallButtonTone::End => 0xf04c4c,
+        CallButtonTone::Active => 0x1c2b20,
+        _ => 0x373737,
+    };
+    let foreground = match tone {
+        CallButtonTone::Disabled => 0x777777,
+        CallButtonTone::Active => 0x26c038,
+        _ => 0xffffff,
+    };
+    let hover = match tone {
+        CallButtonTone::End => 0xd83e3e,
+        CallButtonTone::Active => 0x263e2b,
+        _ => 0x454545,
+    };
+    button
+        .render(palette, focus, action)
+        .w(px(72.))
+        .min_w(px(72.))
+        .h(px(52.))
+        .flex_none()
+        .px_0()
+        .rounded(px(8.))
+        .bg(rgb(background))
+        .when(tone != CallButtonTone::Disabled, |button| {
+            button.hover(|style| style.bg(rgb(hover)))
+        })
+        .child(icon.element(px(40.), rgb(foreground).into()))
+        .tooltip(move |_, app| crate::gpui_client::ui::popup::tooltip(palette, hint.into(), app))
+        .debug_selector(move || id.into())
+}
+
 /// Действие кнопки на экране состояния звонка.
 #[derive(Clone, Copy)]
 enum StatusAction {
@@ -85,6 +138,8 @@ enum ShareState {
 
 /// Представление комнаты и сигналы управления фоновым соединением.
 pub(super) struct CallView {
+    picker_focus: FocusHandle,             // Фокус области выбора источника.
+    share_focus: FocusHandle,              // Возвращает фокус кнопке демонстрации.
     pub(super) separate: bool,             // Режим окна фиксируется при входе.
     shown_local: Option<Arc<RenderImage>>, // Последний показанный кадр камеры.
     shown_remote: BTreeMap<String, livekit_media::RemoteVideo>, // Кадры отдельных удалённых публикаций.
@@ -130,7 +185,7 @@ impl Render for CallWindow {
                 .call
                 .as_ref()
                 .filter(|call| call.attempt == self.attempt && !call.stopping)
-                .map(|call| call.render(palette, cx, false))
+                .map(|call| call.render(palette, window, cx, false))
         });
         if let Some(content) = content {
             content
@@ -620,6 +675,8 @@ impl Client {
             }
         });
         self.call = Some(CallView {
+            picker_focus: cx.focus_handle(),
+            share_focus: cx.focus_handle(),
             separate: crate::gpui_client::preferences::Preferences::read(cx).separate_call_window,
             shown_local: None,
             shown_remote: BTreeMap::new(),
@@ -748,10 +805,22 @@ impl CallView {
     }
 
     /// Рисует комнату поверх рабочей области.
-    pub(super) fn render(&self, _palette: Palette, cx: &mut Context<Client>, inline: bool) -> Div {
+    pub(super) fn render(
+        &self,
+        _palette: Palette,
+        window: &mut Window,
+        cx: &mut Context<Client>,
+        inline: bool,
+    ) -> Div {
         let attempt = self.attempt;
         let locale = crate::gpui_client::preferences::Preferences::read(cx).language;
         let dark = Palette::for_mode(ThemeMode::Dark);
+        let picking = matches!(&*self.share.borrow(), ShareState::Picking(_));
+        if picking && !self.picker_focus.contains_focused(window, cx) {
+            window.focus(&self.picker_focus);
+        } else if !picking && self.picker_focus.contains_focused(window, cx) {
+            window.focus(&self.share_focus);
+        }
         // Кнопки работают через тот же UI-кит, включая Tab, Enter и пробел.
         let client = cx.entity().downgrade();
         let action =
@@ -1096,117 +1165,96 @@ impl CallView {
                 },
             )
             .when(
-                matches!(
-                    &*self.share.borrow(),
-                    ShareState::Picking(_) | ShareState::Failed
-                ),
+                matches!(&*self.share.borrow(), ShareState::Failed),
                 |view| {
-                    let state = self.share.borrow().clone();
-                    let weak = cx.entity().downgrade();
-                    let panel = div()
-                        .id("call-share-panel")
-                        .w_full()
-                        .max_h(px(240.))
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap_2()
-                        .p_3()
-                        .bg(rgb(0x333333))
-                        .rounded_lg();
-                    match state {
-                        ShareState::Picking(sources) => view.child(
-                            panel
-                                .child(locale.tr("call.chooseScreen"))
-                                .children(sources.into_iter().enumerate().map(|(index, source)| {
-                                    let label = if source.title.trim().is_empty() {
-                                        format!("{} {}", locale.tr("call.screen"), index + 1)
-                                    } else {
-                                        source.title
-                                    };
-                                    let weak = weak.clone();
-                                    Button::new(("call-screen-source", index), label).render(
-                                        dark,
-                                        None,
-                                        move |_, app| {
-                                            let _ = weak.update(app, |client, _| {
-                                                if let Some(call) = client
-                                                    .call
-                                                    .as_ref()
-                                                    .filter(|call| call.attempt == attempt)
-                                                {
-                                                    let _ = call.controls.try_send(
-                                                        DeviceAction::SelectScreen(index),
-                                                    );
-                                                }
-                                            });
-                                        },
-                                    )
-                                }))
-                                .child(
-                                    Button::new("call-cancel-share", locale.tr("call.cancel"))
-                                        .render(dark, None, move |_, app| {
-                                            let _ = weak.update(app, |client, _| {
-                                                if let Some(call) = client
-                                                    .call
-                                                    .as_ref()
-                                                    .filter(|call| call.attempt == attempt)
-                                                {
-                                                    let _ = call
-                                                        .controls
-                                                        .try_send(DeviceAction::CancelShare);
-                                                }
-                                            });
-                                        }),
-                                ),
-                        ),
-                        ShareState::Failed => {
-                            view.child(panel.child(locale.tr("call.shareFailed")))
-                        }
-                        _ => view,
-                    }
+                    view.child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .text_color(rgb(0xffa4a4))
+                            .child(locale.tr("call.shareFailed")),
+                    )
+                },
+            )
+            .when(
+                matches!(&*self.share.borrow(), ShareState::Pending),
+                |view| {
+                    view.child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .text_color(rgb(0xc5c5c5))
+                            .child(locale.tr("call.sharePending")),
+                    )
                 },
             )
             .child({
-                let share_state = self.share.borrow().clone();
-                let sharing = matches!(share_state, ShareState::Active | ShareState::Pending);
+                let sharing = matches!(
+                    &*self.share.borrow(),
+                    ShareState::Active | ShareState::Pending
+                );
                 let control = |id: &'static str,
-                               label: &'static str,
+                               hint: &'static str,
                                icon: Icon,
                                action: DeviceAction,
-                               primary: bool| {
+                               active: bool| {
                     let weak = cx.entity().downgrade();
-                    let mut button = Button::new(id, label);
-                    button.icon = Some(icon);
-                    button.disabled = matches!(action, DeviceAction::Share)
-                        && *self.reconnecting.borrow()
-                        && !sharing;
-                    if primary {
-                        button.appearance = ButtonAppearance::Primary;
-                    }
-                    button.render(dark, None, move |_, app| {
-                        let _ = weak.update(app, |client, _| {
-                            if let Some(call) =
-                                client.call.as_ref().filter(|call| call.attempt == attempt)
-                            {
-                                if matches!(action, DeviceAction::Share)
-                                    && matches!(
-                                        &*call.share.borrow(),
-                                        ShareState::Active | ShareState::Pending
-                                    )
+                    let disabled = picking
+                        || (matches!(action, DeviceAction::Share)
+                            && *self.reconnecting.borrow()
+                            && !sharing);
+                    call_icon_button(
+                        id,
+                        hint,
+                        icon,
+                        dark,
+                        if disabled {
+                            CallButtonTone::Disabled
+                        } else if active {
+                            CallButtonTone::Active
+                        } else {
+                            CallButtonTone::Normal
+                        },
+                        if matches!(action, DeviceAction::Share) {
+                            Some(&self.share_focus)
+                        } else {
+                            None
+                        },
+                        move |_, app| {
+                            let _ = weak.update(app, |client, _| {
+                                if let Some(call) =
+                                    client.call.as_ref().filter(|call| call.attempt == attempt)
                                 {
-                                    call.stop_sharing();
-                                } else {
-                                    let _ = call.controls.try_send(action);
+                                    if matches!(action, DeviceAction::Share)
+                                        && matches!(
+                                            &*call.share.borrow(),
+                                            ShareState::Active | ShareState::Pending
+                                        )
+                                    {
+                                        call.stop_sharing();
+                                    } else {
+                                        let _ = call.controls.try_send(action);
+                                    }
                                 }
-                            }
-                        });
-                    })
+                            });
+                        },
+                    )
                 };
                 let weak = cx.entity().downgrade();
-                let end = Button::new("call-end", locale.tr("call.leave"))
-                    .with_custom_icon(Icon::CallHangup.element(px(20.), gpui::white()), px(20.))
-                    .render(dark, None, move |_, app| {
+                let end = call_icon_button(
+                    "call-end",
+                    locale.tr("call.leave"),
+                    Icon::CallHangup,
+                    dark,
+                    if picking {
+                        CallButtonTone::Disabled
+                    } else {
+                        CallButtonTone::End
+                    },
+                    None,
+                    move |_, app| {
                         let _ = weak.update(app, |client, cx| {
                             if let Some(call) =
                                 client.call.as_mut().filter(|call| call.attempt == attempt)
@@ -1217,27 +1265,13 @@ impl CallView {
                                 cx.notify();
                             }
                         });
-                    });
-                div()
-                    .w_full()
+                    },
+                );
+                let left = div()
+                    .flex_1()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(control(
-                        "call-microphone",
-                        locale.tr(if microphone {
-                            "call.mute"
-                        } else {
-                            "call.unmute"
-                        }),
-                        if microphone {
-                            Icon::CallMicrophone
-                        } else {
-                            Icon::CallMicrophoneOff
-                        },
-                        DeviceAction::Microphone,
-                        false,
-                    ))
                     .when(cfg!(target_os = "macos"), |view| {
                         view.child(control(
                             "call-camera",
@@ -1256,6 +1290,58 @@ impl CallView {
                         ))
                     })
                     .child(control(
+                        "call-microphone",
+                        locale.tr(if microphone {
+                            "call.mute"
+                        } else {
+                            "call.unmute"
+                        }),
+                        if microphone {
+                            Icon::CallMicrophone
+                        } else {
+                            Icon::CallMicrophoneOff
+                        },
+                        DeviceAction::Microphone,
+                        false,
+                    ));
+                let right = div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .when(inline, |view| {
+                        let weak = cx.entity().downgrade();
+                        view.child(call_icon_button(
+                            "call-minimize",
+                            locale.tr("call.minimize"),
+                            Icon::MailComposeMinimize,
+                            dark,
+                            if picking {
+                                CallButtonTone::Disabled
+                            } else {
+                                CallButtonTone::Normal
+                            },
+                            None,
+                            move |_, app| {
+                                let _ = weak.update(app, |client, cx| {
+                                    if let Some(call) =
+                                        client.call.as_mut().filter(|call| call.attempt == attempt)
+                                    {
+                                        call.minimized = true;
+                                        cx.notify();
+                                    }
+                                });
+                            },
+                        ))
+                    })
+                    .child(end);
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(left)
+                    .child(control(
                         "call-share",
                         locale.tr(if sharing {
                             "call.stopShare"
@@ -1266,30 +1352,137 @@ impl CallView {
                         DeviceAction::Share,
                         sharing,
                     ))
-                    .child(div().flex_1())
-                    .when(inline, |view| {
-                        let weak = cx.entity().downgrade();
-                        view.child(
-                            Button::new("call-minimize", locale.tr("call.minimize")).render(
+                    .child(right)
+            })
+            .when_some(
+                match &*self.share.borrow() {
+                    ShareState::Picking(sources) => Some(sources.clone()),
+                    _ => None,
+                },
+                |view, sources| {
+                    let weak = cx.entity().downgrade();
+                    let panel = div()
+                        .w(px(420.))
+                        .max_w_full()
+                        .max_h(px(400.))
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .p_4()
+                        .bg(rgb(0x29292b))
+                        .border_1()
+                        .border_color(rgb(0x454547))
+                        .rounded_lg()
+                        .shadow_lg()
+                        .occlude()
+                        .track_focus(&self.picker_focus)
+                        .on_key_down({
+                            let weak = weak.clone();
+                            move |event: &gpui::KeyDownEvent, _, app| {
+                                if event.keystroke.key == "escape"
+                                    && !event.keystroke.modifiers.modified()
+                                {
+                                    let _ = weak.update(app, |client, _| {
+                                        if let Some(call) = client
+                                            .call
+                                            .as_ref()
+                                            .filter(|call| call.attempt == attempt)
+                                        {
+                                            let _ =
+                                                call.controls.try_send(DeviceAction::CancelShare);
+                                        }
+                                    });
+                                }
+                            }
+                        })
+                        .child(
+                            div()
+                                .text_size(px(18.))
+                                .child(locale.tr("call.chooseScreen")),
+                        )
+                        .child(
+                            div()
+                                .id("call-source-list")
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(sources.into_iter().enumerate().map(
+                                    |(index, source)| {
+                                        let label = if source.title.trim().is_empty() {
+                                            format!(
+                                                "{} {}",
+                                                locale.tr(if source.window {
+                                                    "call.window"
+                                                } else {
+                                                    "call.screen"
+                                                }),
+                                                index + 1
+                                            )
+                                        } else {
+                                            source.title
+                                        };
+                                        let weak = weak.clone();
+                                        let mut button =
+                                            Button::new(("call-screen-source", index), label);
+                                        button.icon = Some(if source.window {
+                                            Icon::NewWindow
+                                        } else {
+                                            Icon::CallScreen
+                                        });
+                                        button
+                                            .render(dark, None, move |_, app| {
+                                                let _ = weak.update(app, |client, _| {
+                                                    if let Some(call) = client
+                                                        .call
+                                                        .as_ref()
+                                                        .filter(|call| call.attempt == attempt)
+                                                    {
+                                                        let _ = call.controls.try_send(
+                                                            DeviceAction::SelectScreen(index),
+                                                        );
+                                                    }
+                                                });
+                                            })
+                                            .w_full()
+                                            .h(px(44.))
+                                            .justify_start()
+                                            .px_3()
+                                    },
+                                )),
+                        )
+                        .child(div().flex().justify_end().child(
+                            Button::new("call-cancel-share", locale.tr("call.cancel")).render(
                                 dark,
                                 None,
                                 move |_, app| {
-                                    let _ = weak.update(app, |client, cx| {
+                                    let _ = weak.update(app, |client, _| {
                                         if let Some(call) = client
                                             .call
-                                            .as_mut()
+                                            .as_ref()
                                             .filter(|call| call.attempt == attempt)
                                         {
-                                            call.minimized = true;
+                                            let _ =
+                                                call.controls.try_send(DeviceAction::CancelShare);
                                         }
-                                        cx.notify();
                                     });
                                 },
                             ),
-                        )
-                    })
-                    .child(end)
-            })
+                        ));
+                    view.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(gpui::Hsla::from(rgb(0x000000)).opacity(0.55))
+                            .occlude()
+                            .child(panel),
+                    )
+                },
+            )
     }
 }
 
@@ -1369,6 +1562,8 @@ mod tests {
                         unread: None,
                     }]));
                 client.call = Some(CallView {
+                    picker_focus: cx.focus_handle(),
+                    share_focus: cx.focus_handle(),
                     separate: true,
                     shown_local: None,
                     shown_remote: BTreeMap::new(),

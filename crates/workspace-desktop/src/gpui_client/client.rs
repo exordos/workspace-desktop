@@ -1984,7 +1984,7 @@ impl Render for Client {
         #[cfg(feature = "livekit-calls")]
         if let Some(call) = self.call.as_ref().filter(|call| !call.minimized) {
             if !call.separate {
-                return WindowHeader::frame(call.render(palette, cx, true), window, cx);
+                return WindowHeader::frame(call.render(palette, window, cx, true), window, cx);
             }
         }
         let content = self.render_content(palette, window, cx);
