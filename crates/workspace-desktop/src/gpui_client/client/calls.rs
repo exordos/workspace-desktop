@@ -1560,7 +1560,10 @@ mod tests {
     #[gpui::test]
     fn closing_call_window_keeps_room_until_end(cx: &mut TestAppContext) {
         let profile = tempfile::tempdir().unwrap();
-        cx.update(|app| Preferences::install(profile.path(), app));
+        cx.update(|app| {
+            crate::gpui_client::bind_keys(app);
+            Preferences::install(profile.path(), app);
+        });
         let (runtime, _events) = RuntimeClient::start_in(profile.path().into()).unwrap();
         let app_context = cx.clone();
         let (client, main) = cx.add_window_view(|_, cx| {
