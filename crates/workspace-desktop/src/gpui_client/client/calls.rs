@@ -29,6 +29,20 @@ use crate::{
     livekit_media,
 };
 
+/// Создаёт токен захвата под тем же замком, который использует остановка звонка.
+fn capture_token(
+    slot: &Mutex<Arc<AtomicBool>>,
+    call_stop: &watch::Receiver<bool>,
+) -> Option<Arc<AtomicBool>> {
+    let mut slot = slot.lock().unwrap();
+    if *call_stop.borrow() {
+        return None;
+    }
+    let token = Arc::new(AtomicBool::new(false));
+    *slot = token.clone();
+    Some(token)
+}
+
 /// Проверяет отмену после подключения, сохраняя комнату для закрытия.
 async fn finish_connect<T>(
     connection: impl std::future::Future<Output = T>,
@@ -62,10 +76,11 @@ enum DeviceAction {
 enum ShareState {
     #[default]
     Idle, // Демонстрация выключена.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     Picking(Vec<livekit_media::screen::ScreenSource>), // Источники для выбора.
-    Pending,                                           // Ожидается выбор источника или первый кадр.
-    Active,                                            // Публикация экрана включена.
-    Failed, // Захват не удался или пользователь отменил выбор.
+    Pending, // Ожидается выбор источника или первый кадр.
+    Active,  // Публикация экрана включена.
+    Failed,  // Захват не удался или пользователь отменил выбор.
 }
 
 /// Представление комнаты и сигналы управления фоновым соединением.
@@ -386,6 +401,7 @@ impl Client {
                                             }
                                         }
                                         Some(DeviceAction::Share) => {
+                                            if *stop_rx.borrow() { continue; }
                                             if *reconnect_tx.borrow() { continue; }
                                             if starting.is_some() { continue; }
                                             if let Some(active) = share.take() {
@@ -394,8 +410,7 @@ impl Client {
                                             } else {
                                                 #[cfg(target_os = "macos")]
                                                 {
-                                                    let token = Arc::new(AtomicBool::new(false));
-                                                    *capture_stop.lock().unwrap() = token.clone();
+                                                    let Some(token) = capture_token(&capture_stop, &stop_rx) else { continue; };
                                                     share_cancel_rx.borrow_and_update();
                                                     share_failed_tx.send_replace(false);
                                                     share_tx.send_replace(ShareState::Pending);
@@ -409,14 +424,14 @@ impl Client {
                                             }
                                         }
                                         Some(DeviceAction::SelectScreen(index)) => {
+                                            if *stop_rx.borrow() { continue; }
                                             if *reconnect_tx.borrow() { continue; }
                                             let selection = match &*share_tx.borrow() {
                                                 ShareState::Picking(sources) => sources.get(index).cloned(),
                                                 _ => None,
                                             };
                                             if let Some(selection) = selection {
-                                                let token = Arc::new(AtomicBool::new(false));
-                                                *capture_stop.lock().unwrap() = token.clone();
+                                                let Some(token) = capture_token(&capture_stop, &stop_rx) else { continue; };
                                                 share_cancel_rx.borrow_and_update();
                                                 share_failed_tx.send_replace(false);
                                                 share_tx.send_replace(ShareState::Pending);
@@ -465,7 +480,7 @@ impl Client {
                                         }
                                         Some(livekit::RoomEvent::TrackSubscribed { track: livekit::prelude::RemoteTrack::Video(track), publication, participant }) => {
                                             let sid = publication.sid().to_string();
-                                            let screen = track.source() == livekit::prelude::TrackSource::ScreenShare;
+                                            let screen = track.source() == livekit::prelude::TrackSource::Screenshare;
                                             let name = participant.name();
                                             frames_tx.send_modify(|videos| {
                                                 videos.insert(sid.clone(), livekit_media::RemoteVideo { identity: participant.identity().0, muted: track.is_muted(), screen, name, frame: None });
@@ -718,8 +733,8 @@ impl CallView {
             self.stopping = true;
             self.minimized = true;
             self.pending = None;
-            self.stop_sharing();
             self.stop.send_replace(true);
+            self.stop_sharing();
         }
         false
     }
@@ -761,8 +776,8 @@ impl CallView {
                                 }
                                 StatusAction::Replace => {
                                     call.stopping = true;
-                                    call.stop_sharing();
                                     call.stop.send_replace(true);
+                                    call.stop_sharing();
                                 }
                                 StatusAction::Cancel => {
                                     call.pending = None;
@@ -993,6 +1008,7 @@ impl CallView {
                     if selected.is_some() {
                         div()
                             .w_full()
+                            .id("call-camera-strip")
                             .h(px(120.))
                             .overflow_x_scroll()
                             .flex()
@@ -1000,6 +1016,7 @@ impl CallView {
                             .children(tiles.into_iter().map(|tile| {
                                 div().w(px(200.)).h_full().flex_none().flex().child(tile)
                             }))
+                            .into_any_element()
                     } else {
                         div()
                             .flex_1()
@@ -1009,6 +1026,7 @@ impl CallView {
                             .grid_rows(count.div_ceil(columns) as u16)
                             .gap_3()
                             .children(tiles)
+                            .into_any_element()
                     };
                 div()
                     .flex_1()
@@ -1051,7 +1069,9 @@ impl CallView {
                                     let sid = sid.clone();
                                     let weak = cx.entity().downgrade();
                                     Button::new(
-                                        ("call-share-select", sid.clone()),
+                                        gpui::SharedString::from(format!(
+                                            "call-share-select-{sid}"
+                                        )),
                                         video.name.clone(),
                                     )
                                     .render(
@@ -1084,6 +1104,7 @@ impl CallView {
                     let state = self.share.borrow().clone();
                     let weak = cx.entity().downgrade();
                     let panel = div()
+                        .id("call-share-panel")
                         .w_full()
                         .max_h(px(240.))
                         .overflow_y_scroll()
@@ -1191,8 +1212,8 @@ impl CallView {
                                 client.call.as_mut().filter(|call| call.attempt == attempt)
                             {
                                 call.stopping = true;
-                                call.stop_sharing();
                                 call.stop.send_replace(true);
+                                call.stop_sharing();
                                 cx.notify();
                             }
                         });

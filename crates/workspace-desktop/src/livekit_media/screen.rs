@@ -89,7 +89,9 @@ impl ScreenShare {
         let video = source.clone();
         let stopping = stop.clone();
         let (ready, first_frame) = tokio::sync::oneshot::channel();
+        let thread_failed = failed.clone();
         let thread = std::thread::spawn(move || {
+            let failed = thread_failed;
             let kind = match selection.as_ref() {
                 Some(source) if source.window => DesktopCaptureSourceType::Window,
                 Some(_) => DesktopCaptureSourceType::Screen,
@@ -171,7 +173,7 @@ impl ScreenShare {
         }
         let track = LocalVideoTrack::create_video_track("screen", RtcVideoSource::Native(source));
         let options = TrackPublishOptions {
-            source: TrackSource::ScreenShare,
+            source: TrackSource::Screenshare,
             ..Default::default()
         };
         let publication = room
