@@ -16,6 +16,7 @@
         A22222222222222222222222 = {isa = PBXBuildFile; productRef = A33333333333333333333333; };
 		6D86BF7B14C342D19DF04A06 /* WorkspaceProfileScreen.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */; };
 		F00000000000000000000003 /* WorkspaceLiveCall.swift in Sources */ = {isa = PBXBuildFile; fileRef = F00000000000000000000004; };
+		E2F000000000000000000008 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = E2F000000000000000000009 /* Assets.xcassets */; };
 		E1F000000000000000000008 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000009 /* Localizable.xcstrings */; };
 		E1F000000000000000000001 /* Inter-Regular.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000004 /* Inter-Regular.ttf */; };
 		E1F000000000000000000002 /* Inter-Medium.ttf in Resources */ = {isa = PBXBuildFile; fileRef = E1F000000000000000000005 /* Inter-Medium.ttf */; };
@@ -124,6 +125,7 @@
 		6B08D49C14FB426B801BC3E7 /* WorkspaceMailFolders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceMailFolders.swift; sourceTree = "<group>"; };
 		BAB43DC67B1F42DFA79C8564 /* WorkspaceProfileScreen.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceProfileScreen.swift; sourceTree = "<group>"; };
 		F00000000000000000000004 /* WorkspaceLiveCall.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Workspace/Calls/WorkspaceLiveCall.swift; sourceTree = SOURCE_ROOT; };
+		E2F000000000000000000009 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E1F000000000000000000009 /* Localizable.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = Localizable.xcstrings; sourceTree = "<group>"; };
 		E1F000000000000000000004 /* Inter-Regular.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Regular.ttf"; sourceTree = "<group>"; };
 		E1F000000000000000000005 /* Inter-Medium.ttf */ = {isa = PBXFileReference; lastKnownFileType = file; path = "Inter-Medium.ttf"; sourceTree = "<group>"; };
@@ -290,6 +292,7 @@
 				BDEBEBA8B47945FFA2B08C55 /* Platform */,
 				062125534DC11136BEEDCFE4 /* DesignSystem */,
 				E1F000000000000000000007 /* Fonts */,
+				E2F000000000000000000009 /* Assets.xcassets */,
 				E1F000000000000000000009 /* Localizable.xcstrings */,
 			);
 			name = Workspace;
@@ -529,6 +532,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E2F000000000000000000008 /* Assets.xcassets in Resources */,
 				E1F000000000000000000008 /* Localizable.xcstrings in Resources */,
 				52B391F211FB4F7E9C54C8B2 /* MailCompose.xcstrings in Resources */,
 				E1F000000000000000000001 /* Inter-Regular.ttf in Resources */,
@@ -828,7 +832,7 @@
 		8AB107116B46DEA56480DD21 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
@@ -875,7 +879,7 @@
 		CAD8A4637F76FABDCAAA6917 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
-				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CLANG_ENABLE_OBJC_WEAK = NO;
 				CURRENT_PROJECT_VERSION = 1;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
