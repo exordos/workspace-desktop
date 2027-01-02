@@ -30,7 +30,9 @@ pub use content::{
     Avatar, AvatarPresence, AvatarSize, BadgeTone, ChatRow, ChatRowPreview, DeliveryMark,
     MessageBubble, mention_badge, unread_badge,
 };
-pub(in crate::gpui_client) use content::{BubbleContent, calendar_date_label, profile_joined_date};
+pub(in crate::gpui_client) use content::{
+    BubbleContent, calendar_date_label, profile_joined_date, with_message_tail,
+};
 pub use controls::{
     Button, ButtonAppearance, ButtonProgress, FieldAppearance, download_progress_ring, field,
 };

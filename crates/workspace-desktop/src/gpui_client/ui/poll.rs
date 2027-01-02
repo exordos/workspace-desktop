@@ -9,7 +9,10 @@ use gpui::{
 };
 
 use super::animation::Motion;
-use super::{Avatar, MessageBubble, Palette, activate, checkbox::Checkbox, theme::PANEL_RADIUS};
+use super::{
+    Avatar, MessageBubble, Palette, activate, checkbox::Checkbox, theme::PANEL_RADIUS,
+    with_message_tail,
+};
 use crate::gpui_client::Language;
 
 mod result_motion;
@@ -144,6 +147,23 @@ impl PollBubble {
         motion: Motion,
         on_action: impl Fn(PollAction, &mut Window, &mut App) + 'static,
     ) -> Div {
+        self.render_grouped(
+            message, palette, language, selected, true, motion, on_action,
+        )
+    }
+
+    /// Показывает опрос с учётом позиции сообщения в группе.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::gpui_client) fn render_grouped(
+        self,
+        message: MessageBubble,
+        palette: Palette,
+        language: Language,
+        selected: bool,
+        ends_group: bool,
+        motion: Motion,
+        on_action: impl Fn(PollAction, &mut Window, &mut App) + 'static,
+    ) -> Div {
         let style = PollStyle {
             palette,
             language,
@@ -173,8 +193,12 @@ impl PollBubble {
         let summary = self.summary(quiz, &style);
         let status = self.status(&style);
         let question_count = self.questions.len();
+        let fill = if selected {
+            palette.card_selected
+        } else {
+            palette.surface
+        };
         let bubble = div()
-            .id(self.id)
             .relative()
             .w(px(360.))
             .max_w(relative(0.88))
@@ -182,11 +206,7 @@ impl PollBubble {
             .rounded(PANEL_RADIUS)
             .px(px(12.))
             .py(px(8.))
-            .bg(if selected {
-                palette.card_selected
-            } else {
-                palette.surface
-            })
+            .bg(fill)
             .font_family(POLL_FONT)
             .text_size(px(12.))
             .line_height(px(15.))
@@ -230,9 +250,9 @@ impl PollBubble {
                     )
                 })
         };
-        message.align(
-            bubble.children(metadata.map(|time| time.absolute().right(px(12.)).bottom(px(8.)))),
-        )
+        let bubble =
+            bubble.children(metadata.map(|time| time.absolute().right(px(12.)).bottom(px(8.))));
+        message.align(with_message_tail(bubble, message.own, fill, ends_group).id(self.id))
     }
 
     /// Показывает вид опроса и режим выбора либо подпись о завершении.

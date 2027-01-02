@@ -10,7 +10,7 @@ use std::{
 use gpui::{
     Animation, AnyElement, App, AvailableSpace, Bounds, Div, FocusHandle, FontStyle, FontWeight,
     HighlightStyle, Hsla, ImageSource, IntoElement, ListAlignment, ListOffset, ListState,
-    MouseButton, PathBuilder, Pixels, Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas,
+    MouseButton, Pixels, Point, RenderOnce, SharedString, Stateful, WeakEntity, Window, canvas,
     div, ease_in_out, list, point, prelude::*, px, relative, rgb, rgba, size,
 };
 use uuid::Uuid;
@@ -85,7 +85,7 @@ use crate::gpui_client::{
         Avatar, BubbleContent, Button, DeliveryMark, Icon, MessageBubble, MessageMetadataSize,
         Palette, QuoteSurface, TextRole, activate, activate_click, animation::Motion,
         click_is_stationary, ellipsized_label, label, label_width, popup::tooltip,
-        quote_frame_with_header, text_role,
+        quote_frame_with_header, text_role, with_message_tail,
     },
 };
 
@@ -1971,6 +1971,10 @@ fn message_row(
     mut extras: RowBodyExtras<'_>,
 ) -> (Div, Option<BubbleTextLayout>) {
     let id = row.id;
+    let message_selected = controls
+        .selection
+        .as_ref()
+        .is_some_and(|selection| selection.checked(id));
     if let Some(service) = &row.service {
         return (
             div()
@@ -2158,11 +2162,13 @@ fn message_row(
             error: vote_error.then(|| controls.locale.tr("poll_bubble.vote_error").into()),
             questions,
         }
-        .render(
+        .render_grouped(
             message,
             palette,
             controls.locale,
-            false,
+            message_selected,
+            row.ends_group,
+            Motion::from_preference(false),
             move |action, window, app| {
                 let Some(conversation) = &voting else { return };
                 match action {
@@ -2206,6 +2212,11 @@ fn message_row(
             Some(reply) => div().child(reply.row(id, bubble)),
             None => bubble,
         };
+        let bubble = message_with_avatar_slot(
+            !row.own,
+            row.ends_group,
+            div().flex_1().min_w_0().child(bubble),
+        );
         return (bubble, None);
     }
     let author = row.author_profile(peer, controls).map_or_else(
@@ -2225,10 +2236,6 @@ fn message_row(
             ..palette
         }
     };
-    let message_selected = controls
-        .selection
-        .as_ref()
-        .is_some_and(|selection| selection.checked(id));
     let bubble_palette = if message_selected {
         Palette {
             message: selected_bubble_color(bubble_palette.message),
@@ -2864,38 +2871,45 @@ fn message_row(
         Some(controls_row) => controls_row.row(id, bubble).into_any_element(),
         None => bubble.into_any_element(),
     };
-    let message = div()
+    let message = message_with_avatar_slot(
+        !row.own && !is_call_bubble,
+        row.ends_group,
+        div()
+            .flex_1()
+            .min_w_0()
+            // Место для колонки остаётся у угла пузыря и при скрытой панели.
+            .when(reserve_reaction_corner, |slot| {
+                if row.own {
+                    slot.pl(px(20.))
+                } else {
+                    slot.pr(px(20.))
+                }
+            })
+            .when_some(external_author, |slot, author| {
+                slot.flex().flex_col().gap_1().child(author)
+            })
+            .child(bubble),
+    );
+    let text_layout = text_layout.map(|layout| BubbleTextLayout { layout });
+    (message, text_layout)
+}
+
+/// Выравнивает готовый слот сообщения относительно места для аватара.
+fn message_with_avatar_slot(show_avatar: bool, ends_group: bool, slot: Div) -> Div {
+    div()
         .w_full()
         .flex()
         .items_end()
         .gap_2()
-        .when(!row.own && !is_call_bubble, |view| {
+        .when(show_avatar, |view| {
             view.child(
                 div()
                     .w(px(40.))
                     .flex_none()
-                    .when(row.ends_group, |slot| slot.min_h(px(40.))),
+                    .when(ends_group, |slot| slot.min_h(px(40.))),
             )
         })
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                // Место для колонки остаётся у угла пузыря и при скрытой панели.
-                .when(reserve_reaction_corner, |slot| {
-                    if row.own {
-                        slot.pl(px(20.))
-                    } else {
-                        slot.pr(px(20.))
-                    }
-                })
-                .when_some(external_author, |slot, author| {
-                    slot.flex().flex_col().gap_1().child(author)
-                })
-                .child(bubble),
-        );
-    let text_layout = text_layout.map(|layout| BubbleTextLayout { layout });
-    (message, text_layout)
+        .child(slot)
 }
 
 /// Показывает подтверждённую личную отметку у нижнего края пузыря.
@@ -2939,52 +2953,18 @@ fn align_call_bubble(own: bool, card: impl IntoElement) -> Div {
 /// Добавляет хвост к карточке последнего сообщения группы.
 pub(super) fn call_card_with_tail(card: Div, own: bool, selected: bool) -> Div {
     let fill = rgb(0x1c2b20).into();
-    let fill = if selected { selected_bubble_color(fill) } else { fill };
-    let tail = call_bubble_tail(own, fill);
-    div()
-        .relative()
-        .w_full()
-        .min_w_0()
-        .when(own, |wrapper| wrapper.pr(px(12.)))
-        .when(!own, |wrapper| wrapper.pl(px(12.)))
-        .child(card)
-        .child(
-            div()
-                .absolute()
-                .bottom_0()
-                .when(own, |tail| tail.right_0())
-                .when(!own, |tail| tail.left_0())
-                .w(px(12.))
-                .h(px(12.))
-                .child(tail),
-        )
-}
-
-/// Рисует нижний хвост последней карточки в группе сообщений.
-fn call_bubble_tail(own: bool, fill: gpui::Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, (), window, _| {
-            let x = |offset: Pixels| {
-                if own { bounds.right() - offset } else { bounds.left() + offset }
-            };
-            let y = |offset: Pixels| bounds.top() + offset;
-            let mut shape = PathBuilder::fill();
-            shape.move_to(point(x(px(12.)), y(px(0.))));
-            shape.line_to(point(x(px(12.)), y(px(12.))));
-            shape.line_to(point(x(px(0.)), y(px(12.))));
-            shape.cubic_bezier_to(
-                point(x(px(12.)), y(px(0.))),
-                point(x(px(6.)), y(px(12.))),
-                point(x(px(12.)), y(px(7.))),
-            );
-            shape.close();
-            if let Ok(path) = shape.build() {
-                window.paint_path(path, fill);
-            }
-        },
-    )
-    .size_full()
+    let fill = if selected {
+        selected_bubble_color(fill)
+    } else {
+        fill
+    };
+    // У последней карточки нижний угол переходит в хвост.
+    let card = if own {
+        card.rounded_br(px(0.))
+    } else {
+        card.rounded_bl(px(0.))
+    };
+    with_message_tail(card, own, fill, true)
 }
 
 /// Рисует общую лицевую часть карточки звонка и при необходимости действие входа.
@@ -3070,8 +3050,6 @@ pub(super) fn call_card(
         .min_w_0()
         .p(px(12.))
         .rounded(px(8.))
-        .rounded_bl(if bubble.own { px(8.) } else { px(0.) })
-        .rounded_br(if bubble.own { px(0.) } else { px(8.) })
         .bg(background)
         .child(header)
         .child(

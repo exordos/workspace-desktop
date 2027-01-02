@@ -3477,3 +3477,83 @@ fn incoming_workspace_call_opens_exact_meeting(cx: &mut TestAppContext) {
     assert_eq!(message, Uuid::from_u128(1));
     assert_eq!(actual_meet, meet);
 }
+
+/// Проверяет хвост и положение поверхностей в настоящем списке истории.
+fn check_bubble_tails(cx: &mut TestAppContext, own: bool, call_last: bool, single: bool) {
+    let address = address(ChatEntry::Latest);
+    let (_view, ui, requests) = scenario(cx, &address);
+    let mut page = window(
+        address.route.scope,
+        90..if single { 91 } else { 92 },
+        HistoryEdge::End,
+        HistoryEdge::End,
+    );
+    let author = if own {
+        address.route.owner.user_id.parse().unwrap()
+    } else {
+        Uuid::from_u128(910)
+    };
+    for message in &mut page.messages {
+        message.metadata.author_id = Some(author);
+    }
+    let call_index = if single || !call_last { 0 } else { 1 };
+    let has_call = !single || call_last;
+    if has_call {
+        page.messages[call_index].body = MessageBody::Call(Uuid::from_u128(99));
+    }
+    answer(request(&requests, Load::Open(ChatEntry::Latest)), page, ui);
+    ui.run_until_parked();
+
+    let call = ui.debug_bounds("history-workspace-call-card");
+    assert_eq!(call.is_some(), has_call);
+    let message = ui.debug_bounds("message-bubble-surface");
+    let tail = ui
+        .debug_bounds("message-bubble-tail")
+        .expect("Хвост последнего сообщения");
+    let surface = if call_last {
+        call.unwrap()
+    } else {
+        message.unwrap()
+    };
+    assert_eq!(tail.bottom(), surface.bottom());
+    if own {
+        assert_eq!(tail.right(), surface.right() + px(8.));
+    } else {
+        assert_eq!(tail.left(), surface.left() - px(8.));
+        let last = Uuid::from_u128(if single { 90 } else { 91 });
+        let selector = format!("history-avatar-{last}");
+        let avatar = ui
+            .debug_bounds(Box::leak(selector.into_boxed_str()))
+            .expect("Аватар в конце группы");
+        assert_eq!(surface.left(), avatar.right() + px(8.));
+        assert!(tail.left() >= avatar.right());
+    }
+    if !single {
+        let call = call.unwrap();
+        let message = message.unwrap();
+        if own {
+            assert_eq!(call.right(), message.right(), "Правые края совпадают");
+        } else {
+            assert_eq!(call.left(), message.left(), "Левые края совпадают");
+        }
+        let first = Uuid::from_u128(90);
+        let selector = format!("history-avatar-{first}");
+        assert!(
+            ui.debug_bounds(Box::leak(selector.into_boxed_str()))
+                .is_none()
+        );
+    }
+}
+
+/// Входящие и исходящие карточки сохраняют край при смене места в группе.
+#[gpui::test]
+fn message_and_call_tails_keep_group_alignment(cx: &mut TestAppContext) {
+    for own in [false, true] {
+        for call_last in [false, true] {
+            check_bubble_tails(cx, own, call_last, false);
+        }
+        for call in [false, true] {
+            check_bubble_tails(cx, own, call, true);
+        }
+    }
+}

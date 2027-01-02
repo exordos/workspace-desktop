@@ -2,7 +2,8 @@
 
 use gpui::{
     AnyElement, App, Corners, Div, ElementId, FocusHandle, FontWeight, Hsla, ImageSource,
-    ObjectFit, Pixels, SharedString, Stateful, Window, div, img, prelude::*, px, relative, rgba,
+    ObjectFit, PathBuilder, Pixels, SharedString, Stateful, Window, canvas, div, img, point,
+    prelude::*, px, relative, rgba,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -787,17 +788,19 @@ impl MessageBubble {
 
     /// Ограничивает ширину сообщения и подставляет цвет отправителя.
     fn surface(&self, palette: Palette, ends_group: bool) -> Div {
-        message_bubble_surface(self.own, ends_group)
+        let fill = if self.own {
+            palette.message_own
+        } else {
+            palette.message
+        };
+        let surface = message_bubble_surface(self.own, ends_group)
             .relative()
             .max_w(relative(0.88))
             .min_w_0()
             .shadow_sm()
             .debug_selector(|| "message-bubble-surface".into())
-            .bg(if self.own {
-                palette.message_own
-            } else {
-                palette.message
-            })
+            .bg(fill);
+        with_message_tail(surface, self.own, fill, ends_group)
     }
 
     /// Показывает автора внутри пузыря в начале обычной группы.
@@ -827,6 +830,57 @@ impl MessageBubble {
             .when(self.own, |row| row.justify_end())
             .child(bubble)
     }
+}
+
+/// Добавляет хвост к краю поверхности последнего сообщения, сохраняя её размер.
+pub(in crate::gpui_client) fn with_message_tail(
+    surface: Div,
+    own: bool,
+    fill: Hsla,
+    ends_group: bool,
+) -> Div {
+    let tail = ends_group.then(|| {
+        div()
+            .absolute()
+            .bottom_0()
+            .when(own, |tail| tail.right(px(-8.)))
+            .when(!own, |tail| tail.left(px(-8.)))
+            .w(px(16.))
+            .h(px(12.))
+            .debug_selector(|| "message-bubble-tail".into())
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        // Восемь пикселей перекрывают скругление поверхности.
+                        let x = |offset: Pixels| {
+                            if own {
+                                bounds.right() - offset
+                            } else {
+                                bounds.left() + offset
+                            }
+                        };
+                        let y = |offset: Pixels| bounds.top() + offset;
+                        let mut shape = PathBuilder::fill();
+                        shape.move_to(point(x(px(16.)), y(px(0.))));
+                        shape.line_to(point(x(px(16.)), y(px(12.))));
+                        shape.line_to(point(x(px(0.)), y(px(12.))));
+                        shape.cubic_bezier_to(
+                            point(x(px(8.)), y(px(0.))),
+                            point(x(px(5.)), y(px(12.))),
+                            point(x(px(8.)), y(px(7.))),
+                        );
+                        shape.line_to(point(x(px(16.)), y(px(0.))));
+                        shape.close();
+                        if let Ok(path) = shape.build() {
+                            window.paint_path(path, fill);
+                        }
+                    },
+                )
+                .size_full(),
+            )
+    });
+    surface.relative().children(tail)
 }
 
 /// Кладёт время и статус в правый нижний угол медиа на читаемую подложку.
